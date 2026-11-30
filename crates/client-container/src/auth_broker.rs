@@ -2119,6 +2119,16 @@ impl AuthBroker {
             {
                 BrokerAuthState::AuthenticationOutcomeUnknown
             }
+            // The retained bearer belongs to the rejected source. The target
+            // child must be able to observe its stamp for scoped logout.
+            LogoutState::Active
+                if meta.transition_authorities.iter().any(|authority| {
+                    authority.dispatch_state == TransitionDispatchStateV1::RefreshRejected
+                        && Self::match_current_transition_scope(auth, authority).is_ok()
+                }) =>
+            {
+                BrokerAuthState::RecoveryRequired
+            }
             LogoutState::Active
                 if meta.pending_request.is_some()
                     || meta.pending_recovery.is_some()

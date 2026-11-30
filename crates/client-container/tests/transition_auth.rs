@@ -11,10 +11,10 @@ use nelomai_client_api::{
     AccessSnapshot, LoginRequest, RuntimeSwitchReconcileRequest, RuntimeSwitchState, RuntimeTarget,
 };
 use nelomai_client_container::{
-    AuthBroker, BrokerError, CleanupEngineRoleV1, FrozenReconcileRequest, LocalAuthStop,
-    LocalStopReceiptV1, ResumeArguments, RuntimeCleanupHandoff, RuntimeRecordSwitchControl,
-    RuntimeSwitchControl, SlotSelectionV1, SwitchCoordinator, SwitchPhase, SwitchProgress,
-    UnavailableRuntimeForceStop,
+    AuthBroker, BrokerAuthState, BrokerError, CleanupEngineRoleV1, FrozenReconcileRequest,
+    LocalAuthStop, LocalStopReceiptV1, ResumeArguments, RuntimeCleanupHandoff,
+    RuntimeRecordSwitchControl, RuntimeSwitchControl, SlotSelectionV1, SwitchCoordinator,
+    SwitchPhase, SwitchProgress, UnavailableRuntimeForceStop,
 };
 use nelomai_client_core::{CoreLocalStop, RuntimeWriterGates};
 use nelomai_client_storage::{
@@ -1352,6 +1352,13 @@ async fn rejected_transition_refresh_remains_actionable_after_restart() {
         assert_eq!(state.refresh_calls.load(Ordering::SeqCst), 1);
         assert_eq!(state.reconcile_calls.load(Ordering::SeqCst), 1);
         assert_eq!(store.load().unwrap().unwrap(), saved);
+        let (stamp, observation) = broker.observe_stamped().await.unwrap();
+        assert_eq!(observation.state, BrokerAuthState::RecoveryRequired);
+        assert!(observation.access.is_none());
+        broker.logout_fenced(&stamp, || {}).await.unwrap();
+        let receipt = broker.completed_runtime_logout().await.unwrap().unwrap();
+        assert_eq!(receipt.source.identity, saved.confirmed_identity);
+        assert_eq!(receipt.source.device_id, source.device_id());
         server.abort();
     }
 }

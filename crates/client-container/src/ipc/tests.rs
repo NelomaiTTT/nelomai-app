@@ -3739,6 +3739,78 @@ async fn closed_or_saturated_revoke_outbox_cannot_suppress_logout_http_or_lose_p
 }
 
 #[tokio::test]
+async fn successor_can_logout_a_rejected_transition_source_over_ipc() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = ClientApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let logouts = Arc::new(AtomicUsize::new(0));
+    let observed = logouts.clone();
+    let router = axum::Router::new().route(
+        "/api/client/v1/auth/logout-runtime",
+        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let observed = observed.clone();
+            async move {
+                assert_eq!(body["refresh_token"], "synthetic-refresh");
+                observed.fetch_add(1, Ordering::SeqCst);
+                axum::Json(serde_json::json!({"code": "already_inactive"}))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let fixture = Fixture::new(api, true);
+    let mut saved = fixture.auth.load().unwrap().unwrap();
+    let target = RuntimeTarget::from_identity(saved.confirmed_identity.as_ref().unwrap());
+    let source = RuntimeTarget {
+        container_version: "0.2.15".into(),
+        runtime_version: "0.2.15".into(),
+        runtime_slot: RuntimeSlot::Latest,
+        ..target.clone()
+    }
+    .identity(saved.session_generation)
+    .unwrap();
+    saved.confirmed_identity = Some(source.clone());
+    let meta = saved.broker.as_mut().unwrap();
+    meta.confirmed_device_id = Some("old-device".into());
+    meta.transition_authorities.push(TransitionAuthorityV1 {
+        schema_version: 1,
+        reconcile_operation_id: uuid::Uuid::new_v4().to_string(),
+        request_fingerprint: "a".repeat(64),
+        source_auth_epoch: saved.auth_epoch,
+        source_family: meta.family.clone(),
+        source_identity: Some(source.clone()),
+        source_device_id: "old-device".into(),
+        source_scope_fingerprint: "b".repeat(64),
+        expected_session_generation: saved.session_generation,
+        target_identity: target.identity(None).unwrap(),
+        cleanup_contract_version: 1,
+        cleanup_access_proof: "synthetic-access".into(),
+        resume_refresh_proof: "synthetic-refresh".into(),
+        legacy_refresh_completed: false,
+        superseded_by: None,
+        dispatch_state: TransitionDispatchStateV1::RefreshRejected,
+        reconcile_receipt: None,
+        resume_ticket: None,
+        resume_evidence: None,
+    });
+    fixture.auth.save(&saved).unwrap();
+    fixture.client.logout().await.unwrap();
+    let receipt = fixture
+        .broker
+        .completed_runtime_logout()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.source.identity, Some(source));
+    assert_eq!(receipt.source.device_id, "old-device");
+    assert_eq!(
+        fixture.client.state().await.unwrap(),
+        RuntimeAuthState::LoggedOut
+    );
+    fixture.client.logout().await.unwrap();
+    assert_eq!(logouts.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn same_client_logout_cancels_its_login_after_ticket_and_real_http_started() {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
