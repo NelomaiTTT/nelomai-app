@@ -3,8 +3,10 @@
 //! not a lock: the owner must reverify immediately before its own guarded CAS.
 #![cfg_attr(not(windows), allow(dead_code))] // Portable fake tests have no native caller.
 
-use crate::member_routes::{Row, MAX_TABLE_ROWS};
-use nelomai_client_tunnel::redundancy::network::RouteScope;
+use crate::member_routes::{NativeProof, Row, MAX_TABLE_ROWS};
+use nelomai_client_tunnel::redundancy::network::{
+    NetworkJournalStore, NetworkOwner, NetworkReadView, NetworkSystem, RouteScope, RouteValue,
+};
 use std::{collections::BTreeMap, net::IpAddr};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -82,24 +84,125 @@ pub(crate) struct PhysicalRoute {
     pub row: Row,
 }
 
+impl PhysicalRoute {
+    pub(crate) fn same_native_key(&self, route: &RouteValue) -> bool {
+        let path = &self.row.route;
+        (
+            route.destination,
+            route.scope,
+            route.interface,
+            route.gateway,
+        ) == (path.destination, path.scope, path.interface, path.gateway)
+    }
+}
+
+/// A live identity proof may use any retained, still-current source on this
+/// adapter, but never read a native key covered by the enclosing route WAL.
+pub(crate) fn verify_independent_path<'a>(
+    paths: &'a [PhysicalRoute],
+    index: u32,
+    journal: &NetworkReadView<'_>,
+    mut verify: impl FnMut(&PhysicalRoute) -> std::io::Result<()>,
+) -> std::io::Result<&'a PhysicalRoute> {
+    let mut candidates = paths
+        .iter()
+        .filter(|path| path.proof.identity.index == index)
+        .peekable();
+    if candidates.peek().is_none() {
+        return Err(std::io::Error::other(DiscoveryError::Stale));
+    }
+    let mut error = std::io::Error::other(DiscoveryError::Stale);
+    let mut failed_paths = Vec::new();
+    for path in candidates {
+        // Many exclusions can retain the same full proof at Start. A different
+        // family metric or row at the same native key still gets its own check.
+        if failed_paths.contains(&path) {
+            continue;
+        }
+        if journal
+            .recorded_routes()
+            .any(|route| path.same_native_key(route))
+        {
+            continue;
+        }
+        match verify(path) {
+            Ok(()) => return Ok(path),
+            Err(e) => {
+                error = e;
+                failed_paths.push(path);
+            }
+        }
+    }
+    // Only independent, addressed keys could have been read here. An outer
+    // postcheck strips this marker if its own FIB query already observed rows.
+    Err(std::io::Error::other(
+        nelomai_client_tunnel::redundancy::network::WindowsRouteNotRead(error),
+    ))
+}
+
+/// A formerly external exact path may become an owned bypass. Recheck both
+/// claims against the same addressed row under the owner's write-ahead journal.
+pub(crate) fn verify_bound_path<B: NetworkSystem, S: NetworkJournalStore>(
+    owner: &mut NetworkOwner<B, S>,
+    path: &PhysicalRoute,
+    read: impl FnOnce() -> std::io::Result<Row>,
+) -> std::io::Result<()> {
+    let matches_key = |route: &_| path.same_native_key(route);
+    // Candidate rollback can verify an independent path with cleanup pending.
+    let row = if owner.cleanup_pending() && !owner.has_recorded_route(matches_key)? {
+        read()?
+    } else {
+        owner.inspect_windows_routes(matches_key, |owned| {
+            let row = read()?;
+            let proof = NativeProof {
+                index: path.proof.identity.index,
+                luid: path.proof.identity.luid,
+            };
+            let matches = owned
+                .iter()
+                .map(|route| row == Row::static_route((*route).clone(), proof))
+                .collect();
+            Ok((row, matches))
+        })?
+    };
+    if row != path.row {
+        return Err(std::io::Error::other(DiscoveryError::Stale));
+    }
+    Ok(())
+}
+
 /// Route access policy; source/owner and exact row CAS remain the caller's
 /// responsibility. Only persisted network stopping selects cleanup semantics.
 pub(crate) fn verify_route_path(
     expected: &PhysicalRoute,
     stopping: bool,
-    read_identity: impl FnOnce(u32) -> std::io::Result<InterfaceIdentity>,
-    capture: impl FnOnce() -> std::io::Result<PhysicalSnapshot>,
+    mut read_identity_sample: impl FnMut(u32) -> std::io::Result<InterfaceIdentity>,
+    verify_path: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     if stopping {
         // DHCP/metric changes do not revoke authority over a journal-owned
         // row. Reuse of the original NIC's index/LUID/GUID does revoke it.
-        return if read_identity(expected.proof.identity.index)? == expected.proof.identity {
-            Ok(())
-        } else {
-            Err(std::io::Error::other(DiscoveryError::Stale))
-        };
+        let retained = expected.proof.identity;
+        for _ in 0..2 {
+            // Each sample queries only the NIC. Reject an observed mismatch
+            // immediately, before another lookup could obscure it.
+            let sample = read_identity_sample(retained.index).map_err(|error| {
+                if error.raw_os_error().is_some() && error.kind() != std::io::ErrorKind::NotFound {
+                    std::io::Error::new(
+                        error.kind(),
+                        nelomai_client_tunnel::redundancy::network::WindowsRouteNotRead(error),
+                    )
+                } else {
+                    error
+                }
+            })?;
+            if sample != retained {
+                return Err(std::io::Error::other(DiscoveryError::Stale));
+            }
+        }
+        return Ok(());
     }
-    capture()?.verify(expected).map_err(std::io::Error::other)
+    verify_path()
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ResolvedHost {
@@ -113,6 +216,34 @@ pub(crate) struct PhysicalSnapshot {
     rows: Vec<Row>,
     proofs: BTreeMap<(Family, u32), PhysicalProof>,
 }
+/// StageCandidate and split refresh share this snapshot. Recheck the retained
+/// physical identity and checkpoint its addressed rows before using the plan.
+pub(crate) fn capture_for_plan<B: NetworkSystem, S: NetworkJournalStore>(
+    owner: &mut NetworkOwner<B, S>,
+    tunnel: &[InterfaceIdentity],
+    capture: impl FnOnce() -> std::io::Result<PhysicalSnapshot>,
+    proof: impl Fn(u32) -> std::io::Result<NativeProof>,
+) -> std::io::Result<PhysicalSnapshot> {
+    owner.inspect_windows_routes(
+        |route| !tunnel.iter().any(|p| p.index == route.interface),
+        |routes| {
+            let snapshot = capture()?;
+            let excluded = routes
+                .iter()
+                .map(|route| Ok(Row::static_route((*route).clone(), proof(route.interface)?)))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let mut matches = vec![false; routes.len()];
+            let filtered = snapshot
+                .filter_owned_rows(&excluded, |index, observed| {
+                    matches[index] = observed == Some(true);
+                    Ok(())
+                })
+                .map_err(std::io::Error::other)?;
+            Ok((filtered, matches))
+        },
+    )
+}
+
 impl PhysicalSnapshot {
     pub(crate) fn new(
         rows: Vec<Row>,
@@ -200,11 +331,24 @@ impl PhysicalSnapshot {
     /// Multiple journal candidates at one key cover before/after CAS states;
     /// multiple ACTUAL rows at that key always fail closed.
     pub(crate) fn without_owned_rows(&self, owned: &[Row]) -> Result<Self> {
+        self.filter_owned_rows(owned, |_, observed| {
+            if observed == Some(false) {
+                return Err(DiscoveryError::Stale);
+            }
+            Ok(())
+        })
+    }
+
+    fn filter_owned_rows(
+        &self,
+        owned: &[Row],
+        mut observe: impl FnMut(usize, Option<bool>) -> Result<()>,
+    ) -> Result<Self> {
         if owned.len() > MAX_TABLE_ROWS * 2 {
             return Err(DiscoveryError::Invalid);
         }
-        let mut by_key: BTreeMap<(ipnet::IpNet, u32), Vec<&Row>> = BTreeMap::new();
-        for row in owned {
+        let mut by_key: BTreeMap<(ipnet::IpNet, u32), Vec<(usize, &Row)>> = BTreeMap::new();
+        for (index, row) in owned.iter().enumerate() {
             let family = Family::of(row.route.destination.addr());
             let proof = self
                 .proofs
@@ -222,17 +366,21 @@ impl PhysicalSnapshot {
             by_key
                 .entry((row.route.destination, row.route.interface))
                 .or_default()
-                .push(row);
+                .push((index, row));
         }
         for (key, candidates) in &by_key {
             let mut actual = self
                 .rows
                 .iter()
                 .filter(|row| (row.route.destination, row.route.interface) == *key);
-            if let Some(row) = actual.next() {
-                if actual.next().is_some() || !candidates.contains(&row) {
-                    return Err(DiscoveryError::Stale);
-                }
+            let first = actual.next();
+            if actual.next().is_some() {
+                return Err(DiscoveryError::Stale);
+            }
+            let matched =
+                first.map(|row| candidates.iter().any(|(_, candidate)| *candidate == row));
+            for (index, _) in candidates {
+                observe(*index, matched)?;
             }
         }
         Ok(Self {

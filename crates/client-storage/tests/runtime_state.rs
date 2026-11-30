@@ -134,6 +134,20 @@ fn runtime_cache_scope_cannot_be_relabelled_or_inherited_by_a_new_login() {
         owner.operational().save(&stale).is_err(),
         "old scope cannot write new family's cache"
     );
+    assert!(
+        owner
+            .operational()
+            .save_bootstrap(&stale, stale.compatibility.clone().unwrap(), None)
+            .is_err(),
+        "an older bootstrap cannot update another family's cache"
+    );
+    assert!(owner
+        .operational()
+        .load()
+        .unwrap()
+        .unwrap()
+        .compatibility
+        .is_none());
     let mut active = owner.operational().load().unwrap().unwrap();
     active.compatibility = stale.compatibility;
     owner.operational().save(&active).unwrap();
@@ -313,6 +327,8 @@ fn exact_cleanup_snapshot_is_sanitized_and_fences_late_runtime_writes() {
     .unwrap();
     legacy.pending_compensation_stop =
         Some(nelomai_client_storage::StoredPendingCompensationStop {
+            background_cleanup: false,
+            start_operation_id: None,
             inferred_release: false,
             operation_id: "legacy-stop".into(),
             lease_id: "lease-b".into(),

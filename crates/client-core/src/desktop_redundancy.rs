@@ -359,9 +359,7 @@ pub(crate) fn stop_record(
             target_os = "windows",
             target_os = "linux",
             target_os = "macos"
-        )) && (ordinary
-            || cfg!(any(target_os = "linux", target_os = "macos")) && pair.primary_reported)
-            && pair.session.async_stop_v1,
+        )) && pair.session.async_stop_v1,
         operation_id: operation.into(),
         active_lease_id: active(snapshot)?.into(),
         role_generation: snapshot.session.role_generation,

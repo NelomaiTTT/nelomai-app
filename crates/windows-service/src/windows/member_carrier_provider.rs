@@ -502,6 +502,41 @@ fn validate_target_parts(guid: [u8; 16], name: &str) -> Result<()> {
     }
     Ok(())
 }
+// A worker owns one named adapter. Independent GUID and name readings are
+// denial signals even if the rest of that node's provider metadata disagrees.
+fn worker_device_collision(
+    target: &AbsenceTarget,
+    instance: &str,
+    netcfg: Option<&str>,
+    names: [Option<&str>; 3],
+) -> Result<bool> {
+    let netcfg = netcfg.map(parse_guid).transpose()?;
+    let instance_guid = instance
+        .rsplit('\\')
+        .next()
+        .and_then(|leaf| parse_guid(leaf).ok());
+    Ok(netcfg == Some(target.guid)
+        || instance_guid == Some(target.guid)
+        || names
+            .into_iter()
+            .flatten()
+            .any(|name| name.eq_ignore_ascii_case(&target.name)))
+}
+
+fn inspect_worker_absence(
+    target: &AbsenceTarget,
+    mut table: impl FnMut() -> Result<Vec<Interface>>,
+    mut devices: impl FnMut(&AbsenceTarget) -> Result<Vec<Device>>,
+) -> Result<()> {
+    validate_target(target)?;
+    validate_absence_table(std::slice::from_ref(target), &table()?)?;
+    for _ in 0..2 {
+        if !devices(target)?.is_empty() {
+            return Err(Error::Conflict("worker GUID/name present in PnP"));
+        }
+    }
+    validate_absence_table(std::slice::from_ref(target), &table()?)
+}
 fn inspect_absent_queries(target: &AbsenceTarget, query: &mut impl Queries) -> Result<()> {
     validate_target(target)?;
     inspect_absence_queries(std::slice::from_ref(target), query)
@@ -1468,6 +1503,33 @@ pub(crate) mod native {
         )
     }
 
+    pub(crate) fn inspect_worker_absent(guid: [u8; 16], name: &str) -> Result<()> {
+        validate_target_parts(guid, name)?;
+        let target = AbsenceTarget {
+            guid,
+            name: name.into(),
+        };
+        inspect_worker_absence(&target, table, worker_devices)?;
+        #[cfg(test)]
+        if super::super::member_worker_factory_native_tests::STOP_FAULT.with(|fault| {
+            use super::super::member_worker_factory_native_tests::StopFault;
+            match fault.get() {
+                Some(StopFault::FirstColdPnpCensus) => {
+                    fault.set(Some(StopFault::NextColdPnpCensus));
+                    false
+                }
+                Some(StopFault::NextColdPnpCensus) => {
+                    fault.set(None);
+                    true
+                }
+                _ => false,
+            }
+        }) {
+            return Err(Error::Conflict("worker GUID/name present in PnP"));
+        }
+        Ok(())
+    }
+
     fn last(api: &'static str) -> Error {
         Error::Native(api, unsafe { GetLastError() })
     }
@@ -1835,6 +1897,21 @@ pub(crate) mod native {
         Ok((presence, flags, problem))
     }
     pub(crate) fn device_snapshot(targets: &[AbsenceTarget]) -> Result<DeviceSnapshot> {
+        read_devices(DeviceScan::Providers(targets))
+    }
+
+    pub(crate) fn worker_devices(target: &AbsenceTarget) -> Result<Vec<Device>> {
+        validate_target(target)?;
+        Ok(read_devices(DeviceScan::Worker(target))?.nodes)
+    }
+
+    #[derive(Clone, Copy)]
+    enum DeviceScan<'a> {
+        Providers(&'a [AbsenceTarget]),
+        Worker(&'a AbsenceTarget),
+    }
+
+    fn read_devices(scan: DeviceScan<'_>) -> Result<DeviceSnapshot> {
         // No PRESENT filter: phantom, legacy, stub and wrong-class related
         // nodes must never be hidden from the exactly-one predicate.
         let raw = unsafe {
@@ -1857,50 +1934,75 @@ pub(crate) mod native {
                 return Err(last("SetupDiEnumDeviceInfo"));
             }
             let instance = instance(&set, &d)?;
-            let hardware_ids = ids(&set, &d, SPDRP_HARDWAREID)?;
-            let compatible_ids = ids(&set, &d, SPDRP_COMPATIBLEIDS)?;
-            let service = optional_string(&set, &d, &DEVPKEY_Device_Service)?;
-            // Query BOTH fixed private keys, retaining their actual provenance
-            // and native property type. Never reinterpret WG text as Wintun.
-            let (name, wireguard_name) = private_names(
-                property(&set, &d, &WINTUN_NAME, true)?,
-                property(&set, &d, &WIREGUARD_NAME, true)?,
-            )?;
+            let wintun = property(&set, &d, &WINTUN_NAME, true)?;
+            let wireguard = property(&set, &d, &WIREGUARD_NAME, true)?;
             let friendly_name = optional_string(&set, &d, &DEVPKEY_Device_FriendlyName)?;
-            // Read each network device's real software key, including foreign
-            // providers, to detect re-use of the requested NetCfgInstanceId.
-            let key = if guid_bytes(&d.ClassGuid) == NET_CLASS {
+            // Net adapters must have a valid NetCfg GUID. A worker also
+            // checks any installed non-Net driver's software key: a node
+            // registered under the wrong class can still reuse this GUID.
+            let network_class = guid_bytes(&d.ClassGuid) == NET_CLASS;
+            let key = if network_class
+                || (matches!(scan, DeviceScan::Worker(_))
+                    && optional_string(&set, &d, &DEVPKEY_Device_Driver)?.is_some())
+            {
                 Some(open_key(&set, &d)?)
             } else {
                 None
             };
-            let cfg = key
-                .as_ref()
-                .map(|k| {
-                    network_guid_read(key_string(k, windows_sys::w!("NetCfgInstanceId"), false))
-                })
-                .transpose()?;
-            let related = related_targets(
-                targets,
-                &instance,
-                &hardware_ids,
-                &compatible_ids,
-                service.as_deref(),
-                cfg.as_deref(),
-                name.as_ref().map(|n| n.value.as_str()),
-            )? || related_targets(
-                targets,
-                &instance,
-                &hardware_ids,
-                &compatible_ids,
-                service.as_deref(),
-                cfg.as_deref(),
-                friendly_name.as_deref(),
-            )?;
-            // Full negative evidence is mandatory for every Net-class node.
-            // Either private name is related, even with no target names.
-            if !related && key.is_none() && name.is_none() && wireguard_name.is_none() {
-                continue;
+            let cfg = match &key {
+                Some(key) if network_class => Some(network_guid_read(key_string(
+                    key,
+                    windows_sys::w!("NetCfgInstanceId"),
+                    false,
+                ))?),
+                Some(key) => key_string(key, windows_sys::w!("NetCfgInstanceId"), true)?,
+                None => None,
+            };
+            if let DeviceScan::Worker(target) = scan {
+                // Inspect every class, including ghosts. Only identification
+                // reads are required of unrelated VPNs and their drivers.
+                let wt = private_name_property(ProviderKind::Wintun, wintun.clone())?;
+                let wg = private_name_property(ProviderKind::WireGuardNt, wireguard.clone())?;
+                if !worker_device_collision(
+                    target,
+                    &instance,
+                    cfg.as_deref(),
+                    [
+                        wt.as_ref().map(|n| n.value.as_str()),
+                        wg.as_ref().map(|n| n.value.as_str()),
+                        friendly_name.as_deref(),
+                    ],
+                )? {
+                    continue;
+                }
+            }
+            let (name, wireguard_name) = private_names(wintun, wireguard)?;
+            let hardware_ids = ids(&set, &d, SPDRP_HARDWAREID)?;
+            let compatible_ids = ids(&set, &d, SPDRP_COMPATIBLEIDS)?;
+            let service = optional_string(&set, &d, &DEVPKEY_Device_Service)?;
+            if let DeviceScan::Providers(targets) = scan {
+                let related = related_targets(
+                    targets,
+                    &instance,
+                    &hardware_ids,
+                    &compatible_ids,
+                    service.as_deref(),
+                    cfg.as_deref(),
+                    name.as_ref().map(|n| n.value.as_str()),
+                )? || related_targets(
+                    targets,
+                    &instance,
+                    &hardware_ids,
+                    &compatible_ids,
+                    service.as_deref(),
+                    cfg.as_deref(),
+                    friendly_name.as_deref(),
+                )?;
+                // Full negative evidence is mandatory for every Net-class node.
+                // Either private name is related, even with no target names.
+                if !related && key.is_none() && name.is_none() && wireguard_name.is_none() {
+                    continue;
+                }
             }
             if found.len() >= MAX_INTERFACES {
                 return Err(Error::Invalid("full device snapshot bound"));

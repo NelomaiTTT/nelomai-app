@@ -223,6 +223,10 @@ impl Guard {
         self.failed = false;
         Ok(())
     }
+    pub(crate) fn needs_retirement(&self) -> bool {
+        self.current.interface.is_some() || self.plan.is_some()
+    }
+
     pub(crate) fn close(
         &mut self,
         lifetime_only: bool,

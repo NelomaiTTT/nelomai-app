@@ -550,6 +550,79 @@ fn dispatcher_status_and_version_do_not_launch_or_modify_engine_state() {
 }
 
 #[cfg(unix)]
+#[test]
+fn passive_dispatcher_reads_require_owned_cleanup_after_dispatcher_restart() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (source, key) = process_fixture();
+    let target = tempfile::tempdir().unwrap();
+    let installation = Installation::for_owner(
+        target.path(),
+        key.verifying_key().to_bytes(),
+        "macos",
+        "aarch64",
+        current_owner(),
+    );
+    installation
+        .install(
+            source.path(),
+            &std::env::current_exe().unwrap(),
+            "501",
+            &RealInstallIo,
+        )
+        .unwrap();
+    let identity = installation.load().unwrap().identity;
+    let marker = target.path().join(ACTIVE_ENGINE_NAME);
+    let persisted_tunnel = target.path().join("persisted-tunnel");
+    let fail_stop = target.path().join("fail-stop");
+    fs::write(&marker, serde_json::to_vec(&identity).unwrap()).unwrap();
+    fs::write(&persisted_tunnel, "needs recovery").unwrap();
+    let mut dispatcher = ProcessDispatcher::new(installation).unwrap();
+    let mut primitive = |_, _: &Path| Err(io::Error::other("no SCM"));
+    let lease = MutationGuard::at(&target.path().join("engine-owner.lock")).unwrap();
+    let status = || DispatcherRequest::Status {
+        contract_version: 1,
+    };
+    let version = || DispatcherRequest::Version {
+        contract_version: 1,
+    };
+
+    let still_owned = dispatcher.handle(status(), &mut primitive);
+    assert!(!still_owned.ok && !still_owned.running, "{still_owned:?}");
+    assert!(marker.exists() && persisted_tunnel.exists());
+    drop(lease);
+
+    let engine = dispatcher.layout.engine_path();
+    let executable = fs::metadata(&engine).unwrap().permissions();
+    fs::set_permissions(&engine, fs::Permissions::from_mode(0o600)).unwrap();
+    let failed_spawn = dispatcher.handle(version(), &mut primitive);
+    assert!(
+        !failed_spawn.ok && !failed_spawn.running,
+        "{failed_spawn:?}"
+    );
+    assert!(marker.exists() && persisted_tunnel.exists());
+    fs::set_permissions(&engine, executable).unwrap();
+
+    fs::write(&fail_stop, "negative").unwrap();
+    let pending = dispatcher.handle(version(), &mut primitive);
+    assert!(!pending.ok && !pending.running, "{pending:?}");
+    assert_eq!(
+        pending.error.as_deref(),
+        Some("dispatcher_recovery_pending")
+    );
+    assert_eq!(pending.identity.as_ref(), Some(&identity));
+    assert!(marker.exists() && persisted_tunnel.exists());
+    fs::remove_file(fail_stop).unwrap();
+
+    for request in [version(), status()] {
+        let stopped = dispatcher.handle(request, &mut primitive);
+        assert!(stopped.ok && !stopped.running, "{stopped:?}");
+        assert_eq!(stopped.identity.as_ref(), Some(&identity));
+        assert!(!marker.exists() && !persisted_tunnel.exists());
+    }
+}
+
+#[cfg(unix)]
 fn process_fixture() -> (TempDir, SigningKey) {
     process_fixture_with_idle(false, false)
 }

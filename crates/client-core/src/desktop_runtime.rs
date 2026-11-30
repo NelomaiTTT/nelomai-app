@@ -249,8 +249,10 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
             }
             let snapshot = snapshot?;
             if sync_helper_ack(&mut pair, stored.slot, &snapshot)? {
-                stored.desktop_redundancy = Some(pair.clone());
-                self.store.save(&stored).map_err(|_| CoreError::Storage)?;
+                stored = self
+                    .store
+                    .save_desktop_redundancy(&stored, &pair)
+                    .map_err(|_| CoreError::Storage)?;
                 if !allowed() {
                     return Ok(None);
                 }
@@ -342,8 +344,10 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
                     // Only the creator knows this operation was never sent before.
                     watchdog.0 = Some(CandidateLeaseClock::start(&request.operation_id));
                     pair.pending_acquire = Some(request);
-                    stored.desktop_redundancy = Some(pair.clone());
-                    self.store.save(&stored).map_err(|_| CoreError::Storage)?;
+                    stored = self
+                        .store
+                        .save_desktop_redundancy(&stored, &pair)
+                        .map_err(|_| CoreError::Storage)?;
                 }
                 // Acquire's operation identity is stable, but its measurements
                 // are not: the panel validates them only before allocation.
@@ -352,8 +356,10 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
                     if let Some(request) = pair.pending_acquire.as_mut() {
                         if request.probes != probes {
                             request.probes = probes;
-                            stored.desktop_redundancy = Some(pair.clone());
-                            self.store.save(&stored).map_err(|_| CoreError::Storage)?;
+                            stored = self
+                                .store
+                                .save_desktop_redundancy(&stored, &pair)
+                                .map_err(|_| CoreError::Storage)?;
                         }
                     }
                 }
@@ -402,7 +408,7 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
                 .report_redundant_role(&access, &canonical_role_request(&snapshot)?)
                 .await;
             let _writer = self.connection_gate.lock().await;
-            let mut current = self.load_runtime()?;
+            let current = self.load_runtime()?;
             if !allowed()
                 || current.auth_scope != stored.auth_scope
                 || current.desktop_redundancy.as_ref() != Some(&pair)
@@ -464,8 +470,9 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
                 };
                 let mut next = pair;
                 sync_helper_ack(&mut next, current.slot, &receipt)?;
-                current.desktop_redundancy = Some(next);
-                self.store.save(&current).map_err(|_| CoreError::Storage)?;
+                self.store
+                    .save_desktop_redundancy(&current, &next)
+                    .map_err(|_| CoreError::Storage)?;
                 return Ok(Some(receipt));
             }
             desktop_redundancy::confirm_role_command(&fresh, &response)?;
@@ -497,12 +504,11 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
             } else if fresh.leases[i].is_some() {
                 return Err(invalid_operation_reconcile_response());
             }
-            current
-                .desktop_redundancy
-                .as_mut()
-                .ok_or(CoreError::Storage)?
-                .candidate = None;
-            self.store.save(&current).map_err(|_| CoreError::Storage)?;
+            let mut next = pair.clone();
+            next.candidate = None;
+            self.store
+                .save_desktop_redundancy(&current, &next)
+                .map_err(|_| CoreError::Storage)?;
             if candidate_expired {
                 self.logger.record(CoreLogEvent {
                     kind: "desktop.redundancy.candidate_expired",
@@ -597,7 +603,7 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
                 return Err(invalid_operation_reconcile_response());
             }
             let _writer = self.connection_gate.lock().await;
-            let mut current = self.load_runtime()?;
+            let current = self.load_runtime()?;
             // A Stop/auth transition/new Start wins over this delayed reply.
             if !allowed()
                 || current.auth_scope != stored.auth_scope
@@ -606,12 +612,11 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
             {
                 return Ok(None);
             }
-            current
-                .desktop_redundancy
-                .as_mut()
-                .ok_or(CoreError::Storage)?
-                .primary_reported = true;
-            self.store.save(&current).map_err(|_| CoreError::Storage)?;
+            let mut next = pair.clone();
+            next.primary_reported = true;
+            self.store
+                .save_desktop_redundancy(&current, &next)
+                .map_err(|_| CoreError::Storage)?;
             self.logger.record_timed(
                 CoreLogEvent {
                     kind: "desktop.redundancy.primary_report_confirmed",
@@ -670,7 +675,7 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
                 }
             };
             let _writer = self.connection_gate.lock().await;
-            let mut current = self.load_runtime()?;
+            let current = self.load_runtime()?;
             if !allowed()
                 || current.auth_scope != stored.auth_scope
                 || current.desktop_redundancy.as_ref() != Some(&pair)
@@ -699,8 +704,9 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
             let mut next = pair.clone();
             next.session.role_generation = response.session.role_generation;
             desktop_redundancy::validate_snapshot(&next, current.slot, &confirmed)?;
-            current.desktop_redundancy = Some(next);
-            self.store.save(&current).map_err(|_| CoreError::Storage)?;
+            self.store
+                .save_desktop_redundancy(&current, &next)
+                .map_err(|_| CoreError::Storage)?;
             self.logger.record_timed(
                 CoreLogEvent {
                     kind: "desktop.redundancy.role_confirmed",
@@ -735,7 +741,7 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
                             .report_redundant_role(&access, &canonical_role_request(&snapshot)?)
                             .await;
                         let _writer = self.connection_gate.lock().await;
-                        let mut current = self.load_runtime()?;
+                        let current = self.load_runtime()?;
                         if !allowed()
                             || current.auth_scope != stored.auth_scope
                             || current.desktop_redundancy.as_ref() != Some(&pair)
@@ -761,18 +767,17 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
                             return Err(invalid_operation_reconcile_response());
                         }
                         desktop_redundancy::confirm_role_command(&fresh, &response)?;
-                        current
-                            .desktop_redundancy
-                            .as_mut()
-                            .ok_or(CoreError::Storage)?
-                            .pending_acquire = None;
-                        self.store.save(&current).map_err(|_| CoreError::Storage)?;
+                        let mut next = pair.clone();
+                        next.pending_acquire = None;
+                        self.store
+                            .save_desktop_redundancy(&current, &next)
+                            .map_err(|_| CoreError::Storage)?;
                         return Err(CoreApiError::Retryable.into());
                     }
                     Err(error) => return Err(error.into()),
                 };
                 let _writer = self.connection_gate.lock().await;
-                let mut current = self.load_runtime()?;
+                let current = self.load_runtime()?;
                 if !allowed()
                     || current.auth_scope != stored.auth_scope
                     || current.desktop_redundancy.as_ref() != Some(&pair)
@@ -800,8 +805,9 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
                 if watchdog.expired(&next) {
                     return Err(CoreApiError::Retryable.into());
                 }
-                current.desktop_redundancy = Some(next.clone());
-                self.store.save(&current).map_err(|_| CoreError::Storage)?;
+                self.store
+                    .save_desktop_redundancy(&current, &next)
+                    .map_err(|_| CoreError::Storage)?;
                 #[cfg(target_os = "linux")]
                 if fresh.primary_ready {
                     return self
@@ -865,7 +871,7 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
                 Err(error) => return Err(error.into()),
             };
             let _writer = self.connection_gate.lock().await;
-            let mut current = self.load_runtime()?;
+            let current = self.load_runtime()?;
             if !allowed()
                 || current.auth_scope != stored.auth_scope
                 || current.desktop_redundancy.as_ref() != Some(&pair)
@@ -893,8 +899,9 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
             };
             let mut next = pair.clone();
             sync_helper_ack(&mut next, current.slot, &committed)?;
-            current.desktop_redundancy = Some(next);
-            self.store.save(&current).map_err(|_| CoreError::Storage)?;
+            self.store
+                .save_desktop_redundancy(&current, &next)
+                .map_err(|_| CoreError::Storage)?;
             return Ok(Some(committed));
         }
         Ok(Some(snapshot))
@@ -1146,9 +1153,7 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
                         // server Stop accepts a historical member of this exact
                         // session; never infer a WARM role from protected metadata.
                         nelomai_client_storage::StoredDesktopRedundantStop {
-                            background_cleanup: cfg!(any(target_os = "linux", target_os = "macos"))
-                                && pair.primary_reported
-                                && pair.session.async_stop_v1,
+                            background_cleanup: pair.session.async_stop_v1,
                             operation_id: Uuid::new_v4().to_string(),
                             active_lease_id: pair.connection.lease_id.clone(),
                             role_generation: pair.session.role_generation,
@@ -1189,6 +1194,8 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
                 .cloned()
                 .ok_or(CoreError::Storage)?;
             let pending = StoredPendingCompensationStop {
+                background_cleanup: false, // Already frozen in pair.stop.
+                start_operation_id: None,
                 inferred_release: inferred_absent,
                 operation_id: stop.operation_id.clone(),
                 lease_id: stop.active_lease_id.clone(),
@@ -1251,6 +1258,13 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
                 return journal.map(|(connection, _)| connection);
             }
         } else {
+            // A deferred native Stop can be acknowledged to the UI only
+            // when the exact cleanup request survived the journal write.
+            if matches!(&close_result, Err(CoreError::Tunnel(code)) if code == "redundancy_stop_pending")
+                && journal.is_err()
+            {
+                return journal.map(|(connection, _)| connection);
+            }
             close_result?;
         }
         self.physical_network_change.lock().await.reset();
@@ -1328,7 +1342,7 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
         start: (&str, StartCancellationEpoch),
         required: bool,
         admission: &dyn StartAdmission,
-    ) -> Result<(), CoreError> {
+    ) -> Result<Option<Box<nelomai_client_tunnel::redundancy::protocol::Snapshot>>, CoreError> {
         let allowed = || admission.allows_start();
         let (operation_id, epoch) = start;
         if !allowed() {
@@ -1367,15 +1381,27 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
                 #[cfg(target_os = "macos")]
                 let dispatched = match native_guard {
                     Some(guard) => self.tunnel.start_guarded(request, guard).await,
-                    None => return self.tunnel.start(request).await.map_err(Into::into),
+                    None => {
+                        return self
+                            .tunnel
+                            .start(request)
+                            .await
+                            .map(|()| None)
+                            .map_err(Into::into)
+                    }
                 };
                 #[cfg(target_os = "macos")]
                 if !matches!(&dispatched, Err(TunnelError::Backend(code)) if code == nelomai_client_tunnel::WAKE_DISPATCH_DEFERRED)
                 {
-                    return dispatched.map_err(Into::into);
+                    return dispatched.map(|()| None).map_err(Into::into);
                 }
                 #[cfg(not(target_os = "macos"))]
-                return self.tunnel.start(request).await.map_err(Into::into);
+                return self
+                    .tunnel
+                    .start(request)
+                    .await
+                    .map(|()| None)
+                    .map_err(Into::into);
             }
             // A refused write cannot have installed this Start. Restore the
             // preceding marker, including an unknown result from an older attempt.
@@ -1481,7 +1507,7 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
             if snapshot.primary_ready {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 self.api.reset_transport()?;
-                return Ok(());
+                return Ok(Some(Box::new(snapshot)));
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(CoreError::Tunnel("tunnel_start_timeout".into()));

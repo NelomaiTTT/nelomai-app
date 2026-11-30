@@ -100,6 +100,8 @@ pub struct StoredPendingStart {
     pub allow_alternate: bool,
     #[serde(default)]
     pub probes: Vec<ProbeResult>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh_probes_on_retry: bool,
     #[serde(default)]
     pub recovery_contract_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,6 +124,11 @@ pub struct StoredPendingStalledStop {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredPendingCompensationStop {
+    /// Frozen request mode for compensation without a desktop Stop receipt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_cleanup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_operation_id: Option<String>,
     /// Stale panel ownership inferred before Start. Automatic replay still needs admission.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inferred_release: bool,
@@ -698,6 +705,7 @@ mod tests {
         assert_eq!(pending.egress_mode, StoredEgressMode::Ipv4);
         assert_eq!(pending.issued_lease_id, None);
         assert_eq!(pending.native_start_attempted, None);
+        assert!(!pending.refresh_probes_on_retry);
         assert!(pending.allow_alternate);
         assert!(pending.probes.is_empty());
     }
@@ -741,11 +749,15 @@ mod tests {
         assert!(encoded.as_object().unwrap().contains_key("failure_code"));
         assert!(encoded["failure_code"].is_null());
         assert!(encoded.get("inferred_release").is_none());
+        assert!(encoded.get("background_cleanup").is_none());
+        assert!(encoded.get("start_operation_id").is_none());
     }
 
     #[test]
     fn recovery_v2_compensation_identity_round_trips_without_configuration() {
         let pending = StoredPendingCompensationStop {
+            background_cleanup: false,
+            start_operation_id: None,
             inferred_release: true,
             operation_id: "22222222-2222-4222-8222-222222222222".to_string(),
             lease_id: "11111111-1111-4111-8111-111111111111".to_string(),
@@ -755,12 +767,20 @@ mod tests {
             failure_code: None,
         };
 
-        let encoded = serde_json::to_string(&pending).unwrap();
-        assert!(!encoded.contains("PrivateKey"));
-        assert_eq!(
-            serde_json::from_str::<StoredPendingCompensationStop>(&encoded).unwrap(),
-            pending
-        );
+        let cancelled_start = StoredPendingCompensationStop {
+            background_cleanup: true,
+            start_operation_id: Some("44444444-4444-4444-8444-444444444444".to_string()),
+            inferred_release: false,
+            ..pending.clone()
+        };
+        for stop in [pending, cancelled_start] {
+            let encoded = serde_json::to_string(&stop).unwrap();
+            assert!(!encoded.contains("PrivateKey"));
+            assert_eq!(
+                serde_json::from_str::<StoredPendingCompensationStop>(&encoded).unwrap(),
+                stop
+            );
+        }
     }
 
     #[test]

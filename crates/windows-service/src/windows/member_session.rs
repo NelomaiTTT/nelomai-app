@@ -797,13 +797,43 @@ impl<I: SessionFileIo> ProtectedSessionFiles<I> {
                 if marker_bytes.len() > marker.limit() {
                     return Err(failed());
                 }
-                match files.read(marker)? {
-                    Some(bytes) if bytes == marker_bytes => {} // NEW native proof required even on retry
-                    Some(_) => return Err(failed()), // never overwrite another/legacy disposition
+                let marker_bytes = match files.read(marker)? {
+                    Some(bytes) if bytes == marker_bytes => bytes,
+                    #[cfg(windows)]
+                    Some(bytes) if expected.worker.is_some() => {
+                        // An original Stop may have committed its ordinary marker, then
+                        // died before the index CAS. Preserve that immutable disposition
+                        // only with matching terminal Worker and Session checkpoints and
+                        // the fresh cold native proof bracketing this transaction.
+                        let ordinary = serde_json::to_vec(&CompletedRecord {
+                            version: PRIVATE_VERSION,
+                            identity: identity.clone(),
+                        })
+                        .map_err(|_| failed())?;
+                        let (_, saved) =
+                            load_record(files, &index, &identity, RecordKind::Session)?;
+                        let session: SessionSnapshot = decode(
+                            &identity.scope,
+                            saved.as_ref().ok_or_else(failed)?.data.as_bytes(),
+                        )?;
+                        if bytes != ordinary
+                            || session.phase
+                                != nelomai_client_tunnel::redundancy::session::SessionPhase::Stopped
+                        {
+                            return Err(failed());
+                        }
+                        super::member_worker::terminal_identity(
+                            expected.worker.as_deref().ok_or_else(failed)?,
+                            false,
+                        )?;
+                        bytes
+                    }
+                    Some(_) => return Err(failed()),
                     None => {
                         files.compare_exchange(marker, None, &marker_bytes)?;
+                        marker_bytes
                     }
-                }
+                };
                 if files.read(marker)?.as_deref() != Some(marker_bytes.as_slice()) {
                     return Err(failed());
                 }
@@ -811,6 +841,12 @@ impl<I: SessionFileIo> ProtectedSessionFiles<I> {
                 // unchanged through marker failures. Recheck ALL original bytes.
                 match_cold_snapshot(files, expected)?;
                 proof.verify_retirement(&origin, expected)?;
+                // The original proof callback is pure. Independently re-read the
+                // worker's exact MIB/PnP namespace while these bytes are pinned.
+                #[cfg(windows)]
+                if let Some(worker) = expected.worker.as_deref() {
+                    super::member_worker::verify_terminal_record(worker)?;
+                }
                 index.completed = residual;
                 index.active = None;
                 save_index(files, raw.as_deref(), &index)?; // single atomic claim-retirement CAS + exact readback
@@ -836,6 +872,10 @@ impl<I: SessionFileIo> ProtectedSessionFiles<I> {
                 }
                 require_retired_records(files, &after)?;
                 proof.verify_retirement(&origin, expected)?;
+                #[cfg(windows)]
+                if let Some(worker) = expected.worker.as_deref() {
+                    super::member_worker::verify_terminal_record(worker)?;
+                }
                 Ok(ack)
             })
             .map_err(|_| failed())?;

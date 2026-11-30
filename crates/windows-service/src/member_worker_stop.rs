@@ -5,6 +5,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Debug, thiserror::Error)]
+#[error("worker_stop_retry_budget")]
+pub(crate) struct RetryWorkerStop;
+
+pub(crate) fn retry_worker_stop(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<RetryWorkerStop>())
+}
+
 pub(crate) fn graceful_stop_timeout(
     deadline: Instant,
     now: Instant,
@@ -15,10 +25,7 @@ pub(crate) fn graceful_stop_timeout(
     if withdrawn && remaining < rpc {
         // No Stop bytes sent: retain original worker/pipe for the next scoped
         // cleanup attempt instead of treating local work as an RPC failure.
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "worker_stop_retry_budget",
-        ));
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, RetryWorkerStop));
     }
     // Without positive DATA withdrawal preserve the existing fail-closed path,
     // including terminal handling of a zero RPC budget. Never retain forwarding.

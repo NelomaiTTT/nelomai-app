@@ -326,6 +326,7 @@ impl ServiceTransport for RecordingTransport {
                 "start"
             }
             Request::Stop { .. } => "stop",
+            Request::StopIfUnowned { .. } => "stop_if_unowned",
             Request::Status { .. } => "status",
             Request::Version { .. } => "version",
             Request::PhysicalNetworkFingerprint { .. } => "fingerprint",

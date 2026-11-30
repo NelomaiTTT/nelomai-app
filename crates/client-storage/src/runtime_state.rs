@@ -239,6 +239,30 @@ impl RuntimeStateV1 {
     pub fn start_or_recovery_allowed(&self) -> bool {
         !self.cleanup_only
     }
+    pub fn normalize_pinned_connection(&mut self) -> bool {
+        if self.pinned_connection.is_none()
+            && self
+                .saved_connection
+                .as_ref()
+                .is_some_and(|connection| connection.kind == crate::StoredConnectionKind::Pinned)
+        {
+            self.pinned_connection = self.saved_connection.take();
+            return true;
+        }
+        false
+    }
+    fn verify_operational_identity(&self, expected: &Self) -> Result<(), StorageError> {
+        if self.schema_version != expected.schema_version
+            || self.auth_scope != expected.auth_scope
+            || self.slot != expected.slot
+            || self.runtime_version != expected.runtime_version
+        {
+            return Err(StorageError::RecoveryRequired(
+                "runtime schema or exact version mismatch",
+            ));
+        }
+        Ok(())
+    }
     pub fn operationally_empty(&self) -> bool {
         self.desktop_redundancy.is_none()
             && self.saved_connection.is_none()
@@ -395,6 +419,64 @@ pub trait RuntimeStateStore: Send + Sync {
     fn paths(&self) -> &RuntimePaths;
     fn load(&self) -> Result<Option<RuntimeStateV1>, StorageError>;
     fn save(&self, value: &RuntimeStateV1) -> Result<(), StorageError>;
+
+    /// Publish only bootstrap metadata against the latest record. Shared
+    /// runtime records use the operational view, which serializes the update.
+    fn save_bootstrap(
+        &self,
+        expected: &RuntimeStateV1,
+        compatibility: StoredCompatibility,
+        connection: Option<&Connection>,
+    ) -> Result<RuntimeStateV1, StorageError> {
+        let mut current = self
+            .load()?
+            .ok_or(StorageError::RecoveryRequired("missing runtime record"))?;
+        current.verify_operational_identity(expected)?;
+        if !current.start_or_recovery_allowed() {
+            return Err(StorageError::RecoveryRequired("runtime requires cleanup"));
+        }
+        current.normalize_pinned_connection();
+        current.compatibility = Some(compatibility);
+        if let Some(connection) = connection {
+            let saved = if connection.pinned {
+                &mut current.pinned_connection
+            } else {
+                &mut current.saved_connection
+            };
+            if saved
+                .as_ref()
+                .is_some_and(|saved| saved.lease_id != connection.lease_id)
+            {
+                *saved = None;
+            }
+        }
+        self.save(&current)?;
+        Ok(current)
+    }
+
+    /// Persist coordinator changes only if the pair still matches the observed
+    /// predecessor. Bootstrap metadata can advance while the helper replies.
+    fn save_desktop_redundancy(
+        &self,
+        expected: &RuntimeStateV1,
+        pair: &StoredDesktopRedundancy,
+    ) -> Result<RuntimeStateV1, StorageError> {
+        let mut current = self
+            .load()?
+            .ok_or(StorageError::RecoveryRequired("missing runtime record"))?;
+        current.verify_operational_identity(expected)?;
+        if !current.start_or_recovery_allowed()
+            || current.pending_compensation_stop.is_some()
+            || current.desktop_redundancy != expected.desktop_redundancy
+        {
+            return Err(StorageError::RecoveryRequired(
+                "desktop redundancy state changed before save",
+            ));
+        }
+        current.desktop_redundancy = Some(pair.clone());
+        self.save(&current)?;
+        Ok(current)
+    }
 }
 
 /// Sole live-process owner of one exact runtime record. Startup migration and
@@ -622,15 +704,7 @@ impl<S: RuntimeStateStore> RuntimeStateStore for RuntimeOperationalStore<S> {
             .lock()
             .map_err(|_| StorageError::RecoveryRequired("runtime owner lock poisoned"))?;
         let mut current = self.owner.load_required()?;
-        if value.schema_version != current.schema_version
-            || value.auth_scope != current.auth_scope
-            || value.slot != current.slot
-            || value.runtime_version != current.runtime_version
-        {
-            return Err(StorageError::RecoveryRequired(
-                "runtime schema or exact version mismatch",
-            ));
-        }
+        current.verify_operational_identity(value)?;
         current.saved_connection = value.saved_connection.clone();
         current.pinned_connection = value.pinned_connection.clone();
         current.pending_start = value.pending_start.clone();
@@ -639,6 +713,35 @@ impl<S: RuntimeStateStore> RuntimeStateStore for RuntimeOperationalStore<S> {
         current.desktop_redundancy = value.desktop_redundancy.clone();
         current.compatibility = value.compatibility.clone();
         self.owner.backend.save(&current)
+    }
+
+    fn save_bootstrap(
+        &self,
+        expected: &RuntimeStateV1,
+        compatibility: StoredCompatibility,
+        connection: Option<&Connection>,
+    ) -> Result<RuntimeStateV1, StorageError> {
+        let _guard = self
+            .owner
+            .gate
+            .lock()
+            .map_err(|_| StorageError::RecoveryRequired("runtime owner lock poisoned"))?;
+        self.owner
+            .backend
+            .save_bootstrap(expected, compatibility, connection)
+    }
+
+    fn save_desktop_redundancy(
+        &self,
+        expected: &RuntimeStateV1,
+        pair: &StoredDesktopRedundancy,
+    ) -> Result<RuntimeStateV1, StorageError> {
+        let _guard = self
+            .owner
+            .gate
+            .lock()
+            .map_err(|_| StorageError::RecoveryRequired("runtime owner lock poisoned"))?;
+        self.owner.backend.save_desktop_redundancy(expected, pair)
     }
 }
 

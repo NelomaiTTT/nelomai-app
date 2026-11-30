@@ -25,7 +25,16 @@ use windows_sys::Win32::{
 /// IPHelper has no atomic route+interface snapshot; races observed during this
 /// capture fail closed. Callers still need fresh verification before mutation.
 pub(crate) fn capture(owned: &[InterfaceIdentity]) -> io::Result<PhysicalSnapshot> {
-    let rows = full_route_table()?;
+    capture_rows(owned, full_route_table()?)
+}
+
+/// Only the outer planning census can certify that its failed first query
+/// preceded every FIB observation. A nested identity check cannot do so.
+pub(crate) fn capture_for_plan(owned: &[InterfaceIdentity]) -> io::Result<PhysicalSnapshot> {
+    capture_rows(owned, read_route_table(Some(owned))?)
+}
+
+fn capture_rows(owned: &[InterfaceIdentity], rows: Vec<Row>) -> io::Result<PhysicalSnapshot> {
     let mut keys = BTreeMap::new();
     for row in &rows {
         let key = (
@@ -51,8 +60,25 @@ pub(crate) fn capture(owned: &[InterfaceIdentity]) -> io::Result<PhysicalSnapsho
 /// Route tables only, from both families. No NIC inventory or path selection.
 /// Keep duplicate/competing rows; table order is not an ownership fact.
 pub(crate) fn full_route_table() -> io::Result<Vec<Row>> {
-    let mut rows = read_family(Family::V4)?;
-    rows.extend(read_family(Family::V6)?);
+    #[cfg(test)]
+    if super::member_worker_factory_native_tests::take_stop_fault(
+        super::member_worker_factory_native_tests::StopFault::UnjournaledFullTableRead,
+    ) {
+        return Err(io::Error::other(
+            "unexpected full FIB read outside planning",
+        ));
+    }
+    read_route_table(None)
+}
+
+fn read_route_table(planning_tunnel: Option<&[InterfaceIdentity]>) -> io::Result<Vec<Row>> {
+    let skip_tunnel = planning_tunnel.unwrap_or_default();
+    let mut rows = read_family(Family::V4, planning_tunnel.is_some(), skip_tunnel)?;
+    #[cfg(test)]
+    if planning_tunnel.is_some() {
+        super::member_worker_factory_native_tests::observed_planning_ipv4(&rows);
+    }
+    rows.extend(read_family(Family::V6, false, skip_tunnel)?);
     rows.sort_by_key(|r| {
         (
             (r.route.destination, r.route.interface),
@@ -69,6 +95,30 @@ pub(crate) fn full_route_table() -> io::Result<Vec<Row>> {
 /// alias, next-hop or metric, and no route/interface/DNS writes of any kind.
 pub(crate) fn verify(expected: &PhysicalRoute, owned: &[InterfaceIdentity]) -> io::Result<()> {
     capture(owned)?.verify(expected).map_err(io::Error::other)
+}
+
+/// Worker path revalidation runs outside the planning census's route journal.
+/// Query just this native key and its interface, including the family metric.
+pub(crate) fn read_worker_path(
+    expected: &PhysicalRoute,
+    owned: &[InterfaceIdentity],
+) -> io::Result<Row> {
+    let row = super::member_routes::read_retained(&expected.row)?;
+    #[cfg(test)]
+    super::member_worker_factory_native_tests::observed_retained_path(&row);
+    if row.luid != expected.proof.identity.luid || !expected.same_native_key(&row.route) {
+        return Err(invalid());
+    }
+    // Reuse the physical-interface classification and family metric checks for
+    // the observed row, including when its native metadata changed.
+    let observed = PhysicalRoute {
+        proof: expected.proof,
+        row,
+    };
+    capture_rows(owned, vec![observed.row.clone()])?
+        .verify(&observed)
+        .map_err(io::Error::other)?;
+    Ok(observed.row)
 }
 
 fn native_family(family: Family) -> ADDRESS_FAMILY {
@@ -96,24 +146,53 @@ impl Drop for TableMemory {
         }
     }
 }
-fn read_family(family: Family) -> io::Result<Vec<Row>> {
+fn read_family(
+    family: Family,
+    first_planning_query: bool,
+    skip_tunnel: &[InterfaceIdentity],
+) -> io::Result<Vec<Row>> {
     let mut raw = ptr::null_mut();
-    let code = unsafe { GetIpForwardTable2(native_family(family), &mut raw) };
+    let mut query = || unsafe { GetIpForwardTable2(native_family(family), &mut raw) };
+    #[cfg(test)]
+    let mut query = || {
+        use super::member_worker_factory_native_tests::{take_stop_fault, StopFault};
+        if (first_planning_query && take_stop_fault(StopFault::PlanningFirstTableRead))
+            || (family == Family::V6 && take_stop_fault(StopFault::PlanningIpv6TableRead))
+        {
+            windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY
+        } else {
+            query()
+        }
+    };
+    let code = query();
     let memory = TableMemory(raw);
     if code == ERROR_NOT_FOUND {
         return Ok(Vec::new());
     }
-    status(code)?;
+    status(code).map_err(|error| {
+        if first_planning_query {
+            io::Error::new(
+                error.kind(),
+                nelomai_client_tunnel::redundancy::network::WindowsRouteNotRead(error),
+            )
+        } else {
+            error
+        }
+    })?;
     #[cfg(test)]
     super::member_carrier_factory_test_os::native_table_read(false)?;
     // Allocation belongs to IPHelper and remains live until decoding completes.
-    unsafe { decode_table(memory.0, family) }
+    unsafe { decode_table(memory.0, family, skip_tunnel) }
 }
 
 /// Safety: non-null `raw` must point to an SDK table allocation valid for its
 /// declared count (or a test-owned equivalent). Use raw field addresses to honor
 /// SDK padding and avoid constructing a one-row reference for an empty table.
-unsafe fn decode_table(raw: *const MIB_IPFORWARD_TABLE2, family: Family) -> io::Result<Vec<Row>> {
+unsafe fn decode_table(
+    raw: *const MIB_IPFORWARD_TABLE2,
+    family: Family,
+    skip_tunnel: &[InterfaceIdentity],
+) -> io::Result<Vec<Row>> {
     if raw.is_null() {
         return Err(invalid());
     }
@@ -128,6 +207,18 @@ unsafe fn decode_table(raw: *const MIB_IPFORWARD_TABLE2, family: Family) -> io::
     let rows = unsafe { std::slice::from_raw_parts(first, count) };
     let mut result = Vec::with_capacity(count);
     for raw in rows {
+        // The planning WAL covers physical routes. Leave Wintun prefixes,
+        // gateways and metadata unobserved even if the next family fails.
+        let luid = unsafe { raw.InterfaceLuid.Value };
+        if let Some(tunnel) = skip_tunnel
+            .iter()
+            .find(|id| id.index == raw.InterfaceIndex || id.luid == luid)
+        {
+            if (raw.InterfaceIndex, luid) != (tunnel.index, tunnel.luid) {
+                return Err(invalid());
+            }
+            continue;
+        }
         let prefix = decode_prefix(raw)?;
         if Family::of(prefix.addr()) != family {
             return Err(invalid());
@@ -168,24 +259,41 @@ fn read_interface(family: Family, index: u32, luid: u64) -> io::Result<Interface
 /// metric does not revoke authority over an exact journal-owned bypass row.
 /// No route selection, physical classification or mutation is performed here.
 pub(crate) fn read_identity(index: u32) -> io::Result<InterfaceIdentity> {
-    if index == 0 {
-        return Err(invalid());
-    }
-    let mut before = MIB_IF_ROW2 {
-        InterfaceIndex: index,
-        ..Default::default()
-    };
-    status(unsafe { GetIfEntry2(&mut before) })?;
-    let identity = decode_identity(&before)?;
-    let mut after = MIB_IF_ROW2 {
-        InterfaceIndex: index,
-        ..Default::default()
-    };
-    status(unsafe { GetIfEntry2(&mut after) })?;
-    if identity.index != index || decode_identity(&after)? != identity {
+    let identity = read_identity_sample(index)?;
+    if read_identity_sample(index)? != identity {
         return Err(invalid());
     }
     Ok(identity)
+}
+pub(crate) fn read_identity_sample(index: u32) -> io::Result<InterfaceIdentity> {
+    if index == 0 {
+        return Err(invalid());
+    }
+    let mut row = MIB_IF_ROW2 {
+        InterfaceIndex: index,
+        ..Default::default()
+    };
+    let query = |row: &mut MIB_IF_ROW2| unsafe { GetIfEntry2(row) };
+    #[cfg(test)]
+    let query = |row: &mut MIB_IF_ROW2| {
+        if super::member_worker_factory_native_tests::fail_stop_adapter_read(index) {
+            windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY
+        } else {
+            query(row)
+        }
+    };
+    status(query(&mut row))?;
+    let identity = decode_identity(&row)?;
+    if identity.index != index {
+        return Err(invalid());
+    }
+    Ok(identity)
+}
+pub(super) fn read_identity_by_luid(luid: u64) -> io::Result<InterfaceIdentity> {
+    let mut row = MIB_IF_ROW2::default();
+    row.InterfaceLuid.Value = luid;
+    status(unsafe { GetIfEntry2(&mut row) })?;
+    decode_identity(&row)
 }
 fn decode_identity(row: &MIB_IF_ROW2) -> io::Result<InterfaceIdentity> {
     let mut guid = [0; 16];
@@ -308,14 +416,59 @@ mod tests {
     }
 
     #[test]
+    fn planning_decoder_skips_only_the_original_tunnel_before_reading_route_metadata() {
+        let tunnel = [InterfaceIdentity {
+            index: 7,
+            luid: 700,
+            guid: [7; 16],
+        }];
+        let mut table = MIB_IPFORWARD_TABLE2 {
+            NumEntries: 1,
+            ..Default::default()
+        };
+        table.Table[0].InterfaceIndex = 7;
+        table.Table[0].InterfaceLuid.Value = 700;
+        // The destination and next hop are deliberately undecodable. A full
+        // capture must inspect them. A physical-only plan never does.
+        for family in [Family::V4, Family::V6] {
+            assert!(unsafe { decode_table(&table, family, &[]) }.is_err());
+            assert!(unsafe { decode_table(&table, family, &tunnel) }
+                .expect("planning decoded a route on the original Wintun")
+                .is_empty());
+        }
+        let address = SOCKADDR_INET {
+            Ipv4: SOCKADDR_IN {
+                sin_family: AF_INET,
+                ..Default::default()
+            },
+        };
+        table.Table[0].DestinationPrefix.Prefix = address;
+        table.Table[0].NextHop = address;
+        for (index, luid) in [(7, 701), (8, 700)] {
+            table.Table[0].InterfaceIndex = index;
+            table.Table[0].InterfaceLuid.Value = luid;
+            assert!(
+                unsafe { decode_table(&table, Family::V4, &tunnel) }.is_err(),
+                "reused index or LUID"
+            );
+        }
+        table.Table[0].InterfaceIndex = 8;
+        table.Table[0].InterfaceLuid.Value = 800;
+        table.Table[0].Metric = 42;
+        let physical = unsafe { decode_table(&table, Family::V4, &tunnel) }.unwrap();
+        assert_eq!(physical.len(), 1);
+        assert_eq!(physical[0].route.metric, 42);
+    }
+
+    #[test]
     fn table_decoder_checks_null_count_and_family_before_returning_rows() {
-        assert!(unsafe { decode_table(ptr::null(), Family::V4) }.is_err());
+        assert!(unsafe { decode_table(ptr::null(), Family::V4, &[]) }.is_err());
         let mut table = MIB_IPFORWARD_TABLE2::default();
-        assert!(unsafe { decode_table(&table, Family::V4) }
+        assert!(unsafe { decode_table(&table, Family::V4, &[]) }
             .unwrap()
             .is_empty());
         table.NumEntries = MAX_TABLE_ROWS as u32 + 1;
-        assert!(unsafe { decode_table(&table, Family::V4) }.is_err());
+        assert!(unsafe { decode_table(&table, Family::V4, &[]) }.is_err());
         table.NumEntries = 1;
         let address = SOCKADDR_INET {
             Ipv4: SOCKADDR_IN {
@@ -333,10 +486,10 @@ mod tests {
         table.Table[0].Metric = 19;
         table.Table[0].Protocol = 16;
         table.Table[0].ValidLifetime = 30;
-        let rows = unsafe { decode_table(&table, Family::V4) }.unwrap();
+        let rows = unsafe { decode_table(&table, Family::V4, &[]) }.unwrap();
         assert_eq!(rows[0].route.metric, 19);
         assert_eq!(rows[0].protocol, 16);
         assert_eq!(rows[0].valid_lifetime, 30);
-        assert!(unsafe { decode_table(&table, Family::V6) }.is_err());
+        assert!(unsafe { decode_table(&table, Family::V6, &[]) }.is_err());
     }
 }

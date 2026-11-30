@@ -503,6 +503,7 @@ fn actual_runtime_record_projects_known_and_legacy_unknown_cleanup_without_secre
         operation_id: "legacy-start".into(),
         issued_lease_id: None,
         native_start_attempted: None,
+        refresh_probes_on_retry: false,
         redundancy_contract_version: None,
         reserve_enabled: None,
         layer: nelomai_contracts::Layer::Tic,
@@ -516,6 +517,8 @@ fn actual_runtime_record_projects_known_and_legacy_unknown_cleanup_without_secre
         cancel_operation_id: None,
     });
     legacy.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        background_cleanup: false,
+        start_operation_id: None,
         inferred_release: false,
         operation_id: "legacy-stop".into(),
         recovery_contract_version: None,

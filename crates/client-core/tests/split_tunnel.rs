@@ -2208,6 +2208,55 @@ async fn detector_cancellation_storage_failure_has_no_cleanup_side_effect_before
 }
 
 #[tokio::test]
+#[cfg(not(target_os = "android"))]
+async fn network_restart_for_a_new_session_retires_the_stale_singleton() {
+    let fixture = coordinator_fixture(capabilities(TunnelPlatform::Linux, None, true, false));
+    fixture
+        .core
+        .synchronize_split_tunnel(1_000, false)
+        .await
+        .unwrap();
+    fixture
+        .tunnel
+        .set_fingerprints(["network-a", "network-b", "network-b"]);
+    let attempt = fixture
+        .core
+        .desktop_connection_intent_attempt_guarded_with_compensation(
+            ConnectOptions::android_default(),
+            1_010,
+            false,
+            fixture.core.start_cancellation_epoch(),
+            &|| true,
+        )
+        .await
+        .unwrap();
+    let mut compensation = attempt.compensation.unwrap();
+    let mut successor = attempt.connection;
+    successor.session_id = Some("33333333-3333-4333-8333-333333333333".into());
+    fixture.api.set_bootstrap_connection(successor.clone());
+    fixture.core.bootstrap_without_refresh(1_020).await.unwrap();
+    assert_eq!(
+        fixture.core.poll_physical_network(1_100).await.unwrap(),
+        PhysicalNetworkPollOutcome::ChangePending
+    );
+    assert_eq!(
+        fixture.core.poll_physical_network(1_130).await.unwrap(),
+        PhysicalNetworkPollOutcome::Reconnected
+    );
+    fixture
+        .core
+        .compensate_stale_connection_intent_result(&mut compensation)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.tunnel.status().await.unwrap(),
+        TunnelStatus::Running
+    );
+    assert_eq!(fixture.core.state().await.connection, Some(successor));
+    assert_eq!(fixture.api.stop_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn confirmed_desktop_network_change_restarts_only_the_local_tunnel() {
     let fixture = coordinator_fixture(capabilities(TunnelPlatform::Linux, None, true, false));
     fixture
@@ -2594,6 +2643,7 @@ async fn background_start_bootstrap_recovers_configuration_and_reapplies_policy(
         let running = Connection {
             lease_id: "11111111-1111-4111-8111-111111111111".to_string(),
             session_id: None,
+            async_stop_v1: false,
             pool_id: None,
             layer: Layer::Tic,
             transport_protocol: Default::default(),
@@ -3360,6 +3410,7 @@ impl CoreApi for CoordinatorApi {
             connection: Connection {
                 lease_id: "11111111-1111-4111-8111-111111111111".to_string(),
                 session_id: None,
+                async_stop_v1: false,
                 pool_id: None,
                 layer: request.layer,
                 transport_protocol: Default::default(),
@@ -3401,6 +3452,7 @@ impl CoreApi for CoordinatorApi {
             connection: Connection {
                 lease_id: request.lease_id.clone(),
                 session_id: None,
+                async_stop_v1: false,
                 pool_id: None,
                 layer: Layer::Tic,
                 transport_protocol: Default::default(),
@@ -4449,6 +4501,7 @@ async fn background_start_with_stale_working_policy_applies_first_settings_save(
         let running = Connection {
             lease_id: "11111111-1111-4111-8111-111111111111".into(),
             session_id: None,
+            async_stop_v1: false,
             pool_id: None,
             layer: Layer::Tic,
             transport_protocol: Default::default(),

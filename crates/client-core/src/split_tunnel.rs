@@ -83,7 +83,69 @@ pub(crate) struct RunningSplitTunnelOptions {
     // Default has neither; even a genuine empty plan must have an owner.
     available_to: Option<(String, crate::StartCancellationEpoch)>,
     native_confirmed: bool,
+    // The Windows Start/Refresh receipt, or the snapshot preceding an unconfirmed
+    // Refresh. Its scope survives promotion and replacement of the original A.
+    pub(super) windows_refresh_base:
+        Option<Box<nelomai_client_tunnel::redundancy::protocol::Snapshot>>,
+    // Bootstrap can observe members before an overlapping Commit replaces one.
+    // Revalidate every projection that kept this receipt against the protected pair.
+    windows_bootstrap_leases: Vec<String>,
     equivalent_policy_hash: Option<String>,
+}
+
+pub(super) enum RestoredSplitOwner {
+    Unknown,
+    Singleton,
+    Pair {
+        lease_id: String,
+        standby_lease_id: Option<String>,
+        scope: nelomai_client_tunnel::redundancy::SessionScope,
+    },
+    Foreign,
+}
+
+impl RestoredSplitOwner {
+    pub(super) fn from_runtime(
+        stored: &nelomai_client_storage::RuntimeStateV1,
+        connection: &Connection,
+    ) -> Self {
+        let Some(pair) = stored.desktop_redundancy.as_ref() else {
+            return Self::Singleton;
+        };
+        #[cfg(not(target_os = "android"))]
+        {
+            // Bootstrap can project either current member. A candidate is
+            // not a current member until its committed map has been saved.
+            let member = pair.connection.lease_id == connection.lease_id
+                || pair
+                    .session
+                    .standby
+                    .as_ref()
+                    .is_some_and(|standby| standby.connection.lease_id == connection.lease_id);
+            if pair.stop.is_none()
+                && member
+                && connection
+                    .session_id
+                    .as_ref()
+                    .is_none_or(|id| id == &pair.session.session_id)
+            {
+                if let Ok(scope) = crate::desktop_redundancy::scope(pair, stored.slot) {
+                    return Self::Pair {
+                        lease_id: pair.connection.lease_id.clone(),
+                        standby_lease_id: pair
+                            .session
+                            .standby
+                            .as_ref()
+                            .map(|member| member.connection.lease_id.clone()),
+                        scope,
+                    };
+                }
+            }
+        }
+        #[cfg(target_os = "android")]
+        let _ = (pair, connection);
+        Self::Foreign
+    }
 }
 
 pub(crate) struct StalledLocalRestart {
@@ -251,6 +313,8 @@ impl RunningSplitTunnelOptions {
             options,
             available_to: Some((lease_id.to_owned(), epoch)),
             native_confirmed: true,
+            windows_refresh_base: None,
+            windows_bootstrap_leases: Vec::new(),
             equivalent_policy_hash: None,
         }
     }
@@ -272,6 +336,77 @@ impl RunningSplitTunnelOptions {
     fn is_confirmed_for(&self, lease_id: &str, epoch: crate::StartCancellationEpoch) -> bool {
         self.native_confirmed && self.is_available_for(lease_id, epoch)
     }
+
+    fn has_pair_recipe_for(
+        &self,
+        lease_id: &str,
+        standby_lease_id: Option<&str>,
+        scope: &nelomai_client_tunnel::redundancy::SessionScope,
+        epoch: crate::StartCancellationEpoch,
+    ) -> bool {
+        match &self.windows_refresh_base {
+            // The pair keeps its routes when a new lease takes over slot A.
+            Some(base) => {
+                &base.session.scope == scope
+                    && self.windows_bootstrap_leases.iter().all(|projected| {
+                        projected == lease_id || Some(projected.as_str()) == standby_lease_id
+                    })
+                    && self
+                        .available_to
+                        .as_ref()
+                        .is_some_and(|(_, applied)| *applied == epoch)
+            }
+            None => self.is_confirmed_for(lease_id, epoch),
+        }
+    }
+
+    fn retain_live_recipe_for(
+        &mut self,
+        connection: &Connection,
+        epoch: crate::StartCancellationEpoch,
+        owner: &RestoredSplitOwner,
+    ) -> bool {
+        let retain = match owner {
+            RestoredSplitOwner::Singleton => {
+                self.windows_refresh_base.is_none()
+                    && self.is_confirmed_for(&connection.lease_id, epoch)
+            }
+            RestoredSplitOwner::Pair {
+                lease_id,
+                standby_lease_id,
+                scope,
+            } => self.has_pair_recipe_for(lease_id, standby_lease_id.as_deref(), scope, epoch),
+            RestoredSplitOwner::Unknown if self.windows_refresh_base.is_none() => {
+                connection.session_id.is_none()
+                    && self.is_confirmed_for(&connection.lease_id, epoch)
+            }
+            RestoredSplitOwner::Unknown => self.windows_refresh_base.as_ref().is_some_and(|base| {
+                self.available_to
+                    .as_ref()
+                    .is_some_and(|(_, applied)| *applied == epoch)
+                    && connection
+                        .session_id
+                        .as_ref()
+                        .is_none_or(|id| id == &base.session.scope.session_id)
+                    && base.current_leases.iter().enumerate().any(|(i, lease)| {
+                        base.session.committed[i] && lease.as_ref() == Some(&connection.lease_id)
+                    })
+            }),
+            RestoredSplitOwner::Foreign => false,
+        };
+        if retain
+            && self.windows_refresh_base.is_some()
+            && !self.windows_bootstrap_leases.contains(&connection.lease_id)
+        {
+            // No pair can confirm three distinct member projections.
+            if self.windows_bootstrap_leases.len() == 2 {
+                return false;
+            }
+            self.windows_bootstrap_leases
+                .push(connection.lease_id.clone());
+        }
+        retain
+    }
 }
 
 // Local restarts keep the accepted connection context (including Android's
@@ -287,7 +422,7 @@ fn local_restart_connection(connection: &Connection) -> QuickConnection {
     }
 }
 
-fn same_local_recovery_execution(current: &Connection, expected: &Connection) -> bool {
+pub(super) fn same_local_recovery_execution(current: &Connection, expected: &Connection) -> bool {
     // Preserve the original exact-match behavior, including a locally running
     // offline/WARM execution. Do not turn Warm into an allowed transition.
     if current == expected {
@@ -1478,6 +1613,11 @@ where
         #[cfg(target_os = "macos")] wake_scope: Option<&MacosStartWake>,
     ) -> Result<Option<Result<(), nelomai_client_tunnel::TunnelError>>, CoreError> {
         self.ensure_start_not_cancelled(route.epoch)?;
+        #[cfg(not(target_os = "android"))]
+        self.connection_owner
+            .lock()
+            .await
+            .admit_local_restart(route.connection);
         let request = TunnelStartRequest {
             configuration: TunnelConfiguration::new(route.configuration.to_owned()),
             options: options.clone(),
@@ -2153,6 +2293,11 @@ where
                                 .await;
                         }
                     }
+                    #[cfg(not(target_os = "android"))]
+                    self.connection_owner
+                        .lock()
+                        .await
+                        .admit_local_restart(&restart.connection);
                     let request = TunnelStartRequest {
                         configuration: TunnelConfiguration::new(
                             restart.configuration.expose().to_owned(),
@@ -2476,6 +2621,7 @@ where
         // Stop may commit even if the caller loses its reply. Keep the recipe,
         // but retire its attestation across that ambiguous dispatch window.
         running.native_confirmed = false;
+        running.windows_refresh_base = None;
         #[cfg(not(target_os = "android"))]
         self.foreground_sequence
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2936,18 +3082,30 @@ where
             .map_err(|e| CoreError::SplitTunnel(e.stable_code().into()))?
             .options,
         );
-        let previous = self.split_tunnel_options.lock().await.clone();
-        let previous_options = if previous.is_confirmed_for(&pair.connection.lease_id, cancel) {
-            previous.options.clone()
-        } else {
-            TunnelOptions::default()
-        };
+        // Bootstrap can invalidate the receipt independently of connection_gate.
+        // Keep validation and dispatch preparation under the same options lock.
+        let mut running = self.split_tunnel_options.lock().await;
+        let previous = running.clone();
+        let base = previous.windows_refresh_base.as_deref();
+        let same_pair = previous.has_pair_recipe_for(
+            &pair.connection.lease_id,
+            pair.session
+                .standby
+                .as_ref()
+                .map(|member| member.connection.lease_id.as_str()),
+            &fresh.session.scope,
+            cancel,
+        );
+        let confirmed = previous.native_confirmed && same_pair;
+        let retain_windows_answers = capabilities.platform == TunnelPlatform::Windows
+            && previous.options.policy_hash == options.policy_hash
+            && same_pair
+            && (previous.native_confirmed
+                || base.is_some_and(|base| base.session == fresh.session));
         // Unix uses the per-domain result above: fresh answers replace the
         // old addresses while failed lookups keep their last good answers.
-        if capabilities.platform == TunnelPlatform::Windows
-            && previous_options.policy_hash == options.policy_hash
-        {
-            let mut retained = previous_options.excluded_ipv4_cidrs.clone();
+        if retain_windows_answers {
+            let mut retained = previous.options.excluded_ipv4_cidrs.clone();
             let mut seen = retained.iter().cloned().collect::<HashSet<_>>();
             for cidr in &options.excluded_ipv4_cidrs {
                 if retained.len() >= MAX_IPV4_CIDRS {
@@ -2966,21 +3124,20 @@ where
         let pending_result = apply_pending_policy
             .then(|| applied_policy_result(&policy, now_unix))
             .transpose()?;
-        let mut running = self.split_tunnel_options.lock().await;
         let mut refresh = self.desktop_domain_refresh.lock().await;
         if !allowed() {
             return Ok(None);
         }
         *refresh = Some(context);
         drop(refresh);
-        let updated = if previous.is_confirmed_for(&pair.connection.lease_id, cancel)
-            && previous_options.has_same_effective_routes(&options)
+        let (updated, mut running) = if confirmed
+            && previous.options.has_same_effective_routes(&options)
         {
-            drop(running);
-            fresh
+            (fresh, running)
         } else {
             // Native may commit before its reply is lost or this wait is cancelled.
             // Keep the restart recipe, but require a fresh exact ACK after dispatch.
+            running.windows_refresh_base = retain_windows_answers.then(|| Box::new(fresh.clone()));
             running.native_confirmed = false;
             drop(running);
             let command = Command::RefreshSplitTunnel {
@@ -3030,11 +3187,16 @@ where
             if updated != expected {
                 return Err(CoreError::Tunnel("split_tunnel_refresh_unconfirmed".into()));
             }
-            updated
+            (updated, self.split_tunnel_options.lock().await)
         };
         self.ensure_start_not_cancelled(cancel)?;
-        *self.split_tunnel_options.lock().await =
+        let mut applied =
             RunningSplitTunnelOptions::confirmed(options, &pair.connection.lease_id, cancel);
+        if capabilities.platform == TunnelPlatform::Windows {
+            applied.windows_refresh_base = Some(Box::new(updated.clone()));
+        }
+        *running = applied;
+        drop(running);
         record_working_policy(state, &policy);
         state.domain_resolutions = resolved_state.domain_resolutions;
         if let Some(result) = pending_result {
@@ -3827,7 +3989,7 @@ where
         state: &mut StoredSplitTunnelState,
         now_unix: i64,
         domain_resolution: DomainResolutionMode,
-    ) -> Result<TunnelOptions, CoreError> {
+    ) -> Result<(TunnelOptions, TunnelPlatform), CoreError> {
         let capabilities = self.tunnel.capabilities().await?;
         let packages = self
             .split_tunnel_packages
@@ -3867,7 +4029,12 @@ where
             route_mode,
             &resolved_domains,
         )
-        .map(|effective| self.with_dns_servers(effective.options))
+        .map(|effective| {
+            (
+                self.with_dns_servers(effective.options),
+                capabilities.platform,
+            )
+        })
         .map_err(|error| CoreError::SplitTunnel(error.stable_code().to_string()))
     }
 
@@ -3878,7 +4045,7 @@ where
         route_mode: RouteMode,
         now_unix: i64,
         refresh_domains: bool,
-    ) -> Result<TunnelOptions, CoreError> {
+    ) -> Result<(TunnelOptions, TunnelPlatform), CoreError> {
         let mut state = self
             .split_tunnel_store
             .load()
@@ -3923,10 +4090,14 @@ where
             }
             None => self.fallback_tunnel_options().await,
         }
+        .map(|(options, _)| options)
     }
 
-    pub(crate) async fn fallback_tunnel_options(&self) -> Result<TunnelOptions, CoreError> {
-        let windows = self.tunnel.capabilities().await?.platform == TunnelPlatform::Windows;
+    pub(crate) async fn fallback_tunnel_options(
+        &self,
+    ) -> Result<(TunnelOptions, TunnelPlatform), CoreError> {
+        let platform = self.tunnel.capabilities().await?.platform;
+        let windows = platform == TunnelPlatform::Windows;
         // The Windows warning describes a running VPN. Publish it only after
         // Start succeeds (or a running tunnel is restored), not during preflight.
         if !windows {
@@ -3936,10 +4107,13 @@ where
             )
             .await;
         }
-        Ok(self.with_dns_servers(TunnelOptions {
-            exclude_local_networks: windows,
-            ..TunnelOptions::default()
-        }))
+        Ok((
+            self.with_dns_servers(TunnelOptions {
+                exclude_local_networks: windows,
+                ..TunnelOptions::default()
+            }),
+            platform,
+        ))
     }
 
     pub(crate) async fn record_started_split_tunnel_policy(
@@ -4130,7 +4304,7 @@ where
             return Ok(ConnectedPolicyApplyOutcome::Deferred);
         }
         let new_options = match prepared_options {
-            Ok(options) => options,
+            Ok((options, _)) => options,
             Err(CoreError::SplitTunnel(code)) => {
                 self.set_split_tunnel_warning(SplitTunnelWarningKind::Sync, code.clone())
                     .await;
@@ -4168,7 +4342,7 @@ where
                     return Ok(ConnectedPolicyApplyOutcome::Deferred);
                 }
                 previous_options = match rollback_options {
-                    Ok(options) => options,
+                    Ok((options, _)) => options,
                     Err(CoreError::SplitTunnel(code)) => {
                         // Replacement needs a known rollback plan. Do not
                         // turn a missing domain cache into default routes.
@@ -4562,11 +4736,23 @@ where
         Ok(options)
     }
 
-    pub(crate) async fn restore_running_split_tunnel_options(
+    pub(super) async fn restore_running_split_tunnel_options(
         &self,
         connection: &nelomai_contracts::Connection,
         cancel_epoch: crate::StartCancellationEpoch,
+        bootstrap_owner: RestoredSplitOwner,
     ) {
+        let owner = self
+            .load_runtime()
+            .map_or(RestoredSplitOwner::Unknown, |stored| {
+                RestoredSplitOwner::from_runtime(&stored, connection)
+            });
+        // An earlier ownership observation can preserve an in-memory plan if
+        // the second read fails. Disk reconstruction still uses the fresh read.
+        let live_owner = match &owner {
+            RestoredSplitOwner::Unknown => &bootstrap_owner,
+            current => current,
+        };
         {
             let current_state = self.state.lock().await;
             if self.ensure_start_not_cancelled(cancel_epoch).is_err()
@@ -4579,28 +4765,30 @@ where
             if self.ensure_start_not_cancelled(cancel_epoch).is_err() {
                 return;
             }
-            if running.is_confirmed_for(&connection.lease_id, cancel_epoch) {
-                // Repeated bootstrap must not replace a confirmed live plan
-                // with a reconstruction from mutable persistent state.
+            if running.retain_live_recipe_for(connection, cancel_epoch, live_owner) {
+                // A repeated bootstrap keeps the live Windows retry base.
+                // Refresh revalidates the projected member under its writer.
                 return;
             }
             // Unattested options may belong to a retired lease/epoch. Clear
             // them before reconstruction so failure cannot reuse that plan.
             *running = RunningSplitTunnelOptions::default();
         }
+        let lease_id = match &owner {
+            RestoredSplitOwner::Pair { lease_id, .. } => lease_id,
+            RestoredSplitOwner::Foreign => return,
+            _ => &connection.lease_id,
+        };
         let Ok(mut state) = self.split_tunnel_store.load() else {
             return;
         };
         // A retained pair can outlive an interrupted native apply/persistence.
         // Its disk recipe does not attest the helper's current routing plan.
-        let retained_pair = self
-            .load_runtime()
-            .is_ok_and(|state| state.desktop_redundancy.is_some());
         let working = working_policy(&state).cloned();
         let superseded = working
             .as_ref()
             .is_some_and(|policy| policy_is_superseded(&state, policy));
-        let restored_is_confirmed = !retained_pair
+        let restored_is_confirmed = matches!(owner, RestoredSplitOwner::Singleton)
             && !superseded
             && matches!(self.tunnel.capabilities().await,
             Ok(capabilities) if capabilities.platform != TunnelPlatform::Android);
@@ -4621,7 +4809,7 @@ where
             }
             None => self.fallback_tunnel_options().await,
         };
-        if let Ok(options) = options {
+        if let Ok((options, _)) = options {
             let current_state = self.state.lock().await;
             if self.ensure_start_not_cancelled(cancel_epoch).is_err()
                 || current_state.phase != crate::Phase::Connected
@@ -4634,21 +4822,16 @@ where
                 if self.ensure_start_not_cancelled(cancel_epoch).is_err() {
                     return;
                 }
-                if current.is_confirmed_for(&connection.lease_id, cancel_epoch) {
+                if current.retain_live_recipe_for(connection, cancel_epoch, live_owner) {
                     return;
                 }
                 *current = if restored_is_confirmed {
-                    RunningSplitTunnelOptions::confirmed(
-                        options.clone(),
-                        &connection.lease_id,
-                        cancel_epoch,
-                    )
+                    RunningSplitTunnelOptions::confirmed(options.clone(), lease_id, cancel_epoch)
                 } else {
                     RunningSplitTunnelOptions {
                         options: options.clone(),
-                        available_to: Some((connection.lease_id.clone(), cancel_epoch)),
-                        native_confirmed: false,
-                        equivalent_policy_hash: None,
+                        available_to: Some((lease_id.clone(), cancel_epoch)),
+                        ..RunningSplitTunnelOptions::default()
                     }
                 };
             }

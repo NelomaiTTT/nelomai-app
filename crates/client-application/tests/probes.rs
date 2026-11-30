@@ -29,6 +29,7 @@ struct ProbeApi {
     down_recovered: AtomicBool,
     down_listed: AtomicBool,
     start_request: Mutex<Option<ConnectionStartRequest>>,
+    next_start_error: Mutex<Option<CoreApiError>>,
     candidate_modes: Mutex<Vec<EgressMode>>,
     candidate_failure: AtomicBool,
     acquire_requests: Mutex<Vec<nelomai_contracts::RedundantStandbyAcquireRequest>>,
@@ -39,6 +40,8 @@ struct ProbeApi {
     pause_candidates: AtomicBool,
     candidates_entered: tokio::sync::Notify,
     candidates_release: tokio::sync::Notify,
+    pause_measurements: AtomicBool,
+    measurement_entered: tokio::sync::Notify,
 }
 
 #[async_trait]
@@ -65,12 +68,16 @@ impl CoreApi for ProbeApi {
         request: &ConnectionStartRequest,
     ) -> Result<ConnectionStartResponse, CoreApiError> {
         *self.start_request.lock().unwrap() = Some(request.clone());
+        if let Some(error) = self.next_start_error.lock().unwrap().take() {
+            return Err(error);
+        }
         Ok(ConnectionStartResponse {
             api_version: ApiVersion::V1,
             request_id: "start-request".to_string(),
             connection: Connection {
                 lease_id: "lease-1".to_string(),
                 session_id: None,
+                async_stop_v1: false,
                 pool_id: None,
                 layer: request.layer,
                 transport_protocol: Default::default(),
@@ -171,6 +178,10 @@ impl ApplicationApi for ProbeApi {
 
     async fn probe_latency_ms(&self, probe_url: &str) -> Option<f64> {
         self.probe_calls.fetch_add(1, Ordering::SeqCst);
+        if self.pause_measurements.load(Ordering::SeqCst) {
+            self.measurement_entered.notify_one();
+            std::future::pending::<()>().await;
+        }
         (!self.all_probes_fail.load(Ordering::SeqCst)
             && (probe_url.contains("fast") || self.down_recovered.load(Ordering::SeqCst)))
         .then_some(24.5)
@@ -352,6 +363,9 @@ mod desktop_reserve_probes {
     struct PairTunnel(Mutex<Snapshot>);
     #[async_trait]
     impl TunnelController for PairTunnel {
+        async fn desktop_redundancy_supported(&self) -> Result<bool, TunnelError> {
+            Ok(true)
+        }
         async fn start(&self, _: TunnelStartRequest) -> Result<(), TunnelError> {
             panic!("no ordinary Start")
         }
@@ -457,6 +471,87 @@ mod desktop_reserve_probes {
             Arc::new(NoopLogger),
         );
         (app, api, store, tunnel)
+    }
+
+    #[tokio::test]
+    async fn redundant_start_retry_replays_when_candidate_http_or_probes_fail() {
+        for candidate_http_failed in [true, false] {
+            let (app, api, store, _) = pair_application();
+            store.state.lock().unwrap().desktop_redundancy = None;
+            let options = ConnectOptions::unix_desktop_default();
+            let retryable = CoreApiError::Rejected {
+                code: "connection_retryable".into(),
+                message: "configuration issuance is unconfirmed".into(),
+                retry_after_seconds: Some(2),
+            };
+            *api.next_start_error.lock().unwrap() = Some(retryable.clone());
+            assert!(app
+                .desktop_connection_intent_attempt_guarded(
+                    options.clone(),
+                    1_800_000_000,
+                    true,
+                    || true,
+                )
+                .await
+                .is_err());
+            let first = api.start_request.lock().unwrap().take().unwrap();
+            assert_eq!(first.recovery_contract_version, Some(2));
+            assert!(first.probes.iter().any(|probe| probe.latency_ms.is_some()));
+
+            api.candidate_failure
+                .store(candidate_http_failed, Ordering::SeqCst);
+            api.all_probes_fail.store(true, Ordering::SeqCst);
+            *api.next_start_error.lock().unwrap() = Some(retryable);
+            let result = app
+                .desktop_connection_intent_attempt_guarded(options, 1_800_000_600, true, || true)
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(ApplicationError::Core(CoreError::Api(CoreApiError::Rejected {
+                        ref code,
+                        ..
+                    }))) if code == "connection_retryable"
+                ),
+                "{result:?}, candidate_http_failed={candidate_http_failed}"
+            );
+            assert_eq!(*api.start_request.lock().unwrap(), Some(first));
+        }
+    }
+
+    #[tokio::test]
+    async fn redundant_start_with_rejected_probes_waits_for_new_measurements() {
+        for code in ["stale_probe_result", "probe_targets_unreachable"] {
+            let (app, api, store, _) = pair_application();
+            store.state.lock().unwrap().desktop_redundancy = None;
+            let options = ConnectOptions::unix_desktop_default();
+            let attempt = |now| {
+                app.desktop_connection_intent_attempt_guarded(options.clone(), now, true, || true)
+            };
+            api.all_probes_fail
+                .store(code == "probe_targets_unreachable", Ordering::SeqCst);
+            *api.next_start_error.lock().unwrap() = Some(CoreApiError::Rejected {
+                code: code.into(),
+                message: "probe measurements were rejected".into(),
+                retry_after_seconds: None,
+            });
+            assert!(attempt(1_800_000_000).await.is_err());
+            let first = api.start_request.lock().unwrap().take().unwrap();
+
+            api.all_probes_fail.store(true, Ordering::SeqCst);
+            *api.next_start_error.lock().unwrap() = Some(CoreApiError::Retryable);
+            assert!(attempt(1_800_000_002).await.is_err());
+            assert!(api.start_request.lock().unwrap().is_none(), "{code}");
+
+            api.all_probes_fail.store(false, Ordering::SeqCst);
+            assert!(attempt(1_800_000_004).await.is_err());
+            let second = api.start_request.lock().unwrap().take().unwrap();
+            assert_eq!(second.operation_id, first.operation_id);
+            assert_eq!(second.request_fingerprint, first.request_fingerprint);
+            assert_ne!(second.probes, first.probes);
+            assert!(second.probes.iter().any(|probe| probe.latency_ms.is_some()));
+            assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 3);
+        }
     }
 
     #[tokio::test]
@@ -1181,6 +1276,152 @@ async fn connection_uses_native_probe_cache_instead_of_webview_values() {
     assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn cleanup_retry_bypasses_the_probe_cache_and_waits_for_new_probes() {
+    let (application, api) = application();
+    let options = ConnectOptions {
+        layer: Layer::Stray,
+        tic_connection_mode: TicConnectionMode::Dynamic,
+        route_mode: RouteMode::Standalone,
+        egress_mode: EgressMode::Ipv4,
+        probes: Vec::new(),
+        allow_alternate: true,
+    };
+    api.down_listed.store(false, Ordering::SeqCst);
+    *api.next_start_error.lock().unwrap() = Some(CoreApiError::Rejected {
+        code: "connection_retryable".into(),
+        message: "pending cleanup".into(),
+        retry_after_seconds: Some(2),
+    });
+    assert!(application
+        .connection_intent_attempt(options.clone(), 1_800_000_000)
+        .await
+        .is_err());
+    let first = api.start_request.lock().unwrap().clone().unwrap();
+    assert_eq!(first.probes.len(), 1);
+
+    api.down_listed.store(true, Ordering::SeqCst);
+    api.down_recovered.store(true, Ordering::SeqCst);
+    api.candidate_failure.store(true, Ordering::SeqCst);
+    assert!(application
+        .connection_intent_attempt(options.clone(), 1_800_000_002)
+        .await
+        .is_err());
+    assert_eq!(*api.start_request.lock().unwrap(), Some(first.clone()));
+    api.candidate_failure.store(false, Ordering::SeqCst);
+    application
+        .connection_intent_attempt(options, 1_800_000_004)
+        .await
+        .unwrap();
+    let retried = api.start_request.lock().unwrap().clone().unwrap();
+    assert_eq!(retried.operation_id, first.operation_id);
+    assert_eq!(retried.probes.len(), 2);
+    assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 3);
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn stop_cancels_pending_candidate_fetch_before_retrying_start() {
+    assert_stop_cancels_probe_refresh(ProbeRefreshPause::CandidateRequest).await;
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn stop_cancels_pending_measurements_before_retrying_start() {
+    assert_stop_cancels_probe_refresh(ProbeRefreshPause::Measurement).await;
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn stop_cancels_probe_refresh_queued_behind_background_request() {
+    assert_stop_cancels_probe_refresh(ProbeRefreshPause::BackgroundRequest).await;
+}
+
+#[cfg(not(target_os = "android"))]
+#[derive(Clone, Copy)]
+enum ProbeRefreshPause {
+    CandidateRequest,
+    Measurement,
+    BackgroundRequest,
+}
+
+#[cfg(not(target_os = "android"))]
+async fn assert_stop_cancels_probe_refresh(pause: ProbeRefreshPause) {
+    let (application, api) = application();
+    let options = ConnectOptions {
+        layer: Layer::Stray,
+        tic_connection_mode: TicConnectionMode::Dynamic,
+        route_mode: RouteMode::Standalone,
+        egress_mode: EgressMode::Ipv4,
+        probes: Vec::new(),
+        allow_alternate: true,
+    };
+    *api.next_start_error.lock().unwrap() = Some(CoreApiError::Rejected {
+        code: "connection_retryable".into(),
+        message: "pending cleanup".into(),
+        retry_after_seconds: Some(2),
+    });
+    assert!(application
+        .connection_intent_attempt(options.clone(), 1_800_000_000)
+        .await
+        .is_err());
+    let first = api.start_request.lock().unwrap().clone().unwrap();
+    assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 1);
+
+    let measuring = matches!(pause, ProbeRefreshPause::Measurement);
+    api.pause_candidates.store(!measuring, Ordering::SeqCst);
+    api.pause_measurements.store(measuring, Ordering::SeqCst);
+    let deadline = std::time::Duration::from_secs(2);
+    let mut background = matches!(pause, ProbeRefreshPause::BackgroundRequest)
+        .then(|| Box::pin(application.refresh_probes(Layer::Tic, EgressMode::Ipv4, 1_800_000_002)));
+    if let Some(background) = background.as_mut() {
+        tokio::select! {
+            ready = tokio::time::timeout(deadline, api.candidates_entered.notified()) => ready.unwrap(),
+            result = background => panic!("background request did not take the probe lock: {result:?}"),
+        }
+    }
+    let mut retry = Box::pin(application.connection_intent_attempt(options, 1_800_000_002));
+    if background.is_some() {
+        let queued = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(retry.as_mut(), cx).is_pending())
+        })
+        .await;
+        assert!(queued);
+    } else {
+        let waiting = if measuring {
+            &api.measurement_entered
+        } else {
+            &api.candidates_entered
+        };
+        tokio::select! {
+            ready = tokio::time::timeout(deadline, waiting.notified()) => ready.unwrap(),
+            result = &mut retry => panic!("probe refresh did not wait: {result:?}"),
+        }
+    }
+    assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 2);
+
+    let (retried, stopped) =
+        tokio::time::timeout(deadline, async { tokio::join!(retry, application.stop()) })
+            .await
+            .expect("Stop must cancel the probe refresh while its request is pending");
+    assert!(matches!(
+        retried,
+        Err(ApplicationError::Core(CoreError::StartCancelled))
+    ));
+    assert!(matches!(
+        stopped,
+        Err(ApplicationError::Core(
+            CoreError::SavedConnectionUnavailable
+        ))
+    ));
+    assert_eq!(*api.start_request.lock().unwrap(), Some(first));
+    if let Some(background) = background {
+        api.candidates_release.notify_one();
+        background.await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn personal_tic_connection_skips_server_candidates() {
     let (application, api) = application();
@@ -1276,6 +1517,7 @@ fn application_with_preflight(
         down_recovered: AtomicBool::new(false),
         down_listed: AtomicBool::new(true),
         start_request: Mutex::new(None),
+        next_start_error: Mutex::new(None),
         candidate_modes: Mutex::new(Vec::new()),
         candidate_failure: AtomicBool::new(false),
         acquire_requests: Mutex::new(Vec::new()),
@@ -1286,6 +1528,8 @@ fn application_with_preflight(
         pause_candidates: AtomicBool::new(false),
         candidates_entered: tokio::sync::Notify::new(),
         candidates_release: tokio::sync::Notify::new(),
+        pause_measurements: AtomicBool::new(false),
+        measurement_entered: tokio::sync::Notify::new(),
     });
     let store = Arc::new(MemoryStore::default());
     let mut auth = StoredAuth::new_install();

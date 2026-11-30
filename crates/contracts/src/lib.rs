@@ -331,6 +331,9 @@ pub struct Connection {
     /// Present while the lease still requires whole-session Stop/cleanup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// The current runtime may hand this session's Stop cleanup to the panel.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub async_stop_v1: bool,
     #[serde(default)]
     pub pool_id: Option<String>,
     pub layer: Layer,
@@ -555,6 +558,8 @@ pub struct RedundancySession {
     pub async_stop_v1: bool,
     #[serde(default)]
     pub warm_stop_v1: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidated_lease_ids: Option<Vec<String>>,
     pub session_id: String,
     pub state: RedundancyState,
     pub role_generation: u64,
@@ -827,6 +832,10 @@ pub struct OperationReconcileResponse {
     pub request_id: String,
     pub state: OperationState,
     pub cancel_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidated_lease_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub previous_warm_releases_unknown: bool,
     #[serde(default)]
     pub lease_id: Option<String>,
     #[serde(default)]

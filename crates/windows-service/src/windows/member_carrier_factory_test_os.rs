@@ -589,7 +589,10 @@ impl Fixture {
         );
         let parent = if let Some(root) = &existing {
             if !worker
-                || std::env::var("NELOMAI_WORKER_ENGINE_CRASH").as_deref() != Ok("1")
+                || !matches!(
+                    std::env::var("NELOMAI_WORKER_ENGINE_CRASH").as_deref(),
+                    Ok("1" | "partial-fib")
+                )
                 || std::env::var("NELOMAI_WORKER_ENGINE_CRASH_ROLE").as_deref() != Ok("recover")
                 || std::fs::canonicalize(std::env::current_exe()?)?
                     != std::fs::canonicalize(PathBuf::from(

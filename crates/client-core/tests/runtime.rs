@@ -228,6 +228,8 @@ struct MemoryLogger(Mutex<Vec<CoreLogEvent>>);
 async fn native_owner_appearing_after_status_read_is_fenced_at_stop_execution() {
     let mut saved = auth();
     saved.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        background_cleanup: false,
+        start_operation_id: None,
         inferred_release: false,
         operation_id: "old-ui-stop".into(),
         lease_id: "old-lease".into(),
@@ -289,6 +291,8 @@ async fn old_stop_journal_cannot_stop_a_new_native_owner_or_guess_unreadable_own
     for unreadable in [false, true] {
         let mut saved = auth();
         saved.pending_compensation_stop = Some(StoredPendingCompensationStop {
+            background_cleanup: false,
+            start_operation_id: None,
             inferred_release: false,
             operation_id: "old-ui-stop".into(),
             lease_id: "old-lease".into(),
@@ -709,6 +713,7 @@ struct MockApi {
     stop_response_override: Mutex<Option<Connection>>,
     redundant_stop_responses: Mutex<VecDeque<Result<Connection, CoreApiError>>>,
     async_stop_responses: Mutex<VecDeque<serde_json::Value>>,
+    accept_async_stop: AtomicBool,
     transport_resets: AtomicUsize,
     refresh_calls: AtomicUsize,
     refresh_completions: AtomicUsize,
@@ -762,6 +767,7 @@ struct MockApi {
     warm_start: AtomicBool,
     redundant_start: AtomicBool,
     async_stop_start: AtomicBool,
+    invalidated_start_lease_ids: Mutex<Option<Vec<String>>>,
     desktop_endpoint_override: Mutex<Option<String>>,
     mismatched_egress: AtomicBool,
     start_lease_override: Mutex<Option<String>>,
@@ -792,6 +798,7 @@ impl MockApi {
             stop_response_override: Mutex::new(None),
             redundant_stop_responses: Mutex::new(VecDeque::new()),
             async_stop_responses: Mutex::new(VecDeque::new()),
+            accept_async_stop: AtomicBool::new(false),
             transport_resets: AtomicUsize::new(0),
             refresh_calls: AtomicUsize::new(0),
             refresh_completions: AtomicUsize::new(0),
@@ -845,6 +852,7 @@ impl MockApi {
             warm_start: AtomicBool::new(false),
             redundant_start: AtomicBool::new(false),
             async_stop_start: AtomicBool::new(false),
+            invalidated_start_lease_ids: Mutex::new(Some(Vec::new())),
             desktop_endpoint_override: Mutex::new(None),
             mismatched_egress: AtomicBool::new(false),
             start_lease_override: Mutex::new(None),
@@ -981,6 +989,8 @@ impl CoreApi for MockApi {
                 request_id: "reconcile-request".to_string(),
                 state: OperationState::Cancelled,
                 cancel_requested: true,
+                invalidated_lease_ids: None,
+                previous_warm_releases_unknown: false,
                 lease_id: None,
                 lease_status: None,
                 retry_count: 0,
@@ -1054,6 +1064,8 @@ impl CoreApi for MockApi {
             .unwrap();
             response.redundancy.as_mut().unwrap().async_stop_v1 =
                 self.async_stop_start.load(Ordering::SeqCst);
+            response.redundancy.as_mut().unwrap().invalidated_lease_ids =
+                self.invalidated_start_lease_ids.lock().unwrap().clone();
             // The shared wire fixture omits native AWG markers. Desktop also
             // validates that the advertised transport matches the configuration.
             let endpoint = self
@@ -1264,6 +1276,22 @@ impl CoreApi for MockApi {
                 connection,
             });
         }
+        if self.accept_async_stop.load(Ordering::SeqCst) && request.background_cleanup {
+            let mut active = connection(&request.lease_id);
+            active.session_id = Some(request.session_id.clone());
+            return Ok(ConnectionOperationResponse {
+                stop_acceptance: Some(nelomai_contracts::ClientStopAcceptance {
+                    operation_id: request.operation_id.clone(),
+                    session_id: request.session_id.clone(),
+                    lease_id: request.lease_id.clone(),
+                    accepted: true,
+                    cleanup_pending: true,
+                }),
+                api_version: ApiVersion::V1,
+                request_id: "accepted-restored-stop".into(),
+                connection: active,
+            });
+        }
         Ok(ConnectionOperationResponse {
             stop_acceptance: None,
             api_version: ApiVersion::V1,
@@ -1362,6 +1390,7 @@ fn connection(lease_id: &str) -> Connection {
     Connection {
         lease_id: lease_id.to_string(),
         session_id: None,
+        async_stop_v1: false,
         pool_id: None,
         layer: Layer::Stray,
         transport_protocol: Default::default(),
@@ -1472,6 +1501,10 @@ struct DesktopPairTunnel {
     stage_store: Mutex<Option<Arc<PairRuntime>>>,
     fail_absence: AtomicBool,
     fail_pair_close: AtomicBool,
+    defer_pair_close_once: AtomicBool,
+    hold_primary_start: AtomicBool,
+    primary_start_entered: Notify,
+    release_primary_start: Notify,
     #[cfg(target_os = "macos")]
     fail_next_prepare_stop: AtomicBool,
     #[cfg(target_os = "macos")]
@@ -1586,6 +1619,10 @@ impl TunnelController for DesktopPairTunnel {
                     retirement_pending: false,
                     warm_stop_v1,
                 });
+                if self.hold_primary_start.load(Ordering::SeqCst) {
+                    self.primary_start_entered.notify_one();
+                    self.release_primary_start.notified().await;
+                }
                 if self.fail_primary_after_install.load(Ordering::SeqCst) {
                     if self.stopped_after_primary_failure.load(Ordering::SeqCst) {
                         *self.legacy.status.lock().unwrap() = TunnelStatus::Stopped;
@@ -1780,6 +1817,16 @@ impl TunnelController for DesktopPairTunnel {
             }
             Command::Stop { scope } => {
                 self.commands.lock().unwrap().push("stop_pair".into());
+                if self.defer_pair_close_once.swap(false, Ordering::SeqCst) {
+                    let mut guard = self.pair.lock().unwrap();
+                    let pair = guard.as_mut().unwrap();
+                    assert_eq!(pair.session.scope, scope);
+                    pair.session.phase =
+                        nelomai_client_tunnel::redundancy::session::SessionPhase::Stopping;
+                    pair.cleanup_pending = true;
+                    *self.legacy.status.lock().unwrap() = TunnelStatus::Stopping;
+                    return Ok(pair.clone());
+                }
                 if self.fail_pair_close.load(Ordering::SeqCst) {
                     return Err(TunnelError::Backend("native cleanup pending".into()));
                 }
@@ -1790,6 +1837,7 @@ impl TunnelController for DesktopPairTunnel {
                     nelomai_client_tunnel::redundancy::session::SessionPhase::Stopped;
                 pair.session.installed = [false; 2];
                 pair.session.committed = [false; 2];
+                pair.cleanup_pending = false;
                 *self.legacy.status.lock().unwrap() = TunnelStatus::Stopped;
             }
             _ => panic!("reserve must not block primary Start"),
@@ -1815,11 +1863,15 @@ struct PairRuntime {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn desktop_failed_start_stop_retries_exact_cold_cleanup_without_legacy_stop() {
-    for (reported_stopped, reconstruct) in
-        [(false, false), (true, false), (false, true), (true, true)]
-    {
+    for (reported_stopped, reconstruct, negotiated) in [
+        (false, false, false),
+        (true, false, true),
+        (false, true, true),
+        (true, true, false),
+    ] {
         let api = Arc::new(MockApi::new(0));
         api.redundant_start.store(true, Ordering::SeqCst);
+        api.async_stop_start.store(negotiated, Ordering::SeqCst);
         let tunnel = Arc::new(DesktopPairTunnel::default());
         tunnel
             .fail_primary_after_install
@@ -1853,24 +1905,42 @@ async fn desktop_failed_start_stop_retries_exact_cold_cleanup_without_legacy_sto
             reject_next_save: AtomicBool::new(false),
             lose_next_save_ack: AtomicBool::new(false),
         });
+        let logger = Arc::new(MemoryLogger::default());
         let core = nelomai_client_core::ClientCore::new(
             api.clone(),
             store.clone(),
             owner.clone(),
             local.clone(),
-            Arc::new(MemoryLogger::default()),
+            logger.clone(),
         )
         .with_retry_policy(RetryPolicy::new(Vec::new()));
         let epoch = core.begin_start_attempt();
-        assert!(core
-            .desktop_connection_intent_attempt_with_cancellation_epoch(
-                options(),
-                1_700_000_000,
-                true,
-                epoch,
-            )
-            .await
-            .is_err());
+        let attempt = core.desktop_connection_intent_attempt_with_cancellation_epoch(
+            options(),
+            1_700_000_000,
+            true,
+            epoch,
+        );
+        if negotiated && !reported_stopped {
+            tunnel.hold_primary_start.store(true, Ordering::SeqCst);
+            tunnel.defer_pair_close_once.store(true, Ordering::SeqCst);
+            let (result, ()) = tokio::join!(attempt, async {
+                tunnel.primary_start_entered.notified().await;
+                assert!(core.signal_start_cancellation());
+                tunnel.release_primary_start.notify_one();
+            });
+            assert!(matches!(result, Err(CoreError::StartCancelled)));
+            let events = logger.0.lock().unwrap();
+            assert!(events
+                .iter()
+                .any(|event| event.kind == "connection.stop_cleanup_pending"));
+            assert!(!events.iter().any(|event| matches!(
+                event.kind,
+                "connection.cancelled_start_cleanup_failed" | "connection.local_start_failed"
+            )));
+        } else {
+            assert!(attempt.await.is_err());
+        }
         core.finish_start_attempt();
         assert_eq!(api.transport_resets.load(Ordering::SeqCst), 0);
         assert_eq!(
@@ -1879,16 +1949,6 @@ async fn desktop_failed_start_stop_retries_exact_cold_cleanup_without_legacy_sto
             "failed desktop Start must close the persisted scope, not a freshly discovered owner"
         );
         assert_eq!(core.state().await.phase, Phase::Stopping);
-        // Even negotiated async cleanup cannot upgrade failed-Start compensation.
-        store
-            .value
-            .lock()
-            .unwrap()
-            .desktop_redundancy
-            .as_mut()
-            .unwrap()
-            .session
-            .async_stop_v1 = true;
         let stored = store.value.lock().unwrap().clone();
         let pending = stored
             .pending_compensation_stop
@@ -1984,9 +2044,26 @@ async fn desktop_failed_start_stop_retries_exact_cold_cleanup_without_legacy_sto
                 .as_ref(),
             Some(&pending)
         );
+        if negotiated {
+            let mut active = connection(&pending.lease_id);
+            active.session_id = pending.redundant_session_id.clone();
+            api.async_stop_responses
+                .lock()
+                .unwrap()
+                .push_back(serde_json::json!({
+                    "api_version": "1", "request_id": "compensation-accepted", "connection": active,
+                    "stop_acceptance": { "operation_id": pending.operation_id,
+                        "session_id": pending.redundant_session_id, "lease_id": pending.lease_id,
+                        "accepted": true, "cleanup_pending": true }
+                }));
+        }
         core.stop().await.unwrap();
         assert_eq!(core.state().await.phase, Phase::Ready);
         assert!(store.value.lock().unwrap().desktop_redundancy.is_none());
+        if negotiated {
+            assert!(core.state().await.connection.is_none());
+            assert!(store.value.lock().unwrap().pending_start.is_none());
+        }
         assert!(!core.has_pending_stop_cleanup().unwrap());
         assert!(tunnel.scopes.lock().unwrap().iter().all(|s| s == &scope));
         let requests = api.redundant_stop_requests.lock().unwrap();
@@ -1997,7 +2074,7 @@ async fn desktop_failed_start_stop_retries_exact_cold_cleanup_without_legacy_sto
                 && r.lease_id == pending.lease_id
                 && r.session_id == scope.session_id
                 && !r.retain_active_peer
-                && !r.background_cleanup));
+                && r.background_cleanup == negotiated));
     }
 }
 
@@ -3159,7 +3236,7 @@ async fn desktop_promotion_reports_role_through_a_fresh_linux_or_macos_transport
 }
 
 #[tokio::test(start_paused = true)]
-async fn desktop_cold_recovery_negotiates_async_cleanup_only_for_a_reported_linux_or_macos_pair() {
+async fn desktop_cold_recovery_uses_the_negotiated_async_cleanup() {
     for (primary_reported, async_stop_v1) in [(true, true), (true, false), (false, true)] {
         let (core, api, store, tunnel, _) = missing_desktop_reserve().await;
         core.finish_start_attempt();
@@ -3187,9 +3264,7 @@ async fn desktop_cold_recovery_negotiates_async_cleanup_only_for_a_reported_linu
             .stop
             .as_ref()
             .unwrap();
-        let expected_async = cfg!(any(target_os = "linux", target_os = "macos"))
-            && primary_reported
-            && async_stop_v1;
+        let expected_async = async_stop_v1;
         assert_eq!(stop.background_cleanup, expected_async);
         assert!(!stop.retain_active_peer);
         assert!(api.redundant_stop_requests.lock().unwrap().is_empty());
@@ -5139,9 +5214,7 @@ async fn desktop_helper_restart_absence_seals_cold_stop_and_replays_exact_sessio
         (false, true, false),
         (false, false, true),
     ] {
-        let expected_async = cfg!(any(target_os = "linux", target_os = "macos"))
-            && primary_reported
-            && async_stop_v1;
+        let expected_async = async_stop_v1;
         let api = Arc::new(MockApi::new(0));
         api.redundant_start.store(true, Ordering::SeqCst);
         let tunnel = Arc::new(DesktopPairTunnel::default());
@@ -5565,6 +5638,7 @@ async fn legacy_entry_exactly_replays_a_pending_recovery_v2_start() {
         operation_id: "pending-v2-operation".to_string(),
         issued_lease_id: None,
         native_start_attempted: None,
+        refresh_probes_on_retry: false,
         layer: Layer::Stray,
         tic_connection_mode: TicConnectionMode::Dynamic,
         route_mode: RouteMode::Standalone,
@@ -6883,7 +6957,7 @@ async fn start_timeout_is_not_replaced_by_pending_redundant_cleanup() {
         .leave_failed_on_start_failure
         .store(true, Ordering::SeqCst);
     tunnel.fail_next_stops.store(1, Ordering::SeqCst);
-    *tunnel.stop_failure_code.lock().unwrap() = Some("redundant_stop_pending".into());
+    *tunnel.stop_failure_code.lock().unwrap() = Some("redundancy_stop_pending".into());
     let store = Arc::new(MemoryStore::new(auth()));
     let core = support::core(
         api,
@@ -7613,6 +7687,8 @@ async fn explicit_stop_finishes_failed_start_compensation_with_the_same_stop_id(
 async fn reconstructed_core_without_authoritative_bootstrap_replays_failed_start_compensation() {
     let mut stored_auth = auth();
     stored_auth.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        background_cleanup: false,
+        start_operation_id: None,
         inferred_release: false,
         operation_id: "durable-stop".to_string(),
         lease_id: "issued-lease".to_string(),
@@ -7653,6 +7729,8 @@ async fn reconstructed_core_without_authoritative_bootstrap_replays_failed_start
 async fn reconstructed_core_replays_recovery_v2_compensation_without_legacy_stop() {
     let mut stored_auth = auth();
     stored_auth.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        background_cleanup: false,
+        start_operation_id: None,
         inferred_release: false,
         operation_id: "durable-v2-stop".to_string(),
         lease_id: "20000000-0000-4000-8000-000000000002".to_string(),
@@ -7696,6 +7774,7 @@ async fn reconstructed_legacy_pinned_compensation_migrates_before_exact_replay()
         operation_id: "legacy-pinned-start".to_string(),
         issued_lease_id: None,
         native_start_attempted: None,
+        refresh_probes_on_retry: false,
         layer: Layer::Stray,
         tic_connection_mode: TicConnectionMode::Dynamic,
         route_mode: RouteMode::Standalone,
@@ -7721,6 +7800,8 @@ async fn reconstructed_legacy_pinned_compensation_migrates_before_exact_replay()
         valid_until_unix: None,
     });
     stored_auth.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        background_cleanup: false,
+        start_operation_id: None,
         inferred_release: false,
         operation_id: "legacy-pinned-stop".to_string(),
         lease_id: "legacy-pinned-lease".to_string(),
@@ -7787,6 +7868,8 @@ async fn reconstructed_legacy_pinned_compensation_migrates_before_exact_replay()
 async fn unrelated_dynamic_connection_cannot_migrate_a_legacy_fixed_compensation() {
     let mut stored_auth = auth();
     stored_auth.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        background_cleanup: false,
+        start_operation_id: None,
         inferred_release: false,
         operation_id: "legacy-fixed-stop".to_string(),
         lease_id: "legacy-fixed-lease".to_string(),
@@ -7829,6 +7912,8 @@ async fn unrelated_dynamic_connection_cannot_migrate_a_legacy_fixed_compensation
 async fn reconstructed_terminal_compensation_does_not_accept_a_warm_personal_response() {
     let mut stored_auth = auth();
     stored_auth.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        background_cleanup: false,
+        start_operation_id: None,
         inferred_release: false,
         operation_id: "terminal-stop".to_string(),
         lease_id: "personal-lease".to_string(),
@@ -7955,6 +8040,7 @@ async fn interrupted_start_reuses_its_durable_operation_id() {
         operation_id: "pending-operation".to_string(),
         issued_lease_id: None,
         native_start_attempted: None,
+        refresh_probes_on_retry: false,
         layer: Layer::Stray,
         tic_connection_mode: TicConnectionMode::Dynamic,
         route_mode: RouteMode::Standalone,
@@ -8029,6 +8115,7 @@ fn persisted_pending_start_is_cancellable_immediately_after_core_construction() 
         operation_id: "pending-operation".to_string(),
         issued_lease_id: None,
         native_start_attempted: None,
+        refresh_probes_on_retry: false,
         layer: Layer::Stray,
         tic_connection_mode: TicConnectionMode::Dynamic,
         route_mode: RouteMode::Standalone,
@@ -8060,6 +8147,7 @@ async fn legacy_entry_replays_the_stored_recovery_contract_without_mutating_it()
         operation_id: "pending-recovery-operation".to_string(),
         issued_lease_id: None,
         native_start_attempted: None,
+        refresh_probes_on_retry: false,
         layer: Layer::Stray,
         tic_connection_mode: TicConnectionMode::Dynamic,
         route_mode: RouteMode::Standalone,
@@ -8100,6 +8188,7 @@ async fn legacy_entry_replays_the_stored_recovery_contract_without_mutating_it()
             operation_id: "pending-recovery-operation".to_string(),
             issued_lease_id: None,
             native_start_attempted: None,
+            refresh_probes_on_retry: false,
             layer: Layer::Stray,
             tic_connection_mode: TicConnectionMode::Dynamic,
             route_mode: RouteMode::Standalone,
@@ -8124,6 +8213,7 @@ async fn recovery_entry_replays_the_stored_legacy_contract_without_mutating_it()
         operation_id: "pending-legacy-operation".to_string(),
         issued_lease_id: None,
         native_start_attempted: None,
+        refresh_probes_on_retry: false,
         layer: Layer::Stray,
         tic_connection_mode: TicConnectionMode::Dynamic,
         route_mode: RouteMode::Standalone,
@@ -8175,6 +8265,7 @@ async fn a_different_start_intent_cannot_replace_an_unresolved_operation() {
         operation_id: "unresolved-operation".to_string(),
         issued_lease_id: None,
         native_start_attempted: None,
+        refresh_probes_on_retry: false,
         layer: Layer::Tic,
         tic_connection_mode: TicConnectionMode::Dynamic,
         route_mode: RouteMode::ViaTak,
@@ -8227,6 +8318,7 @@ fn pending_explicit_start() -> StoredPendingStart {
         operation_id: "old-stray-start".to_string(),
         issued_lease_id: None,
         native_start_attempted: None,
+        refresh_probes_on_retry: false,
         redundancy_contract_version: None,
         reserve_enabled: None,
         layer: Layer::Stray,
@@ -8263,6 +8355,8 @@ async fn redundant_pending_start_reconciles_its_original_kind_for_retry_and_canc
                 request_id: "redundant-reconcile".into(),
                 state: OperationState::Compensating,
                 cancel_requested: cancel,
+                invalidated_lease_ids: None,
+                previous_warm_releases_unknown: false,
                 lease_id: Some("primary-lease".into()),
                 lease_status: Some(LeaseStatus::Issued),
                 retry_count: 1,
@@ -8465,6 +8559,7 @@ async fn allow_alternate_is_part_of_the_durable_start_intent() {
         operation_id: "unresolved-operation".to_string(),
         issued_lease_id: None,
         native_start_attempted: None,
+        refresh_probes_on_retry: false,
         layer: Layer::Stray,
         tic_connection_mode: TicConnectionMode::Dynamic,
         route_mode: RouteMode::Standalone,
@@ -8517,6 +8612,7 @@ async fn a_start_with_durable_cancellation_in_progress_cannot_be_replayed() {
         operation_id: "cancelling-operation".to_string(),
         issued_lease_id: None,
         native_start_attempted: None,
+        refresh_probes_on_retry: false,
         layer: Layer::Stray,
         tic_connection_mode: TicConnectionMode::Dynamic,
         route_mode: RouteMode::Standalone,
@@ -8950,10 +9046,15 @@ async fn stale_singleton_manual_stop_adopts_only_the_current_lease() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn restored_session_is_stopped_as_a_whole_before_start_or_binding_change() {
-    for binding_change in [false, true] {
+    for (binding_change, async_stop) in [(false, false), (true, false), (false, true), (true, true)]
+    {
         let api = Arc::new(MockApi::new(0));
         let mut value = serde_json::to_value(connection("old-session-lease")).unwrap();
         value["session_id"] = serde_json::json!("20000000-0000-4000-8000-000000000001");
+        if async_stop {
+            api.accept_async_stop.store(true, Ordering::SeqCst);
+            value["async_stop_v1"] = true.into();
+        }
         *api.bootstrap_connection.lock().unwrap() = Some(serde_json::from_value(value).unwrap());
         let store = Arc::new(MemoryStore::new(auth()));
         let core = support::core(
@@ -8973,12 +9074,439 @@ async fn restored_session_is_stopped_as_a_whole_before_start_or_binding_change()
         assert_eq!(stops.len(), 1);
         assert_eq!(stops[0].lease_id, "old-session-lease");
         assert_eq!(stops[0].session_id, "20000000-0000-4000-8000-000000000001");
+        assert_eq!(stops[0].background_cleanup, async_stop);
+        assert!(!stops[0].retain_active_peer);
         assert!(store
             .load()
             .unwrap()
             .unwrap()
             .pending_compensation_stop
             .is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn restored_session_replays_async_stop_before_start_after_a_lost_response() {
+    let api = Arc::new(MockApi::new(0));
+    let mut restored = serde_json::to_value(connection("old-session-lease")).unwrap();
+    restored["session_id"] = "20000000-0000-4000-8000-000000000001".into();
+    restored["async_stop_v1"] = true.into();
+    *api.bootstrap_connection.lock().unwrap() =
+        Some(serde_json::from_value(restored.clone()).unwrap());
+    let store = Arc::new(MemoryStore::new(auth()));
+    let core = support::core(
+        api.clone(),
+        store.clone(),
+        Arc::new(MemoryTunnel::default()),
+        Arc::new(MemoryLogger::default()),
+    )
+    .with_retry_policy(RetryPolicy::new(Vec::new()));
+    core.bootstrap(1_700_000_000).await.unwrap();
+    api.redundant_stop_responses
+        .lock()
+        .unwrap()
+        .push_back(Err(CoreApiError::Retryable));
+    assert!(core.start(options(), 1_700_000_001).await.is_err());
+    let request = api.redundant_stop_requests.lock().unwrap()[0].clone();
+    assert!(request.background_cleanup);
+    assert!(!request.retain_active_peer);
+    assert_eq!(api.start_calls.load(Ordering::SeqCst), 0);
+    api.async_stop_responses
+        .lock()
+        .unwrap()
+        .push_back(serde_json::json!({
+            "api_version": "1", "request_id": "restored-stop-pending", "connection": restored,
+        }));
+    assert!(matches!(
+        core.start(options(), 1_700_000_002).await,
+        Err(CoreError::Api(CoreApiError::Rejected { code, .. }))
+            if code == "connection_release_pending"
+    ));
+    assert_eq!(api.start_calls.load(Ordering::SeqCst), 0);
+    api.async_stop_responses.lock().unwrap().push_back(serde_json::json!({
+        "api_version": "1", "request_id": "restored-stop", "connection": restored,
+        "stop_acceptance": { "operation_id": request.operation_id, "session_id": request.session_id,
+            "lease_id": request.lease_id, "accepted": true, "cleanup_pending": true }
+    }));
+    core.start(options(), 1_700_000_003).await.unwrap();
+    assert_eq!(
+        *api.redundant_stop_requests.lock().unwrap(),
+        [request.clone(), request.clone(), request]
+    );
+    assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
+    assert!(!core.has_pending_stop_cleanup().unwrap());
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn reconstructed_stop_replays_exact_receipt_after_bootstrap_projects_reused_lease() {
+    let old_session = "20000000-0000-4000-8000-000000000001";
+    let new_session = "20000000-0000-4000-8000-000000000002";
+    let lease = "reused-lease";
+    for (new_session, native_stopped, receipt) in [
+        (Some(new_session), true, true),
+        (None, true, true),
+        (Some(new_session), true, false),
+        (Some(new_session), false, true),
+    ] {
+        let pending = StoredPendingCompensationStop {
+            background_cleanup: false,
+            start_operation_id: None,
+            inferred_release: false,
+            operation_id: "original-stop".into(),
+            lease_id: lease.into(),
+            recovery_contract_version: Some(2),
+            redundant_session_id: Some(old_session.into()),
+            accept_warm: false,
+            failure_code: None,
+        };
+        let mut stored = auth();
+        stored.pending_compensation_stop = Some(pending.clone());
+        stored.saved_connection = Some(cached_stray_connection(
+            lease,
+            StoredConnectionKind::DynamicWarm,
+        ));
+        let unrelated =
+            cached_stray_connection("separate-pinned-lease", StoredConnectionKind::Pinned);
+        stored.pinned_connection = Some(unrelated.clone());
+        let store = Arc::new(MemoryStore::new(stored));
+        let api = Arc::new(MockApi::new(0));
+        let mut successor = connection(lease);
+        successor.session_id = new_session.map(str::to_owned);
+        *api.bootstrap_connection.lock().unwrap() = Some(successor.clone());
+        let acceptance = receipt.then(|| {
+            serde_json::json!({
+                "operation_id": pending.operation_id, "session_id": old_session,
+                "lease_id": lease, "accepted": true, "cleanup_pending": false
+            })
+        });
+        api.async_stop_responses
+            .lock()
+            .unwrap()
+            .push_back(serde_json::json!({
+                "api_version": "1", "request_id": "receipt", "connection": successor,
+                "stop_acceptance": acceptance,
+            }));
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let core = support::core(
+            api.clone(),
+            store.clone(),
+            tunnel.clone(),
+            Arc::new(MemoryLogger::default()),
+        );
+        core.bootstrap_without_refresh(1_700_000_000).await.unwrap();
+        if !native_stopped {
+            *tunnel.status.lock().unwrap() = TunnelStatus::Running;
+        }
+
+        let result = core.retry_pending_stop_cleanup().await;
+        let completed = native_stopped && receipt;
+        assert_eq!(result.is_ok(), completed, "{result:?}");
+        if let Ok(Some(stopped)) = result {
+            assert_eq!(stopped.session_id.as_deref(), Some(old_session));
+        }
+        let requests = api.redundant_stop_requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), usize::from(native_stopped));
+        if let Some(request) = requests.first() {
+            assert_eq!(request.session_id, old_session);
+            assert_eq!(request.operation_id, pending.operation_id);
+            assert_eq!(request.lease_id, lease);
+            assert!(!request.retain_active_peer);
+            assert!(!request.background_cleanup);
+        }
+        assert_eq!(core.state().await.connection, Some(successor));
+        let stored = store.load().unwrap().unwrap();
+        assert_eq!(
+            stored.pending_compensation_stop,
+            (!completed).then_some(pending)
+        );
+        assert_eq!(stored.saved_connection.is_none(), completed);
+        assert_eq!(stored.pinned_connection, Some(unrelated));
+        assert_eq!(tunnel.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn reconstructed_stop_closes_the_original_pair_after_bootstrap() {
+    for (manual_stop, retain, foreign) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (false, true, false),
+        (true, false, true),
+        (false, true, true),
+    ] {
+        let (original, api, store, tunnel, _) = missing_desktop_reserve().await;
+        original.finish_start_attempt();
+        if retain {
+            let mut state = store.value.lock().unwrap();
+            state
+                .desktop_redundancy
+                .as_mut()
+                .unwrap()
+                .session
+                .warm_stop_v1 = true;
+            let mut native = tunnel.pair.lock().unwrap();
+            native.as_mut().unwrap().warm_stop_v1 = true;
+            native.as_mut().unwrap().session.role_confirmed = false;
+        }
+        tunnel.fail_pair_close.store(true, Ordering::SeqCst);
+        let _interrupted = original.stop_locally().await;
+        let pending = store
+            .value
+            .lock()
+            .unwrap()
+            .pending_compensation_stop
+            .clone()
+            .unwrap();
+        assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Running);
+        tunnel.fail_pair_close.store(false, Ordering::SeqCst);
+        tunnel.commands.lock().unwrap().clear();
+
+        assert_eq!(pending.accept_warm, retain);
+        if retain {
+            let mut role = canonical_pair_role(&tunnel);
+            role.action = nelomai_contracts::RedundantRoleAction::Acknowledged;
+            api.desktop_role_responses.lock().unwrap().push_back(role);
+        }
+
+        let mut original_projection = connection(&pending.lease_id);
+        if foreign {
+            original_projection.session_id = Some("next-session".into());
+        }
+        original_projection.status = LeaseStatus::Connected;
+        *api.bootstrap_connection.lock().unwrap() = Some(original_projection.clone());
+        api.async_stop_responses
+            .lock()
+            .unwrap()
+            .push_back(serde_json::json!({
+                "api_version": "1", "request_id": "stopped-after-reload",
+                "connection": original_projection,
+                "stop_acceptance": {
+                    "operation_id": pending.operation_id,
+                    "session_id": pending.redundant_session_id,
+                    "lease_id": pending.lease_id,
+                    "accepted": true,
+                    "cleanup_pending": false,
+                },
+            }));
+        let local = nelomai_client_core::CoreLocalStop::new(tunnel.clone());
+        let owner = Arc::new(support::TestOwner::new(
+            api.clone(),
+            Arc::new(MemoryStore::new(auth())),
+            local.clone(),
+        ));
+        let reopened = PairCore::new(
+            api.clone(),
+            store.clone(),
+            owner,
+            local,
+            Arc::new(MemoryLogger::default()),
+        );
+        reopened
+            .bootstrap_without_refresh(1_700_000_000)
+            .await
+            .unwrap();
+        if manual_stop {
+            reopened.stop_locally().await.unwrap();
+        }
+        reopened.retry_pending_stop_cleanup().await.unwrap();
+        assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+        assert!(tunnel
+            .commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| command == "stop_pair"));
+        let final_state = reopened.state().await;
+        assert_eq!(final_state.phase, Phase::Ready);
+        assert_eq!(
+            final_state.connection,
+            foreign.then_some(original_projection)
+        );
+        assert_eq!(
+            api.desktop_role_calls.load(Ordering::SeqCst),
+            usize::from(retain)
+        );
+        assert_eq!(
+            api.redundant_stop_requests.lock().unwrap()[0].operation_id,
+            pending.operation_id
+        );
+        assert!(store
+            .value
+            .lock()
+            .unwrap()
+            .pending_compensation_stop
+            .is_none());
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn reconstructed_stop_reconciles_a_legacy_blocking_receipt_for_reused_lease() {
+    for (reported_scope, verified) in [(None, true), (Some("new-session"), true), (None, false)] {
+        let mut state = auth();
+        let pending = StoredPendingCompensationStop {
+            background_cleanup: false,
+            start_operation_id: None,
+            inferred_release: false,
+            operation_id: "original-stop".into(),
+            lease_id: "reused-lease".into(),
+            recovery_contract_version: Some(2),
+            redundant_session_id: Some("original-session".into()),
+            accept_warm: false,
+            failure_code: None,
+        };
+        state.pending_compensation_stop = Some(pending.clone());
+        let store = Arc::new(MemoryStore::new(state));
+        let api = Arc::new(MockApi::new(0));
+        let mut successor = connection(&pending.lease_id);
+        successor.session_id = reported_scope.map(str::to_owned);
+        *api.bootstrap_connection.lock().unwrap() = Some(successor.clone());
+        api.async_stop_responses
+            .lock()
+            .unwrap()
+            .push_back(serde_json::json!({
+                "api_version": "1", "request_id": "legacy-stop", "connection": successor,
+            }));
+        api.reconcile_responses
+            .lock()
+            .unwrap()
+            .push_back(OperationReconcileResponse {
+                api_version: ApiVersion::V1,
+                request_id: "read-original-stop".into(),
+                state: if verified {
+                    OperationState::Applied
+                } else {
+                    OperationState::Compensating
+                },
+                cancel_requested: false,
+                invalidated_lease_ids: None,
+                previous_warm_releases_unknown: false,
+                lease_id: reported_scope.map(|_| pending.lease_id.clone()),
+                lease_status: reported_scope.map(|_| LeaseStatus::Connected),
+                retry_count: 0,
+                next_attempt_at: None,
+            });
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let core = support::core(
+            api.clone(),
+            store.clone(),
+            tunnel.clone(),
+            Arc::new(MemoryLogger::default()),
+        );
+        core.bootstrap_without_refresh(1_700_000_000).await.unwrap();
+        let outcome = core.retry_pending_stop_cleanup().await;
+        assert_eq!(outcome.is_ok(), verified, "{outcome:?}");
+        let requests = api.reconcile_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].operation_id, pending.operation_id);
+        assert_eq!(
+            requests[0].kind,
+            nelomai_contracts::OperationKind::RedundantStop
+        );
+        assert_eq!(requests[0].contract_version, 2);
+        assert!(!requests[0].cancel_if_absent);
+        assert_eq!(
+            requests[0].request_fingerprint,
+            "6e5fd471fc45541cd12c36eb354c9342208214ad9055514998d3cbce4920e5fb"
+        );
+        assert_eq!(core.state().await.connection, Some(successor));
+        assert_eq!(
+            store.load().unwrap().unwrap().pending_compensation_stop,
+            (!verified).then_some(pending)
+        );
+        assert_eq!(tunnel.stops.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn desktop_stop_reports_missing_journal_even_when_native_close_is_pending() {
+    let (core, _, store, tunnel, _) = missing_desktop_reserve().await;
+    core.finish_start_attempt();
+    store.reject_next_save.store(true, Ordering::SeqCst);
+    tunnel.defer_pair_close_once.store(true, Ordering::SeqCst);
+
+    let result = core.stop_locally().await;
+    assert!(matches!(result, Err(CoreError::Storage)), "{result:?}");
+    assert!(!core.has_pending_stop_cleanup().unwrap());
+    assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopping);
+
+    core.stop_locally().await.unwrap();
+    assert!(core.has_pending_stop_cleanup().unwrap());
+    assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn reconstructed_stop_recovers_with_a_distinct_live_panel_lease() {
+    let old_session = "20000000-0000-4000-8000-000000000001";
+    let new_session = "20000000-0000-4000-8000-000000000002";
+    for background_cleanup in [true, false] {
+        let mut stored = auth();
+        stored.pending_compensation_stop = Some(StoredPendingCompensationStop {
+            background_cleanup,
+            start_operation_id: None,
+            inferred_release: false,
+            operation_id: "original-stop".into(),
+            lease_id: "old-lease".into(),
+            recovery_contract_version: Some(2),
+            redundant_session_id: Some(old_session.into()),
+            accept_warm: false,
+            failure_code: None,
+        });
+        let mut successor = connection("new-lease");
+        successor.session_id = Some(new_session.into());
+        let mut old = connection("old-lease");
+        if background_cleanup {
+            old.session_id = Some(old_session.into());
+        } else {
+            old.status = LeaseStatus::Released;
+        }
+        let new_cache =
+            cached_stray_connection(&successor.lease_id, StoredConnectionKind::DynamicWarm);
+        stored.saved_connection = Some(new_cache.clone());
+        let store = Arc::new(MemoryStore::new(stored));
+        let api = Arc::new(MockApi::new(0));
+        *api.bootstrap_connection.lock().unwrap() = Some(successor.clone());
+        let acceptance = background_cleanup.then(|| {
+            serde_json::json!({
+                "operation_id": "original-stop", "session_id": old_session,
+                "lease_id": "old-lease", "accepted": true, "cleanup_pending": true,
+            })
+        });
+        api.async_stop_responses
+            .lock()
+            .unwrap()
+            .push_back(serde_json::json!({
+                "api_version": "1", "request_id": "original-stop-result", "connection": old,
+                "stop_acceptance": acceptance,
+            }));
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let core = support::core(
+            api.clone(),
+            store.clone(),
+            tunnel.clone(),
+            Arc::new(MemoryLogger::default()),
+        );
+        core.bootstrap_without_refresh(1_700_000_000).await.unwrap();
+
+        let completed = core.retry_pending_stop_cleanup().await.unwrap().unwrap();
+        assert_eq!(completed.lease_id, "old-lease");
+        assert_eq!(completed.session_id.as_deref(), Some(old_session));
+        assert_eq!(core.state().await.connection, Some(successor));
+        let stored = store.load().unwrap().unwrap();
+        assert_eq!(stored.saved_connection, Some(new_cache));
+        assert!(stored.pending_compensation_stop.is_none());
+        let requests = api.redundant_stop_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].session_id, old_session);
+        assert_eq!(requests[0].operation_id, "original-stop");
+        assert_eq!(requests[0].background_cleanup, background_cleanup);
+        assert_eq!(tunnel.stops.load(Ordering::SeqCst), 0);
     }
 }
 
@@ -9105,6 +9633,8 @@ async fn explicit_stop_adopts_the_exact_inferred_release_for_unconditional_retry
         let mut old = connection("old-lease");
         old.session_id = session_id.map(str::to_owned);
         let pending = StoredPendingCompensationStop {
+            background_cleanup: false,
+            start_operation_id: None,
             inferred_release: true,
             operation_id: "same-stop".into(),
             lease_id: old.lease_id.clone(),
@@ -9129,6 +9659,8 @@ async fn explicit_stop_adopts_the_exact_inferred_release_for_unconditional_retry
         assert_eq!(
             store.load().unwrap().unwrap().pending_compensation_stop,
             Some(StoredPendingCompensationStop {
+                background_cleanup: false,
+                start_operation_id: None,
                 inferred_release: false,
                 ..pending.clone()
             })
@@ -9165,6 +9697,8 @@ async fn adopted_singleton_stop_rejects_foreign_lease_and_session_before_exact_r
     let mut saved = auth();
     saved.pending_start = Some(pending_explicit_start());
     saved.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        background_cleanup: false,
+        start_operation_id: None,
         inferred_release: true,
         operation_id: "exact-stop".into(),
         lease_id: "old-lease".into(),
@@ -9250,7 +9784,7 @@ async fn manual_stop_of_a_restored_session_does_not_stop_only_one_member() {
 }
 
 #[tokio::test]
-async fn redundant_compensation_still_rejects_a_different_live_or_session_projection() {
+async fn redundant_compensation_rejects_foreign_stop_results_after_bootstrap() {
     for (status, session_id) in [
         (LeaseStatus::Issued, None),
         (LeaseStatus::Connected, None),
@@ -9259,6 +9793,8 @@ async fn redundant_compensation_still_rejects_a_different_live_or_session_projec
     ] {
         let mut saved = auth();
         let journal = StoredPendingCompensationStop {
+            background_cleanup: false,
+            start_operation_id: None,
             inferred_release: false,
             operation_id: "exact-stop".into(),
             lease_id: "failed-start-lease".into(),
@@ -9273,6 +9809,13 @@ async fn redundant_compensation_still_rejects_a_different_live_or_session_projec
         let mut other = connection("different-lease");
         other.status = status;
         other.session_id = session_id.map(str::to_owned);
+        let exact_replay = cfg!(not(target_os = "android")) && session_id.is_none();
+        if exact_replay {
+            api.redundant_stop_responses
+                .lock()
+                .unwrap()
+                .push_back(Ok(other.clone()));
+        }
         *api.bootstrap_connection.lock().unwrap() = Some(other);
         let core = support::core(
             api.clone(),
@@ -9281,11 +9824,20 @@ async fn redundant_compensation_still_rejects_a_different_live_or_session_projec
             Arc::new(MemoryLogger::default()),
         );
         core.bootstrap(1_700_000_000).await.unwrap();
-        assert!(matches!(
-            core.start_recovery_v2(options(), 1_700_000_001, true).await,
-            Err(CoreError::Storage)
-        ));
-        assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 0);
+        let result = core.start_recovery_v2(options(), 1_700_000_001, true).await;
+        if exact_replay {
+            assert!(
+                matches!(result, Err(CoreError::Api(CoreApiError::Rejected { code, .. }))
+                if code == "invalid_client_api_response")
+            );
+            let requests = api.redundant_stop_requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].lease_id, journal.lease_id);
+            assert_eq!(requests[0].operation_id, journal.operation_id);
+        } else {
+            assert!(matches!(result, Err(CoreError::Storage)));
+            assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 0);
+        }
         assert_eq!(api.start_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             store.load().unwrap().unwrap().pending_compensation_stop,
@@ -9306,6 +9858,8 @@ async fn inactive_projection_cannot_bypass_native_stop_confirmation_or_legacy_sc
     ] {
         let mut saved = auth();
         let journal = StoredPendingCompensationStop {
+            background_cleanup: false,
+            start_operation_id: None,
             inferred_release: false,
             operation_id: "exact-stop".into(),
             lease_id: "failed-start-lease".into(),
@@ -9459,36 +10013,59 @@ async fn session_stop_keeps_identity_across_pending_cleanup_and_restart() {
             journal.redundant_session_id.as_deref(),
             Some("20000000-0000-4000-8000-000000000001")
         );
-        // Once primary is released, bootstrap can expose the remaining member.
-        // Stop must still replay its original operation and lease identity.
+        // A foreign bootstrap projection cannot settle the persisted Stop.
+        // The original scope still has to report its own completed Stop.
         for lease_id in ["old-session-lease", "remaining-member"] {
             {
                 let mut bootstrap = api.bootstrap_connection.lock().unwrap();
                 let connection = bootstrap.as_mut().unwrap();
                 connection.lease_id = lease_id.into();
                 connection.session_id = Some("other-session".into());
+                connection.status = LeaseStatus::Issued;
             }
             let unrelated = make_core();
             unrelated.bootstrap(1_700_000_002).await.unwrap();
-            assert!(matches!(
-                unrelated.start(options(), 1_700_000_003).await,
-                Err(CoreError::Storage)
-            ));
-            assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 1);
+            if cfg!(not(target_os = "android")) {
+                let mut incomplete = connection(&journal.lease_id);
+                incomplete.session_id = journal.redundant_session_id.clone();
+                incomplete.status = LeaseStatus::Released;
+                api.redundant_stop_responses
+                    .lock()
+                    .unwrap()
+                    .push_back(Ok(incomplete));
+            }
+            let result = unrelated.start(options(), 1_700_000_003).await;
+            if cfg!(not(target_os = "android")) {
+                assert!(
+                    matches!(result, Err(CoreError::Api(CoreApiError::Rejected { code, .. }))
+                    if code == "connection_release_pending")
+                );
+            } else {
+                assert!(matches!(result, Err(CoreError::Storage)));
+            }
+            assert_eq!(
+                store
+                    .load()
+                    .unwrap()
+                    .unwrap()
+                    .pending_compensation_stop
+                    .as_ref(),
+                Some(&journal)
+            );
+            assert_eq!(api.start_calls.load(Ordering::SeqCst), 0);
         }
-        api.bootstrap_connection
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .session_id = journal.redundant_session_id.clone();
+        {
+            let mut bootstrap = api.bootstrap_connection.lock().unwrap();
+            let connection = bootstrap.as_mut().unwrap();
+            connection.session_id = journal.redundant_session_id.clone();
+        }
         let restarted = make_core();
         restarted.bootstrap(1_700_000_002).await.unwrap();
         restarted.start(options(), 1_700_000_003).await.unwrap();
         let stops = api.redundant_stop_requests.lock().unwrap();
-        assert_eq!(stops.len(), 2);
-        assert_eq!(stops[0], stops[1]);
-        assert_eq!(stops[1].operation_id, journal.operation_id);
+        assert_eq!(stops.len(), if cfg!(target_os = "android") { 2 } else { 4 });
+        assert!(stops.iter().all(|request| request == &stops[0]));
+        assert_eq!(stops[0].operation_id, journal.operation_id);
         assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
         assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
         assert!(store
@@ -9562,6 +10139,7 @@ async fn fixed_stale_release_rejects_warm_and_keeps_its_durable_compensation() {
         operation_id: "fixed-pending-start".to_string(),
         issued_lease_id: None,
         native_start_attempted: None,
+        refresh_probes_on_retry: false,
         layer: Layer::Tic,
         tic_connection_mode: TicConnectionMode::Personal,
         route_mode: RouteMode::ViaTak,
@@ -10807,6 +11385,7 @@ async fn replacing_a_finished_start_operation_drops_its_old_cancel_operation_id(
         operation_id: "finished-operation".to_string(),
         issued_lease_id: None,
         native_start_attempted: None,
+        refresh_probes_on_retry: false,
         layer: Layer::Stray,
         tic_connection_mode: TicConnectionMode::Dynamic,
         route_mode: RouteMode::Standalone,
@@ -12793,8 +13372,11 @@ fn connection_intent_bounded_retries_and_retry_after_do_not_loop() {
         ),
         RecoveryDecision::RetrySameOperation
     );
-    for (code, retry_after_seconds) in [("operation_in_progress", 2), ("device_operation_busy", 30)]
-    {
+    for (code, retry_after_seconds) in [
+        ("operation_in_progress", 2),
+        ("device_operation_busy", 30),
+        ("connection_retryable", 2),
+    ] {
         assert_eq!(
             classify_recovery(
                 code,
@@ -13118,6 +13700,329 @@ async fn connection_intent_stop_prevents_replaying_start_after_authorization_rec
     start_waiting_for_authorization(true).await;
 }
 
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn cleanup_retry_updates_probes_and_keeps_the_new_request_on_response_loss() {
+    let api = Arc::new(MockApi::new(0));
+    let waiting = CoreApiError::Rejected {
+        code: "connection_retryable".into(),
+        message: "pending cleanup".into(),
+        retry_after_seconds: Some(2),
+    };
+    api.start_errors
+        .lock()
+        .unwrap()
+        .extend([waiting, CoreApiError::Retryable]);
+    let store = Arc::new(MemoryStore::new(auth()));
+    let make_core = || {
+        support::core(
+            api.clone(),
+            store.clone(),
+            Arc::new(MemoryTunnel::default()),
+            Arc::new(MemoryLogger::default()),
+        )
+    };
+    let core = make_core();
+    let first = ConnectOptions {
+        probes: reserve_probe("wireguard-only"),
+        ..options()
+    };
+    assert!(core
+        .connection_intent_attempt(first, 1_700_000_000)
+        .await
+        .is_err());
+    drop(core);
+    let core = make_core();
+    let measured = reserve_probe("new-amneziawg-candidate");
+    let retry = ConnectOptions {
+        probes: measured.clone(),
+        ..options()
+    };
+    assert!(matches!(
+        core.connection_intent_attempt(retry, 1_700_000_002).await,
+        Err(CoreError::Api(CoreApiError::Retryable))
+    ));
+    drop(core);
+    let core = make_core();
+    let later = ConnectOptions {
+        probes: reserve_probe("later-probe"),
+        ..options()
+    };
+    core.connection_intent_attempt(later, 1_700_000_004)
+        .await
+        .unwrap();
+    let passed = api.start_requests.lock().unwrap();
+    assert_eq!(passed.len(), 3);
+    assert_eq!(passed[1].operation_id, passed[0].operation_id);
+    assert_eq!(passed[1].request_fingerprint, passed[0].request_fingerprint);
+    assert_eq!(passed[1].probes, measured);
+    assert_eq!(passed[2], passed[1]);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+#[cfg(not(target_os = "android"))]
+async fn stop_cancels_a_start_waiting_for_probes_across_ipc_and_network_failures() {
+    let api = Arc::new(MockApi::new(0));
+    let store = Arc::new(MemoryStore::new(auth()));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let logger = Arc::new(MemoryLogger::default());
+    let make_core = || support::core(api.clone(), store.clone(), tunnel.clone(), logger.clone());
+    let core = make_core();
+    api.start_errors
+        .lock()
+        .unwrap()
+        .push_back(CoreApiError::Rejected {
+            code: "connection_retryable".into(),
+            message: "cleanup pending".into(),
+            retry_after_seconds: Some(2),
+        });
+    let start = ConnectOptions {
+        probes: reserve_probe("first"),
+        ..options()
+    };
+    assert!(core
+        .connection_intent_attempt(start.clone(), 1_700_000_000)
+        .await
+        .is_err());
+    assert_eq!(core.state().await.phase, Phase::ServerUnavailable);
+
+    assert!(core.complete_pending_stop().await.is_err());
+    assert!(!core.has_pending_stop_cleanup().unwrap());
+    assert!(api.reconcile_requests.lock().unwrap().is_empty());
+
+    tunnel.status_failures.store(1, Ordering::SeqCst);
+    api.reconcile_errors
+        .lock()
+        .unwrap()
+        .push_back(CoreApiError::Retryable);
+    assert!(core.stop_locally().await.is_err());
+    assert!(core.has_pending_stop_cleanup().unwrap());
+    let cancelled = store.load().unwrap().unwrap().pending_start.unwrap();
+    assert!(cancelled.cancel_operation_id.is_some());
+    assert!(api.reconcile_requests.lock().unwrap().is_empty());
+    drop(core);
+    let core = make_core();
+
+    *tunnel.status.lock().unwrap() = TunnelStatus::Running;
+    assert!(core.retry_pending_stop_cleanup().await.is_err());
+    assert!(api.reconcile_requests.lock().unwrap().is_empty());
+    assert_eq!(tunnel.stops.load(Ordering::SeqCst), 0);
+    assert_eq!(*tunnel.status.lock().unwrap(), TunnelStatus::Running);
+
+    *tunnel.status.lock().unwrap() = TunnelStatus::Stopped;
+    assert!(matches!(
+        core.retry_pending_stop_cleanup().await,
+        Err(CoreError::Api(CoreApiError::Retryable))
+    ));
+    assert_eq!(
+        store.load().unwrap().unwrap().pending_start,
+        Some(cancelled.clone())
+    );
+    api.reconcile_responses
+        .lock()
+        .unwrap()
+        .push_back(cleanup_reconciliation(OperationState::Cancelled));
+    assert!(core.retry_pending_stop_cleanup().await.unwrap().is_none());
+    assert!(!core.has_pending_stop_cleanup().unwrap());
+    assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
+    let requests = api.reconcile_requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| {
+        request.operation_id == cancelled.operation_id && request.cancel_if_absent
+    }));
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn stop_records_cancellation_before_the_first_start_reply_despite_ipc_failure() {
+    let api = Arc::new(MockApi::new(0));
+    let store = Arc::new(MemoryStore::new(auth()));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let logger = Arc::new(MemoryLogger::default());
+    let make_core = || support::core(api.clone(), store.clone(), tunnel.clone(), logger.clone());
+    let core = make_core();
+    api.hold_start.store(true, Ordering::SeqCst);
+    api.start_errors
+        .lock()
+        .unwrap()
+        .push_back(CoreApiError::Rejected {
+            code: "connection_retryable".into(),
+            message: "cleanup pending".into(),
+            retry_after_seconds: Some(2),
+        });
+    let (start, stop) = tokio::join!(
+        core.connection_intent_attempt(
+            ConnectOptions {
+                probes: reserve_probe("first"),
+                ..options()
+            },
+            1_700_000_000
+        ),
+        async {
+            api.start_seen.notified().await;
+            assert!(core.signal_start_cancellation());
+            tunnel.status_failures.store(2, Ordering::SeqCst);
+            api.release_start.notify_one();
+            core.stop_locally().await
+        }
+    );
+    assert!(matches!(start, Err(CoreError::StartCancelled)));
+    assert!(matches!(stop, Err(CoreError::Tunnel(_))));
+    let cancelled = store.load().unwrap().unwrap().pending_start.unwrap();
+    assert!(!cancelled.refresh_probes_on_retry);
+    assert!(cancelled.cancel_operation_id.is_some());
+    assert!(core.has_pending_stop_cleanup().unwrap());
+    assert!(api.reconcile_requests.lock().unwrap().is_empty());
+    drop(core);
+
+    tunnel.status_failures.store(0, Ordering::SeqCst);
+    api.reconcile_responses
+        .lock()
+        .unwrap()
+        .push_back(cleanup_reconciliation(OperationState::Cancelled));
+    let core = make_core();
+    assert!(core.retry_pending_stop_cleanup().await.unwrap().is_none());
+    assert_eq!(core.state().await.phase, Phase::Ready);
+    assert!(store.load().unwrap().unwrap().pending_start.is_none());
+    assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(tunnel.starts.load(Ordering::SeqCst), 0);
+    let requests = api.reconcile_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].operation_id, cancelled.operation_id);
+    assert_eq!(
+        Some(requests[0].request_fingerprint.as_str()),
+        cancelled.request_fingerprint.as_deref()
+    );
+    assert!(requests[0].cancel_if_absent);
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn stop_retires_an_unowned_failed_tunnel_while_start_waits_for_probes() {
+    for retry_after_restart in [false, true] {
+        let api = Arc::new(MockApi::new(0));
+        let store = Arc::new(MemoryStore::new(auth()));
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let logger = Arc::new(MemoryLogger::default());
+        let make_core =
+            || support::core(api.clone(), store.clone(), tunnel.clone(), logger.clone());
+        let mut core = make_core();
+        api.start_errors
+            .lock()
+            .unwrap()
+            .push_back(CoreApiError::Rejected {
+                code: "connection_retryable".into(),
+                message: "cleanup pending".into(),
+                retry_after_seconds: Some(2),
+            });
+        assert!(core
+            .connection_intent_attempt(
+                ConnectOptions {
+                    probes: reserve_probe("first"),
+                    ..options()
+                },
+                1_700_000_000
+            )
+            .await
+            .is_err());
+        *tunnel.status.lock().unwrap() = TunnelStatus::Failed;
+        if retry_after_restart {
+            tunnel.status_failures.store(1, Ordering::SeqCst);
+            assert!(matches!(
+                core.stop_locally().await,
+                Err(CoreError::Tunnel(_))
+            ));
+            assert!(core.has_pending_stop_cleanup().unwrap());
+            drop(core);
+            core = make_core();
+            tunnel.native_session_owned.store(true, Ordering::SeqCst);
+            assert!(core.retry_pending_stop_cleanup().await.is_err());
+            assert_eq!(tunnel.stops.load(Ordering::SeqCst), 0);
+            assert!(api.reconcile_requests.lock().unwrap().is_empty());
+            tunnel.native_session_owned.store(false, Ordering::SeqCst);
+        } else {
+            assert!(matches!(
+                core.stop_locally().await,
+                Err(CoreError::SavedConnectionUnavailable)
+            ));
+            assert!(api.reconcile_requests.lock().unwrap().is_empty());
+        }
+        api.reconcile_responses
+            .lock()
+            .unwrap()
+            .push_back(cleanup_reconciliation(OperationState::Cancelled));
+        assert!(core.retry_pending_stop_cleanup().await.unwrap().is_none());
+        assert_eq!(tunnel.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(*tunnel.status.lock().unwrap(), TunnelStatus::Stopped);
+        assert_eq!(api.reconcile_requests.lock().unwrap().len(), 1);
+        assert!(store.load().unwrap().unwrap().pending_start.is_none());
+        assert_eq!(core.state().await.phase, Phase::Ready);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn stop_cancels_a_redundant_start_waiting_for_probes() {
+    let (core, api, store, tunnel) = desktop_pair_fixture();
+    let pinned = cached_stray_connection("previous-pinned-lease", StoredConnectionKind::Pinned);
+    let warm = cached_stray_connection("previous-warm-lease", StoredConnectionKind::DynamicWarm);
+    {
+        let mut stored = store.value.lock().unwrap();
+        stored.pinned_connection = Some(pinned.clone());
+        stored.saved_connection = Some(warm.clone());
+    }
+    api.start_errors
+        .lock()
+        .unwrap()
+        .push_back(CoreApiError::Rejected {
+            code: "connection_retryable".into(),
+            message: "cleanup pending".into(),
+            retry_after_seconds: Some(2),
+        });
+    let epoch = core.begin_start_attempt();
+    assert!(core
+        .desktop_connection_intent_attempt_with_cancellation_epoch(
+            ConnectOptions {
+                probes: reserve_probe("first"),
+                ..options()
+            },
+            1_700_000_000,
+            true,
+            epoch,
+        )
+        .await
+        .is_err());
+    core.finish_start_attempt();
+    assert_eq!(core.state().await.phase, Phase::ServerUnavailable);
+    let operation_id = store
+        .value
+        .lock()
+        .unwrap()
+        .pending_start
+        .as_ref()
+        .unwrap()
+        .operation_id
+        .clone();
+    let mut cancelled = cleanup_reconciliation(OperationState::Cancelled);
+    cancelled.invalidated_lease_ids = Some(Vec::new());
+    api.reconcile_responses.lock().unwrap().push_back(cancelled);
+
+    assert!(matches!(
+        core.stop().await,
+        Err(CoreError::SavedConnectionUnavailable)
+    ));
+    assert!(!core.has_pending_stop_cleanup().unwrap());
+    let stored = store.value.lock().unwrap();
+    assert!(stored.pending_start.is_none());
+    assert_eq!(stored.pinned_connection, Some(pinned));
+    assert_eq!(stored.saved_connection, Some(warm));
+    assert!(tunnel.commands.lock().unwrap().is_empty());
+    let requests = api.reconcile_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].operation_id, operation_id);
+    assert!(requests[0].cancel_if_absent);
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn legacy_start_retries_structured_busy_with_the_same_operation_id() {
     for code in ["operation_in_progress", "device_operation_busy"] {
@@ -13172,6 +14077,8 @@ async fn cancellation_polls_server_owned_unknown_start_until_authoritative_termi
                 request_id: "reconcile-pending".to_string(),
                 state: nonterminal,
                 cancel_requested: true,
+                invalidated_lease_ids: None,
+                previous_warm_releases_unknown: false,
                 lease_id: Some("server-owned-lease".to_string()),
                 lease_status: Some(LeaseStatus::Issued),
                 retry_count: 1,
@@ -13182,6 +14089,8 @@ async fn cancellation_polls_server_owned_unknown_start_until_authoritative_termi
                 request_id: "reconcile-terminal".to_string(),
                 state: OperationState::Terminal,
                 cancel_requested: false,
+                invalidated_lease_ids: None,
+                previous_warm_releases_unknown: false,
                 lease_id: Some("server-owned-lease".to_string()),
                 lease_status: Some(LeaseStatus::Failed),
                 retry_count: 2,
@@ -13200,7 +14109,7 @@ async fn cancellation_polls_server_owned_unknown_start_until_authoritative_termi
             .connection_intent_attempt(options(), 1_700_000_000)
             .await
             .is_err());
-        let pending = store.load().unwrap().unwrap().pending_start.unwrap();
+        let mut pending = store.load().unwrap().unwrap().pending_start.unwrap();
         assert!(core.signal_start_cancellation());
 
         let error = core.stop().await.unwrap_err();
@@ -13213,17 +14122,13 @@ async fn cancellation_polls_server_owned_unknown_start_until_authoritative_termi
             }) if code == "operation_in_progress"
         ));
         assert_eq!(core.state().await.phase, Phase::Stopping);
-        assert_eq!(
-            store.load().unwrap().unwrap().pending_start,
-            Some(pending.clone()),
-            "state={nonterminal:?}"
-        );
+        let recorded = store.load().unwrap().unwrap().pending_start.unwrap();
+        assert!(recorded.cancel_operation_id.is_some());
+        pending.cancel_operation_id = recorded.cancel_operation_id.clone();
+        assert_eq!(recorded, pending, "state={nonterminal:?}");
         assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
 
-        assert!(matches!(
-            core.stop().await,
-            Err(CoreError::SavedConnectionUnavailable)
-        ));
+        assert!(core.retry_pending_stop_cleanup().await.unwrap().is_none());
         assert_eq!(core.state().await.phase, Phase::Ready);
         assert!(store.load().unwrap().unwrap().pending_start.is_none());
 
@@ -13260,6 +14165,8 @@ async fn cancellation_not_found_tombstone_clears_pending_without_replaying_start
             request_id: "reconcile-cancelled-absence".to_string(),
             state: OperationState::NotFound,
             cancel_requested: true,
+            invalidated_lease_ids: None,
+            previous_warm_releases_unknown: false,
             lease_id: None,
             lease_status: None,
             retry_count: 0,
@@ -13325,6 +14232,8 @@ async fn retry_reconcile_polls_nonterminal_server_owned_operations_without_repla
                 request_id: "reconcile-request".to_string(),
                 state,
                 cancel_requested: false,
+                invalidated_lease_ids: None,
+                previous_warm_releases_unknown: false,
                 lease_id: Some("server-owned-lease".to_string()),
                 lease_status: Some(LeaseStatus::Issued),
                 retry_count: 3,
@@ -13398,6 +14307,8 @@ async fn retry_reconcile_exact_replays_not_found_and_applied_active_and_replaces
                 request_id: "reconcile-request".to_string(),
                 state,
                 cancel_requested: false,
+                invalidated_lease_ids: None,
+                previous_warm_releases_unknown: false,
                 lease_id: lease_status.map(|_| "reconciled-lease".to_string()),
                 lease_status,
                 retry_count: 0,
@@ -13463,6 +14374,8 @@ async fn retry_reconcile_does_not_clear_a_lease_without_authoritative_terminal_s
             request_id: "reconcile-request".to_string(),
             state: OperationState::Terminal,
             cancel_requested: false,
+            invalidated_lease_ids: None,
+            previous_warm_releases_unknown: false,
             lease_id: Some("unconfirmed-lease".to_string()),
             lease_status: None,
             retry_count: 0,
@@ -13509,6 +14422,8 @@ async fn cancellation_stops_an_already_applied_unknown_recovery_lease() {
             request_id: "reconcile-request-1".to_string(),
             state: OperationState::Applied,
             cancel_requested: true,
+            invalidated_lease_ids: None,
+            previous_warm_releases_unknown: false,
             lease_id: Some("late-lease".to_string()),
             lease_status: Some(LeaseStatus::Issued),
             retry_count: 0,
@@ -13519,6 +14434,8 @@ async fn cancellation_stops_an_already_applied_unknown_recovery_lease() {
             request_id: "reconcile-request-2".to_string(),
             state: OperationState::Applied,
             cancel_requested: true,
+            invalidated_lease_ids: None,
+            previous_warm_releases_unknown: false,
             lease_id: Some("late-lease".to_string()),
             lease_status: Some(LeaseStatus::Issued),
             retry_count: 0,
@@ -13652,6 +14569,7 @@ async fn legacy_pending_clears_after_probe_validation_proves_no_operation_exists
             operation_id: "22222222-2222-4222-8222-222222222222".to_string(),
             issued_lease_id: None,
             native_start_attempted: None,
+            refresh_probes_on_retry: false,
             layer: Layer::Stray,
             tic_connection_mode: TicConnectionMode::Dynamic,
             route_mode: RouteMode::Standalone,
@@ -14147,11 +15065,18 @@ async fn desktop_coordinator_does_not_double_compensate_an_internally_cancelled_
         .unwrap();
     let generation = coordinator.generation();
     assert!(coordinator.begin_attempt(generation));
+    let cancel_epoch = core.start_cancellation_epoch();
     let attempt = {
         let core = core.clone();
         tokio::spawn(async move {
-            core.connection_intent_attempt(options(), 1_700_000_000)
-                .await
+            core.desktop_connection_intent_attempt_guarded_with_compensation(
+                options(),
+                1_700_000_000,
+                false,
+                cancel_epoch,
+                &|| true,
+            )
+            .await
         })
     };
     while tunnel.starts.load(Ordering::SeqCst) == 0 {
@@ -14169,12 +15094,12 @@ async fn desktop_coordinator_does_not_double_compensate_an_internally_cancelled_
         Err(CoreError::StartCancelled) => {
             assert!(coordinator.complete_compensation(generation));
         }
-        Ok(connection) => {
+        Ok(attempt) => {
             assert_eq!(
-                coordinator.mark_connected(generation, connection),
+                coordinator.mark_connected(generation, attempt.connection),
                 RecoveryDecision::DiscardAndCompensate
             );
-            core.compensate_stale_connection_intent_result()
+            core.compensate_stale_connection_intent_result(&mut attempt.compensation.unwrap())
                 .await
                 .unwrap();
             assert!(coordinator.complete_compensation(generation));
@@ -14399,9 +15324,16 @@ async fn connection_intent_cancel_during_api_local_start_and_handshake_compensat
         assert!(coordinator.begin_attempt(generation));
 
         let attempt_core = core.clone();
+        let epoch = core.start_cancellation_epoch();
         let attempt = tokio::spawn(async move {
             attempt_core
-                .connection_intent_attempt(options(), 1_700_000_000)
+                .desktop_connection_intent_attempt_guarded_with_compensation(
+                    options(),
+                    1_700_000_000,
+                    false,
+                    epoch,
+                    &|| true,
+                )
                 .await
         });
         loop {
@@ -14418,14 +15350,14 @@ async fn connection_intent_cancel_during_api_local_start_and_handshake_compensat
             tokio::task::yield_now().await;
         }
         assert!(coordinator.cancel_intent(generation));
-        let late_connection = attempt.await.unwrap().unwrap();
+        let late_attempt = attempt.await.unwrap().unwrap();
         assert_eq!(
             coordinator.accept_result(generation),
             RecoveryDecision::DiscardAndCompensate,
             "stage={stage} lease={}",
-            late_connection.lease_id,
+            late_attempt.connection.lease_id,
         );
-        core.compensate_stale_connection_intent_result()
+        core.compensate_stale_connection_intent_result(&mut late_attempt.compensation.unwrap())
             .await
             .unwrap();
         assert!(coordinator.complete_compensation(generation));
@@ -14447,6 +15379,973 @@ async fn connection_intent_cancel_during_api_local_start_and_handshake_compensat
 }
 
 #[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn cancelled_desktop_start_uses_exact_stop_after_the_panel_issues_a_lease() {
+    for (lose_receipt, accepts_cleanup, invalidates_warm) in [
+        (false, true, false),
+        (true, true, true),
+        (false, false, true),
+    ] {
+        let (core, api, store, tunnel) = desktop_pair_fixture();
+        let core = core.with_retry_policy(RetryPolicy::new(Vec::new()));
+        api.async_stop_start.store(true, Ordering::SeqCst);
+        api.accept_async_stop
+            .store(accepts_cleanup, Ordering::SeqCst);
+        api.hold_start.store(true, Ordering::SeqCst);
+        let lease_id = "20000000-0000-4000-8000-000000000002";
+        let unrelated =
+            cached_stray_connection("unrelated-lease", StoredConnectionKind::DynamicWarm);
+        if invalidates_warm {
+            *api.invalidated_start_lease_ids.lock().unwrap() =
+                Some(vec!["released-warm-lease".into()]);
+        }
+        {
+            let mut state = store.value.lock().unwrap();
+            if invalidates_warm {
+                state.pinned_connection = Some(cached_stray_connection(
+                    "unrelated-pinned-lease",
+                    StoredConnectionKind::Pinned,
+                ));
+                state.saved_connection = Some(cached_stray_connection(
+                    "released-warm-lease",
+                    StoredConnectionKind::DynamicWarm,
+                ));
+            } else {
+                state.pinned_connection = Some(cached_stray_connection(
+                    lease_id,
+                    StoredConnectionKind::Pinned,
+                ));
+                state.saved_connection = Some(unrelated.clone());
+            }
+        }
+        api.reconcile_responses
+            .lock()
+            .unwrap()
+            .push_back(cleanup_reconciliation(OperationState::Compensating));
+        if lose_receipt {
+            api.redundant_stop_responses
+                .lock()
+                .unwrap()
+                .push_back(Err(CoreApiError::Retryable));
+        }
+        let epoch = core.begin_start_attempt();
+        let (result, ()) = tokio::join!(
+            core.desktop_connection_intent_attempt_with_cancellation_epoch(
+                options(),
+                1_700_000_000,
+                true,
+                epoch,
+            ),
+            async {
+                api.start_seen.notified().await;
+                assert!(core.signal_start_cancellation());
+                api.release_start.notify_one();
+            }
+        );
+        core.finish_start_attempt();
+        assert!(
+            matches!(result, Err(CoreError::StartCancelled)),
+            "{result:?}"
+        );
+        assert!(tunnel.commands.lock().unwrap().is_empty());
+        assert!(api.reconcile_requests.lock().unwrap().is_empty());
+        let request = api.redundant_stop_requests.lock().unwrap()[0].clone();
+        assert_eq!(request.session_id, "20000000-0000-4000-8000-000000000001");
+        assert_eq!(request.lease_id, lease_id);
+        assert!(request.background_cleanup);
+        assert!(!request.retain_active_peer);
+        if invalidates_warm {
+            let stored = store.value.lock().unwrap();
+            assert!(stored.saved_connection.is_none());
+            assert_eq!(
+                stored.pinned_connection.as_ref().unwrap().lease_id,
+                "unrelated-pinned-lease"
+            );
+        } else {
+            assert!(store.value.lock().unwrap().pinned_connection.is_none());
+        }
+        if lose_receipt {
+            assert!(core.has_pending_stop_cleanup().unwrap());
+            assert_eq!(core.state().await.phase, Phase::Stopping);
+            core.retry_pending_stop_cleanup().await.unwrap().unwrap();
+            assert_eq!(
+                *api.redundant_stop_requests.lock().unwrap(),
+                [request.clone(), request]
+            );
+        }
+        assert_eq!(core.state().await.phase, Phase::Ready);
+        let stored = store.value.lock().unwrap();
+        assert!(stored.pending_start.is_none());
+        assert!(stored.pending_compensation_stop.is_none());
+        assert_eq!(
+            stored.saved_connection,
+            (!invalidates_warm).then_some(unrelated)
+        );
+        assert_eq!(
+            stored
+                .pinned_connection
+                .as_ref()
+                .map(|lease| lease.lease_id.as_str()),
+            invalidates_warm.then_some("unrelated-pinned-lease")
+        );
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn cancelled_desktop_start_with_legacy_panel_stop_retires_the_previous_warm_peer() {
+    let (core, api, store, tunnel) = desktop_pair_fixture();
+    *api.invalidated_start_lease_ids.lock().unwrap() = None;
+    let core = core.with_retry_policy(RetryPolicy::new(Vec::new()));
+    api.async_stop_start.store(true, Ordering::SeqCst);
+    api.hold_start.store(true, Ordering::SeqCst);
+    let mut pinned =
+        cached_stray_connection("unrelated-pinned-lease", StoredConnectionKind::Pinned);
+    pinned.valid_until_unix = None;
+    {
+        let mut state = store.value.lock().unwrap();
+        state.saved_connection = Some(cached_stray_connection(
+            "released-warm-lease",
+            StoredConnectionKind::DynamicWarm,
+        ));
+        state.pinned_connection = Some(pinned.clone());
+    }
+    let epoch = core.begin_start_attempt();
+    let (result, ()) = tokio::join!(
+        core.desktop_connection_intent_attempt_with_cancellation_epoch(
+            options(),
+            1_700_000_000,
+            true,
+            epoch,
+        ),
+        async {
+            api.start_seen.notified().await;
+            assert!(core.signal_start_cancellation());
+            api.release_start.notify_one();
+        },
+    );
+    core.finish_start_attempt();
+    assert!(
+        matches!(result, Err(CoreError::StartCancelled)),
+        "{result:?}"
+    );
+    assert!(tunnel.commands.lock().unwrap().is_empty());
+    assert!(api.reconcile_requests.lock().unwrap().is_empty());
+    let requests = api.redundant_stop_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].session_id,
+        "20000000-0000-4000-8000-000000000001"
+    );
+    assert_eq!(requests[0].lease_id, "20000000-0000-4000-8000-000000000002");
+    drop(requests);
+    assert_eq!(core.state().await.phase, Phase::Ready);
+
+    let stored = store.value.lock().unwrap().clone();
+    assert!(stored.pending_start.is_none());
+    assert!(stored.pending_compensation_stop.is_none());
+    assert_eq!(stored.pinned_connection, Some(pinned));
+    let local = nelomai_client_core::CoreLocalStop::new(Arc::new(MemoryTunnel::default()));
+    let owner = Arc::new(support::TestOwner::new(
+        api.clone(),
+        Arc::new(MemoryStore::new(auth())),
+        local.clone(),
+    ));
+    let offline = nelomai_client_core::ClientCore::new(
+        api,
+        store,
+        owner,
+        local,
+        Arc::new(MemoryLogger::default()),
+    );
+    assert_eq!(
+        offline
+            .start_saved_stray_offline(1_700_000_001)
+            .await
+            .unwrap(),
+        "unrelated-pinned-lease"
+    );
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn cancelled_desktop_start_survives_an_unavailable_native_service() {
+    let (core, api, store, tunnel) = desktop_pair_fixture();
+    api.async_stop_start.store(true, Ordering::SeqCst);
+    api.hold_start.store(true, Ordering::SeqCst);
+    let issued_lease_id = "20000000-0000-4000-8000-000000000002";
+    let unrelated = cached_stray_connection("previous-lease", StoredConnectionKind::DynamicWarm);
+    {
+        let mut stored = store.value.lock().unwrap();
+        stored.saved_connection = Some(unrelated.clone());
+        stored.pinned_connection = Some(cached_stray_connection(
+            issued_lease_id,
+            StoredConnectionKind::Pinned,
+        ));
+    }
+    let epoch = core.begin_start_attempt();
+    let (result, ()) = tokio::join!(
+        core.desktop_connection_intent_attempt_with_cancellation_epoch(
+            options(),
+            1_700_000_000,
+            true,
+            epoch,
+        ),
+        async {
+            api.start_seen.notified().await;
+            assert!(core.signal_start_cancellation());
+            tunnel.legacy.status_failures.store(1, Ordering::SeqCst);
+            api.release_start.notify_one();
+        }
+    );
+    core.finish_start_attempt();
+    assert!(matches!(result, Err(CoreError::Tunnel(_))), "{result:?}");
+    assert_eq!(core.state().await.phase, Phase::Stopping);
+    assert!(core.has_pending_stop_cleanup().unwrap());
+    assert!(api.redundant_stop_requests.lock().unwrap().is_empty());
+    assert!(api.reconcile_requests.lock().unwrap().is_empty());
+    let pending = store.value.lock().unwrap().pending_start.clone().unwrap();
+    assert!(pending.cancel_operation_id.is_some());
+    assert_eq!(pending.native_start_attempted, Some(false));
+    assert_eq!(pending.issued_lease_id.as_deref(), Some(issued_lease_id));
+
+    let local = nelomai_client_core::CoreLocalStop::new(tunnel.clone());
+    let restarted = PairCore::new(
+        api.clone(),
+        store.clone(),
+        Arc::new(support::TestOwner::new(
+            api.clone(),
+            Arc::new(MemoryStore::new(auth())),
+            local.clone(),
+        )),
+        local,
+        Arc::new(MemoryLogger::default()),
+    );
+    *tunnel.legacy.status.lock().unwrap() = TunnelStatus::Running;
+    assert!(restarted.retry_pending_stop_cleanup().await.is_err());
+    assert!(api.reconcile_requests.lock().unwrap().is_empty());
+    assert!(restarted.has_pending_stop_cleanup().unwrap());
+    assert_eq!(tunnel.legacy.stops.load(Ordering::SeqCst), 0);
+
+    *tunnel.legacy.status.lock().unwrap() = TunnelStatus::Failed;
+    api.reconcile_responses
+        .lock()
+        .unwrap()
+        .push_back(OperationReconcileResponse {
+            invalidated_lease_ids: Some(vec![issued_lease_id.into()]),
+            ..cleanup_reconciliation(OperationState::Cancelled)
+        });
+    assert!(restarted
+        .retry_pending_stop_cleanup()
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(tunnel.legacy.stops.load(Ordering::SeqCst), 1);
+    assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+    assert!(tunnel.commands.lock().unwrap().is_empty());
+    let requests = api.reconcile_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].cancel_if_absent);
+    assert_eq!(requests[0].operation_id, pending.operation_id);
+    let stored = store.value.lock().unwrap();
+    assert!(stored.pending_start.is_none());
+    assert!(stored.pinned_connection.is_none());
+    assert_eq!(stored.saved_connection, Some(unrelated));
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn cancelled_desktop_start_keeps_stopping_while_panel_cleanup_is_pending() {
+    let (core, api, store, tunnel) = desktop_pair_fixture();
+    api.async_stop_start.store(true, Ordering::SeqCst);
+    tunnel.hold_primary_start.store(true, Ordering::SeqCst);
+    let fixture: ConnectionStartResponse = serde_json::from_str(include_str!(
+        "../../../contracts/fixtures/valid/connection-start-redundant-response.json"
+    ))
+    .unwrap();
+    let mut pending_connection = fixture.connection;
+    pending_connection.session_id = Some(fixture.redundancy.unwrap().session_id);
+    api.redundant_stop_responses
+        .lock()
+        .unwrap()
+        .push_back(Ok(pending_connection));
+
+    let epoch = core.begin_start_attempt();
+    let (result, ()) = tokio::join!(
+        core.desktop_connection_intent_attempt_with_cancellation_epoch(
+            options(),
+            1_700_000_000,
+            true,
+            epoch,
+        ),
+        async {
+            tunnel.primary_start_entered.notified().await;
+            assert!(core.signal_start_cancellation());
+            tunnel.release_primary_start.notify_one();
+        },
+    );
+    core.finish_start_attempt();
+    assert!(matches!(result, Err(CoreError::StartCancelled)));
+    assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+    assert_eq!(core.state().await.phase, Phase::Stopping);
+    assert!(core.local_stop_pending_cleanup().await);
+    let first = api.redundant_stop_requests.lock().unwrap()[0].clone();
+    assert!(first.background_cleanup);
+
+    core.retry_pending_stop_cleanup().await.unwrap().unwrap();
+    assert_eq!(
+        *api.redundant_stop_requests.lock().unwrap(),
+        [first.clone(), first]
+    );
+    assert_eq!(core.state().await.phase, Phase::Ready);
+    assert!(store
+        .value
+        .lock()
+        .unwrap()
+        .pending_compensation_stop
+        .is_none());
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn stale_desktop_success_replays_scoped_background_stop_until_accepted() {
+    let (core, api, store, tunnel) = desktop_pair_fixture();
+    let core = core.with_retry_policy(RetryPolicy::new(Vec::new()));
+    api.async_stop_start.store(true, Ordering::SeqCst);
+    api.accept_async_stop.store(true, Ordering::SeqCst);
+    let mut coordinator = ConnectionIntentCoordinator::default();
+    coordinator
+        .start_or_resume(options(), 1_700_000_000)
+        .unwrap();
+    let generation = coordinator.generation();
+    assert!(coordinator.begin_attempt(generation));
+    let epoch = core.begin_start_attempt();
+    let attempt = core
+        .desktop_connection_intent_attempt_guarded_with_compensation(
+            options(),
+            1_700_000_000,
+            true,
+            epoch,
+            &|| true,
+        )
+        .await
+        .unwrap();
+    core.finish_start_attempt();
+    assert!(coordinator.cancel_intent(generation));
+    assert_eq!(
+        coordinator.mark_connected(generation, attempt.connection),
+        RecoveryDecision::DiscardAndCompensate
+    );
+    let mut compensation = attempt.compensation.unwrap();
+    let scope = tunnel
+        .pair
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .session
+        .scope
+        .clone();
+    api.redundant_stop_responses
+        .lock()
+        .unwrap()
+        .push_back(Err(CoreApiError::Retryable));
+    assert!(matches!(
+        core.compensate_stale_connection_intent_result(&mut compensation)
+            .await,
+        Err(CoreError::Api(CoreApiError::Retryable))
+    ));
+    let first = api.redundant_stop_requests.lock().unwrap()[0].clone();
+    assert_eq!(first.session_id, scope.session_id);
+    assert!(first.background_cleanup);
+    assert!(!first.retain_active_peer);
+    assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+    assert_eq!(tunnel.legacy.stops.load(Ordering::SeqCst), 0);
+    assert_eq!(core.state().await.phase, Phase::Stopping);
+
+    core.compensate_stale_connection_intent_result(&mut compensation)
+        .await
+        .unwrap();
+    assert!(coordinator.complete_compensation(generation));
+    assert_eq!(
+        *api.redundant_stop_requests.lock().unwrap(),
+        [first.clone(), first]
+    );
+    assert_eq!(core.state().await.phase, Phase::Ready);
+    assert!(core.state().await.connection.is_none());
+    let stored = store.value.lock().unwrap();
+    assert!(stored.desktop_redundancy.is_none());
+    assert!(stored.pending_compensation_stop.is_none());
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn stale_compensation_retry_preserves_successor_after_worker_settles_original() {
+    let (core, api, store, tunnel) = desktop_pair_fixture();
+    let core = core.with_retry_policy(RetryPolicy::new(Vec::new()));
+    api.async_stop_start.store(true, Ordering::SeqCst);
+    api.accept_async_stop.store(true, Ordering::SeqCst);
+    let epoch = core.begin_start_attempt();
+    let attempt = core
+        .desktop_connection_intent_attempt_guarded_with_compensation(
+            options(),
+            1_700_000_000,
+            true,
+            epoch,
+            &|| true,
+        )
+        .await
+        .unwrap();
+    core.finish_start_attempt();
+    let mut compensation = attempt.compensation.unwrap();
+    api.redundant_stop_responses
+        .lock()
+        .unwrap()
+        .push_back(Err(CoreApiError::Retryable));
+    assert!(matches!(
+        core.compensate_stale_connection_intent_result(&mut compensation)
+            .await,
+        Err(CoreError::Api(CoreApiError::Retryable))
+    ));
+    let original_stop = api.redundant_stop_requests.lock().unwrap()[0].clone();
+
+    let successor = connection(&attempt.connection.lease_id);
+    *api.bootstrap_connection.lock().unwrap() = Some(successor.clone());
+    core.bootstrap_without_refresh(1_700_000_001).await.unwrap();
+    core.retry_pending_stop_cleanup().await.unwrap().unwrap();
+    assert_eq!(core.state().await.connection, Some(successor.clone()));
+    assert!(!core.has_pending_stop_cleanup().unwrap());
+
+    let current_epoch = core.start_cancellation_epoch();
+    core.compensate_stale_connection_intent_result(&mut compensation)
+        .await
+        .unwrap();
+
+    assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *api.redundant_stop_requests.lock().unwrap(),
+        [original_stop.clone(), original_stop]
+    );
+    assert_eq!(tunnel.legacy.stops.load(Ordering::SeqCst), 0);
+    assert_eq!(core.state().await.connection, Some(successor));
+    assert!(!core.has_pending_stop_cleanup().unwrap());
+    assert!(store.value.lock().unwrap().desktop_redundancy.is_none());
+    core.check_start_cancellation(current_epoch).unwrap();
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn first_stale_compensation_preserves_a_restarted_singleton_with_the_same_lease() {
+    for offline in [false, true] {
+        let api = Arc::new(MockApi::new(0));
+        *api.start_lease_override.lock().unwrap() = Some("reused-lease".into());
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let core = support::core(
+            api.clone(),
+            Arc::new(MemoryStore::new(auth())),
+            tunnel.clone(),
+            Arc::new(MemoryLogger::default()),
+        );
+        let original = core
+            .desktop_connection_intent_attempt_guarded_with_compensation(
+                options(),
+                1_700_000_000,
+                false,
+                core.start_cancellation_epoch(),
+                &|| true,
+            )
+            .await
+            .unwrap();
+        let mut compensation = original.compensation.unwrap();
+        tunnel.stop().await.unwrap();
+        let successor = if offline {
+            let lease_id = core.start_saved_stray_offline(1_700_000_001).await.unwrap();
+            assert_eq!(lease_id, original.connection.lease_id);
+            core.state().await.connection.unwrap()
+        } else {
+            assert_eq!(core.state().await.phase, Phase::Stopping);
+            let connected = core
+                .desktop_connection_intent_attempt_guarded(
+                    options(),
+                    1_700_000_001,
+                    false,
+                    core.start_cancellation_epoch(),
+                    &|| true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(connected, original.connection);
+            connected
+        };
+        assert_eq!(tunnel.starts.load(Ordering::SeqCst), 2);
+
+        let epoch = core.start_cancellation_epoch();
+        core.compensate_stale_connection_intent_result(&mut compensation)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            api.stop_calls.load(Ordering::SeqCst),
+            usize::from(!offline),
+            "offline={offline}"
+        );
+        assert_eq!(tunnel.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Running);
+        assert_eq!(core.state().await.connection, Some(successor));
+        assert!(!core.has_pending_stop_cleanup().unwrap());
+        core.check_start_cancellation(epoch).unwrap();
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn stale_compensation_keeps_the_original_owner_after_panel_bootstrap_failure() {
+    check_stale_compensation_after_bootstrap_failure(true).await;
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn stale_compensation_keeps_the_original_owner_after_helper_status_failure() {
+    check_stale_compensation_after_bootstrap_failure(false).await;
+}
+
+#[cfg(not(target_os = "android"))]
+async fn check_stale_compensation_after_bootstrap_failure(panel_failure: bool) {
+    let api = Arc::new(MockApi::new(0));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let core = support::core(
+        api.clone(),
+        Arc::new(MemoryStore::new(auth())),
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    );
+    let original = core
+        .desktop_connection_intent_attempt_guarded_with_compensation(
+            options(),
+            1_700_000_000,
+            false,
+            core.start_cancellation_epoch(),
+            &|| true,
+        )
+        .await
+        .unwrap();
+    let mut compensation = original.compensation.unwrap();
+    *api.bootstrap_connection.lock().unwrap() = Some(original.connection.clone());
+    if panel_failure {
+        api.bootstrap_fails.store(true, Ordering::SeqCst);
+    } else {
+        tunnel.status_failures.store(1, Ordering::SeqCst);
+    }
+    let bootstrap = core.bootstrap_without_refresh(1_700_000_001).await;
+    assert_eq!(bootstrap.is_err(), panel_failure);
+    assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Running);
+
+    core.compensate_stale_connection_intent_result(&mut compensation)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        api.stop_calls.load(Ordering::SeqCst),
+        1,
+        "panel_failure={panel_failure}"
+    );
+    assert_eq!(tunnel.stops.load(Ordering::SeqCst), 1);
+    assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+    assert!(!core.has_pending_stop_cleanup().unwrap());
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn stale_compensation_stops_the_original_panel_lease_after_native_exit() {
+    check_stale_compensation_after_one_side_stops(true).await;
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn stale_compensation_stops_the_original_native_tunnel_after_panel_release() {
+    check_stale_compensation_after_one_side_stops(false).await;
+}
+
+#[cfg(not(target_os = "android"))]
+async fn check_stale_compensation_after_one_side_stops(native_stopped: bool) {
+    let api = Arc::new(MockApi::new(0));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let core = support::core(
+        api.clone(),
+        Arc::new(MemoryStore::new(auth())),
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    );
+    let original = core
+        .desktop_connection_intent_attempt_guarded_with_compensation(
+            options(),
+            1_700_000_000,
+            false,
+            core.start_cancellation_epoch(),
+            &|| true,
+        )
+        .await
+        .unwrap();
+    let mut compensation = original.compensation.unwrap();
+    let mut projected = original.connection;
+    if native_stopped {
+        tunnel.stop().await.unwrap();
+    } else {
+        projected.status = LeaseStatus::Released;
+    }
+    *api.bootstrap_connection.lock().unwrap() = Some(projected);
+    core.bootstrap_without_refresh(1_700_000_001).await.unwrap();
+
+    core.compensate_stale_connection_intent_result(&mut compensation)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        api.stop_calls.load(Ordering::SeqCst),
+        usize::from(native_stopped)
+    );
+    assert_eq!(tunnel.stops.load(Ordering::SeqCst), 1);
+    assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+    assert!(!core.has_pending_stop_cleanup().unwrap());
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn stale_compensation_stops_the_native_tunnel_when_bootstrap_omits_the_lease() {
+    for projection_returns in [false, true] {
+        let api = Arc::new(MockApi::new(0));
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let core = support::core(
+            api.clone(),
+            Arc::new(MemoryStore::new(auth())),
+            tunnel.clone(),
+            Arc::new(MemoryLogger::default()),
+        );
+        let original = core
+            .desktop_connection_intent_attempt_guarded_with_compensation(
+                options(),
+                1_700_000_000,
+                false,
+                core.start_cancellation_epoch(),
+                &|| true,
+            )
+            .await
+            .unwrap();
+        let mut compensation = original.compensation.unwrap();
+        api.bootstrap_binding_without_connection
+            .store(true, Ordering::SeqCst);
+        let bootstrap = core.bootstrap_without_refresh(1_700_000_001).await.unwrap();
+        assert!(bootstrap.connection.is_none());
+        assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Running);
+
+        tunnel.fail_next_stops.store(1, Ordering::SeqCst);
+        assert!(core
+            .compensate_stale_connection_intent_result(&mut compensation)
+            .await
+            .is_err());
+        assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Running);
+        let projected = projection_returns.then_some(original.connection);
+        if let Some(projected) = &projected {
+            // An old lease ID can be projected again while local Stop is pending.
+            *api.bootstrap_connection.lock().unwrap() = Some(projected.clone());
+            core.bootstrap_without_refresh(1_700_000_002).await.unwrap();
+        }
+        for _ in 0..2 {
+            core.compensate_stale_connection_intent_result(&mut compensation)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(tunnel.stops.load(Ordering::SeqCst), 2);
+        assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+        let state = core.state().await;
+        assert_eq!(state.phase, Phase::Ready);
+        assert_eq!(state.connection, projected);
+        assert!(!core.has_pending_stop_cleanup().unwrap());
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn stale_compensation_preserves_the_foreign_bootstrap_projection() {
+    for (status, session) in [
+        (LeaseStatus::Warm, None),
+        (LeaseStatus::Released, None),
+        (LeaseStatus::Issued, None),
+        (LeaseStatus::Connected, Some("another-session")),
+    ] {
+        let api = Arc::new(MockApi::new(0));
+        let store = Arc::new(MemoryStore::new(auth()));
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let core = support::core(
+            api.clone(),
+            store.clone(),
+            tunnel.clone(),
+            Arc::new(MemoryLogger::default()),
+        );
+        let attempt = core
+            .desktop_connection_intent_attempt_guarded_with_compensation(
+                options(),
+                1_700_000_000,
+                false,
+                core.start_cancellation_epoch(),
+                &|| true,
+            )
+            .await
+            .unwrap();
+        let mut compensation = attempt.compensation.unwrap();
+        let mut foreign = connection("other-lease");
+        foreign.status = status;
+        foreign.session_id = session.map(str::to_owned);
+        *api.bootstrap_connection.lock().unwrap() = Some(foreign.clone());
+        let bootstrap = core.bootstrap_without_refresh(1_700_000_001).await.unwrap();
+        assert_eq!(bootstrap.connection.as_ref(), Some(&foreign));
+        assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Running);
+        assert_eq!(tunnel.starts.load(Ordering::SeqCst), 1);
+        tunnel.native_session_owned.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            core.compensate_stale_connection_intent_result(&mut compensation).await,
+            Err(CoreError::Tunnel(code)) if code == "native_owned"
+        ));
+        tunnel.native_session_owned.store(false, Ordering::SeqCst);
+        assert_eq!(tunnel.stops.load(Ordering::SeqCst), 0);
+        let mut stored = store.load().unwrap().unwrap();
+        stored.pending_start = Some(pending_explicit_start());
+        store.save(&stored).unwrap();
+        assert!(matches!(
+            core.compensate_stale_connection_intent_result(&mut compensation)
+                .await,
+            Err(CoreError::RecoveryDeferred)
+        ));
+        assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Running);
+        assert_eq!(
+            store.load().unwrap().unwrap().pending_start,
+            stored.pending_start
+        );
+        stored.pending_start = None;
+        store.save(&stored).unwrap();
+        for _ in 0..2 {
+            core.compensate_stale_connection_intent_result(&mut compensation)
+                .await
+                .unwrap();
+        }
+        assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+        assert!(api.redundant_stop_requests.lock().unwrap().is_empty());
+        assert_eq!(tunnel.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+        let state = core.state().await;
+        assert_eq!(state.phase, Phase::Ready);
+        assert_eq!(state.connection, Some(foreign));
+        assert!(!core.has_pending_stop_cleanup().unwrap());
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn stale_compensation_after_local_repair_uses_the_restarted_connection() {
+    for (foreign_lease, foreign_session) in [(false, true), (true, false), (false, false)] {
+        let api = Arc::new(MockApi::new(0));
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let core = support::core(
+            api.clone(),
+            Arc::new(MemoryStore::new(auth())),
+            tunnel.clone(),
+            Arc::new(MemoryLogger::default()),
+        );
+        let attempt = core
+            .desktop_connection_intent_attempt_guarded_with_compensation(
+                options(),
+                1_700_000_000,
+                false,
+                core.start_cancellation_epoch(),
+                &|| true,
+            )
+            .await
+            .unwrap();
+        let mut compensation = attempt.compensation.unwrap();
+        let mut projected = if foreign_lease {
+            connection("other-lease")
+        } else {
+            attempt.connection
+        };
+        projected.session_id = foreign_session.then(|| "another-session".into());
+        projected.status = LeaseStatus::Connected;
+        *api.bootstrap_connection.lock().unwrap() = Some(projected.clone());
+        core.bootstrap_without_refresh(1_700_000_001).await.unwrap();
+        assert_eq!(
+            core.recover_stalled_data_plane(
+                &projected.lease_id,
+                StalledDataPlaneRecovery::RestartLocalTunnel
+            )
+            .await
+            .unwrap(),
+            StalledDataPlaneRecoveryOutcome::Reconnected
+        );
+        assert_eq!(tunnel.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            tunnel
+                .quick_connection
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .lease_id,
+            projected.lease_id
+        );
+        // The projection can change again after the native restart.
+        let mut latest = connection("latest-projection");
+        latest.status = LeaseStatus::Warm;
+        *api.bootstrap_connection.lock().unwrap() = Some(latest);
+        core.bootstrap_without_refresh(1_700_000_002).await.unwrap();
+        core.compensate_stale_connection_intent_result(&mut compensation)
+            .await
+            .unwrap();
+        assert_eq!(
+            tunnel.status().await.unwrap(),
+            if foreign_lease || foreign_session {
+                TunnelStatus::Running
+            } else {
+                TunnelStatus::Stopped
+            }
+        );
+        assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            core.state().await.connection.unwrap().lease_id,
+            "latest-projection"
+        );
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn stale_compensation_closes_the_original_pair_after_unscoped_bootstrap() {
+    let (core, api, store, tunnel) = desktop_pair_fixture();
+    api.async_stop_start.store(true, Ordering::SeqCst);
+    api.accept_async_stop.store(true, Ordering::SeqCst);
+    let original = core
+        .desktop_connection_intent_attempt_guarded_with_compensation(
+            options(),
+            1_700_000_000,
+            true,
+            core.start_cancellation_epoch(),
+            &|| true,
+        )
+        .await
+        .unwrap();
+    let mut compensation = original.compensation.unwrap();
+    let mut projected = original.connection.clone();
+    projected.session_id = None;
+    *api.bootstrap_connection.lock().unwrap() = Some(projected.clone());
+    core.bootstrap_without_refresh(1_700_000_001).await.unwrap();
+    assert_eq!(core.state().await.connection, Some(projected));
+    assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Running);
+
+    core.compensate_stale_connection_intent_result(&mut compensation)
+        .await
+        .unwrap();
+
+    let requests = api.redundant_stop_requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        Some(requests[0].session_id.as_str()),
+        original.connection.session_id.as_deref()
+    );
+    assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+    assert_eq!(tunnel.legacy.stops.load(Ordering::SeqCst), 0);
+    assert!(store.value.lock().unwrap().desktop_redundancy.is_none());
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn stale_pair_stop_preserves_the_new_bootstrap_connection() {
+    for (stop_before_bootstrap, next_session, next_status) in [
+        (
+            false,
+            Some("20000000-0000-4000-8000-000000000002"),
+            LeaseStatus::Connected,
+        ),
+        (
+            true,
+            Some("20000000-0000-4000-8000-000000000002"),
+            LeaseStatus::Connected,
+        ),
+        (false, None, LeaseStatus::Issued),
+        (false, None, LeaseStatus::Warm),
+    ] {
+        let (core, api, store, tunnel) = desktop_pair_fixture();
+        api.async_stop_start.store(true, Ordering::SeqCst);
+        api.accept_async_stop.store(true, Ordering::SeqCst);
+        let attempt = core
+            .desktop_connection_intent_attempt_guarded_with_compensation(
+                options(),
+                1_700_000_000,
+                true,
+                core.start_cancellation_epoch(),
+                &|| true,
+            )
+            .await
+            .unwrap();
+        let mut compensation = attempt.compensation.unwrap();
+        if stop_before_bootstrap {
+            tunnel.fail_pair_close.store(true, Ordering::SeqCst);
+            assert!(core
+                .compensate_stale_connection_intent_result(&mut compensation)
+                .await
+                .is_err());
+            assert!(core.has_pending_stop_cleanup().unwrap());
+            tunnel.fail_pair_close.store(false, Ordering::SeqCst);
+        }
+        let mut successor = connection("33333333-3333-4333-8333-333333333333");
+        successor.session_id = next_session.map(str::to_owned);
+        successor.status = next_status;
+        *api.bootstrap_connection.lock().unwrap() = Some(successor.clone());
+        core.bootstrap_without_refresh(1_700_000_001).await.unwrap();
+        assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Running);
+        if stop_before_bootstrap {
+            // A helper serving another native generation fences the old scope.
+            let old_scope = {
+                let mut pair = tunnel.pair.lock().unwrap();
+                let scope = &mut pair.as_mut().unwrap().session.scope;
+                let old = scope.clone();
+                scope.connection_generation += 1;
+                old
+            };
+            assert!(core.stop_locally().await.is_err());
+            assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Running);
+            assert!(api.redundant_stop_requests.lock().unwrap().is_empty());
+            tunnel.pair.lock().unwrap().as_mut().unwrap().session.scope = old_scope;
+            tunnel.defer_pair_close_once.store(true, Ordering::SeqCst);
+            assert!(
+                matches!(core.stop_locally().await, Err(CoreError::Tunnel(code)) if code == "redundancy_stop_pending")
+            );
+            assert_eq!(core.state().await.phase, Phase::Stopping);
+            assert!(core.has_pending_stop_cleanup().unwrap());
+            assert!(api.redundant_stop_requests.lock().unwrap().is_empty());
+            assert_eq!(core.stop_locally().await.unwrap(), successor);
+            assert_eq!(core.stop_locally().await.unwrap(), successor);
+            core.retry_pending_stop_cleanup().await.unwrap();
+        } else {
+            core.compensate_stale_connection_intent_result(&mut compensation)
+                .await
+                .unwrap();
+        }
+        assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+        assert_eq!(core.state().await.connection, Some(successor));
+        assert_eq!(core.state().await.phase, Phase::Ready);
+        assert!(store.value.lock().unwrap().desktop_redundancy.is_none());
+        assert!(!core.has_pending_stop_cleanup().unwrap());
+        assert_eq!(tunnel.legacy.stops.load(Ordering::SeqCst), 0);
+        let requests = api.redundant_stop_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            Some(requests[0].session_id.as_str()),
+            attempt.connection.session_id.as_deref()
+        );
+    }
+}
+
+#[cfg(not(target_os = "android"))]
 #[tokio::test]
 async fn stale_success_compensation_reuses_durable_stop_id_after_lost_response() {
     let api = Arc::new(MockApi::new(0));
@@ -14458,11 +16357,21 @@ async fn stale_success_compensation_reuses_durable_stop_id_after_lost_response()
         Arc::new(MemoryLogger::default()),
     )
     .with_retry_policy(RetryPolicy::new(Vec::new()));
-    let started = core.start(options(), 1_700_000_000).await.unwrap();
+    let attempt = core
+        .desktop_connection_intent_attempt_guarded_with_compensation(
+            options(),
+            1_700_000_000,
+            false,
+            core.start_cancellation_epoch(),
+            &|| true,
+        )
+        .await
+        .unwrap();
+    let mut compensation = attempt.compensation.unwrap();
     api.stop_apply_then_fail_once.store(true, Ordering::SeqCst);
 
     assert!(core
-        .compensate_stale_connection_intent_result()
+        .compensate_stale_connection_intent_result(&mut compensation)
         .await
         .is_err());
     let pending = store
@@ -14471,7 +16380,7 @@ async fn stale_success_compensation_reuses_durable_stop_id_after_lost_response()
         .unwrap()
         .pending_compensation_stop
         .expect("compensation journal must precede the first stop");
-    assert_eq!(pending.lease_id, started.lease_id);
+    assert_eq!(pending.lease_id, attempt.connection.lease_id);
     assert!(pending.accept_warm);
 
     let reconstructed = support::core(
@@ -15708,6 +17617,8 @@ async fn stalled_stop_not_found_reconciles_and_exact_replays_after_core_reconstr
             request_id: "stalled-stop-not-found".to_string(),
             state: OperationState::NotFound,
             cancel_requested: false,
+            invalidated_lease_ids: None,
+            previous_warm_releases_unknown: false,
             lease_id: None,
             lease_status: None,
             retry_count: 0,
@@ -15789,6 +17700,7 @@ async fn lost_stalled_stop_reply_reconciles_an_absent_lease_before_the_next_star
             lease_id: Some(connection.lease_id.clone()),
             lease_status: Some(LeaseStatus::Failed),
             cancel_requested: false,
+            invalidated_lease_ids: None,
             ..cleanup_reconciliation(OperationState::Applied)
         };
         api.reconcile_responses.lock().unwrap().push_back(response);
@@ -15866,6 +17778,7 @@ async fn absent_lease_replays_an_unseen_stalled_stop_and_reconciles_a_terminal_r
             .unwrap()
             .push_back(OperationReconcileResponse {
                 cancel_requested: false,
+                invalidated_lease_ids: None,
                 ..cleanup_reconciliation(OperationState::NotFound)
             });
         if let Some(status) = proof {
@@ -15884,6 +17797,7 @@ async fn absent_lease_replays_an_unseen_stalled_stop_and_reconciles_a_terminal_r
                     lease_id: Some(lease.into()),
                     lease_status: Some(status),
                     cancel_requested: false,
+                    invalidated_lease_ids: None,
                     ..cleanup_reconciliation(OperationState::Terminal)
                 });
         }
@@ -15973,6 +17887,7 @@ async fn absent_stalled_lease_requires_an_exact_terminal_reply_and_confirmed_nat
                 lease_id: id.map(str::to_owned),
                 lease_status: status,
                 cancel_requested: false,
+                invalidated_lease_ids: None,
                 ..cleanup_reconciliation(state)
             });
         assert!(core.start(options(), 1_700_000_100).await.is_err());
@@ -15999,6 +17914,7 @@ async fn absent_stalled_lease_requires_an_exact_terminal_reply_and_confirmed_nat
             lease_id: Some(lease.into()),
             lease_status: Some(LeaseStatus::Released),
             cancel_requested: false,
+            invalidated_lease_ids: None,
             ..cleanup_reconciliation(OperationState::Terminal)
         });
     let (result, ()) = tokio::join!(core.retry_pending_stop_cleanup(), async {
@@ -16067,6 +17983,8 @@ async fn stalled_stop_reconcile_polls_nonterminal_completes_only_terminal_lease_
                 request_id: "stalled-stop-reconcile".to_string(),
                 state: operation_state,
                 cancel_requested: false,
+                invalidated_lease_ids: None,
+                previous_warm_releases_unknown: false,
                 lease_id: lease_status.map(|_| LEASE_ID.to_string()),
                 lease_status,
                 retry_count: 2,
@@ -16271,7 +18189,6 @@ async fn desktop_async_stop_rejects_foreign_or_missing_acceptance_and_retains_ex
         "accepted",
         "missing",
         "connection_lease",
-        "connection_session",
         "malformed",
         "native_close",
     ] {
@@ -16282,8 +18199,6 @@ async fn desktop_async_stop_rejects_foreign_or_missing_acceptance_and_retains_ex
             response["stop_acceptance"]["accepted"] = "true".into();
         } else if wrong == "connection_lease" {
             response["connection"]["lease_id"] = "cccccccc-0000-4000-8000-000000000003".into();
-        } else if wrong == "connection_session" {
-            response["connection"]["session_id"] = "cccccccc-0000-4000-8000-000000000003".into();
         } else if wrong == "missing" {
             response.as_object_mut().unwrap().remove("stop_acceptance");
         } else if wrong == "accepted" {
@@ -16298,6 +18213,112 @@ async fn desktop_async_stop_rejects_foreign_or_missing_acceptance_and_retains_ex
         assert_eq!(*store.value.lock().unwrap(), before, "{wrong}");
         if wrong == "native_close" {
             assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn accepted_stop_replay_uses_receipt_scope_after_the_lease_is_reused() {
+    let (core, api, store, _, mut response) = frozen_async_desktop_stop().await;
+    let stopped_session = response["stop_acceptance"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    response["connection"]["session_id"] = "cccccccc-0000-4000-8000-000000000003".into();
+    response["connection"]["status"] = "issued".into();
+    api.async_stop_responses.lock().unwrap().push_back(response);
+
+    let stopped = core.stop().await.unwrap();
+    assert_eq!(
+        stopped.session_id.as_deref(),
+        Some(stopped_session.as_str())
+    );
+    assert_eq!(core.state().await.phase, Phase::Ready);
+    let stored = store.value.lock().unwrap();
+    assert!(stored.pending_compensation_stop.is_none());
+    assert!(stored.desktop_redundancy.is_none());
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn blocking_stop_accepts_only_a_completed_receipt_for_the_original_scope() {
+    for (cleanup_pending, correct_session, warm_pinned) in [
+        (true, true, false),
+        (false, false, false),
+        (false, true, false),
+        (false, true, true),
+    ] {
+        let (core, api, store, _, mut response) = frozen_async_desktop_stop().await;
+        {
+            let mut stored = store.value.lock().unwrap();
+            stored
+                .pending_compensation_stop
+                .as_mut()
+                .unwrap()
+                .background_cleanup = false;
+            stored
+                .desktop_redundancy
+                .as_mut()
+                .unwrap()
+                .stop
+                .as_mut()
+                .unwrap()
+                .background_cleanup = false;
+            if warm_pinned {
+                stored
+                    .pending_compensation_stop
+                    .as_mut()
+                    .unwrap()
+                    .accept_warm = false;
+                stored
+                    .desktop_redundancy
+                    .as_mut()
+                    .unwrap()
+                    .stop
+                    .as_mut()
+                    .unwrap()
+                    .retain_active_peer = false;
+            }
+        }
+        let old_session = response["stop_acceptance"]["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        response["stop_acceptance"]["cleanup_pending"] = cleanup_pending.into();
+        if warm_pinned {
+            response["connection"]["session_id"] = serde_json::Value::Null;
+            response["connection"]["status"] = "warm".into();
+            response["connection"]["pinned"] = true.into();
+        } else {
+            response["connection"]["session_id"] = "cccccccc-0000-4000-8000-000000000003".into();
+            response["connection"]["status"] = "issued".into();
+        }
+        if !correct_session {
+            response["stop_acceptance"]["session_id"] =
+                response["connection"]["session_id"].clone();
+        }
+        api.async_stop_responses.lock().unwrap().push_back(response);
+
+        let result = core.stop().await;
+        let requests = api.redundant_stop_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(!requests[0].background_cleanup);
+        if warm_pinned {
+            assert!(!requests[0].retain_active_peer);
+        }
+        assert_eq!(requests[0].session_id, old_session);
+        let stored = store.value.lock().unwrap();
+        if !cleanup_pending && correct_session {
+            assert_eq!(
+                result.unwrap().session_id.as_deref(),
+                (!warm_pinned).then_some(old_session.as_str())
+            );
+            assert!(stored.pending_compensation_stop.is_none());
+            assert!(stored.desktop_redundancy.is_none());
+        } else {
+            assert!(result.is_err());
+            assert!(stored.pending_compensation_stop.is_some());
+            assert!(stored.desktop_redundancy.is_some());
         }
     }
 }
@@ -16355,6 +18376,190 @@ async fn desktop_async_stop_lost_ack_and_storage_failure_replay_frozen_request_a
         serde_json::to_value(&requests[0]).unwrap()["background_cleanup"],
         true
     );
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn reconstructed_frozen_stop_does_not_clear_a_singleton_projected_by_bootstrap() {
+    let (_, api, store, tunnel, mut reply) = frozen_async_desktop_stop().await;
+    let pending = {
+        let mut state = store.value.lock().unwrap();
+        let stop = state
+            .desktop_redundancy
+            .as_mut()
+            .unwrap()
+            .stop
+            .as_mut()
+            .unwrap();
+        stop.background_cleanup = false;
+        stop.retain_active_peer = false;
+        let pending = state.pending_compensation_stop.as_mut().unwrap();
+        pending.accept_warm = false;
+        pending.clone()
+    };
+    let mut successor = connection(&pending.lease_id);
+    successor.pinned = true;
+    reply["connection"] = serde_json::to_value(&successor).unwrap();
+    reply["stop_acceptance"]["cleanup_pending"] = false.into();
+    *api.bootstrap_connection.lock().unwrap() = Some(successor.clone());
+    api.async_stop_responses.lock().unwrap().push_back(reply);
+    tunnel.commands.lock().unwrap().clear();
+    let local = nelomai_client_core::CoreLocalStop::new(tunnel.clone());
+    let owner = Arc::new(support::TestOwner::new(
+        api.clone(),
+        Arc::new(MemoryStore::new(auth())),
+        local.clone(),
+    ));
+    let core = PairCore::new(
+        api.clone(),
+        store.clone(),
+        owner,
+        local,
+        Arc::new(MemoryLogger::default()),
+    );
+    core.bootstrap_without_refresh(1_700_000_000).await.unwrap();
+    let local = core.stop_locally().await.unwrap();
+    assert_eq!(local, successor);
+    core.retry_pending_stop_cleanup().await.unwrap();
+    assert!(!tunnel
+        .commands
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|command| command == "stop_pair"));
+    assert_eq!(core.state().await.connection, Some(successor));
+    let state = store.value.lock().unwrap();
+    assert!(state.desktop_redundancy.is_none() && state.pending_compensation_stop.is_none());
+    let requests = api.redundant_stop_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].operation_id, pending.operation_id);
+    assert_eq!(
+        Some(requests[0].session_id.as_str()),
+        pending.redundant_session_id.as_deref()
+    );
+    assert!(!requests[0].retain_active_peer && !requests[0].background_cleanup);
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn accepted_previous_stop_with_unknown_write_does_not_stop_the_bootstrap_successor() {
+    use nelomai_client_storage::{
+        RuntimePaths, RuntimeRecordOwner, RuntimeStateStore, RuntimeStateV1,
+    };
+
+    struct StopRecord {
+        inner: Arc<PairRuntime>,
+        arm: AtomicBool,
+        committed: bool,
+        reject_readback: AtomicBool,
+    }
+
+    impl RuntimeStateStore for StopRecord {
+        fn paths(&self) -> &RuntimePaths {
+            self.inner.paths()
+        }
+
+        fn load(&self) -> Result<Option<RuntimeStateV1>, StorageError> {
+            if self.reject_readback.swap(false, Ordering::SeqCst) {
+                return Err(StorageError::RecoveryRequired(
+                    "stop record read unavailable",
+                ));
+            }
+            self.inner.load()
+        }
+
+        fn save(&self, value: &RuntimeStateV1) -> Result<(), StorageError> {
+            if value.pending_compensation_stop.is_none() && self.arm.swap(false, Ordering::SeqCst) {
+                if self.committed {
+                    self.inner.save(value)?;
+                }
+                self.reject_readback.store(true, Ordering::SeqCst);
+                return Err(StorageError::RecoveryRequired(
+                    "stop record write unconfirmed",
+                ));
+            }
+            self.inner.save(value)
+        }
+    }
+
+    for committed in [true, false] {
+        let (_, api, store, tunnel, mut reply) = frozen_async_desktop_stop().await;
+        {
+            let mut stored = store.value.lock().unwrap();
+            let stop = stored
+                .desktop_redundancy
+                .as_mut()
+                .unwrap()
+                .stop
+                .as_mut()
+                .unwrap();
+            stop.retain_active_peer = false;
+            stored
+                .pending_compensation_stop
+                .as_mut()
+                .unwrap()
+                .accept_warm = false;
+        }
+        let mut successor = connection(reply["stop_acceptance"]["lease_id"].as_str().unwrap());
+        successor.pinned = true;
+        reply["connection"] = serde_json::to_value(&successor).unwrap();
+        *api.bootstrap_connection.lock().unwrap() = Some(successor.clone());
+        api.async_stop_responses
+            .lock()
+            .unwrap()
+            .push_back(reply.clone());
+
+        let local = nelomai_client_core::CoreLocalStop::new(tunnel.clone());
+        let owner = Arc::new(support::TestOwner::new(
+            api.clone(),
+            Arc::new(MemoryStore::new(auth())),
+            local.clone(),
+        ));
+        let record = RuntimeRecordOwner::new(StopRecord {
+            inner: store.clone(),
+            arm: AtomicBool::new(true),
+            committed,
+            reject_readback: AtomicBool::new(false),
+        });
+        let core = nelomai_client_core::ClientCore::new(
+            api.clone(),
+            Arc::new(record.operational()),
+            owner,
+            local,
+            Arc::new(MemoryLogger::default()),
+        );
+        core.bootstrap_without_refresh(1_700_000_000).await.unwrap();
+        assert_eq!(core.stop_locally().await.unwrap(), successor);
+        assert!(matches!(
+            core.retry_pending_stop_cleanup_guarded(None, || true).await,
+            Err(CoreError::Storage)
+        ));
+        assert_eq!(core.has_pending_stop_cleanup().unwrap(), !committed);
+        {
+            let saved = store.value.lock().unwrap();
+            assert_eq!(saved.desktop_redundancy.is_none(), committed);
+        }
+        if !committed {
+            api.async_stop_responses.lock().unwrap().push_back(reply);
+        }
+
+        // Application's desktop worker may infer a Stop in this phase if
+        // the journal is absent. The old receipt supplies no such authority.
+        if core.has_pending_stop_cleanup().unwrap() || core.state().await.phase == Phase::Stopping {
+            let _ = core.retry_pending_stop_cleanup_guarded(None, || true).await;
+        }
+        assert_eq!(
+            api.stop_calls.load(Ordering::SeqCst),
+            0,
+            "committed={committed}"
+        );
+        assert_eq!(core.state().await.connection, Some(successor));
+        assert_eq!(core.state().await.phase, Phase::Ready);
+        assert!(!core.has_pending_stop_cleanup().unwrap());
+        let stops = api.redundant_stop_requests.lock().unwrap();
+        assert_eq!(stops.len(), if committed { 1 } else { 2 });
+        assert!(stops.iter().all(|stop| stop == &stops[0]));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -16470,6 +18675,8 @@ fn cleanup_reconciliation(state: OperationState) -> OperationReconcileResponse {
         request_id: "cleanup-reconcile".into(),
         state,
         cancel_requested: true,
+        invalidated_lease_ids: None,
+        previous_warm_releases_unknown: false,
         lease_id: None,
         lease_status: None,
         retry_count: 1,
@@ -16662,6 +18869,7 @@ async fn explicit_cleanup_rejects_unconfirmed_response_without_retry_or_forgetti
         } else {
             response.lease_id = Some("live-lease".into());
             response.lease_status = Some(LeaseStatus::Connected);
+            response.invalidated_lease_ids = Some(vec!["live-lease".into()]);
         }
         let pending = pending_redundant_cleanup();
         let mut stored = auth();
@@ -17549,12 +19757,20 @@ async fn cancelled_async_start_reconciles_original_operation_before_native_owner
     api.redundant_start.store(true, Ordering::SeqCst);
     api.async_stop_start.store(true, Ordering::SeqCst);
     api.hold_start.store(true, Ordering::SeqCst);
+    let issued_lease_id = "20000000-0000-4000-8000-000000000002";
+    api.reconcile_responses
+        .lock()
+        .unwrap()
+        .push_back(OperationReconcileResponse {
+            invalidated_lease_ids: Some(vec![issued_lease_id.into()]),
+            ..cleanup_reconciliation(OperationState::Cancelled)
+        });
     let mut stored = auth();
     let unrelated_cache =
         cached_stray_connection("unrelated-lease", StoredConnectionKind::DynamicWarm);
     stored.saved_connection = Some(unrelated_cache.clone());
     stored.pinned_connection = Some(StoredConnection {
-        lease_id: "20000000-0000-4000-8000-000000000002".into(),
+        lease_id: issued_lease_id.into(),
         pool_id: Some("pool-test".into()),
         layer: Layer::Stray,
         tic_connection_mode: TicConnectionMode::Dynamic,
@@ -17746,7 +19962,7 @@ async fn cancelled_start_replay_repairs_old_cache_before_clearing_its_barrier() 
     assert_eq!(retained.pending_start.as_ref(), Some(&pending));
     assert!(retained.saved_connection.is_some());
     assert!(retained.pinned_connection.is_some());
-    assert!(api.reconcile_requests.lock().unwrap().is_empty());
+    assert_eq!(api.reconcile_requests.lock().unwrap().len(), 1);
     assert!(matches!(
         core.start_saved_stray_offline(1_700_000_001).await,
         Err(CoreError::SavedConnectionUnavailable)
@@ -17773,7 +19989,8 @@ async fn cancelled_start_replay_repairs_old_cache_before_clearing_its_barrier() 
     ));
     assert_eq!(tunnel.starts.load(Ordering::SeqCst), 0);
     let requests = api.reconcile_requests.lock().unwrap();
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
     assert_eq!(requests[0].operation_id, pending.operation_id);
     assert!(requests[0].cancel_if_absent);
 }
@@ -17818,12 +20035,19 @@ async fn cancelled_start_retry_reconciliation_keeps_barrier_when_cache_removal_f
                 Err(CoreError::Storage)
             ));
             let retained = store.load().unwrap().unwrap();
-            assert_eq!(retained.pending_start.as_ref(), Some(&pending));
-            assert!(retained.saved_connection.is_some());
+            let marked_for_retry = marked || final_state != OperationState::Applied;
+            let retained_start = retained.pending_start.as_ref().unwrap();
+            assert_eq!(retained_start.operation_id, pending.operation_id);
             assert_eq!(
-                api.reconcile_requests.lock().unwrap().len(),
-                usize::from(!marked)
+                retained_start.cancel_operation_id.is_some(),
+                marked_for_retry
             );
+            assert!(retained.saved_connection.is_some());
+            assert_eq!(api.reconcile_requests.lock().unwrap().len(), 1);
+            assert!(matches!(
+                core.start_saved_stray_offline(1_700_000_001).await,
+                Err(CoreError::SavedConnectionUnavailable)
+            ));
 
             let working_store = Arc::new(MemoryStore::new(retained));
             let reconstructed = support::core(
@@ -17840,11 +20064,12 @@ async fn cancelled_start_retry_reconciliation_keeps_barrier_when_cache_removal_f
             assert!(repaired.pending_start.is_none());
             assert!(repaired.saved_connection.is_none());
             let requests = api.reconcile_requests.lock().unwrap();
-            assert_eq!(requests.len(), if marked { 1 } else { 2 });
+            assert_eq!(requests.len(), 2);
             assert!(requests
                 .iter()
-                .all(|request| request.operation_id == pending.operation_id
-                    && request.cancel_if_absent == marked));
+                .all(|request| request.operation_id == pending.operation_id));
+            assert_eq!(requests[0].cancel_if_absent, marked);
+            assert_eq!(requests[1].cancel_if_absent, marked_for_retry);
         }
     }
 }
@@ -17875,6 +20100,649 @@ async fn cancelled_start_replay_preserves_cache_from_an_unrelated_layer() {
     assert!(repaired.pending_start.is_none());
     assert!(repaired.pinned_connection.is_none());
     assert_eq!(repaired.saved_connection, Some(unrelated_cache));
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn cancel_replay_removes_only_proven_leases_or_uses_the_legacy_fallback() {
+    for (reply_lease, status) in [
+        (None, None),
+        (Some("new-lease"), Some(LeaseStatus::Released)),
+        (Some("new-lease"), Some(LeaseStatus::Warm)),
+    ] {
+        let mut stored = auth();
+        let mut pending = pending_redundant_cleanup();
+        pending.native_start_attempted = Some(false);
+        stored.pending_start = Some(pending.clone());
+        let pinned = cached_stray_connection("previous-pinned-lease", StoredConnectionKind::Pinned);
+        let warm =
+            cached_stray_connection("previous-warm-lease", StoredConnectionKind::DynamicWarm);
+        stored.pinned_connection = Some(pinned.clone());
+        stored.saved_connection = Some(warm.clone());
+        let store = Arc::new(MemoryStore::new(stored));
+        let api = Arc::new(MockApi::new(0));
+        api.reconcile_errors
+            .lock()
+            .unwrap()
+            .push_back(CoreApiError::Retryable);
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let make_core = || {
+            support::core(
+                api.clone(),
+                store.clone(),
+                tunnel.clone(),
+                Arc::new(MemoryLogger::default()),
+            )
+            .with_retry_policy(RetryPolicy::new(Vec::new()))
+        };
+        let core = make_core();
+        assert!(matches!(
+            core.retry_pending_stop_cleanup().await,
+            Err(CoreError::Api(CoreApiError::Retryable))
+        ));
+        let waiting = store.load().unwrap().unwrap();
+        assert_eq!(waiting.pending_start, Some(pending.clone()));
+        assert_eq!(waiting.pinned_connection, Some(pinned.clone()));
+        assert_eq!(waiting.saved_connection, Some(warm));
+        drop(core);
+        let core = make_core();
+        assert!(matches!(
+            core.start_saved_stray_offline(1_700_000_001).await,
+            Err(CoreError::SavedConnectionUnavailable)
+        ));
+
+        let mut cancelled: OperationReconcileResponse = serde_json::from_str(
+            r#"{
+                "api_version": "1",
+                "request_id": "legacy-panel",
+                "state": "cancelled",
+                "cancel_requested": true,
+                "lease_id": null,
+                "lease_status": null,
+                "retry_count": 0,
+                "next_attempt_at": null
+            }"#,
+        )
+        .unwrap();
+        cancelled.lease_id = reply_lease.map(str::to_string);
+        cancelled.lease_status = status;
+        // Older panels omit the allocation proof. With an unknown remote
+        // lease this response could also describe accepted detached cleanup.
+        api.reconcile_responses.lock().unwrap().push_back(cancelled);
+        assert!(core.retry_pending_stop_cleanup().await.unwrap().is_none());
+        let resolved = store.load().unwrap().unwrap();
+        assert!(resolved.pending_start.is_none());
+        assert!(resolved.saved_connection.is_none());
+        assert_eq!(resolved.pinned_connection, reply_lease.map(|_| pinned));
+        assert_eq!(api.start_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(tunnel.stops.load(Ordering::SeqCst), 0);
+        let requests = api.reconcile_requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
+        assert_eq!(requests[0].operation_id, pending.operation_id);
+        assert!(requests[0].cancel_if_absent);
+    }
+}
+
+#[tokio::test]
+#[cfg(not(target_os = "android"))]
+async fn cancelled_start_invalidates_the_released_warm_peer_and_keeps_the_other_peer() {
+    let mut stored = auth();
+    let mut journal = serde_json::to_value(pending_redundant_cleanup()).unwrap();
+    journal
+        .as_object_mut()
+        .unwrap()
+        .remove("native_start_attempted");
+    let pending: StoredPendingStart = serde_json::from_value(journal).unwrap();
+    assert_eq!(pending.native_start_attempted, None);
+    assert!(!pending.refresh_probes_on_retry);
+    stored.pending_start = Some(pending);
+    let released =
+        cached_stray_connection("released-warm-lease", StoredConnectionKind::DynamicWarm);
+    let mut pinned =
+        cached_stray_connection("unrelated-pinned-lease", StoredConnectionKind::Pinned);
+    pinned.valid_until_unix = None;
+    stored.saved_connection = Some(released);
+    stored.pinned_connection = Some(pinned.clone());
+    let store = Arc::new(MemoryStore::new(stored));
+    let api = Arc::new(MockApi::new(0));
+    let mut reply =
+        serde_json::to_value(cleanup_reconciliation(OperationState::Cancelled)).unwrap();
+    reply["invalidated_lease_ids"] = serde_json::json!(["released-warm-lease"]);
+    api.reconcile_responses
+        .lock()
+        .unwrap()
+        .push_back(serde_json::from_value(reply).unwrap());
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let core = support::core(
+        api,
+        store.clone(),
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    );
+
+    assert!(core.retry_pending_stop_cleanup().await.unwrap().is_none());
+    let stored = store.load().unwrap().unwrap();
+    assert!(stored.pending_start.is_none());
+    assert!(stored.saved_connection.is_none());
+    assert_eq!(stored.pinned_connection, Some(pinned));
+    assert_eq!(
+        core.start_saved_stray_offline(1_700_000_001).await.unwrap(),
+        "unrelated-pinned-lease"
+    );
+    assert_eq!(tunnel.starts.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn retired_desktop_start_replay_keeps_the_barrier_until_it_reconciles() {
+    let (core, api, store, _) = desktop_pair_fixture();
+    let mut pending = pending_redundant_cleanup();
+    pending.native_start_attempted = Some(false);
+    pending.cancel_operation_id = None;
+    {
+        let mut data = store.value.lock().unwrap();
+        data.pending_start = Some(pending.clone());
+        data.saved_connection = Some(cached_stray_connection(
+            "released-warm-lease",
+            StoredConnectionKind::DynamicWarm,
+        ));
+    }
+    for _ in 0..2 {
+        api.start_errors
+            .lock()
+            .unwrap()
+            .push_back(CoreApiError::Rejected {
+                code: "connection_no_longer_active".into(),
+                message: "Start was retired on the panel".into(),
+                retry_after_seconds: None,
+            });
+    }
+    api.reconcile_errors
+        .lock()
+        .unwrap()
+        .push_back(CoreApiError::Retryable);
+    let mut receipt = cleanup_reconciliation(OperationState::Terminal);
+    receipt.cancel_requested = false;
+    receipt.invalidated_lease_ids = Some(vec!["released-warm-lease".into()]);
+    api.reconcile_responses.lock().unwrap().push_back(receipt);
+
+    for failed_lookup in [true, false] {
+        let epoch = core.begin_start_attempt();
+        let result = core
+            .desktop_connection_intent_attempt_with_cancellation_epoch(
+                options(),
+                1_700_000_000,
+                true,
+                epoch,
+            )
+            .await;
+        core.finish_start_attempt();
+        if failed_lookup {
+            assert!(
+                matches!(result, Err(CoreError::Api(CoreApiError::Retryable))),
+                "{result:?}"
+            );
+            assert_eq!(
+                store.value.lock().unwrap().pending_start.as_ref(),
+                Some(&pending)
+            );
+        } else {
+            assert!(
+                matches!(result, Err(CoreError::Api(CoreApiError::Rejected {code, ..}))
+                if code == "connection_no_longer_active")
+            );
+            assert!(store.value.lock().unwrap().pending_start.is_none());
+            assert!(store.value.lock().unwrap().saved_connection.is_none());
+        }
+        assert!(matches!(
+            core.start_saved_stray_offline(1_700_000_001).await,
+            Err(CoreError::SavedConnectionUnavailable)
+        ));
+    }
+    let requests = api.reconcile_requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(requests[0].operation_id, pending.operation_id);
+    assert!(!requests[0].cancel_if_absent);
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn failed_auth_refresh_after_replayed_desktop_start_keeps_the_offline_barrier() {
+    let (_, api, store, tunnel) = desktop_pair_fixture();
+    let mut pending = pending_redundant_cleanup();
+    pending.native_start_attempted = Some(false);
+    pending.cancel_operation_id = None;
+    {
+        let mut data = store.value.lock().unwrap();
+        data.pending_start = Some(pending.clone());
+        data.saved_connection = Some(cached_stray_connection(
+            "warm-release-with-lost-reply",
+            StoredConnectionKind::DynamicWarm,
+        ));
+    }
+    api.start_errors
+        .lock()
+        .unwrap()
+        .push_back(CoreApiError::Unauthorized);
+    let local = nelomai_client_core::CoreLocalStop::new(tunnel);
+    let core = PairCore::new(
+        api.clone(),
+        store.clone(),
+        Arc::new(support::TestOwner::new(
+            api.clone(),
+            Arc::new(FailingSaveStore::new(auth())),
+            local.clone(),
+        )),
+        local,
+        Arc::new(MemoryLogger::default()),
+    );
+    let epoch = core.begin_start_attempt();
+    let result = core
+        .desktop_connection_intent_attempt_with_cancellation_epoch(
+            options(),
+            1_700_000_000,
+            true,
+            epoch,
+        )
+        .await;
+    core.finish_start_attempt();
+
+    assert!(matches!(result, Err(CoreError::Storage)), "{result:?}");
+    assert_eq!(api.refresh_calls.load(Ordering::SeqCst), 1);
+    assert!(api.reconcile_requests.lock().unwrap().is_empty());
+    assert_eq!(
+        store.value.lock().unwrap().pending_start.as_ref(),
+        Some(&pending)
+    );
+    assert!(matches!(
+        core.start_saved_stray_offline(1_700_000_001).await,
+        Err(CoreError::SavedConnectionUnavailable)
+    ));
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn ambiguous_redundant_start_retry_replays_exact_request_after_restart() {
+    let (core, api, store, tunnel) = desktop_pair_fixture();
+    api.start_errors
+        .lock()
+        .unwrap()
+        .push_back(CoreApiError::Rejected {
+            code: "connection_retryable".into(),
+            message: "configuration issuance is unconfirmed".into(),
+            retry_after_seconds: Some(2),
+        });
+    let epoch = core.begin_start_attempt();
+    let result = core
+        .desktop_connection_intent_attempt_with_cancellation_epoch(
+            ConnectOptions {
+                probes: reserve_probe("first-candidate"),
+                ..options()
+            },
+            1_700_000_000,
+            true,
+            epoch,
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(CoreError::Api(CoreApiError::Rejected { ref code, .. }))
+            if code == "connection_retryable"
+    ));
+    drop(core);
+
+    let local = nelomai_client_core::CoreLocalStop::new(tunnel.clone());
+    let owner = Arc::new(support::TestOwner::new(
+        api.clone(),
+        Arc::new(MemoryStore::new(auth())),
+        local.clone(),
+    ));
+    let core = PairCore::new(
+        api.clone(),
+        store.clone(),
+        owner,
+        local,
+        Arc::new(MemoryLogger::default()),
+    );
+    let epoch = core.begin_start_attempt();
+    core.desktop_connection_intent_attempt_with_cancellation_epoch(
+        ConnectOptions {
+            probes: reserve_probe("later-candidate"),
+            ..options()
+        },
+        1_700_000_002,
+        true,
+        epoch,
+    )
+    .await
+    .unwrap();
+
+    let requests = api.start_requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    let state = store.value.lock().unwrap();
+    assert!(state.pending_start.is_none());
+    assert_eq!(
+        state
+            .desktop_redundancy
+            .as_ref()
+            .unwrap()
+            .start_operation_id,
+        requests[0].operation_id
+    );
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn stale_probe_on_redundant_start_replay_keeps_retired_warm_peer_behind_barrier() {
+    let (core, api, store, _) = desktop_pair_fixture();
+    let mut pending = pending_redundant_cleanup();
+    pending.cancel_operation_id = None;
+    pending.native_start_attempted = Some(false);
+    {
+        let mut data = store.value.lock().unwrap();
+        data.pending_start = Some(pending.clone());
+        data.saved_connection = Some(cached_stray_connection(
+            "warm-release-with-lost-reply",
+            StoredConnectionKind::DynamicWarm,
+        ));
+    }
+    api.start_errors
+        .lock()
+        .unwrap()
+        .push_back(CoreApiError::Rejected {
+            code: "stale_probe_result".into(),
+            message: "The server measurement expired".into(),
+            retry_after_seconds: None,
+        });
+    let epoch = core.begin_start_attempt();
+    let result = core
+        .desktop_connection_intent_attempt_with_cancellation_epoch(
+            options(),
+            1_700_000_000,
+            true,
+            epoch,
+        )
+        .await;
+    core.finish_start_attempt();
+    assert!(
+        matches!(result, Err(CoreError::Api(CoreApiError::Rejected {code, ..}))
+        if code == "connection_retryable")
+    );
+    {
+        let data = store.value.lock().unwrap();
+        let journal = data.pending_start.as_ref().unwrap();
+        assert_eq!(journal.operation_id, pending.operation_id);
+        assert!(journal.refresh_probes_on_retry);
+    }
+    assert!(matches!(
+        core.start_saved_stray_offline(1_700_000_001).await,
+        Err(CoreError::SavedConnectionUnavailable)
+    ));
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn retired_desktop_start_requires_cleanup_confirmation_before_replacing_the_journal() {
+    for (state, status, requires_confirmation, settled) in [
+        (OperationState::Applied, LeaseStatus::Warm, true, true),
+        (OperationState::Applied, LeaseStatus::Warm, true, false),
+        (OperationState::Terminal, LeaseStatus::Released, true, false),
+        (OperationState::Terminal, LeaseStatus::Warm, false, true),
+        (OperationState::Applied, LeaseStatus::Issued, true, true),
+        (OperationState::Applied, LeaseStatus::Issued, true, false),
+        (OperationState::Cancelled, LeaseStatus::Issued, true, true),
+    ] {
+        let mut stored = auth();
+        let mut pending = pending_redundant_cleanup();
+        pending.native_start_attempted = Some(false);
+        pending.cancel_operation_id = None;
+        stored.pending_start = Some(pending.clone());
+        stored.saved_connection = Some(cached_stray_connection(
+            "old-warm-lease",
+            StoredConnectionKind::DynamicWarm,
+        ));
+        let pinned =
+            cached_stray_connection("unrelated-pinned-lease", StoredConnectionKind::Pinned);
+        stored.pinned_connection = Some(pinned.clone());
+        let store = Arc::new(MemoryStore::new(stored));
+        let api = Arc::new(MockApi::new(0));
+        api.start_errors.lock().unwrap().extend([
+            CoreApiError::Rejected {
+                code: "connection_no_longer_active".into(),
+                message: "The exact Start is already stopped".into(),
+                retry_after_seconds: None,
+            },
+            CoreApiError::Retryable,
+        ]);
+        api.reconcile_responses
+            .lock()
+            .unwrap()
+            .push_back(OperationReconcileResponse {
+                lease_id: Some("retained-primary-lease".into()),
+                lease_status: Some(status),
+                cancel_requested: state == OperationState::Cancelled,
+                invalidated_lease_ids: (!requires_confirmation)
+                    .then(|| vec!["old-warm-lease".into()]),
+                ..cleanup_reconciliation(state)
+            });
+        if requires_confirmation {
+            api.reconcile_responses
+                .lock()
+                .unwrap()
+                .push_back(OperationReconcileResponse {
+                    lease_id: Some("retained-primary-lease".into()),
+                    lease_status: Some(status),
+                    ..cleanup_reconciliation(if settled {
+                        OperationState::Cancelled
+                    } else {
+                        OperationState::Compensating
+                    })
+                });
+        }
+        let core = support::core(
+            api.clone(),
+            store.clone(),
+            Arc::new(MemoryTunnel::default()),
+            Arc::new(MemoryLogger::default()),
+        )
+        .with_retry_policy(RetryPolicy::new(Vec::new()));
+
+        if (state == OperationState::Terminal && !settled) || state == OperationState::Cancelled {
+            let projection = api.reconcile_responses.lock().unwrap()[0].clone();
+            api.reconcile_responses
+                .lock()
+                .unwrap()
+                .push_front(projection);
+            core.reconcile_pending_operation_for_retry().await.unwrap();
+            assert_eq!(
+                store.load().unwrap().unwrap().pending_start,
+                Some(pending.clone())
+            );
+            let mut calls = api.reconcile_requests.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(!calls[0].cancel_if_absent);
+            calls.clear();
+        }
+        let result = core.start_recovery_v2(options(), 1_700_000_000, true).await;
+        if settled {
+            assert!(matches!(
+                result,
+                Err(CoreError::Api(CoreApiError::Retryable))
+            ));
+        } else {
+            assert!(
+                matches!(result, Err(CoreError::Api(CoreApiError::Rejected { ref code, .. }))
+                    if code == "operation_in_progress"),
+                "{result:?}"
+            );
+            let stored = store.load().unwrap().unwrap();
+            assert_eq!(stored.pending_start, Some(pending.clone()));
+            assert_eq!(stored.pinned_connection, Some(pinned.clone()));
+            assert!(matches!(
+                core.start_saved_stray_offline(1_700_000_001).await,
+                Err(CoreError::SavedConnectionUnavailable)
+            ));
+        }
+        let ids = api.operation_ids.lock().unwrap();
+        assert_eq!(ids.len(), if settled { 2 } else { 1 });
+        assert_eq!(ids[0], pending.operation_id);
+        if settled {
+            assert_ne!(ids[0], ids[1]);
+            let stored = store.load().unwrap().unwrap();
+            assert_eq!(stored.pending_start.unwrap().operation_id, ids[1]);
+            assert!(stored.saved_connection.is_none());
+            assert_eq!(stored.pinned_connection, Some(pinned));
+        }
+        let requests = api.reconcile_requests.lock().unwrap();
+        assert_eq!(requests.len(), if requires_confirmation { 2 } else { 1 });
+        assert_eq!(requests[0].operation_id, ids[0]);
+        assert!(!requests[0].cancel_if_absent);
+        if requires_confirmation {
+            let exact_cancel = &requests[1];
+            assert!(exact_cancel.cancel_if_absent);
+            assert_eq!(exact_cancel.operation_id, requests[0].operation_id);
+            assert_eq!(
+                exact_cancel.request_fingerprint,
+                requests[0].request_fingerprint
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn legacy_cancel_replay_retires_the_original_pinned_configuration_only() {
+    for (projected, completed) in [
+        ("reused-pinned-lease", true),
+        ("different-live-lease", false),
+    ] {
+        let mut pending = pending_redundant_cleanup();
+        pending.issued_lease_id = Some("reused-pinned-lease".into());
+        let mut stored = auth();
+        stored.pending_start = Some(pending.clone());
+        stored.pinned_connection = Some(cached_stray_connection(
+            "reused-pinned-lease",
+            StoredConnectionKind::Pinned,
+        ));
+        let fixed = cached_stray_connection("unrelated-fixed-lease", StoredConnectionKind::Fixed);
+        stored.saved_connection = Some(fixed.clone());
+        let store = Arc::new(MemoryStore::new(stored));
+        let api = Arc::new(MockApi::new(0));
+        api.reconcile_responses
+            .lock()
+            .unwrap()
+            .push_back(OperationReconcileResponse {
+                lease_id: Some(projected.into()),
+                lease_status: Some(LeaseStatus::Issued),
+                ..cleanup_reconciliation(OperationState::Cancelled)
+            });
+        let core = support::core(
+            api.clone(),
+            store.clone(),
+            Arc::new(MemoryTunnel::default()),
+            Arc::new(MemoryLogger::default()),
+        );
+
+        let result = core.retry_pending_stop_cleanup().await;
+        assert_eq!(result.is_ok(), completed, "{result:?}");
+        let durable = store.load().unwrap().unwrap();
+        assert_eq!(
+            durable.pending_start,
+            (!completed).then_some(pending.clone())
+        );
+        assert_eq!(durable.saved_connection, Some(fixed));
+        if completed {
+            assert!(durable.pinned_connection.is_none());
+        }
+        let requests = api.reconcile_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].cancel_if_absent);
+        assert_eq!(requests[0].operation_id, pending.operation_id);
+        assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn cancellation_of_legacy_panel_record_keeps_pinned_and_retires_untracked_warm_peer() {
+    let mut stored = auth();
+    stored.pending_start = Some(pending_redundant_cleanup());
+    stored.saved_connection = Some(cached_stray_connection(
+        "previous-warm-lease",
+        StoredConnectionKind::DynamicWarm,
+    ));
+    let mut pinned =
+        cached_stray_connection("unrelated-pinned-lease", StoredConnectionKind::Pinned);
+    pinned.valid_until_unix = None;
+    stored.pinned_connection = Some(pinned.clone());
+    let store = Arc::new(MemoryStore::new(stored));
+    let api = Arc::new(MockApi::new(0));
+    let mut reply =
+        serde_json::to_value(cleanup_reconciliation(OperationState::Cancelled)).unwrap();
+    reply["invalidated_lease_ids"] = serde_json::json!([]);
+    reply["previous_warm_releases_unknown"] = serde_json::json!(true);
+    api.reconcile_responses
+        .lock()
+        .unwrap()
+        .push_back(serde_json::from_value(reply).unwrap());
+
+    let core = support::core(
+        api,
+        store.clone(),
+        Arc::new(MemoryTunnel::default()),
+        Arc::new(MemoryLogger::default()),
+    );
+    assert!(core.retry_pending_stop_cleanup().await.unwrap().is_none());
+    let resolved = store.load().unwrap().unwrap();
+    assert!(resolved.pending_start.is_none());
+    assert!(resolved.saved_connection.is_none());
+    assert_eq!(resolved.pinned_connection, Some(pinned));
+    assert_eq!(
+        core.start_saved_stray_offline(1_700_000_001).await.unwrap(),
+        "unrelated-pinned-lease"
+    );
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn cancelled_start_with_legacy_journal_recovers_failed_ipc_and_native_stop() {
+    let mut stored = auth();
+    let pending = pending_redundant_cleanup();
+    assert!(pending.native_start_attempted.is_none());
+    stored.pending_start = Some(pending.clone());
+    let store = Arc::new(MemoryStore::new(stored));
+    let api = Arc::new(MockApi::new(0));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    tunnel.status_failures.store(1, Ordering::SeqCst);
+    *tunnel.status.lock().unwrap() = TunnelStatus::Failed;
+    let core = support::core(
+        api.clone(),
+        store.clone(),
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    );
+
+    assert!(matches!(
+        core.retry_pending_stop_cleanup().await,
+        Err(CoreError::Tunnel(_))
+    ));
+    assert!(api.reconcile_requests.lock().unwrap().is_empty());
+    assert_eq!(
+        store.load().unwrap().unwrap().pending_start,
+        Some(pending.clone())
+    );
+    assert!(core.retry_pending_stop_cleanup().await.unwrap().is_none());
+    assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+    assert_eq!(tunnel.stops.load(Ordering::SeqCst), 1);
+    assert!(store.load().unwrap().unwrap().pending_start.is_none());
+    let requests = api.reconcile_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].operation_id, pending.operation_id);
+    assert!(requests[0].cancel_if_absent);
 }
 
 #[tokio::test]

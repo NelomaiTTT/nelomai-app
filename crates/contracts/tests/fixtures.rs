@@ -736,6 +736,31 @@ fn split_tunnel_debug_omits_packages_names_and_cidrs() {
 }
 
 #[test]
+fn bootstrap_connection_async_stop_extension_is_optional_and_typed() {
+    let mut value: Value = serde_json::from_str(&fixture("valid/bootstrap.json")).unwrap();
+    for (field, expected) in [
+        (None, Some(false)),
+        (Some(Value::Bool(false)), Some(false)),
+        (Some(Value::Bool(true)), Some(true)),
+        (Some(Value::String("true".into())), None),
+        (Some(Value::Null), None),
+    ] {
+        if let Some(field) = field {
+            value["connection"]["async_stop_v1"] = field;
+        }
+        assert_eq!(
+            schema_is_valid("bootstrap.schema.json", &value),
+            expected.is_some()
+        );
+        let parsed = serde_json::from_value::<Bootstrap>(value.clone());
+        assert_eq!(
+            parsed.ok().map(|b| b.connection.unwrap().async_stop_v1),
+            expected
+        );
+    }
+}
+
+#[test]
 fn async_stop_extension_is_optional_and_typed() {
     let mut start: Value =
         serde_json::from_str(&fixture("valid/connection-start-redundant-response.json")).unwrap();

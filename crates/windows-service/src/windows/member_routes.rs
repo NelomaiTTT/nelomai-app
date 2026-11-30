@@ -8,19 +8,19 @@
 
 use crate::member_routes::{conflict, validate_route, NativeProof, Row, RowIo, MAX_TABLE_ROWS};
 use ipnet::IpNet;
-use nelomai_client_tunnel::redundancy::network::{RouteScope, RouteValue};
+use nelomai_client_tunnel::redundancy::network::{RouteScope, RouteValue, WindowsRouteNotRead};
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_NOT_FOUND, NO_ERROR},
+    Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR},
     NetworkManagement::{
         IpHelper::{
             CreateIpForwardEntry2, DeleteIpForwardEntry2, FreeMibTable, GetBestRoute2,
-            GetIpForwardTable2, InitializeIpForwardEntry, SetIpForwardEntry2, IP_ADDRESS_PREFIX,
-            MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+            GetIpForwardEntry2, GetIpForwardTable2, InitializeIpForwardEntry, SetIpForwardEntry2,
+            IP_ADDRESS_PREFIX, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
         },
         Ndis::NET_LUID_LH,
     },
@@ -54,61 +54,42 @@ pub(crate) fn best_route(address: IpAddr) -> io::Result<Row> {
     decode_row(&route, decode_prefix(&route)?)
 }
 
+/// Read only the retained forwarding path. Other gateways at this prefix
+/// have independent native keys, and unrelated bypasses must stay unobserved.
+pub(super) fn read_retained(row: &Row) -> io::Result<Row> {
+    read_retained_with(row, |raw| unsafe { GetIpForwardEntry2(raw) })
+}
+
+fn read_retained_with(
+    row: &Row,
+    query: impl FnOnce(&mut MIB_IPFORWARD_ROW2) -> u32,
+) -> io::Result<Row> {
+    let route = &row.route;
+    validate_route(route, route.destination, route.interface)?;
+    if row.luid == 0 {
+        return Err(conflict());
+    }
+    let mut raw = MIB_IPFORWARD_ROW2::default();
+    set_route_key(&mut raw, route, row.luid);
+    status(query(&mut raw))?;
+    decode_row(&raw, decode_prefix(&raw)?)
+}
+
 impl RowIo for NativeRowIo {
     fn read(&mut self, destination: IpNet, index: u32) -> io::Result<Vec<Row>> {
+        #[cfg(test)]
+        if super::member_worker_factory_native_tests::fail_cold_nested_read(destination, index) {
+            let error = io::Error::from_raw_os_error(
+                windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY as i32,
+            );
+            return Err(io::Error::new(error.kind(), WindowsRouteNotRead(error)));
+        }
         Ok(self.read_many(&[(destination, index)])?.pop().unwrap())
     }
     fn read_many(&mut self, keys: &[(IpNet, u32)]) -> io::Result<Vec<Vec<Row>>> {
-        if keys.iter().any(|(d, i)| *i == 0 || *d != d.trunc()) {
-            return Err(conflict());
-        }
-        let mut result = vec![Vec::new(); keys.len()];
-        for ipv4 in [true, false] {
-            if !keys.iter().any(|(d, _)| d.addr().is_ipv4() == ipv4) {
-                continue;
-            }
-            let mut raw = ptr::null_mut();
-            let code =
-                unsafe { GetIpForwardTable2(if ipv4 { AF_INET } else { AF_INET6 }, &mut raw) };
-            let memory = TableMemory(raw);
-            if code == ERROR_NOT_FOUND {
-                continue;
-            }
-            status(code)?;
-            if memory.0.is_null() {
-                return Err(conflict());
-            }
-            // Preserve SDK alignment/padding and the zero-entry allocation contract.
-            let count = unsafe { ptr::addr_of!((*memory.0).NumEntries).read() } as usize;
-            if count > MAX_TABLE_ROWS {
-                return Err(conflict());
-            }
-            if count == 0 {
-                continue;
-            }
-            let first = unsafe { ptr::addr_of!((*memory.0).Table).cast::<MIB_IPFORWARD_ROW2>() };
-            for raw in unsafe { std::slice::from_raw_parts(first, count) } {
-                if !keys
-                    .iter()
-                    .any(|(d, i)| d.addr().is_ipv4() == ipv4 && raw.InterfaceIndex == *i)
-                {
-                    continue;
-                }
-                let prefix = decode_prefix(raw)?;
-                if prefix.addr().is_ipv4() != ipv4 {
-                    return Err(conflict());
-                }
-                for (n, (destination, index)) in keys.iter().enumerate() {
-                    if raw.InterfaceIndex == *index && prefix == *destination {
-                        result[n].push(decode_row(raw, prefix)?);
-                        if result[n].len() > 1 {
-                            return Err(conflict());
-                        }
-                    }
-                }
-            }
-        }
-        Ok(result)
+        read_route_tables(keys, |family, table| unsafe {
+            GetIpForwardTable2(family, table)
+        })
     }
     fn create(&mut self, row: &Row) -> io::Result<()> {
         let row = encode_row(row)?;
@@ -116,6 +97,9 @@ impl RowIo for NativeRowIo {
         #[cfg(test)]
         super::member_carrier_factory_test_os::route_created();
         Ok(())
+    }
+    fn create_conflict(error: &io::Error) -> bool {
+        error.raw_os_error() == Some(ERROR_OBJECT_ALREADY_EXISTS as i32)
     }
     fn delete(&mut self, row: &Row) -> io::Result<()> {
         let row = encode_row(row)?;
@@ -126,6 +110,74 @@ impl RowIo for NativeRowIo {
         let row = encode_row(row)?;
         status(unsafe { SetIpForwardEntry2(&row) })
     }
+}
+
+fn read_route_tables(
+    keys: &[(IpNet, u32)],
+    mut query: impl FnMut(
+        windows_sys::Win32::Networking::WinSock::ADDRESS_FAMILY,
+        *mut *mut MIB_IPFORWARD_TABLE2,
+    ) -> u32,
+) -> io::Result<Vec<Vec<Row>>> {
+    if keys.iter().any(|(d, i)| *i == 0 || *d != d.trunc()) {
+        return Err(conflict());
+    }
+    let mut result = vec![Vec::new(); keys.len()];
+    let families = [true, false].into_iter().filter(|ipv4| {
+        keys.iter()
+            .any(|(destination, _)| destination.addr().is_ipv4() == *ipv4)
+    });
+    for (position, ipv4) in families.enumerate() {
+        let mut raw = ptr::null_mut();
+        let code = query(if ipv4 { AF_INET } else { AF_INET6 }, &mut raw);
+        let memory = TableMemory(raw);
+        if code == ERROR_NOT_FOUND {
+            continue;
+        }
+        status(code).map_err(|error| {
+            // ERROR_NOT_FOUND from a previous family already observed absence.
+            if position == 0 {
+                io::Error::new(error.kind(), WindowsRouteNotRead(error))
+            } else {
+                error
+            }
+        })?;
+        if memory.0.is_null() {
+            return Err(conflict());
+        }
+        // Preserve SDK alignment/padding and the zero-entry allocation contract.
+        let count = unsafe { ptr::addr_of!((*memory.0).NumEntries).read() } as usize;
+        if count > MAX_TABLE_ROWS {
+            return Err(conflict());
+        }
+        if count == 0 {
+            continue;
+        }
+        let first = unsafe { ptr::addr_of!((*memory.0).Table).cast::<MIB_IPFORWARD_ROW2>() };
+        for raw in unsafe { std::slice::from_raw_parts(first, count) } {
+            if !keys
+                .iter()
+                .any(|(d, i)| d.addr().is_ipv4() == ipv4 && raw.InterfaceIndex == *i)
+            {
+                continue;
+            }
+            let prefix = decode_prefix(raw)?;
+            if prefix.addr().is_ipv4() != ipv4 {
+                return Err(conflict());
+            }
+            for (n, (destination, index)) in keys.iter().enumerate() {
+                if raw.InterfaceIndex == *index && prefix == *destination {
+                    result[n].push(decode_row(raw, prefix)?);
+                    if result[n].len() > 1 {
+                        return Err(conflict());
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    super::member_worker_factory_native_tests::observed_cold_rows(keys, &result);
+    Ok(result)
 }
 
 struct TableMemory(*mut MIB_IPFORWARD_TABLE2);
@@ -197,18 +249,7 @@ fn encode_row(row: &Row) -> io::Result<MIB_IPFORWARD_ROW2> {
     }
     let mut raw = MIB_IPFORWARD_ROW2::default();
     unsafe { InitializeIpForwardEntry(&mut raw) };
-    raw.InterfaceIndex = r.interface;
-    raw.InterfaceLuid = NET_LUID_LH { Value: row.luid };
-    raw.DestinationPrefix = IP_ADDRESS_PREFIX {
-        Prefix: encode_address(r.destination.addr(), r.interface),
-        PrefixLength: r.destination.prefix_len(),
-    };
-    let unspecified = if r.destination.addr().is_ipv4() {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-    } else {
-        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-    };
-    raw.NextHop = encode_address(r.gateway.unwrap_or(unspecified), r.interface);
+    set_route_key(&mut raw, r, row.luid);
     raw.Metric = r.metric;
     raw.Protocol = MIB_IPPROTO_NETMGMT;
     // Do not inherit InitializeIpForwardEntry's flag/sentinel defaults.
@@ -221,6 +262,21 @@ fn encode_row(row: &Row) -> io::Result<MIB_IPFORWARD_ROW2> {
     raw.Immortal = false;
     raw.Origin = NlroManual; // readback enforced; Origin/Age are stack-owned.
     Ok(raw)
+}
+
+fn set_route_key(raw: &mut MIB_IPFORWARD_ROW2, route: &RouteValue, luid: u64) {
+    raw.InterfaceIndex = route.interface;
+    raw.InterfaceLuid = NET_LUID_LH { Value: luid };
+    raw.DestinationPrefix = IP_ADDRESS_PREFIX {
+        Prefix: encode_address(route.destination.addr(), route.interface),
+        PrefixLength: route.destination.prefix_len(),
+    };
+    let unspecified = if route.destination.addr().is_ipv4() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    };
+    raw.NextHop = encode_address(route.gateway.unwrap_or(unspecified), route.interface);
 }
 
 fn encode_address(address: IpAddr, index: u32) -> SOCKADDR_INET {
@@ -281,6 +337,100 @@ fn decode_address(raw: &SOCKADDR_INET, index: u32) -> io::Result<IpAddr> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retained_lookup_requests_one_exact_path_and_preserves_its_native_metadata() {
+        for (prefix, gateway) in [
+            ("0.0.0.0/0", Some("192.0.2.1")),
+            ("0.0.0.0/0", Some("192.0.2.2")),
+            ("2001:db8::/64", Some("fe80::1")),
+            ("192.0.2.0/24", None),
+            ("fe80::/64", None),
+        ] {
+            let destination: IpNet = prefix.parse().unwrap();
+            let gateway = gateway.map(|s| s.parse().unwrap());
+            let proof = NativeProof {
+                index: 7,
+                luid: 700,
+            };
+            let mut path = Row::static_route(
+                RouteValue {
+                    destination,
+                    scope: RouteScope::WindowsInterface(7),
+                    interface: 7,
+                    gateway,
+                    metric: 17,
+                },
+                proof,
+            );
+            // Physical routes may be learned from DHCP or the local stack.
+            path.protocol = 19;
+            path.site_prefix_length = 3;
+            path.flags[3] = 1;
+            let seen = read_retained_with(&path, |raw| {
+                assert_eq!(decode_prefix(raw).unwrap(), destination);
+                assert_eq!(raw.InterfaceIndex, 7);
+                assert_eq!(unsafe { raw.InterfaceLuid.Value }, 700);
+                let hop = decode_address(&raw.NextHop, 7).unwrap();
+                assert_eq!((!hop.is_unspecified()).then_some(hop), gateway);
+                assert_eq!(hop.is_ipv4(), destination.addr().is_ipv4());
+                raw.Metric = 17;
+                raw.Protocol = 19;
+                raw.SitePrefixLength = 3;
+                raw.ValidLifetime = u32::MAX;
+                raw.PreferredLifetime = u32::MAX;
+                raw.Immortal = true;
+                NO_ERROR
+            })
+            .unwrap();
+            assert_eq!(seen, path);
+            let err = read_retained_with(&path, |_| ERROR_NOT_FOUND).unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(ERROR_NOT_FOUND as i32));
+        }
+    }
+
+    #[test]
+    fn unread_marker_requires_failure_of_the_first_requested_family() {
+        use windows_sys::Win32::Foundation::ERROR_NOT_ENOUGH_MEMORY;
+        for (prefixes, expected, first_absent) in [
+            (
+                vec!["198.51.100.7/32", "203.0.113.8/32"],
+                vec![AF_INET],
+                false,
+            ),
+            (
+                vec!["2001:db8::1/128", "2001:db8::2/128"],
+                vec![AF_INET6],
+                false,
+            ),
+            (
+                vec!["2001:db8::1/128", "198.51.100.7/32"],
+                vec![AF_INET, AF_INET6],
+                true,
+            ),
+        ] {
+            let keys = prefixes
+                .into_iter()
+                .map(|p| (p.parse().unwrap(), 7))
+                .collect::<Vec<_>>();
+            let mut called = Vec::new();
+            let error = read_route_tables(&keys, |family, _| {
+                called.push(family);
+                if first_absent && called.len() == 1 {
+                    ERROR_NOT_FOUND
+                } else {
+                    ERROR_NOT_ENOUGH_MEMORY
+                }
+            })
+            .unwrap_err();
+            assert_eq!(called, expected);
+            assert_eq!(
+                error
+                    .get_ref()
+                    .is_some_and(|e| e.is::<WindowsRouteNotRead>()),
+                !first_absent
+            );
+        }
+    }
     use super::*;
     // Pure conversion tests only. No IP Helper entry points (even Initialize)
     // are called; these compile in the Windows cross-check, never run on host.

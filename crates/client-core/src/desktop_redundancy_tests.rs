@@ -783,8 +783,9 @@ mod live_split_refresh {
     use async_trait::async_trait;
     use nelomai_client_api::{AccessSnapshot, RuntimeAuthState, RuntimeLogin};
     use nelomai_client_storage::{
-        MemorySplitTunnelStore, RuntimeAuthScope, RuntimePaths, RuntimeStateStore, RuntimeStateV1,
-        SplitTunnelStore, StorageError, StoredSplitTunnelDomainResolution, StoredSplitTunnelState,
+        MemorySplitTunnelStore, RuntimeAuthScope, RuntimeOperationalStore, RuntimePaths,
+        RuntimeRecordOwner, RuntimeStateStore, RuntimeStateV1, SplitTunnelStore, StorageError,
+        StoredCompatibility, StoredSplitTunnelDomainResolution, StoredSplitTunnelState,
     };
     use nelomai_client_tunnel::{
         DesktopTunnelOptions, TunnelCapabilities, TunnelController, TunnelError, TunnelOptions,
@@ -799,6 +800,7 @@ mod live_split_refresh {
 
     #[derive(Default)]
     struct Api {
+        start: Mutex<Option<ConnectionStartResponse>>,
         policy: Mutex<Option<SplitTunnelPolicy>>,
         bootstrap: Mutex<Option<Bootstrap>>,
         offline: std::sync::atomic::AtomicBool,
@@ -815,12 +817,26 @@ mod live_split_refresh {
                 .clone()
                 .expect("unexpected bootstrap"))
         }
+        async fn report_redundant_role(
+            &self,
+            _: &AccessSnapshot,
+            request: &RedundantRoleRequest,
+        ) -> Result<RedundantRoleResponse, CoreApiError> {
+            assert_eq!(request.active_lease_id, A);
+            Ok(RedundantRoleResponse {
+                api_version: fixture().api_version,
+                request_id: "primary-report".into(),
+                action: RedundantRoleAction::Acknowledged,
+                local_active_lease_id: A.into(),
+                session: view(&both(&pair())),
+            })
+        }
         async fn start_connection(
             &self,
             _: &AccessSnapshot,
             _: &ConnectionStartRequest,
         ) -> Result<ConnectionStartResponse, CoreApiError> {
-            panic!("no Start")
+            Ok(self.start.lock().unwrap().take().expect("unexpected Start"))
         }
         async fn stop_connection(
             &self,
@@ -899,7 +915,7 @@ mod live_split_refresh {
     #[async_trait]
     impl RuntimeAuthProvider for Auth {
         async fn state(&self) -> Result<RuntimeAuthState, CoreError> {
-            unreachable!()
+            Ok(RuntimeAuthState::Active)
         }
         async fn login(&self, _: RuntimeLogin) -> Result<AccessSnapshot, CoreError> {
             unreachable!()
@@ -911,20 +927,104 @@ mod live_split_refresh {
             unreachable!()
         }
     }
-    struct Runtime {
-        paths: RuntimePaths,
-        value: Mutex<RuntimeStateV1>,
+    struct CompatibilitySavePause {
+        observed_at: i64,
+        entered: tokio::sync::oneshot::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
     }
-    impl RuntimeStateStore for Runtime {
+
+    struct RuntimeMemory {
+        paths: RuntimePaths,
+        value: Arc<Mutex<RuntimeStateV1>>,
+    }
+    impl RuntimeStateStore for RuntimeMemory {
         fn paths(&self) -> &RuntimePaths {
             &self.paths
         }
         fn load(&self) -> Result<Option<RuntimeStateV1>, StorageError> {
             Ok(Some(self.value.lock().unwrap().clone()))
         }
-        fn save(&self, v: &RuntimeStateV1) -> Result<(), StorageError> {
-            *self.value.lock().unwrap() = v.clone();
+        fn save(&self, value: &RuntimeStateV1) -> Result<(), StorageError> {
+            *self.value.lock().unwrap() = value.clone();
             Ok(())
+        }
+    }
+
+    struct Runtime {
+        value: Arc<Mutex<RuntimeStateV1>>,
+        operational: RuntimeOperationalStore<RuntimeMemory>,
+        read_failures: Mutex<Option<(usize, usize)>>,
+        compatibility_save_pause: Mutex<Option<CompatibilitySavePause>>,
+    }
+    impl Runtime {
+        fn pause_before_compatibility_save(&self, observed_at: Option<i64>) {
+            let pause = {
+                let mut slot = self.compatibility_save_pause.lock().unwrap();
+                if slot
+                    .as_ref()
+                    .is_some_and(|pause| Some(pause.observed_at) == observed_at)
+                {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(pause) = pause {
+                pause.entered.send(()).unwrap();
+                pause
+                    .resume
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            }
+        }
+    }
+    impl RuntimeStateStore for Runtime {
+        fn paths(&self) -> &RuntimePaths {
+            self.operational.paths()
+        }
+        fn load(&self) -> Result<Option<RuntimeStateV1>, StorageError> {
+            let mut remaining = self.read_failures.lock().unwrap();
+            if let Some((successful_reads, failures)) = *remaining {
+                if successful_reads == 0 {
+                    *remaining = (failures > 1).then(|| (0, failures - 1));
+                    return Err(std::io::Error::other("temporary runtime read failure").into());
+                }
+                *remaining = Some((successful_reads - 1, failures));
+            }
+            self.operational.load()
+        }
+        fn save(&self, value: &RuntimeStateV1) -> Result<(), StorageError> {
+            self.pause_before_compatibility_save(
+                value
+                    .compatibility
+                    .as_ref()
+                    .map(|saved| saved.observed_at_unix),
+            );
+            self.operational.save(value)
+        }
+        fn save_bootstrap(
+            &self,
+            expected: &RuntimeStateV1,
+            compatibility: StoredCompatibility,
+            connection: Option<&Connection>,
+        ) -> Result<RuntimeStateV1, StorageError> {
+            self.pause_before_compatibility_save(Some(compatibility.observed_at_unix));
+            self.operational
+                .save_bootstrap(expected, compatibility, connection)
+        }
+
+        fn save_desktop_redundancy(
+            &self,
+            expected: &RuntimeStateV1,
+            pair: &StoredDesktopRedundancy,
+        ) -> Result<RuntimeStateV1, StorageError> {
+            self.pause_before_compatibility_save(
+                expected
+                    .compatibility
+                    .as_ref()
+                    .map(|saved| saved.observed_at_unix),
+            );
+            self.operational.save_desktop_redundancy(expected, pair)
         }
     }
     struct Log;
@@ -935,19 +1035,41 @@ mod live_split_refresh {
     enum RefreshReply {
         #[default]
         Ack,
+        Rejected,
         Lost,
         Invalid,
         Pending,
     }
+    #[derive(Clone, Copy)]
+    enum BootstrapProjection {
+        Primary,
+        Standby,
+        UnscopedStandby,
+        ForeignSession,
+        Nonmember,
+        NewGeneration,
+    }
     enum RefreshCase<'a> {
         Live,
+        BootstrapAfterAttach {
+            fail_owner_read: bool,
+            via_state: bool,
+        },
+        BootstrapSingleton,
+        BootstrapAfterPrimaryReplacement {
+            unconfirmed: bool,
+        },
+        RetryDomain(RefreshReply, BootstrapProjection, bool),
         WakeDuringStatus,
         #[cfg(target_os = "macos")]
         QueuedRefresh(QueuedRefreshSource),
         WakeDuringForcedSync,
         WakeDuringOfflineSync,
         WakeDuringSinglePolicyPreparation,
-        Restored(&'a str),
+        Restored {
+            resolution: &'a str,
+            fail_owner_read: bool,
+        },
         Ambiguous(RefreshReply),
         StalledSettings,
         BackgroundAfterStall,
@@ -973,8 +1095,10 @@ mod live_split_refresh {
     struct Tunnel {
         platform: TunnelPlatform,
         snapshot: Mutex<Snapshot>,
+        status: Mutex<TunnelStatus>,
         applied: Mutex<Vec<DesktopTunnelOptions>>,
         next_reply: Mutex<RefreshReply>,
+        pause_plain_status: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
         wake_during_status: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
         wake_during_capabilities: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
         #[cfg(target_os = "macos")]
@@ -986,6 +1110,9 @@ mod live_split_refresh {
     }
     #[async_trait]
     impl TunnelController for Tunnel {
+        async fn desktop_redundancy_supported(&self) -> Result<bool, TunnelError> {
+            Ok(true)
+        }
         async fn capabilities(&self) -> Result<TunnelCapabilities, TunnelError> {
             if let Some(ready) = self.wake_during_capabilities.lock().unwrap().take() {
                 ready.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1003,7 +1130,11 @@ mod live_split_refresh {
             panic!("retained pair must not Stop")
         }
         async fn status(&self) -> Result<TunnelStatus, TunnelError> {
-            Ok(TunnelStatus::Running)
+            let pause = self.pause_plain_status.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.await.unwrap();
+            }
+            Ok(*self.status.lock().unwrap())
         }
         #[cfg(target_os = "macos")]
         async fn desktop_redundancy_command_guarded(
@@ -1011,6 +1142,10 @@ mod live_split_refresh {
             command: Command,
             mut guard: nelomai_client_tunnel::WakeDispatchGuard,
         ) -> Result<Snapshot, TunnelError> {
+            if matches!(command, Command::Attach { .. }) {
+                assert!(guard.is_current());
+                return self.desktop_redundancy_command(command).await;
+            }
             assert!(matches!(&command, Command::RefreshSplitTunnel { .. }));
             self.queued_wakes.lock().unwrap().push(guard.wake_stamp());
             let stop = guard
@@ -1037,6 +1172,34 @@ mod live_split_refresh {
                 let mut snapshot = self.snapshot.lock().unwrap();
                 let mut reply = RefreshReply::Ack;
                 match wire["action"].as_str().unwrap() {
+                    "start" => {
+                        assert_eq!(
+                            wire["options"]["excludedIpv4Cidrs"],
+                            serde_json::json!(["198.51.100.10/32"])
+                        );
+                        *snapshot = primary_snapshot(&pair());
+                        snapshot.session.scope =
+                            serde_json::from_value(wire["scope"].clone()).unwrap();
+                        *self.status.lock().unwrap() = TunnelStatus::Running;
+                    }
+                    "attach" => {
+                        if matches!(
+                            std::mem::take(&mut *self.next_reply.lock().unwrap()),
+                            RefreshReply::Rejected
+                        ) {
+                            return Err(TunnelError::Backend("attach_rejected".into()));
+                        }
+                        assert_eq!(
+                            wire["scope"],
+                            serde_json::to_value(&snapshot.session.scope).unwrap()
+                        );
+                        snapshot.leases[1] =
+                            Some(wire["member"]["lease_id"].as_str().unwrap().into());
+                        snapshot.current_leases[1] = snapshot.leases[1].clone();
+                        snapshot.session.installed[1] = true;
+                        snapshot.session.committed[1] = true;
+                        snapshot.session.local_revision += 1;
+                    }
                     "status" => {
                         if let Some(ready) = self.wake_during_status.lock().unwrap().take() {
                             ready.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1060,8 +1223,10 @@ mod live_split_refresh {
                             .lock()
                             .unwrap()
                             .push(serde_json::from_value(wire["options"].clone()).unwrap());
-                        snapshot.session.local_revision += 1;
                         reply = std::mem::take(&mut *self.next_reply.lock().unwrap());
+                        if !matches!(reply, RefreshReply::Rejected) {
+                            snapshot.session.local_revision += 1;
+                        }
                     }
                     other => panic!("unexpected pair command {other}"),
                 }
@@ -1069,6 +1234,9 @@ mod live_split_refresh {
             };
             match reply {
                 RefreshReply::Ack => Ok(response),
+                RefreshReply::Rejected => {
+                    Err(TunnelError::Backend("redundant_actor_failed".into()))
+                }
                 RefreshReply::Lost => Err(TunnelError::Backend("lost_refresh_ack".into())),
                 RefreshReply::Invalid => {
                     response.session.local_revision += 1;
@@ -1115,11 +1283,140 @@ mod live_split_refresh {
     }
 
     #[tokio::test]
+    async fn windows_domain_refresh_retry_preserves_prior_answers_at_same_revision() {
+        for projection in [
+            BootstrapProjection::Primary,
+            BootstrapProjection::Standby,
+            BootstrapProjection::UnscopedStandby,
+        ] {
+            for fail_owner_read in [false, true] {
+                retained_pair_refresh_case(
+                    TunnelPlatform::Windows,
+                    RefreshCase::RetryDomain(RefreshReply::Rejected, projection, fail_owner_read),
+                )
+                .await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_owner_read_failure_preserves_confirmed_singleton() {
+        retained_pair_refresh_case(TunnelPlatform::Windows, RefreshCase::BootstrapSingleton).await;
+    }
+
+    #[tokio::test]
+    async fn windows_bootstrap_of_newly_attached_member_keeps_confirmed_routes() {
+        for (fail_owner_read, via_state) in [(false, false), (true, false), (true, true)] {
+            retained_pair_refresh_case(
+                TunnelPlatform::Windows,
+                RefreshCase::BootstrapAfterAttach {
+                    fail_owner_read,
+                    via_state,
+                },
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_bootstrap_on_b_after_replacing_a_keeps_only_confirmed_routes() {
+        for unconfirmed in [false, true] {
+            retained_pair_refresh_case(
+                TunnelPlatform::Windows,
+                RefreshCase::BootstrapAfterPrimaryReplacement { unconfirmed },
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_first_refresh_after_replacing_a_preserves_routes_from_start() {
+        check_first_refresh_after_replacement(OwnerReadOutage::None).await;
+    }
+
+    #[tokio::test]
+    async fn windows_first_refresh_after_replacing_a_with_bootstrap_owner_reads_unavailable() {
+        check_first_refresh_after_replacement(OwnerReadOutage::Bootstrap).await;
+    }
+
+    #[tokio::test]
+    async fn windows_first_refresh_after_replacing_a_with_deferred_owner_reads_unavailable() {
+        check_first_refresh_after_replacement(OwnerReadOutage::Deferred).await;
+    }
+
+    #[derive(Clone, Copy)]
+    enum OwnerReadOutage {
+        None,
+        Bootstrap,
+        Deferred,
+    }
+
+    async fn check_first_refresh_after_replacement(outage: OwnerReadOutage) {
+        // A projection of retired A still matches the lone member in the Start
+        // receipt. The protected C/B map must override that stale membership.
+        for (new_generation, projected_lease) in [(false, B), (true, B), (false, A)] {
+            let (core, split) = retained_pair_fixture(TunnelPlatform::Windows, &RefreshCase::Live);
+            Box::pin(first_refresh_after_replacement(
+                &core,
+                &split,
+                new_generation,
+                projected_lease,
+                outage,
+            ))
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_domain_refresh_retry_requires_new_plan_after_lost_ack() {
+        retained_pair_refresh_case(
+            TunnelPlatform::Windows,
+            RefreshCase::RetryDomain(RefreshReply::Lost, BootstrapProjection::Standby, false),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn windows_domain_refresh_retry_rejects_foreign_session_projection() {
+        for projection in [
+            BootstrapProjection::ForeignSession,
+            BootstrapProjection::Nonmember,
+            BootstrapProjection::NewGeneration,
+        ] {
+            for fail_owner_read in [false, true] {
+                retained_pair_refresh_case(
+                    TunnelPlatform::Windows,
+                    RefreshCase::RetryDomain(RefreshReply::Rejected, projection, fail_owner_read),
+                )
+                .await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn bootstrap_retained_split_recipe_requires_native_ack_even_with_equal_routes() {
         for resolution in ["198.51.100.10/32", "203.0.113.9/32"] {
-            retained_pair_refresh_case(TunnelPlatform::Windows, RefreshCase::Restored(resolution))
-                .await;
+            retained_pair_refresh_case(
+                TunnelPlatform::Windows,
+                RefreshCase::Restored {
+                    resolution,
+                    fail_owner_read: false,
+                },
+            )
+            .await;
         }
+    }
+
+    #[tokio::test]
+    async fn bootstrap_runtime_read_failure_requires_native_ack_for_disk_split_recipe() {
+        retained_pair_refresh_case(
+            TunnelPlatform::Windows,
+            RefreshCase::Restored {
+                resolution: "198.51.100.10/32",
+                fail_owner_read: true,
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -1337,9 +1634,621 @@ mod live_split_refresh {
         }
     }
 
-    async fn retained_pair_refresh_case(platform: TunnelPlatform, case: RefreshCase<'_>) {
+    fn restore_singleton(stored: &mut RuntimeStateV1, pair: &StoredDesktopRedundancy) {
+        stored.desktop_redundancy = None;
+        stored.saved_connection = Some(nelomai_client_storage::StoredConnection {
+            lease_id: pair.connection.lease_id.clone(),
+            pool_id: pair.connection.pool_id.clone(),
+            layer: pair.connection.layer,
+            tic_connection_mode: pair.connection.tic_connection_mode,
+            route_mode: pair.connection.route_mode,
+            egress_mode: pair.connection.egress_mode,
+            probe_url: None,
+            kind: nelomai_client_storage::StoredConnectionKind::DynamicWarm,
+            configuration: configuration().expose().into(),
+            valid_until_unix: Some(1000),
+        });
+    }
+
+    // Keep the multi-scenario fixture off the Tokio test thread's stack.
+    fn retained_pair_refresh_case(
+        platform: TunnelPlatform,
+        case: RefreshCase<'_>,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = ()> + '_>> {
+        Box::pin(run_retained_pair_refresh_case(platform, case))
+    }
+
+    // Project the completed helper and protected-store transition after
+    // promotion of B and commit of candidate C in slot A.
+    fn replace_primary(core: &TestCore, new_generation: bool) -> Snapshot {
+        let mut runtime = core.store.value.lock().unwrap();
+        let pair = runtime.desktop_redundancy.as_mut().unwrap();
+        let mut snapshot = core.tunnel.snapshot.lock().unwrap();
+        if new_generation {
+            snapshot.session.scope.connection_generation += 1;
+            pair.connection_generation += 1;
+        }
+        snapshot.session.active = Slot::B;
+        snapshot.session.role_generation += 1;
+        snapshot.session.membership_generation += 1;
+        snapshot.session.local_revision += 6;
+        snapshot.session.installed = [true; 2];
+        snapshot.session.committed = [true; 2];
+        snapshot.standby_ready = true;
+        snapshot.leases = [Some(C.into()), Some(B.into())];
+        snapshot.current_leases = snapshot.leases.clone();
+        pair.connection.lease_id = C.into();
+        pair.session.role_generation = snapshot.session.role_generation;
+        pair.session.membership_generation = snapshot.session.membership_generation;
+        validate_snapshot(pair, RT, &snapshot).unwrap();
+        snapshot.clone()
+    }
+
+    async fn start_and_attach_pair(core: &TestCore, split: &MemorySplitTunnelStore) {
         let pair = pair();
-        let before = both(&pair);
+        let runtime = &core.store;
+        let tunnel = &core.tunnel;
+        let api = &core.api;
+        // A numeric host has a deterministic OS resolver answer during real Start.
+        let mut cached = split.load().unwrap();
+        cached.cached_policy.as_mut().unwrap().address_rules[0].value = "198.51.100.10".into();
+        cached.domain_resolutions.clear();
+        split.save(&cached).unwrap();
+        runtime.value.lock().unwrap().desktop_redundancy = None;
+        *tunnel.status.lock().unwrap() = TunnelStatus::Stopped;
+        let mut response = fixture();
+        response.connection = pair.connection.clone();
+        response.configuration = configuration().expose().into();
+        response.redundancy = Some(pair.session.clone());
+        *api.start.lock().unwrap() = Some(response);
+        let epoch = core.begin_start_attempt();
+        Box::pin(
+            core.desktop_connection_intent_attempt_with_cancellation_epoch(
+                crate::ConnectOptions {
+                    layer: pair.connection.layer,
+                    route_mode: pair.connection.route_mode,
+                    tic_connection_mode: pair.connection.tic_connection_mode,
+                    egress_mode: pair.connection.egress_mode,
+                    probes: vec![],
+                    allow_alternate: false,
+                },
+                100,
+                true,
+                epoch,
+            ),
+        )
+        .await
+        .unwrap();
+        core.finish_start_attempt();
+        Box::pin(core.desktop_redundancy_tick(vec![]))
+            .await
+            .unwrap();
+        *tunnel.next_reply.lock().unwrap() = RefreshReply::Rejected;
+        assert!(matches!(
+            Box::pin(core.desktop_redundancy_tick(vec![])).await,
+            Err(CoreError::Tunnel(code)) if code == "attach_rejected"
+        ));
+        assert_eq!(core.state().await.phase, crate::Phase::Connected);
+        let attached = Box::pin(core.desktop_redundancy_tick(vec![]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(attached.current_leases[1].as_deref(), Some(B));
+    }
+
+    // The helper has committed C; the coordinator still has to persist its receipt.
+    fn stage_native_commit(core: &TestCore, replace_slot: Slot) {
+        let mut stored = core.store.value.lock().unwrap();
+        let pair = stored.desktop_redundancy.as_mut().unwrap();
+        let mut native = core.tunnel.snapshot.lock().unwrap();
+        let i = index(replace_slot);
+        if replace_slot == Slot::A {
+            native.session.active = Slot::B;
+            native.session.role_generation += 1;
+            pair.session.role_generation = native.session.role_generation;
+        }
+        native.leases[i] = None;
+        native.session.installed[i] = false;
+        native.session.committed[i] = false;
+        native.standby_ready = false;
+        pair.pending_acquire = Some(acquire_request(pair, RT, &native, OP, vec![]).unwrap());
+        let mut replacement = candidate(pair, &native);
+        replacement.candidate_slot = if replace_slot == Slot::A {
+            RedundancyMemberSlot::A
+        } else {
+            RedundancyMemberSlot::B
+        };
+        pair.candidate = Some(replacement.clone());
+        stage_command(pair, RT, &native, &replacement).unwrap();
+        native.leases[i] = Some(C.into());
+        native.session.installed[i] = true;
+        native.standby_ready = true;
+        commit_request(pair, RT, &native).unwrap();
+        native.current_leases[i] = Some(C.into());
+        native.session.committed[i] = true;
+        native.session.membership_generation += 1;
+        native.session.local_revision += 3;
+    }
+
+    async fn persist_member_commit(core: &TestCore, replace_slot: Slot) {
+        stage_native_commit(core, replace_slot);
+        let committed = Box::pin(core.desktop_redundancy_tick(vec![]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            committed.current_leases[index(replace_slot)].as_deref(),
+            Some(C)
+        );
+        let current = core
+            .store
+            .value
+            .lock()
+            .unwrap()
+            .desktop_redundancy
+            .clone()
+            .unwrap();
+        assert!(current.candidate.is_none());
+        assert_eq!(
+            current.session.membership_generation,
+            committed.session.membership_generation
+        );
+        let replaced = if replace_slot == Slot::A {
+            current.connection
+        } else {
+            current.session.standby.unwrap().connection
+        };
+        assert_eq!(replaced.lease_id, C);
+    }
+
+    #[tokio::test]
+    async fn windows_bootstrap_overlapping_member_commit_uses_current_membership_for_refresh() {
+        for slot in [Slot::A, Slot::B] {
+            Box::pin(bootstrap_overlapping_member_commit(slot, false, false)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_retired_bootstrap_member_cannot_reuse_routes_after_a_later_commit_or_bootstrap(
+    ) {
+        Box::pin(bootstrap_overlapping_member_commit(Slot::B, true, false)).await;
+        Box::pin(bootstrap_overlapping_member_commit(Slot::B, false, true)).await;
+    }
+
+    #[tokio::test]
+    async fn windows_repeated_bootstrap_outage_does_not_reuse_routes_for_first_retired_projection()
+    {
+        for slot in [Slot::A, Slot::B] {
+            Box::pin(repeated_bootstrap_during_commit(slot, true)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_repeated_bootstrap_outage_does_not_reuse_routes_for_later_retired_projection()
+    {
+        for slot in [Slot::A, Slot::B] {
+            Box::pin(repeated_bootstrap_during_commit(slot, false)).await;
+        }
+    }
+
+    async fn repeated_bootstrap_during_commit(replace_slot: Slot, retired_first: bool) {
+        let (core, split) = retained_pair_fixture(TunnelPlatform::Windows, &RefreshCase::Live);
+        Box::pin(start_and_attach_pair(&core, &split)).await;
+        let pair = pair();
+        let mut standby = pair.session.standby.unwrap().connection;
+        standby.session_id = Some(pair.session.session_id);
+        let mut projections = [pair.connection, standby];
+        if (replace_slot == Slot::A) != retired_first {
+            projections.reverse();
+        }
+        let mut response: Bootstrap = serde_json::from_str(include_str!(
+            "../../../contracts/fixtures/valid/bootstrap.json"
+        ))
+        .unwrap();
+        for (index, projected) in projections.into_iter().enumerate() {
+            response.connection = Some(projected.clone());
+            *core.api.bootstrap.lock().unwrap() = Some(response.clone());
+            let (resume, pause) = tokio::sync::oneshot::channel();
+            *core.tunnel.pause_plain_status.lock().unwrap() = Some(pause);
+            let mut bootstrap = Box::pin(core.bootstrap(101 + index as i64));
+            assert!(futures::poll!(&mut bootstrap).is_pending());
+            assert!(core.tunnel.pause_plain_status.lock().unwrap().is_none());
+            if index == 1 {
+                Box::pin(persist_member_commit(&core, replace_slot)).await;
+            }
+            *core.store.read_failures.lock().unwrap() = Some((0, 2));
+            resume.send(()).unwrap();
+            bootstrap.await.unwrap();
+            assert!(core.store.read_failures.lock().unwrap().is_none());
+            assert_eq!(
+                core.state.lock().await.connection.as_ref(),
+                Some(&projected)
+            );
+        }
+
+        let before = core.tunnel.snapshot.lock().unwrap().clone();
+        Box::pin(
+            core.synchronize_split_tunnel_with_resolver(161, false, |_| async {
+                Some(vec!["203.0.113.9/32".into()])
+            }),
+        )
+        .await
+        .unwrap();
+        let applied = core.tunnel.applied.lock().unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(
+            applied[0].excluded_ipv4_cidrs,
+            ["203.0.113.9/32"],
+            "replaced {replace_slot:?}, retired projection came first: {retired_first}"
+        );
+        let mut expected = before;
+        expected.session.local_revision += 1;
+        assert_eq!(*core.tunnel.snapshot.lock().unwrap(), expected);
+        let cached = split.load().unwrap();
+        assert_eq!(cached.domain_resolutions[0].ipv4_cidrs, ["203.0.113.9/32"]);
+        assert_eq!(cached.domain_resolutions[0].resolved_at_unix, 161);
+    }
+
+    #[tokio::test]
+    async fn windows_refresh_does_not_reuse_routes_after_overlapping_bootstrap_retires_recipe() {
+        let (core, split) = retained_pair_fixture(TunnelPlatform::Windows, &RefreshCase::Live);
+        Box::pin(start_and_attach_pair(&core, &split)).await;
+        Box::pin(persist_member_commit(&core, Slot::A)).await;
+        let projected = pair().connection;
+        let mut response: Bootstrap = serde_json::from_str(include_str!(
+            "../../../contracts/fixtures/valid/bootstrap.json"
+        ))
+        .unwrap();
+        response.connection = Some(projected.clone());
+        *core.api.bootstrap.lock().unwrap() = Some(response);
+
+        // Queue Refresh and then Bootstrap behind the receipt mutex. If
+        // Refresh yields the mutex again before dispatch, Bootstrap can
+        // invalidate the old receipt before the native command is sent.
+        let receipt = core.split_tunnel_options.lock().await;
+        let mut refresh = Box::pin(core.synchronize_split_tunnel_with_resolver(
+            161,
+            false,
+            |_| async { Some(vec!["203.0.113.9/32".into()]) },
+        ));
+        assert!(futures::poll!(&mut refresh).is_pending());
+        let mut bootstrap = Box::pin(core.bootstrap(102));
+        assert!(futures::poll!(&mut bootstrap).is_pending());
+        drop(receipt);
+
+        let first_poll = futures::poll!(&mut refresh);
+        let dispatched_before_bootstrap = !core.tunnel.applied.lock().unwrap().is_empty();
+        // Bootstrap can restore options now, but its final outbox flush
+        // waits for the synchronizer's split-tunnel gate.
+        let bootstrap_poll = futures::poll!(&mut bootstrap);
+        match first_poll {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => refresh.await,
+        }
+        .unwrap();
+        match bootstrap_poll {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => bootstrap.await,
+        }
+        .unwrap();
+        assert_eq!(
+            core.state.lock().await.connection.as_ref(),
+            Some(&projected)
+        );
+        let applied = core.tunnel.applied.lock().unwrap();
+        assert_eq!(applied.len(), 1);
+        if !dispatched_before_bootstrap {
+            assert_eq!(applied[0].excluded_ipv4_cidrs, ["203.0.113.9/32"]);
+        }
+        assert_eq!(
+            split.load().unwrap().domain_resolutions[0].ipv4_cidrs,
+            ["203.0.113.9/32"]
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_second_bootstrap_preserves_committed_standby_for_refresh_and_next_tick() {
+        Box::pin(second_bootstrap_and_standby_commit(false)).await;
+    }
+
+    #[tokio::test]
+    async fn windows_committed_standby_preserves_second_bootstrap_update_requirement() {
+        Box::pin(second_bootstrap_and_standby_commit(true)).await;
+    }
+
+    async fn second_bootstrap_and_standby_commit(commit_after_bootstrap: bool) {
+        let (core, split) = retained_pair_fixture(TunnelPlatform::Windows, &RefreshCase::Live);
+        Box::pin(start_and_attach_pair(&core, &split)).await;
+        let mut response: Bootstrap = serde_json::from_str(include_str!(
+            "../../../contracts/fixtures/valid/bootstrap.json"
+        ))
+        .unwrap();
+        response.connection = Some(pair().connection);
+        *core.api.bootstrap.lock().unwrap() = Some(response.clone());
+        assert!(!Box::pin(core.bootstrap(101)).await.unwrap().update.required);
+        response.update.required = true;
+        *core.api.bootstrap.lock().unwrap() = Some(response);
+
+        let (entered, paused) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        *core.store.compatibility_save_pause.lock().unwrap() = Some(CompatibilitySavePause {
+            observed_at: if commit_after_bootstrap { 101 } else { 102 },
+            entered,
+            resume: wait,
+        });
+        let first_writer = {
+            let core = core.clone();
+            let handle = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || {
+                if commit_after_bootstrap {
+                    handle.block_on(Box::pin(persist_member_commit(&core, Slot::B)));
+                } else {
+                    let bootstrap = handle.block_on(Box::pin(core.bootstrap(102))).unwrap();
+                    assert!(bootstrap.update.required);
+                }
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), paused)
+            .await
+            .expect("first writer reaches its runtime save")
+            .unwrap();
+
+        if commit_after_bootstrap {
+            assert!(Box::pin(core.bootstrap(102)).await.unwrap().update.required);
+            assert_eq!(
+                core.load_runtime().unwrap().compatibility,
+                Some(StoredCompatibility {
+                    update_required: true,
+                    observed_at_unix: 102,
+                })
+            );
+        } else {
+            Box::pin(persist_member_commit(&core, Slot::B)).await;
+            assert_eq!(
+                core.load_runtime()
+                    .unwrap()
+                    .desktop_redundancy
+                    .unwrap()
+                    .session
+                    .standby
+                    .unwrap()
+                    .connection
+                    .lease_id,
+                C
+            );
+        }
+        resume.send(()).unwrap();
+        first_writer.await.unwrap();
+        let committed = core.tunnel.snapshot.lock().unwrap().clone();
+        assert_eq!(committed.current_leases[1].as_deref(), Some(C));
+
+        let before_refresh = core.load_runtime().unwrap().desktop_redundancy.unwrap();
+        let refresh = Box::pin(core.synchronize_split_tunnel_with_resolver(
+            161,
+            false,
+            |_| async { Some(vec!["203.0.113.9/32".into()]) },
+        ))
+        .await;
+        let next_tick = Box::pin(core.desktop_redundancy_tick(vec![])).await;
+
+        let stored = core.load_runtime().unwrap();
+        let protected = stored.desktop_redundancy.unwrap();
+        assert_eq!(protected, before_refresh);
+        let standby = protected.session.standby.unwrap().connection.lease_id;
+        assert_eq!(
+            standby, C,
+            "second bootstrap overwrote the confirmed standby. Refresh={refresh:?}, tick={next_tick:?}"
+        );
+        assert_eq!(
+            protected.session.membership_generation,
+            committed.session.membership_generation
+        );
+        assert!(protected.candidate.is_none() && protected.pending_acquire.is_none());
+        refresh.unwrap();
+        let mut refreshed = committed;
+        refreshed.session.local_revision += 1;
+        assert_eq!(next_tick.unwrap().unwrap(), refreshed);
+        assert_eq!(*core.tunnel.snapshot.lock().unwrap(), refreshed);
+        let offline_start = Box::pin(core.start_saved_stray_offline(162)).await;
+        assert!(
+            matches!(offline_start, Err(CoreError::UpdateRequired)),
+            "C retained, but the offline start returned {offline_start:?} with compatibility {:?}",
+            stored.compatibility
+        );
+        assert_eq!(
+            stored.compatibility,
+            Some(StoredCompatibility {
+                update_required: true,
+                observed_at_unix: 102,
+            })
+        );
+        let applied = core.tunnel.applied.lock().unwrap();
+        assert_eq!(applied.len(), 1);
+        assert!(applied[0]
+            .excluded_ipv4_cidrs
+            .iter()
+            .any(|cidr| cidr == "203.0.113.9/32"));
+        assert_eq!(
+            split.load().unwrap().domain_resolutions[0].ipv4_cidrs,
+            ["203.0.113.9/32"]
+        );
+    }
+
+    async fn bootstrap_overlapping_member_commit(
+        replace_slot: Slot,
+        commit_after_bootstrap: bool,
+        bootstrap_again: bool,
+    ) {
+        let (core, split) = retained_pair_fixture(TunnelPlatform::Windows, &RefreshCase::Live);
+        Box::pin(start_and_attach_pair(&core, &split)).await;
+        let pair = pair();
+        let mut projected = pair.session.standby.unwrap().connection;
+        projected.session_id = Some(pair.session.session_id);
+        let mut response: Bootstrap = serde_json::from_str(include_str!(
+            "../../../contracts/fixtures/valid/bootstrap.json"
+        ))
+        .unwrap();
+        response.connection = Some(projected.clone());
+        *core.api.bootstrap.lock().unwrap() = Some(response);
+
+        let (resume, pause) = tokio::sync::oneshot::channel();
+        *core.tunnel.pause_plain_status.lock().unwrap() = Some(pause);
+        let mut bootstrap = Box::pin(core.bootstrap(101));
+        assert!(futures::poll!(&mut bootstrap).is_pending());
+        assert!(core.tunnel.pause_plain_status.lock().unwrap().is_none());
+        if !commit_after_bootstrap {
+            Box::pin(persist_member_commit(&core, replace_slot)).await;
+        }
+        *core.store.read_failures.lock().unwrap() = Some((0, 2));
+        resume.send(()).unwrap();
+        bootstrap.await.unwrap();
+        assert!(core.store.read_failures.lock().unwrap().is_none());
+        assert_eq!(
+            core.state.lock().await.connection.as_ref(),
+            Some(&projected)
+        );
+
+        if commit_after_bootstrap {
+            Box::pin(persist_member_commit(&core, replace_slot)).await;
+        }
+        if bootstrap_again {
+            // The next projection is current. It cannot revive the recipe kept
+            // provisionally for retired B during the first bootstrap's outage.
+            core.api
+                .bootstrap
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .connection = Some(pair.connection);
+            Box::pin(core.bootstrap(102)).await.unwrap();
+        }
+
+        Box::pin(
+            core.synchronize_split_tunnel_with_resolver(161, false, |_| async {
+                Some(vec!["203.0.113.9/32".into()])
+            }),
+        )
+        .await
+        .unwrap();
+        let expected: &[&str] = if replace_slot == Slot::A {
+            &["198.51.100.10/32", "203.0.113.9/32"]
+        } else {
+            &["203.0.113.9/32"]
+        };
+        assert_eq!(
+            core.tunnel
+                .applied
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .excluded_ipv4_cidrs,
+            expected,
+            "replaced {replace_slot:?}"
+        );
+        assert_eq!(
+            split.load().unwrap().domain_resolutions[0].ipv4_cidrs,
+            ["203.0.113.9/32"]
+        );
+    }
+
+    async fn first_refresh_after_replacement(
+        core: &TestCore,
+        split: &MemorySplitTunnelStore,
+        new_generation: bool,
+        projected_lease: &str,
+        outage: OwnerReadOutage,
+    ) {
+        let pair = pair();
+        let runtime = &core.store;
+        let tunnel = &core.tunnel;
+        let api = &core.api;
+        Box::pin(start_and_attach_pair(core, split)).await;
+        let mut committed = replace_primary(core, new_generation);
+
+        let mut projected = pair.session.standby.as_ref().unwrap().connection.clone();
+        projected.lease_id = projected_lease.into();
+        projected.session_id = Some(pair.session.session_id.clone());
+        let mut bootstrap: Bootstrap = serde_json::from_str(include_str!(
+            "../../../contracts/fixtures/valid/bootstrap.json"
+        ))
+        .unwrap();
+        bootstrap.connection = Some(projected);
+        *api.bootstrap.lock().unwrap() = Some(bootstrap);
+        match outage {
+            OwnerReadOutage::Bootstrap => {
+                // Authentication and bootstrap load the pair before restoration.
+                *runtime.read_failures.lock().unwrap() = Some((2, 2));
+            }
+            OwnerReadOutage::Deferred => {
+                *tunnel.status.lock().unwrap() = TunnelStatus::Starting;
+            }
+            OwnerReadOutage::None => {}
+        }
+        Box::pin(core.bootstrap(101)).await.unwrap();
+        if matches!(outage, OwnerReadOutage::Deferred) {
+            assert_eq!(core.state.lock().await.phase, crate::Phase::Connecting);
+            *tunnel.status.lock().unwrap() = TunnelStatus::Running;
+            // Reconciliation loads the pair, then both restoration reads fail.
+            *runtime.read_failures.lock().unwrap() = Some((1, 2));
+            assert_eq!(Box::pin(core.state()).await.phase, crate::Phase::Connected);
+        }
+        assert!(runtime.read_failures.lock().unwrap().is_none());
+
+        for (now, reply, address) in [
+            (161, RefreshReply::Rejected, "203.0.113.9/32"),
+            (222, RefreshReply::Lost, "203.0.113.10/32"),
+            (283, RefreshReply::Ack, "203.0.113.11/32"),
+        ] {
+            *tunnel.next_reply.lock().unwrap() = reply;
+            let result = Box::pin(core.synchronize_split_tunnel_with_resolver(
+                now,
+                false,
+                |_| async { Some(vec![address.into()]) },
+            ))
+            .await;
+            assert_eq!(result.is_ok(), matches!(reply, RefreshReply::Ack));
+            let expected =
+                if !new_generation && projected_lease == B && !matches!(reply, RefreshReply::Ack) {
+                    vec!["198.51.100.10/32", address]
+                } else {
+                    vec![address]
+                };
+            assert_eq!(
+                tunnel
+                    .applied
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .excluded_ipv4_cidrs,
+                expected
+            );
+            if !matches!(reply, RefreshReply::Rejected) {
+                committed.session.local_revision += 1;
+            }
+            assert_eq!(*tunnel.snapshot.lock().unwrap(), committed);
+            assert_eq!(
+                split.load().unwrap().domain_resolutions[0].resolved_at_unix,
+                if result.is_ok() { now } else { 100 }
+            );
+            Box::pin(core.bootstrap(now + 1)).await.unwrap();
+        }
+    }
+
+    type TestCore = crate::ClientCore<Api, Runtime, Tunnel, Log>;
+
+    fn retained_pair_fixture(
+        platform: TunnelPlatform,
+        case: &RefreshCase<'_>,
+    ) -> (Arc<TestCore>, Arc<MemorySplitTunnelStore>) {
+        let pair = pair();
+        let before = if matches!(case, RefreshCase::BootstrapAfterAttach { .. }) {
+            primary_snapshot(&pair)
+        } else {
+            both(&pair)
+        };
         let identity = RuntimeIdentity {
             slot: RT,
             runtime_version: "0.4.0".into(),
@@ -1402,8 +2311,10 @@ mod live_split_refresh {
         let tunnel = Arc::new(Tunnel {
             platform,
             snapshot: Mutex::new(before.clone()),
+            status: Mutex::new(TunnelStatus::Running),
             applied: Mutex::new(vec![]),
             next_reply: Mutex::new(RefreshReply::Ack),
+            pause_plain_status: Mutex::new(None),
             wake_during_status: Mutex::new(None),
             wake_during_capabilities: Mutex::new(None),
             #[cfg(target_os = "macos")]
@@ -1414,9 +2325,17 @@ mod live_split_refresh {
             queued_wakes: Default::default(),
         });
         let api = Arc::new(Api::default());
-        let runtime = Arc::new(Runtime {
+        let value = Arc::new(Mutex::new(runtime));
+        let operational = RuntimeRecordOwner::new(RuntimeMemory {
             paths,
-            value: Mutex::new(runtime),
+            value: value.clone(),
+        })
+        .operational();
+        let runtime = Arc::new(Runtime {
+            value,
+            operational,
+            read_failures: Mutex::new(None),
+            compatibility_save_pause: Mutex::new(None),
         });
         let core = Arc::new(crate::ClientCore::with_split_tunnel_store(
             api.clone(),
@@ -1426,6 +2345,17 @@ mod live_split_refresh {
             CoreLocalStop::new(tunnel.clone()),
             Arc::new(Log),
         ));
+        (core, split)
+    }
+
+    async fn run_retained_pair_refresh_case(platform: TunnelPlatform, case: RefreshCase<'_>) {
+        let (core, split) = retained_pair_fixture(platform, &case);
+        let api = core.api.clone();
+        let runtime = core.store.clone();
+        let tunnel = core.tunnel.clone();
+        let pair = pair();
+        let before = tunnel.snapshot.lock().unwrap().clone();
+        let policy = split.load().unwrap().cached_policy.unwrap();
         #[cfg(target_os = "macos")]
         if let RefreshCase::QueuedRefresh(source) = case {
             use std::sync::atomic::{AtomicBool, Ordering};
@@ -2183,14 +3113,24 @@ mod live_split_refresh {
             assert_eq!(tunnel.applied.lock().unwrap().len(), 2);
             return;
         }
-        if let RefreshCase::Restored(resolution) = case {
+        if let RefreshCase::Restored {
+            resolution,
+            fail_owner_read,
+        } = case
+        {
             let mut bootstrap: Bootstrap = serde_json::from_str(include_str!(
                 "../../../contracts/fixtures/valid/bootstrap.json"
             ))
             .unwrap();
             bootstrap.connection = Some(pair.connection.clone());
             *api.bootstrap.lock().unwrap() = Some(bootstrap);
+            if fail_owner_read {
+                // Bootstrap reads authentication, compatibility and connection
+                // configuration before it checks ownership of the split recipe.
+                *runtime.read_failures.lock().unwrap() = Some((3, 1));
+            }
             core.bootstrap(161).await.unwrap();
+            assert!(runtime.read_failures.lock().unwrap().is_none());
             assert_eq!(core.state.lock().await.phase, crate::Phase::Connected);
             core.synchronize_split_tunnel_with_resolver(161, false, |_| async {
                 Some(vec![resolution.into()])
@@ -2204,6 +3144,9 @@ mod live_split_refresh {
                 "disk recipe cannot prove the native applied plan"
             );
             assert_eq!(applied[0].excluded_ipv4_cidrs, [resolution]);
+            let mut expected = before.clone();
+            expected.session.local_revision += 1;
+            assert_eq!(*tunnel.snapshot.lock().unwrap(), expected);
             return;
         }
         *core.state.lock().await = crate::CoreState {
@@ -2221,7 +3164,167 @@ mod live_split_refresh {
                 &pair.connection.lease_id,
                 core.start_cancellation_epoch(),
             );
+        if matches!(case, RefreshCase::BootstrapSingleton) {
+            restore_singleton(&mut runtime.value.lock().unwrap(), &pair);
+            core.split_tunnel_options
+                .lock()
+                .await
+                .options
+                .excluded_ipv4_cidrs = vec!["198.51.100.88/32".into()];
+            let mut bootstrap: Bootstrap = serde_json::from_str(include_str!(
+                "../../../contracts/fixtures/valid/bootstrap.json"
+            ))
+            .unwrap();
+            bootstrap.connection = Some(pair.connection.clone());
+            *api.bootstrap.lock().unwrap() = Some(bootstrap);
+            *runtime.read_failures.lock().unwrap() = Some((3, 1));
+            Box::pin(core.bootstrap(162)).await.unwrap();
+            assert!(runtime.read_failures.lock().unwrap().is_none());
+            assert_eq!(
+                core.split_tunnel_options
+                    .lock()
+                    .await
+                    .options
+                    .excluded_ipv4_cidrs,
+                ["198.51.100.88/32"]
+            );
+            return;
+        }
         let preserves_previous_answers = platform == TunnelPlatform::Windows;
+        if let RefreshCase::RetryDomain(first_reply, projection, fail_owner_read) = case {
+            Box::pin(async {
+                let mut projected = match projection {
+                    BootstrapProjection::Standby | BootstrapProjection::UnscopedStandby => {
+                        pair.session.standby.as_ref().unwrap().connection.clone()
+                    }
+                    _ => pair.connection.clone(),
+                };
+                projected.session_id = match projection {
+                    BootstrapProjection::UnscopedStandby => None,
+                    BootstrapProjection::ForeignSession => Some(C.into()),
+                    _ => Some(pair.session.session_id.clone()),
+                };
+                if matches!(projection, BootstrapProjection::Nonmember) {
+                    projected.lease_id = C.into();
+                }
+                let mut bootstrap: Bootstrap = serde_json::from_str(include_str!(
+                    "../../../contracts/fixtures/valid/bootstrap.json"
+                ))
+                .unwrap();
+                bootstrap.connection = Some(projected.clone());
+                *api.bootstrap.lock().unwrap() = Some(bootstrap);
+                let prior = "198.51.100.10/32";
+                let fresh = "203.0.113.9/32";
+                let epoch = core.start_cancellation_epoch();
+                let sync = |now| {
+                    Box::pin(
+                        core.synchronize_split_tunnel_with_resolver(now, false, |_| async {
+                            Some(vec![fresh.to_owned()])
+                        }),
+                    )
+                };
+                let mut expected = before.clone();
+                if matches!(first_reply, RefreshReply::Lost) {
+                    expected.session.local_revision += 1;
+                }
+                let known_projection = matches!(
+                    projection,
+                    BootstrapProjection::Primary
+                        | BootstrapProjection::Standby
+                        | BootstrapProjection::UnscopedStandby
+                );
+                let retry_routes: &[&str] =
+                    if matches!(first_reply, RefreshReply::Rejected) && known_projection {
+                        &[prior, fresh]
+                    } else {
+                        &[fresh]
+                    };
+
+                for (index, (now, reply)) in [(161, first_reply), (222, RefreshReply::Rejected)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if index == 1 {
+                        if matches!(projection, BootstrapProjection::Standby)
+                            && matches!(first_reply, RefreshReply::Rejected)
+                        {
+                            // A health tick can change readiness without touching routes or revision.
+                            expected.standby_ready = false;
+                            validate_snapshot(&pair, RT, &expected).unwrap();
+                            *tunnel.snapshot.lock().unwrap() = expected.clone();
+                        }
+                        if matches!(projection, BootstrapProjection::NewGeneration) {
+                            runtime
+                                .value
+                                .lock()
+                                .unwrap()
+                                .desktop_redundancy
+                                .as_mut()
+                                .unwrap()
+                                .connection_generation += 1;
+                            expected.session.scope.connection_generation += 1;
+                            *tunnel.snapshot.lock().unwrap() = expected.clone();
+                        }
+                        if fail_owner_read {
+                            *runtime.read_failures.lock().unwrap() = Some((3, 1));
+                        }
+                        core.bootstrap(162).await.unwrap();
+                        assert!(runtime.read_failures.lock().unwrap().is_none());
+                        assert_eq!(core.start_cancellation_epoch(), epoch);
+                        assert_eq!(*tunnel.snapshot.lock().unwrap(), expected);
+                        let state = core.state.lock().await;
+                        assert_eq!(state.phase, crate::Phase::Connected);
+                        assert_eq!(state.connection.as_ref(), Some(&projected));
+                    }
+                    *tunnel.next_reply.lock().unwrap() = reply;
+                    assert!(sync(now).await.is_err());
+                    assert_eq!(*tunnel.snapshot.lock().unwrap(), expected);
+                    let sent = tunnel.applied.lock().unwrap();
+                    assert_eq!(sent.len(), index + 1);
+                    let routes = if index == 0 {
+                        &[prior, fresh][..]
+                    } else {
+                        retry_routes
+                    };
+                    assert_eq!(sent[index].excluded_ipv4_cidrs, routes);
+                    assert_eq!(
+                        split.load().unwrap().domain_resolutions[0].resolved_at_unix,
+                        100
+                    );
+                }
+
+                assert_eq!(
+                    sync(283).await.unwrap(),
+                    crate::SplitTunnelSyncOutcome::Updated { reconnected: false }
+                );
+                expected.session.local_revision += 1;
+                assert_eq!(*tunnel.snapshot.lock().unwrap(), expected);
+                {
+                    let sent = tunnel.applied.lock().unwrap();
+                    assert_eq!(sent.len(), 3);
+                    assert_eq!(sent[2].excluded_ipv4_cidrs, retry_routes);
+                }
+                assert_eq!(
+                    split.load().unwrap().domain_resolutions[0].resolved_at_unix,
+                    283
+                );
+                if known_projection {
+                    if fail_owner_read {
+                        *runtime.read_failures.lock().unwrap() = Some((3, 1));
+                    }
+                    core.bootstrap(284).await.unwrap();
+                    assert!(runtime.read_failures.lock().unwrap().is_none());
+                }
+                sync(344).await.unwrap();
+                assert_eq!(
+                    tunnel.applied.lock().unwrap().len(),
+                    3,
+                    "fresh ACK confirms these options"
+                );
+            })
+            .await;
+            return;
+        }
         let outcome = core
             .synchronize_split_tunnel_with_resolver(161, false, |_| async {
                 Some(vec!["203.0.113.9/32".into()])
@@ -2255,6 +3358,122 @@ mod live_split_refresh {
             );
         }
 
+        if let RefreshCase::BootstrapAfterPrimaryReplacement { unconfirmed } = case {
+            Box::pin(async {
+                if unconfirmed {
+                    *tunnel.next_reply.lock().unwrap() = RefreshReply::Rejected;
+                    assert!(core
+                        .synchronize_split_tunnel_with_resolver(222, false, |_| async {
+                            Some(vec!["203.0.113.20/32".into()])
+                        })
+                        .await
+                        .is_err());
+                }
+                let mut committed = replace_primary(&core, false);
+
+                let mut projected = pair.session.standby.as_ref().unwrap().connection.clone();
+                projected.session_id = Some(pair.session.session_id.clone());
+                let mut bootstrap: Bootstrap = serde_json::from_str(include_str!(
+                    "../../../contracts/fixtures/valid/bootstrap.json"
+                ))
+                .unwrap();
+                bootstrap.connection = Some(projected);
+                *api.bootstrap.lock().unwrap() = Some(bootstrap);
+                core.bootstrap(223).await.unwrap();
+                core.synchronize_split_tunnel_with_resolver(283, false, |_| async {
+                    Some(vec!["203.0.113.10/32".into()])
+                })
+                .await
+                .unwrap();
+                let sent = tunnel.applied.lock().unwrap();
+                let expected: &[&str] = if unconfirmed {
+                    &["203.0.113.10/32"]
+                } else {
+                    &["198.51.100.10/32", "203.0.113.10/32", "203.0.113.9/32"]
+                };
+                assert_eq!(sent.len(), if unconfirmed { 3 } else { 2 });
+                assert_eq!(sent.last().unwrap().excluded_ipv4_cidrs, expected);
+                committed.session.local_revision += 1;
+                assert_eq!(*tunnel.snapshot.lock().unwrap(), committed);
+                assert_eq!(
+                    split.load().unwrap().domain_resolutions[0].resolved_at_unix,
+                    283
+                );
+            })
+            .await;
+            return;
+        }
+        if let RefreshCase::BootstrapAfterAttach {
+            fail_owner_read,
+            via_state,
+        } = case
+        {
+            Box::pin(async {
+                let ack = tunnel.snapshot.lock().unwrap().clone();
+                let attach = attach_command(&pair, RT, &ack).unwrap();
+                assert!(matches!(attach, Command::Attach { member, .. } if member.lease_id == B));
+                let mut attached = both(&pair);
+                attached.session.local_revision = ack.session.local_revision + 1;
+                *tunnel.snapshot.lock().unwrap() = attached.clone();
+                let mut projected = pair.session.standby.as_ref().unwrap().connection.clone();
+                projected.session_id = Some(pair.session.session_id.clone());
+                let mut bootstrap: Bootstrap = serde_json::from_str(include_str!(
+                    "../../../contracts/fixtures/valid/bootstrap.json"
+                ))
+                .unwrap();
+                bootstrap.connection = Some(projected);
+                *api.bootstrap.lock().unwrap() = Some(bootstrap);
+                if via_state {
+                    *tunnel.status.lock().unwrap() = TunnelStatus::Starting;
+                } else if fail_owner_read {
+                    *runtime.read_failures.lock().unwrap() = Some((3, 1));
+                }
+                core.bootstrap(162).await.unwrap();
+                if via_state {
+                    assert_eq!(core.state.lock().await.phase, crate::Phase::Connecting);
+                    *tunnel.status.lock().unwrap() = TunnelStatus::Running;
+                    // Reconciliation and configuration restoration read the pair first.
+                    *runtime.read_failures.lock().unwrap() = Some((2, 1));
+                    assert_eq!(core.state().await.phase, crate::Phase::Connected);
+                }
+                assert!(runtime.read_failures.lock().unwrap().is_none());
+                Box::pin(
+                    core.synchronize_split_tunnel_with_resolver(222, false, |_| async {
+                        Some(vec!["203.0.113.10/32".into()])
+                    }),
+                )
+                .await
+                .unwrap();
+                {
+                    let sent = tunnel.applied.lock().unwrap();
+                    assert_eq!(sent.len(), 2);
+                    assert_eq!(
+                        sent[1].excluded_ipv4_cidrs,
+                        ["198.51.100.10/32", "203.0.113.10/32", "203.0.113.9/32"]
+                    );
+                }
+                attached.session.local_revision += 1;
+                assert_eq!(*tunnel.snapshot.lock().unwrap(), attached);
+                assert_eq!(
+                    split.load().unwrap().domain_resolutions[0].resolved_at_unix,
+                    222
+                );
+                restore_singleton(&mut runtime.value.lock().unwrap(), &pair);
+                api.bootstrap.lock().unwrap().as_mut().unwrap().connection =
+                    Some(pair.connection.clone());
+                core.bootstrap(223).await.unwrap();
+                assert_eq!(
+                    core.split_tunnel_options
+                        .lock()
+                        .await
+                        .options
+                        .excluded_ipv4_cidrs,
+                    ["203.0.113.10/32"]
+                );
+            })
+            .await;
+            return;
+        }
         assert_eq!(
             core.synchronize_split_tunnel_with_resolver(162, false, |_| async {
                 panic!("not expired")

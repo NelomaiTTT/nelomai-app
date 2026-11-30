@@ -12,10 +12,10 @@ use nelomai_client_application::ApplicationError;
 #[cfg(any(target_os = "macos", test))]
 use nelomai_client_core::StallRecoveryPlan;
 use nelomai_client_core::{
-    classify_recovery, ConnectOptions, ConnectionIntentCoordinator, ConnectionIntentStatus,
-    CoreApiError, CoreError, CoreState, IntentGeneration, Phase, RecoveryDecision,
-    RecoveryPolicyContext, RecoveryTransport, StallTrigger, StartCancellationEpoch,
-    StartDisposition,
+    classify_recovery, ConnectOptions, ConnectionIntentAttemptResult, ConnectionIntentCoordinator,
+    ConnectionIntentStatus, CoreApiError, CoreError, CoreState, IntentGeneration, Phase,
+    RecoveryDecision, RecoveryPolicyContext, RecoveryTransport, StaleStartCompensation,
+    StallTrigger, StartCancellationEpoch, StartDisposition,
 };
 #[cfg(target_os = "macos")]
 use nelomai_client_core::{StalledDataPlaneRecovery, StalledDataPlaneRecoveryOutcome};
@@ -1147,7 +1147,7 @@ impl DesktopConnectionIntent {
         }
         let result = if attempt_kind == AttemptKind::StallReplacement {
             self.application
-                .replace_stalled_connection_at_epoch(
+                .replace_stalled_connection_at_epoch_with_compensation(
                     options,
                     crate::current_unix_time(),
                     cancel_epoch,
@@ -1156,7 +1156,7 @@ impl DesktopConnectionIntent {
                 .await
         } else {
             self.application
-                .desktop_connection_intent_attempt_at_epoch(
+                .desktop_connection_intent_attempt_at_epoch_with_compensation(
                     options,
                     crate::current_unix_time(),
                     reserve_requested,
@@ -1188,7 +1188,7 @@ impl DesktopConnectionIntent {
             }
         }
         match result {
-            Ok(connection) => self.complete_success(generation, connection).await,
+            Ok(attempt) => self.complete_success(generation, attempt).await,
             Err(error) => self.complete_error(generation, error).await,
         }
     }
@@ -1380,10 +1380,12 @@ impl DesktopConnectionIntent {
     async fn complete_success(
         &self,
         generation: IntentGeneration,
-        connection: Connection,
+        attempt: ConnectionIntentAttemptResult,
     ) -> Result<StartCommandResponse, CommandError> {
-        self.finish_connected(generation, connection, true, || true)
-            .await
+        self.finish_connected(generation, attempt.connection, attempt.compensation, || {
+            true
+        })
+        .await
     }
 
     async fn finish_obsolete_stall_attempt(
@@ -1423,7 +1425,7 @@ impl DesktopConnectionIntent {
                 // Another restart already owns this lease. Restore the live
                 // intent without logging success or compensating a new owner.
                 return self
-                    .finish_connected(generation, connection, false, still_current)
+                    .finish_connected(generation, connection, None, still_current)
                     .await;
             }
         }
@@ -1446,7 +1448,7 @@ impl DesktopConnectionIntent {
         &self,
         generation: IntentGeneration,
         connection: Connection,
-        started_here: bool,
+        compensation: Option<StaleStartCompensation>,
         allowed: impl FnOnce() -> bool,
     ) -> Result<StartCommandResponse, CommandError> {
         let (decision, recovered) = {
@@ -1457,8 +1459,8 @@ impl DesktopConnectionIntent {
                     .complete_error(generation, ApplicationError::RecoveryDeferred)
                     .await;
             }
-            let recovered =
-                started_here && attempt_reports_recovery(state.attempt_kind, state.retry_count);
+            let recovered = compensation.is_some()
+                && attempt_reports_recovery(state.attempt_kind, state.retry_count);
             let decision = state
                 .coordinator
                 .mark_connected(generation, connection.clone());
@@ -1489,8 +1491,8 @@ impl DesktopConnectionIntent {
             return Ok(StartCommandResponse::connected(connection));
         }
 
-        if started_here {
-            self.compensate_stale_success(generation).await?;
+        if let Some(scope) = compensation {
+            self.compensate_stale_success(generation, scope).await?;
         } else {
             self.state
                 .lock()
@@ -1507,13 +1509,14 @@ impl DesktopConnectionIntent {
     async fn compensate_stale_success(
         &self,
         generation: IntentGeneration,
+        mut scope: StaleStartCompensation,
     ) -> Result<(), CommandError> {
         let delays = [0_u64, 2, 5, 15, 30, 60, 300];
         let mut retry = 0_usize;
         loop {
             match self
                 .application
-                .compensate_stale_connection_intent_result()
+                .compensate_stale_connection_intent_result(&mut scope)
                 .await
             {
                 Ok(()) => {
@@ -2741,6 +2744,7 @@ mod tests {
         Connection {
             lease_id: lease_id.to_string(),
             session_id: None,
+            async_stop_v1: false,
             pool_id: Some("pool".to_string()),
             layer: Layer::Stray,
             transport_protocol: Default::default(),

@@ -257,7 +257,7 @@ impl DnsPolicyOwner {
         self.original
             .ok_or_else(|| io::ErrorKind::NotConnected.into())
     }
-    fn read_policy(&self, policy: &DnsPolicy) -> io::Result<()> {
+    fn read_policy(&self, policy: &DnsPolicy, ids: &BTreeMap<Key, u64>) -> io::Result<()> {
         let handle = self.handle()?;
         let mut sub = ptr::null_mut();
         dns_status(unsafe {
@@ -278,7 +278,7 @@ impl DnsPolicyOwner {
             let raw = unsafe { memory.0.as_ref() }
                 .ok_or_else(|| io::Error::other("worker_dns_filter"))?;
             let actual = dns_checked(unsafe { decode_dns_filter(raw, filter) })?;
-            if self.ids.get(&filter.policy.key) != Some(&actual.id) {
+            if ids.get(&filter.policy.key) != Some(&actual.id) {
                 return Err(io::Error::other("worker_dns_filter_id"));
             }
         }
@@ -299,7 +299,7 @@ impl DnsPolicyOwner {
         dns_checked(validate_arbitration_keys(
             &self.scope,
             &snapshot,
-            &self.ids,
+            ids,
             &inventory,
             &[],
             policy.sublayer.key,
@@ -327,7 +327,7 @@ impl DnsPolicyOwner {
         dns_status(unsafe { FwpmTransactionBegin0(handle, 0) })?;
         let mut tx = DnsTransaction(handle, false);
         if let Some(current) = &self.current {
-            self.read_policy(current)?;
+            self.read_policy(current, &self.ids)?;
             desired.sublayer.weight = current.sublayer.weight;
             for filter in &current.filters {
                 dns_status(unsafe {
@@ -370,7 +370,8 @@ impl DnsPolicyOwner {
             ));
             desired.sublayer = actual;
         }
-        self.ids.clear();
+        // Keep the last committed identities if this transaction aborts.
+        let mut ids = BTreeMap::new();
         for filter in &desired.filters {
             let encoded = dns_checked(EncodedFilter::dns(filter))?;
             let mut id = 0;
@@ -378,12 +379,13 @@ impl DnsPolicyOwner {
             if id == 0 {
                 return Err(io::Error::other("worker_dns_filter_id"));
             }
-            self.ids.insert(filter.policy.key, id);
+            ids.insert(filter.policy.key, id);
         }
-        self.read_policy(&desired)?;
+        self.read_policy(&desired, &ids)?;
         dns_status(unsafe { FwpmTransactionCommit0(handle) })?;
         tx.1 = true;
         self.current = Some(desired);
+        self.ids = ids;
         #[cfg(test)]
         if super::member_worker_factory_native_tests::STOP_FAULT.with(|fault| {
             if fault.get()
@@ -404,6 +406,12 @@ impl DnsPolicyOwner {
         if self.failed {
             return Err(io::Error::other("worker_dns_cleanup_pending"));
         }
+        self.verify_for_rollback()
+    }
+
+    /// The original engine can resume writes only after a fresh read proves
+    /// its last committed policy, including exact filter identities.
+    pub(crate) fn verify_for_rollback(&mut self) -> io::Result<()> {
         self.failed = true;
         let handle = self.handle()?;
         dns_status(unsafe { FwpmTransactionBegin0(handle, FWPM_TXN_READ_ONLY) })?;
@@ -412,6 +420,7 @@ impl DnsPolicyOwner {
             self.current
                 .as_ref()
                 .ok_or_else(|| io::Error::other("worker_dns_not_installed"))?,
+            &self.ids,
         )?;
         dns_status(unsafe { FwpmTransactionCommit0(handle) })?;
         tx.1 = true;

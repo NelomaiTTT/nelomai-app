@@ -118,7 +118,7 @@ impl PairFactory for WorkerPairFactory {
                 if self.recovery.is_some() {
                     return Err(io::Error::other("worker_cold_previous_attempt"));
                 }
-                let data: member_worker::Record = serde_json::from_slice(&bytes)
+                let mut data: member_worker::Record = serde_json::from_slice(&bytes)
                     .map_err(|e| context("worker_cold_decode", e.into()))?;
                 if data.scope.runtime != runtime || !data.scope.validate() {
                     return Err(io::Error::other("worker_cold_scope"));
@@ -132,7 +132,14 @@ impl PairFactory for WorkerPairFactory {
                 let selected = files
                     .inspect_recovery_records(runtime, |facts| Ok(facts.clone()))
                     .map_err(|e| context("worker_cold_protected_context", e))?;
-                if data.stopped || (selected.is_none() && files.verify_completed_worker().is_ok()) {
+                // A terminal Worker checkpoint precedes the permanent marker and
+                // index release. A matching active claim still needs cold retirement.
+                if selected.is_none()
+                    || (data.stopped
+                        && selected
+                            .as_ref()
+                            .is_some_and(|claim| claim.scope != data.scope))
+                {
                     member_worker::terminal_identity(&bytes, !data.stopped)?;
                     files.verify_completed_worker()?;
                     member_worker::verify_terminal_record(&bytes)?;
@@ -158,6 +165,9 @@ impl PairFactory for WorkerPairFactory {
                             io::ErrorKind::Other.into(),
                         ));
                     }
+                    if data.stopped {
+                        member_worker::terminal_identity(&bytes, false)?;
+                    }
                     let source = Rc::new(
                         super::member_carrier_payload::native::WorkerSource::new(
                             &self.root,
@@ -166,7 +176,12 @@ impl PairFactory for WorkerPairFactory {
                         )
                         .map_err(|e| context("worker_cold_source", io::Error::other(e)))?,
                     );
-                    let allow_effects = data.version == 2
+                    // Keep the original bytes as the CAS predecessor, including
+                    // any interrupted empty checkpoint from an older recovery.
+                    let normalized_rejection = data.clear_empty_rejection_checkpoint();
+                    let rejected_before_adapter = data.rejected_before_adapter()?;
+                    let allow_effects = !rejected_before_adapter
+                        && data.version == 2
                         && data.creator.is_some()
                         && data.process.is_some()
                         && data.boot == super::member_boot::boot_id()?
@@ -185,6 +200,8 @@ impl PairFactory for WorkerPairFactory {
                         expected: Some(bytes),
                         initial_attempt: None,
                         closing_attempt: None,
+                        retain_write_attempt: false,
+                        write_attempt: None,
                         source,
                         cold: true,
                         retirement: None,
@@ -200,31 +217,41 @@ impl PairFactory for WorkerPairFactory {
                         .borrow_mut()
                         .verify()
                         .map_err(|e| context("worker_cold_initial_verify", e))?;
-                    let mut routes =
-                        nelomai_client_tunnel::redundancy::network::NetworkOwner::recover(
-                            member_worker::WorkerIdentity {
-                                original: None,
-                                journal: journal.clone(),
-                                physical: physical.clone(),
-                            },
-                            member_worker::RouteJournal(journal.clone(), physical),
-                            journal.borrow().current.network.clone(),
-                        )
-                        .map_err(|e| context("worker_cold_routes", e))?;
-                    routes
-                        .cleanup()
-                        .map_err(|e| context("worker_cold_routes", e))?;
-                    if allow_effects {
-                        member_worker::Control::restore_dns(journal.clone(), None)
-                            .map_err(|e| context("worker_cold_DNS_restore", e))?;
+                    // Keep the exact terminal Worker predecessor across marker-only recovery.
+                    // Its validated terminal identity has no route, address or DNS intents.
+                    if normalized_rejection {
+                        journal
+                            .borrow_mut()
+                            .save(|_| {})
+                            .map_err(|e| context("worker_cold_rejection_checkpoint", e))?;
                     }
-                    journal
-                        .borrow_mut()
-                        .save(|record| {
-                            record.dns = None;
-                            record.address = None;
-                        })
-                        .map_err(|e| context("worker_cold_save", e))?;
+                    if !rejected_before_adapter && !journal.borrow().current.stopped {
+                        let mut routes =
+                            nelomai_client_tunnel::redundancy::network::NetworkOwner::recover(
+                                member_worker::WorkerIdentity {
+                                    original: None,
+                                    journal: journal.clone(),
+                                    physical: physical.clone(),
+                                },
+                                member_worker::RouteJournal(journal.clone(), physical),
+                                journal.borrow().current.network.clone(),
+                            )
+                            .map_err(|e| context("worker_cold_routes", e))?;
+                        routes
+                            .cleanup()
+                            .map_err(|e| context("worker_cold_routes", e))?;
+                        if allow_effects {
+                            member_worker::Control::restore_dns(journal.clone(), None)
+                                .map_err(|e| context("worker_cold_DNS_restore", e))?;
+                        }
+                        journal
+                            .borrow_mut()
+                            .save(|record| {
+                                record.dns = None;
+                                record.address = None;
+                            })
+                            .map_err(|e| context("worker_cold_save", e))?;
+                    }
                     let scope = journal.borrow().current.scope.clone();
                     let cold = super::member_carrier_guard::issue_cold_static_cleanup(
                         scope,
@@ -251,8 +278,6 @@ impl PairFactory for WorkerPairFactory {
                             .ok_or_else(|| io::Error::other("worker_cold_scope_name"))?
                     );
                     if allow_effects && journal.borrow().current.interface.is_some() {
-                        use super::member_carrier_provider as provider;
-                        use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
                         let (proof, expected, mapped) = {
                             let mut state = journal.borrow_mut();
                             state.verify()?;
@@ -281,251 +306,21 @@ impl PairFactory for WorkerPairFactory {
                                 mapped.is_some(),
                             )
                         };
-                        let targets = [provider::AbsenceTarget {
-                            guid: proof.guid,
-                            name: name.clone(),
-                        }];
-                        let rows = provider::native::table()
-                            .map_err(|e| io::Error::other(format!("worker_cold_PnP_MIB:{e:?}")))?;
-                        let mut want = provider::Expected {
-                            guid: proof.guid,
-                            luid: proof.luid,
-                            index: proof.index,
-                            name: name.clone(),
-                            description: "WireGuard Tunnel".into(),
-                            if_type: 53,
-                            tunnel_type: 0,
-                        };
-                        provider::validate_expected(&want).map_err(|e| {
-                            io::Error::other(format!("worker_cold_PnP_identity:{e:?}"))
+                        let had_mapping = remove_terminal_wintun(proof, &name, mapped, || {
+                            let mut state = journal.borrow_mut();
+                            state.verify()?;
+                            if state.expected != expected
+                                || state.retained.is_some()
+                                || state.retirement_failed
+                                || state.cleanup_busy
+                                || cold.scope != state.current.scope
+                                || cold.disposition() != (true, true, false)
+                            {
+                                return Err(io::Error::other("worker_cold_PnP_authority_changed"));
+                            }
+                            Ok(())
                         })?;
-                        let matching = rows
-                            .iter()
-                            .filter(|row| {
-                                // An absent original never owns a reused historical
-                                // number. Full GUID/LUID/name and PnP absence still apply.
-                                provider::collides_identity(&want, row)
-                                    || (mapped && row.identity.index == want.index)
-                            })
-                            .collect::<Vec<_>>();
-                        if matching.len() > 1 {
-                            return Err(io::Error::other("worker_cold_PnP_MIB_namespace"));
-                        }
-                        let before = if let Some(row) = matching.first() {
-                            want.description = row.identity.description.clone();
-                            if (
-                                row.identity.guid,
-                                row.identity.luid,
-                                row.identity.index,
-                                row.identity.name.as_str(),
-                                row.identity.if_type,
-                                row.identity.tunnel_type,
-                            ) != (proof.guid, proof.luid, proof.index, name.as_str(), 53, 0)
-                                || !crate::member_interface_description::matches_requested(
-                                    "WireGuard Tunnel",
-                                    &want.description,
-                                )
-                            {
-                                return Err(io::Error::other("worker_cold_PnP_MIB_binding"));
-                            }
-                            let observed = provider::native::interfaces(&want).map_err(|e| {
-                                io::Error::other(format!("worker_cold_PnP_mapping:{e:?}"))
-                            })?;
-                            provider::validate_interfaces(&want, &observed).map_err(|e| {
-                                io::Error::other(format!("worker_cold_PnP_mapping:{e:?}"))
-                            })?;
-                            Some(observed)
-                        } else {
-                            // Full zero tuple/name collisions, not an invented
-                            // live mapping. Registry facts still bind the LUID.
-                            None
-                        };
-                        let snapshot =
-                            provider::native::device_snapshot(&targets).map_err(|e| {
-                                io::Error::other(format!("worker_cold_PnP_census:{e:?}"))
-                            })?;
-                        let mut related = Vec::new();
-                        for device in snapshot.nodes {
-                            if provider::device_related(&targets, &device).map_err(|e| {
-                                io::Error::other(format!("worker_cold_PnP_namespace:{e:?}"))
-                            })? {
-                                related.push(device);
-                            }
-                        }
-                        if !related.is_empty() {
-                            provider::validate_provider_device(
-                                &want,
-                                provider::ProviderKind::Wintun,
-                                &related,
-                                true,
-                            )
-                            .map_err(|e| {
-                                io::Error::other(format!("worker_cold_PnP_phantom:{e:?}"))
-                            })?;
-                            let original = &related[0];
-                            let class = windows_sys::core::GUID::from_u128(u128::from_be_bytes(
-                                original.class_guid,
-                            ));
-                            let raw = unsafe {
-                                SetupDiCreateDeviceInfoList(&class, std::ptr::null_mut())
-                            };
-                            if raw == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE as isize
-                                || raw == 0
-                            {
-                                let error = io::Error::last_os_error();
-                                #[cfg(test)]
-                                eprintln!(
-                                    "worker cold PnP SetupDiCreateDeviceInfoList failed: {error:?}"
-                                );
-                                return Err(error);
-                            }
-                            let set = provider::native::InfoSet(raw);
-                            let mut selected = SP_DEVINFO_DATA {
-                                cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
-                                ..Default::default()
-                            };
-                            let instance = original
-                                .instance
-                                .encode_utf16()
-                                .chain(Some(0))
-                                .collect::<Vec<_>>();
-                            if unsafe {
-                                SetupDiOpenDeviceInfoW(
-                                    set.0,
-                                    instance.as_ptr(),
-                                    std::ptr::null_mut(),
-                                    0,
-                                    &mut selected,
-                                )
-                            } == 0
-                            {
-                                let error = io::Error::last_os_error();
-                                #[cfg(test)]
-                                eprintln!(
-                                    "worker cold PnP SetupDiOpenDeviceInfoW failed: {error:?}"
-                                );
-                                return Err(error);
-                            }
-                            if selected.DevInst != original.devinst
-                                || selected.ClassGuid.data1 != class.data1
-                                || selected.ClassGuid.data2 != class.data2
-                                || selected.ClassGuid.data3 != class.data3
-                                || selected.ClassGuid.data4 != class.data4
-                                || !provider::native::instance(&set, &selected)
-                                    .map_err(|e| {
-                                        io::Error::other(format!("worker_cold_PnP_selected:{e:?}"))
-                                    })?
-                                    .eq_ignore_ascii_case(&original.instance)
-                                || provider::native::live(&original.instance, &selected).map_err(
-                                    |e| io::Error::other(format!("worker_cold_PnP_selected:{e:?}")),
-                                )? != (provider::Presence::Phantom, 0, 0)
-                            {
-                                return Err(io::Error::other("worker_cold_PnP_selected_changed"));
-                            }
-                            let snapshot =
-                                provider::native::device_snapshot(&targets).map_err(|e| {
-                                    io::Error::other(format!("worker_cold_PnP_recheck:{e:?}"))
-                                })?;
-                            let mut current = Vec::new();
-                            for device in snapshot.nodes {
-                                if provider::device_related(&targets, &device).map_err(|e| {
-                                    io::Error::other(format!("worker_cold_PnP_namespace:{e:?}"))
-                                })? {
-                                    current.push(device);
-                                }
-                            }
-                            provider::validate_provider_device(
-                                &want,
-                                provider::ProviderKind::Wintun,
-                                &current,
-                                true,
-                            )
-                            .map_err(|e| {
-                                io::Error::other(format!("worker_cold_PnP_phantom:{e:?}"))
-                            })?;
-                            let after = if before.is_some() {
-                                let observed =
-                                    provider::native::interfaces(&want).map_err(|e| {
-                                        io::Error::other(format!("worker_cold_PnP_mapping:{e:?}"))
-                                    })?;
-                                provider::validate_interfaces(&want, &observed).map_err(|e| {
-                                    io::Error::other(format!("worker_cold_PnP_mapping:{e:?}"))
-                                })?;
-                                Some(observed)
-                            } else {
-                                let rows = provider::native::table().map_err(|e| {
-                                    io::Error::other(format!("worker_cold_PnP_MIB:{e:?}"))
-                                })?;
-                                if rows
-                                    .iter()
-                                    .any(|row| provider::collides_identity(&want, row))
-                                {
-                                    return Err(io::Error::other(
-                                        "worker_cold_PnP_MIB_absence_changed",
-                                    ));
-                                }
-                                None
-                            };
-                            if current != related
-                                || before
-                                    .as_ref()
-                                    .map(|o| (&o.by_guid, &o.by_index, &o.by_luid))
-                                    != after
-                                        .as_ref()
-                                        .map(|o| (&o.by_guid, &o.by_index, &o.by_luid))
-                            {
-                                return Err(io::Error::other("worker_cold_PnP_binding_changed"));
-                            }
-                            {
-                                let mut state = journal.borrow_mut();
-                                state.verify()?;
-                                if state.expected != expected
-                                    || state.retained.is_some()
-                                    || state.retirement_failed
-                                    || state.cleanup_busy
-                                    || cold.scope != state.current.scope
-                                    || cold.disposition() != (true, true, false)
-                                {
-                                    return Err(io::Error::other(
-                                        "worker_cold_PnP_authority_changed",
-                                    ));
-                                }
-                            }
-                            // Exact selected phantom only; no SDK adapter adoption or
-                            // global driver cleanup. Registry query handles are gone.
-                            let remove = SP_REMOVEDEVICE_PARAMS {
-                                ClassInstallHeader: SP_CLASSINSTALL_HEADER {
-                                    cbSize: std::mem::size_of::<SP_CLASSINSTALL_HEADER>() as u32,
-                                    InstallFunction: DIF_REMOVE,
-                                },
-                                Scope: DI_REMOVEDEVICE_GLOBAL,
-                                HwProfile: 0,
-                            };
-                            if unsafe {
-                                SetupDiSetClassInstallParamsW(
-                                    set.0,
-                                    &selected,
-                                    &remove.ClassInstallHeader,
-                                    std::mem::size_of::<SP_REMOVEDEVICE_PARAMS>() as u32,
-                                )
-                            } == 0
-                            {
-                                let error = io::Error::last_os_error();
-                                #[cfg(test)]
-                                eprintln!("worker cold PnP SetupDiSetClassInstallParamsW DIF_REMOVE failed: {error:?}");
-                                return Err(error);
-                            }
-                            if unsafe { SetupDiCallClassInstaller(DIF_REMOVE, set.0, &selected) }
-                                == 0
-                            {
-                                let error = io::Error::last_os_error();
-                                #[cfg(test)]
-                                eprintln!("worker cold PnP SetupDiCallClassInstaller DIF_REMOVE failed: {error:?}");
-                                return Err(error);
-                            }
-                            journal.borrow_mut().verify()?;
-                        }
-                        if before.is_some() && !member_worker::absent(proof.guid, Some(proof))? {
+                        if had_mapping && !member_worker::absent(proof.guid, Some(proof))? {
                             // DIF_REMOVE can leave the exact old MIB row pending
                             // while the trigger-start cleanup service is idle.
                             // Same authority as removal; never wake for an
@@ -562,7 +357,7 @@ impl PairFactory for WorkerPairFactory {
                     }
                     let deadline = Instant::now() + Duration::from_secs(7);
                     loop {
-                        let gone = {
+                        let gone = rejected_before_adapter || {
                             let journal = journal.borrow();
                             member_worker::absent(
                                 journal.current.requested_guid,
@@ -581,11 +376,11 @@ impl PairFactory for WorkerPairFactory {
                         }
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    super::member_carrier_provider::native::inspect_absent(
-                        journal.borrow().current.requested_guid,
-                        &name,
-                    )
-                    .map_err(|_| context("worker_cold_PnP", io::ErrorKind::Other.into()))?;
+                    journal
+                        .borrow()
+                        .current
+                        .verify_device_absent()
+                        .map_err(|_| context("worker_cold_PnP", io::ErrorKind::Other.into()))?;
                     journal.borrow_mut().retirement_verified = true;
                     journal
                         .borrow_mut()
@@ -670,4 +465,203 @@ impl PairFactory for WorkerPairFactory {
             now,
         )
     }
+}
+
+/// Remove only the exact phantom bound to the caller's stopped worker proof.
+/// The caller rechecks its scoped storage and terminal WFP authority at the effect.
+pub(crate) fn remove_terminal_wintun(
+    proof: crate::member_owner::InterfaceProof,
+    name: &str,
+    check_index: bool,
+    mut authorize: impl FnMut() -> io::Result<()>,
+) -> io::Result<bool> {
+    use super::member_carrier_provider as provider;
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+    let target = provider::AbsenceTarget {
+        guid: proof.guid,
+        name: name.into(),
+    };
+    let rows = provider::native::table()
+        .map_err(|e| io::Error::other(format!("worker_cold_PnP_MIB:{e:?}")))?;
+    let mut want = provider::Expected {
+        guid: proof.guid,
+        luid: proof.luid,
+        index: proof.index,
+        name: name.into(),
+        description: "WireGuard Tunnel".into(),
+        if_type: 53,
+        tunnel_type: 0,
+    };
+    provider::validate_expected(&want)
+        .map_err(|e| io::Error::other(format!("worker_cold_PnP_identity:{e:?}")))?;
+    let matching = rows
+        .iter()
+        .filter(|row| {
+            // An absent original never owns a reused historical
+            // number. Full GUID/LUID/name and PnP absence still apply.
+            provider::collides_identity(&want, row)
+                || (check_index && row.identity.index == want.index)
+        })
+        .collect::<Vec<_>>();
+    if matching.len() > 1 {
+        return Err(io::Error::other("worker_cold_PnP_MIB_namespace"));
+    }
+    let before = if let Some(row) = matching.first() {
+        want.description = row.identity.description.clone();
+        if (
+            row.identity.guid,
+            row.identity.luid,
+            row.identity.index,
+            row.identity.name.as_str(),
+            row.identity.if_type,
+            row.identity.tunnel_type,
+        ) != (proof.guid, proof.luid, proof.index, name, 53, 0)
+            || !crate::member_interface_description::matches_requested(
+                "WireGuard Tunnel",
+                &want.description,
+            )
+        {
+            return Err(io::Error::other("worker_cold_PnP_MIB_binding"));
+        }
+        let observed = provider::native::interfaces(&want)
+            .map_err(|e| io::Error::other(format!("worker_cold_PnP_mapping:{e:?}")))?;
+        provider::validate_interfaces(&want, &observed)
+            .map_err(|e| io::Error::other(format!("worker_cold_PnP_mapping:{e:?}")))?;
+        Some(observed)
+    } else {
+        // Full zero tuple/name collisions, not an invented
+        // live mapping. Registry facts still bind the LUID.
+        None
+    };
+    #[cfg(test)]
+    if super::member_worker_factory_native_tests::STOP_FAULT.with(|fault| {
+        if fault.get()
+            == Some(super::member_worker_factory_native_tests::StopFault::GracefulPnpCensus)
+        {
+            fault.set(None);
+            true
+        } else {
+            false
+        }
+    }) {
+        return Err(io::Error::other("worker_PnP_census_interrupted"));
+    }
+    let related = provider::native::worker_devices(&target)
+        .map_err(|e| io::Error::other(format!("worker_cold_PnP_census:{e:?}")))?;
+    if !related.is_empty() {
+        provider::validate_provider_device(&want, provider::ProviderKind::Wintun, &related, true)
+            .map_err(|e| io::Error::other(format!("worker_cold_PnP_phantom:{e:?}")))?;
+        let original = &related[0];
+        let class = windows_sys::core::GUID::from_u128(u128::from_be_bytes(original.class_guid));
+        let raw = unsafe { SetupDiCreateDeviceInfoList(&class, std::ptr::null_mut()) };
+        if raw == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE as isize || raw == 0 {
+            let error = io::Error::last_os_error();
+            #[cfg(test)]
+            eprintln!("worker cold PnP SetupDiCreateDeviceInfoList failed: {error:?}");
+            return Err(error);
+        }
+        let set = provider::native::InfoSet(raw);
+        let mut selected = SP_DEVINFO_DATA {
+            cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+        let instance = original
+            .instance
+            .encode_utf16()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        if unsafe {
+            SetupDiOpenDeviceInfoW(
+                set.0,
+                instance.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                &mut selected,
+            )
+        } == 0
+        {
+            let error = io::Error::last_os_error();
+            #[cfg(test)]
+            eprintln!("worker cold PnP SetupDiOpenDeviceInfoW failed: {error:?}");
+            return Err(error);
+        }
+        if selected.DevInst != original.devinst
+            || selected.ClassGuid.data1 != class.data1
+            || selected.ClassGuid.data2 != class.data2
+            || selected.ClassGuid.data3 != class.data3
+            || selected.ClassGuid.data4 != class.data4
+            || !provider::native::instance(&set, &selected)
+                .map_err(|e| io::Error::other(format!("worker_cold_PnP_selected:{e:?}")))?
+                .eq_ignore_ascii_case(&original.instance)
+            || provider::native::live(&original.instance, &selected)
+                .map_err(|e| io::Error::other(format!("worker_cold_PnP_selected:{e:?}")))?
+                != (provider::Presence::Phantom, 0, 0)
+        {
+            return Err(io::Error::other("worker_cold_PnP_selected_changed"));
+        }
+        let current = provider::native::worker_devices(&target)
+            .map_err(|e| io::Error::other(format!("worker_cold_PnP_recheck:{e:?}")))?;
+        provider::validate_provider_device(&want, provider::ProviderKind::Wintun, &current, true)
+            .map_err(|e| io::Error::other(format!("worker_cold_PnP_phantom:{e:?}")))?;
+        let after = if before.is_some() {
+            let observed = provider::native::interfaces(&want)
+                .map_err(|e| io::Error::other(format!("worker_cold_PnP_mapping:{e:?}")))?;
+            provider::validate_interfaces(&want, &observed)
+                .map_err(|e| io::Error::other(format!("worker_cold_PnP_mapping:{e:?}")))?;
+            Some(observed)
+        } else {
+            let rows = provider::native::table()
+                .map_err(|e| io::Error::other(format!("worker_cold_PnP_MIB:{e:?}")))?;
+            if rows.iter().any(|row| {
+                provider::collides_identity(&want, row)
+                    || (check_index && row.identity.index == want.index)
+            }) {
+                return Err(io::Error::other("worker_cold_PnP_MIB_absence_changed"));
+            }
+            None
+        };
+        if current != related
+            || before
+                .as_ref()
+                .map(|o| (&o.by_guid, &o.by_index, &o.by_luid))
+                != after
+                    .as_ref()
+                    .map(|o| (&o.by_guid, &o.by_index, &o.by_luid))
+        {
+            return Err(io::Error::other("worker_cold_PnP_binding_changed"));
+        }
+        // Exact selected phantom only; no SDK adapter adoption or
+        // global driver cleanup. Registry query handles are gone.
+        let remove = SP_REMOVEDEVICE_PARAMS {
+            ClassInstallHeader: SP_CLASSINSTALL_HEADER {
+                cbSize: std::mem::size_of::<SP_CLASSINSTALL_HEADER>() as u32,
+                InstallFunction: DIF_REMOVE,
+            },
+            Scope: DI_REMOVEDEVICE_GLOBAL,
+            HwProfile: 0,
+        };
+        if unsafe {
+            SetupDiSetClassInstallParamsW(
+                set.0,
+                &selected,
+                &remove.ClassInstallHeader,
+                std::mem::size_of::<SP_REMOVEDEVICE_PARAMS>() as u32,
+            )
+        } == 0
+        {
+            let error = io::Error::last_os_error();
+            #[cfg(test)]
+            eprintln!("worker cold PnP SetupDiSetClassInstallParamsW DIF_REMOVE failed: {error:?}");
+            return Err(error);
+        }
+        authorize()?;
+        if unsafe { SetupDiCallClassInstaller(DIF_REMOVE, set.0, &selected) } == 0 {
+            let error = io::Error::last_os_error();
+            #[cfg(test)]
+            eprintln!("worker cold PnP SetupDiCallClassInstaller DIF_REMOVE failed: {error:?}");
+            return Err(error);
+        }
+        authorize()?;
+    }
+    Ok(before.is_some())
 }

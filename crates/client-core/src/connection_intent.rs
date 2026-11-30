@@ -124,6 +124,9 @@ pub fn classify_recovery(code: &str, context: RecoveryPolicyContext) -> Recovery
         // run, including Retry-After. Recheck access without advancing the
         // connection's network backoff or allocating another Start operation.
         "auth_refresh_pending" => RecoveryDecision::RetryAfter(2),
+        "connection_retryable" => {
+            RecoveryDecision::RetryAfter(context.retry_after_seconds.unwrap_or(2).clamp(1, 900))
+        }
         "transport_error"
         | "http_5xx"
         | "connection_unavailable"
@@ -131,6 +134,8 @@ pub fn classify_recovery(code: &str, context: RecoveryPolicyContext) -> Recovery
         | "configuration_fetch_failed"
         | "binding_sync_failed"
         | "connection_release_pending"
+        | "redundancy_stop_pending"
+        | nelomai_contracts::dispatcher::DISPATCHER_RECOVERY_PENDING
         | "connection_release_failed"
         | "connection_stop_failed"
         | "probe_results_required"
@@ -306,6 +311,24 @@ pub(crate) fn request_fingerprint_v2(
         let _ = write!(fingerprint, "{byte:02x}");
     }
     fingerprint
+}
+
+pub(crate) fn blocking_redundant_stop_request_fingerprint(
+    request: &nelomai_contracts::RedundantStopRequest,
+) -> String {
+    let retain_active_peer = if request.retain_active_peer {
+        "\"retain_active_peer\":true,"
+    } else {
+        ""
+    };
+    let canonical = format!(
+        concat!(
+            "{{\"kind\":\"redundant_stop\",\"lease_id\":\"{}\",",
+            "\"operation_id\":\"{}\",{}\"session_id\":\"{}\"}}"
+        ),
+        request.lease_id, request.operation_id, retain_active_peer, request.session_id,
+    );
+    format!("{:x}", Sha256::digest(canonical.as_bytes()))
 }
 
 pub(crate) fn stalled_stop_request_fingerprint_v1(lease_id: &str) -> String {

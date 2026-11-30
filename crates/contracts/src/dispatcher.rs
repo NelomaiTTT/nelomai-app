@@ -19,6 +19,7 @@ pub const UPDATE_HELPER_SIGNATURE_NAME: &str = "nelomai-update-manifest-v1.sig";
 /// A root-owned atomic pointer containing the immutable generation basename.
 pub const POINTER_NAME: &str = "container-manifest.json";
 pub const ACTIVE_ENGINE_NAME: &str = "engine-active";
+pub const DISPATCHER_RECOVERY_PENDING: &str = "dispatcher_recovery_pending";
 pub const MAX_DISPATCHER_FRAME: usize = 4096;
 pub const MAX_ENGINE_FRAME: usize = 1024 * 1024;
 const POLICY_NAME: &str = "installation-policy.json";
@@ -156,6 +157,14 @@ impl DispatcherResponse {
             running: false,
             error: Some("dispatcher_rejected".into()),
         }
+    }
+
+    pub fn is_recovery_pending(&self) -> bool {
+        self.contract_version == 1
+            && !self.ok
+            && !self.running
+            && self.identity.is_some()
+            && self.error.as_deref() == Some(DISPATCHER_RECOVERY_PENDING)
     }
 }
 pub fn encode_frame(value: &impl Serialize) -> io::Result<Vec<u8>> {
@@ -1438,6 +1447,18 @@ pub struct ProcessDispatcher {
     supports_idle_tick: bool,
     broker_authorization: BrokerAuthorizationCache,
 }
+
+enum DispatchError {
+    Rejected,
+    RecoveryPending,
+}
+
+impl From<io::Error> for DispatchError {
+    fn from(_: io::Error) -> Self {
+        Self::Rejected
+    }
+}
+
 impl ProcessDispatcher {
     pub fn new(installation: Installation) -> io::Result<Self> {
         let layout = if installation.root.join(ACTIVE_ENGINE_NAME).exists() {
@@ -1477,34 +1498,31 @@ impl ProcessDispatcher {
         primitive: &mut impl FnMut(EnginePrimitive, &Path) -> io::Result<()>,
     ) -> DispatcherResponse {
         match self.handle_inner(request, primitive) {
-            Ok(()) => {
-                // A child exiting after Unix read-side cleanup checks must not
-                // turn this reply into an unacknowledged absence.
-                #[cfg(unix)]
-                let running = !self.channel_failed && self.child.is_some();
-                #[cfg(not(unix))]
-                let running = !self.channel_failed
-                    && self
-                        .child
-                        .as_mut()
-                        .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
-                DispatcherResponse::success(self.layout.identity.clone(), running)
-            }
-            Err(_) => DispatcherResponse::failure(),
+            // An exit after the cleanup check must not turn this reply into
+            // an unacknowledged absence. The next request will see the exit.
+            Ok(()) => DispatcherResponse::success(
+                self.layout.identity.clone(),
+                !self.channel_failed && self.child.is_some(),
+            ),
+            Err(DispatchError::RecoveryPending) => DispatcherResponse {
+                identity: Some(self.layout.identity.clone()),
+                error: Some(DISPATCHER_RECOVERY_PENDING.into()),
+                ..DispatcherResponse::failure()
+            },
+            Err(DispatchError::Rejected) => DispatcherResponse::failure(),
         }
     }
     fn handle_inner(
         &mut self,
         request: DispatcherRequest,
         primitive: &mut impl FnMut(EnginePrimitive, &Path) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> Result<(), DispatchError> {
         if request.contract() != 1 {
-            return Err(blocked());
+            return Err(DispatchError::Rejected);
         }
         if !request.is_mutation() {
-            // A dead owned engine may leave native tunnel state. Passive replies
-            // must wait for its existing cleanup acknowledgement.
-            #[cfg(unix)]
+            // The native tunnel may outlive its engine. Recover the verified
+            // owner and require cleanup acknowledgement before reporting absence.
             if self.channel_failed
                 || self
                     .child
@@ -1513,6 +1531,12 @@ impl ProcessDispatcher {
                     .transpose()?
                     .flatten()
                     .is_some()
+                || (self.child.is_none()
+                    && self
+                        .installation
+                        .root
+                        .join(ACTIVE_ENGINE_NAME)
+                        .try_exists()?)
             {
                 self.handle_inner(
                     DispatcherRequest::Stop {
@@ -1520,7 +1544,8 @@ impl ProcessDispatcher {
                         identity: self.layout.identity.clone(),
                     },
                     primitive,
-                )?;
+                )
+                .map_err(|_| DispatchError::RecoveryPending)?;
             }
             return Ok(());
         }
@@ -1531,7 +1556,7 @@ impl ProcessDispatcher {
                     || self.channel_failed
                     || self.installation.root.join(ACTIVE_ENGINE_NAME).exists()
                 {
-                    return Err(blocked());
+                    return Err(DispatchError::Rejected);
                 }
                 let selected = self.installation.load_slot(identity.slot)?;
                 selected.authorize(identity)?;
@@ -1546,7 +1571,8 @@ impl ProcessDispatcher {
                 self.installation.cleanup_previous()
             }
             _ => Ok(()),
-        }
+        }?;
+        Ok(())
     }
     fn start(
         &mut self,
@@ -1580,7 +1606,8 @@ impl ProcessDispatcher {
         let verified = self.installation.load_slot(self.layout.identity.slot)?;
         verified.authorize(&self.layout.identity)?;
         let marker = self.installation.root.join(ACTIVE_ENGINE_NAME);
-        if !marker.exists() {
+        let created_marker = !marker.try_exists()?;
+        if created_marker {
             write_new(
                 &marker,
                 &serde_json::to_vec(&self.layout.identity).map_err(|_| blocked())?,
@@ -1626,7 +1653,10 @@ impl ProcessDispatcher {
                 self.channel_failed = false;
             }
             Err(error) => {
-                fs::remove_file(marker)?;
+                // A failed recovery launch cannot clear the old owner's record.
+                if created_marker {
+                    fs::remove_file(marker)?;
+                }
                 return Err(error);
             }
         }
@@ -1679,7 +1709,7 @@ impl ProcessDispatcher {
                 }
             }
         }
-        if self.child.is_none() && marker.exists() {
+        if self.child.is_none() && marker.try_exists()? {
             // A crashed owner may have left tunnel state. Never adopt a live
             // orphan; recover only after its kernel-held lifetime lease ends.
             let lease = MutationGuard::at(&self.installation.root.join("engine-owner.lock"))?;

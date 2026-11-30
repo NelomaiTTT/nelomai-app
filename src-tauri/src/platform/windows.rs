@@ -137,7 +137,9 @@ async fn verify_service_version() -> Result<(), TunnelError> {
                 contract_version: 1,
             })
             .map_err(|_| tunnel_error("service_unavailable"))?;
-        if response.ok
+        // An authenticated manager can still own unfinished engine cleanup.
+        // It is the installed helper, so let native requests retry the cleanup.
+        if (response.ok || response.is_recovery_pending())
             && response.contract_version == 1
             && response.identity.as_ref().is_some_and(|actual| {
                 actual.manifest_sha256 == expected.manifest_sha256

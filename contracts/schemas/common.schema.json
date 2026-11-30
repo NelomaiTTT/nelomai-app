@@ -64,6 +64,7 @@
             { "type": "null" }
           ]
         },
+        "async_stop_v1": { "type": "boolean", "default": false },
         "pool_id": {
           "anyOf": [
             { "$ref": "#/$defs/id" },

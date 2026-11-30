@@ -3598,3 +3598,119 @@ fn retained_collision_does_not_treat_a_reused_historical_index_as_identity() {
         assert!(collides_identity(&old, &row));
     }
 }
+
+#[test]
+fn worker_stop_census_keeps_only_its_own_phantom_among_other_vpns() {
+    let want = expected();
+    let target = target(&want);
+    let mut owner = observed().devices.remove(0);
+    owner.presence = Presence::Phantom;
+    owner.status = 0;
+    let mut foreign = owner.clone();
+    foreign.netcfg_instance_id = "{87654321-AAAA-4444-8888-AAAAAAAAAAAA}".into();
+    foreign.instance = format!("SWD\\WINTUN\\{}", foreign.netcfg_instance_id);
+    foreign.name = "Another VPN".into();
+    foreign.devinst += 1;
+    foreign.net_luid_index += 1;
+    let select = |devices: Vec<Device>| {
+        devices
+            .into_iter()
+            .filter(|d| {
+                worker_device_collision(
+                    &target,
+                    &d.instance,
+                    Some(&d.netcfg_instance_id),
+                    [
+                        Some(&d.name),
+                        d.wireguard_name.as_ref().map(|n| n.value.as_str()),
+                        d.standard_name.as_deref(),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        select(vec![foreign.clone()]).is_empty(),
+        "an unrelated phantom cannot block Stop"
+    );
+    let candidates = select(vec![foreign.clone(), owner.clone()]);
+    assert_eq!(candidates, [owner.clone()]);
+    validate_provider_device(&want, ProviderKind::Wintun, &candidates, true).unwrap();
+    for key in [
+        "NetCfgInstanceId",
+        "instance GUID",
+        "WintunName",
+        "WireGuardName",
+        "FriendlyName",
+    ] {
+        let mut collision = foreign.clone();
+        match key {
+            "NetCfgInstanceId" => collision.netcfg_instance_id = owner.netcfg_instance_id.clone(),
+            "instance GUID" => collision.instance = owner.instance.to_lowercase(),
+            "WintunName" => collision.name = target.name.to_lowercase(),
+            "WireGuardName" => {
+                collision.wireguard_name = Some(PrivateName {
+                    kind: ProviderKind::WireGuardNt,
+                    value: target.name.to_lowercase(),
+                })
+            }
+            _ => collision.standard_name = Some(target.name.to_lowercase()),
+        }
+        let candidates = select(vec![collision.clone()]);
+        assert_eq!(candidates.len(), 1, "{key} collision hidden");
+        assert!(
+            validate_provider_device(&want, ProviderKind::Wintun, &candidates, true).is_err(),
+            "{key} granted authority"
+        );
+        let duplicate = select(vec![owner.clone(), collision]);
+        assert_eq!(duplicate.len(), 2);
+        assert!(validate_provider_device(&want, ProviderKind::Wintun, &duplicate, true).is_err());
+    }
+}
+
+#[test]
+fn worker_stop_requires_both_complete_target_absence_reads() {
+    let want = expected();
+    let target = target(&want);
+    let owned = observed();
+    let mut foreign = owned.by_guid.clone();
+    foreign.identity.guid = [51; 16];
+    foreign.identity.name = "Other VPN".into();
+    for fault in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
+        let mut calls = 0;
+        let outcome = inspect_worker_absence(
+            &target,
+            {
+                let mut pass = 0;
+                let foreign = foreign.clone();
+                let row = owned.by_guid.clone();
+                move || {
+                    let collision = fault == Some(pass);
+                    pass += 1;
+                    Ok(vec![if collision {
+                        row.clone()
+                    } else {
+                        foreign.clone()
+                    }])
+                }
+            },
+            |probe| {
+                assert_eq!(probe, &target);
+                let point = 2 + calls;
+                calls += 1;
+                if fault == Some(4) {
+                    Err(Error::Native("SetupDiEnumDeviceInfo", 5))
+                } else if fault == Some(point) {
+                    Ok(owned.devices.clone())
+                } else {
+                    Ok(vec![])
+                }
+            },
+        );
+        assert_eq!(outcome.is_ok(), fault.is_none(), "fault={fault:?}");
+        if fault.is_none() {
+            assert_eq!(calls, 2);
+        }
+    }
+}

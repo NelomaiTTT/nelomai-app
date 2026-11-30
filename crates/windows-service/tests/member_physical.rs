@@ -67,10 +67,12 @@ fn cleanup_checks_original_identity_without_rediscovering_forwarding_path() {
             scans.set(scans.get() + 1);
             // DHCP replaced the default gateway and metric. Authority to
             // delete an exact journal-owned bypass row has not changed.
-            Ok(capture(
+            capture(
                 vec![row("0.0.0.0/0", 7, Some("192.0.2.2"), 1)],
                 vec![interface(7, Family::V4, 50)],
-            ))
+            )
+            .verify(&expected)
+            .map_err(std::io::Error::other)
         },
     )
     .unwrap();
@@ -80,10 +82,12 @@ fn cleanup_checks_original_identity_without_rediscovering_forwarding_path() {
         false,
         |_| panic!("forwarding needs full proof"),
         || {
-            Ok(capture(
+            capture(
                 vec![row("0.0.0.0/0", 7, Some("192.0.2.2"), 1)],
                 vec![interface(7, Family::V4, 50)],
-            ))
+            )
+            .verify(&expected)
+            .map_err(std::io::Error::other)
         }
     )
     .is_err());

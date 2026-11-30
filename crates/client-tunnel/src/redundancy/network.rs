@@ -9,6 +9,7 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     net::IpAddr,
+    time::Instant,
 };
 
 const ROUTE_BATCH_SIZE: usize = 32;
@@ -84,6 +85,12 @@ pub enum ResourceKey {
     BoundRule { ipv6: bool, priority: u32 },
     LinkDns(u32),
     LinkDnsRoute(u32),
+}
+
+impl ResourceKey {
+    fn is_windows_route(&self) -> bool {
+        matches!(self, Self::Route(_, RouteScope::WindowsInterface(_)))
+    }
 }
 
 impl NetworkValue {
@@ -217,6 +224,8 @@ pub trait NetworkSystem {
     }
     /// Must fail on ambiguous/multiple native matches, never select an arbitrary
     /// row. Missing resource is None, not a failed query disguised as absence.
+    /// Windows backends may mark a failure before receiving any addressed
+    /// FIB data with WindowsRouteNotRead. Other errors may hide a partial read.
     fn read(&mut self, key: &ResourceKey) -> io::Result<Option<NetworkValue>>;
     /// Read a group without mutation, preserving input order and result count.
     /// Overrides may share a fresh native dump only within this call. CAS and
@@ -224,6 +233,18 @@ pub trait NetworkSystem {
     fn read_many(&mut self, keys: &[ResourceKey]) -> io::Result<Vec<Option<NetworkValue>>> {
         keys.iter().map(|key| self.read(key)).collect()
     }
+    /// Compare against already-owned rows. A proven foreign replacement is
+    /// absence of the owned row. WindowsRouteNotRead must cover the whole
+    /// observation. A general read_many override may relay a later key's error.
+    fn read_owned_routes(&mut self, keys: &[ResourceKey]) -> io::Result<Vec<Option<NetworkValue>>> {
+        let result = self.read_many(keys);
+        if keys.len() > 1 {
+            result.map_err(WindowsRouteNotRead::without_marker)
+        } else {
+            result
+        }
+    }
+
     /// Recheck exact native identity, then mutate only that resource. A failure
     /// may have partially applied; the owner will inspect before compensating.
     fn compare_exchange(
@@ -253,7 +274,10 @@ pub trait NetworkSystem {
     ) -> Result<(), RouteRefreshError> {
         let check = |system: &mut Self| {
             if system.read(key)?.as_ref() != before {
-                return Err(conflict());
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    NetworkPreconditionChanged,
+                ));
             }
             Ok(())
         };
@@ -267,10 +291,21 @@ pub trait NetworkSystem {
     }
 }
 pub trait NetworkJournalStore {
+    /// A bounded store can check that a Windows route plan leaves room for a
+    /// compensating native delete before the owner changes the FIB.
+    fn check_windows_cleanup_capacity(&self, _checkpoint: NetworkJournal) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Atomic durable private-file replacement. No side effect is permitted
     /// unless saving this journal succeeded; must not write an untrusted path.
     fn save(&mut self, value: &NetworkJournal) -> io::Result<()>;
 }
+
+/// The store rejected the size before publishing any bytes.
+#[derive(Debug, thiserror::Error)]
+#[error("network_route_journal_capacity")]
+pub struct NetworkJournalTooLarge;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -284,6 +319,10 @@ struct Entry {
 struct Pending {
     target: Vec<Entry>,
     active: Option<Slot>,
+    /// No Windows row leaves owned without first fencing a per-key delete.
+    /// Legacy whole-plan targets could already have dispatched that delete.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    windows_deletes_journaled: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -325,9 +364,7 @@ impl RouteIntent {
         };
         let key = (route.destination, route.scope);
         self.before.iter().chain(&self.after).all(|route| {
-            (route.destination, route.scope) == key
-                && !matches!(route.scope, RouteScope::WindowsInterface(_))
-                && NetworkValue::Route(route.clone()).valid()
+            (route.destination, route.scope) == key && NetworkValue::Route(route.clone()).valid()
         })
     }
 }
@@ -352,6 +389,12 @@ pub struct NetworkReadView<'a> {
     journal: &'a NetworkJournal,
 }
 impl NetworkReadView<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.journal.owned.is_empty()
+            && self.journal.pending.is_none()
+            && self.journal.route_intents.is_empty()
+            && self.journal.active.is_none()
+    }
     pub fn current(&self) -> impl Iterator<Item = &NetworkValue> {
         self.journal.owned.iter().map(|entry| &entry.current)
     }
@@ -360,6 +403,22 @@ impl NetworkReadView<'_> {
             .pending
             .as_ref()
             .map(|pending| pending.target.iter().map(|entry| &entry.current))
+    }
+    /// Possible Windows route obligations, including unconfirmed writes. An
+    /// exact key here cannot also be independent proof of its own uplink.
+    pub fn recorded_routes(&self) -> impl Iterator<Item = &RouteValue> {
+        self.current()
+            .chain(self.pending().into_iter().flatten())
+            .filter_map(|value| match value {
+                NetworkValue::Route(route) => Some(route),
+                _ => None,
+            })
+            .chain(
+                self.journal
+                    .route_intents
+                    .iter()
+                    .flat_map(|intent| intent.before.iter().chain(&intent.after)),
+            )
     }
     /// Recorded metadata, including during ambiguous/stopping transitions.
     /// Never use this as the usable/published active role; NetworkOwner::active
@@ -379,6 +438,51 @@ impl NetworkReadView<'_> {
 }
 
 impl NetworkJournal {
+    /// Discard the intermediate checkpoint produced by cleanup of an already
+    /// empty network. The caller must independently prove no setup took effect.
+    pub fn clear_empty_stop_checkpoint(&mut self) -> bool {
+        if self.stopping
+            && self.owned.is_empty()
+            && self.active.is_none()
+            && self.route_intents.is_empty()
+            && self.pending.as_ref().is_some_and(|pending| {
+                pending.target.is_empty()
+                    && pending.active.is_none()
+                    && !pending.windows_deletes_journaled
+            })
+        {
+            self.pending = None;
+            return true;
+        }
+        false
+    }
+
+    /// Size a cleanup checkpoint with the largest Windows delete intent.
+    /// The caller supplies its route encoding and uses the result for sizing only.
+    pub fn with_windows_cleanup_capacity(
+        mut self,
+        mut encoded_len: impl FnMut(&RouteValue) -> io::Result<usize>,
+    ) -> io::Result<Self> {
+        let mut largest = None;
+        for entry in &self.owned {
+            let NetworkValue::Route(route) = &entry.current else {
+                continue;
+            };
+            if matches!(route.scope, RouteScope::WindowsInterface(_)) {
+                let len = encoded_len(route)?;
+                if largest.is_none_or(|(_, prior_len)| len > prior_len) {
+                    largest = Some((&entry.current, len));
+                }
+            }
+        }
+        if let Some((value, _)) = largest {
+            self.route_intents.push(RouteIntent::new(Some(value), None));
+            self.pending = None;
+            self.checkpoint_retained_resources(None);
+        }
+        Ok(self)
+    }
+
     fn forget_route(&mut self, key: &ResourceKey) {
         self.owned.retain(|entry| &entry.current.key() != key);
         if let Some(pending) = &mut self.pending {
@@ -388,6 +492,16 @@ impl NetworkJournal {
 
     fn clear_route_intent(&mut self, key: &ResourceKey) {
         self.route_intents.retain(|intent| &intent.key() != key);
+    }
+
+    fn checkpoint_retained_resources(&mut self, active: Option<Slot>) {
+        // Per-route intents account for every deletion of an owned Windows
+        // row. The retained resources already live in owned.
+        self.pending.get_or_insert_with(|| Pending {
+            target: Vec::new(),
+            active,
+            windows_deletes_journaled: true,
+        });
     }
 
     pub fn read_view(&self) -> io::Result<NetworkReadView<'_>> {
@@ -512,6 +626,7 @@ impl NetworkJournal {
             pending: Some(Pending {
                 target,
                 active: None,
+                windows_deletes_journaled: false,
             }),
             stopping: true,
             route_intents: Vec::new(),
@@ -564,6 +679,14 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         !self.journal.owned.is_empty()
             || self.journal.pending.is_some()
             || !self.journal.route_intents.is_empty()
+    }
+    /// Inspect all possible route keys before permitting an independent
+    /// forwarding-path check during cleanup, including an intent-only key.
+    pub fn has_recorded_route(
+        &self,
+        predicate: impl FnMut(&RouteValue) -> bool,
+    ) -> io::Result<bool> {
+        Ok(self.journal.read_view()?.recorded_routes().any(predicate))
     }
     /// Exact committed/pending route values, for owner-scoped physical-row
     /// exclusion. Keep before/after metadata at the same key distinct; never
@@ -637,7 +760,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         if self.journal.stopping || self.cleanup_pending() {
             return Err(io::Error::other("network_cleanup_pending").into());
         }
-        self.transition(Some(active), values, journal_each_write)
+        self.transition(Some(active), values, journal_each_write, None)
     }
 
     /// Switch an independent crypto slot while retaining the exact shared
@@ -658,30 +781,346 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             return Err(io::Error::other("network_metadata_fenced"));
         }
         validate_entries(&self.journal.owned)?;
-        for entry in &self.journal.owned {
-            if self.system.read(&entry.current.key())?.as_ref() != Some(&entry.current) {
-                return Err(conflict());
-            }
-        }
+        let expected: Vec<_> = self
+            .journal
+            .owned
+            .iter()
+            .map(|entry| entry.current.clone())
+            .collect();
+        self.verify_owned_routes(&expected, true)?;
         // Retain the write attempt before persistence, including lost ACKs or
         // unwind. Equality on subsequent readback is never an applied ACK.
-        self.journal.pending = Some(Pending {
-            target: self.journal.owned.clone(),
-            active: Some(active),
-        });
+        self.journal.checkpoint_retained_resources(Some(active));
         self.store.save(&self.journal)?;
         switch()?;
-        for entry in &self.journal.owned {
-            if self.system.read(&entry.current.key())?.as_ref() != Some(&entry.current) {
-                return Err(conflict());
-            }
-        }
+        self.verify_owned_routes(&expected, true)?;
         let mut committed = self.journal.clone();
         committed.active = Some(active);
         committed.pending = None;
         self.store.save(&committed)?;
         self.journal = committed;
         Ok(())
+    }
+
+    /// Stage only the candidate bypass. Loss of a retained route fences this
+    /// attempt and retires deletion authority without recreating the route.
+    pub fn stage_candidate_route(
+        &mut self,
+        active: Slot,
+        route: Option<&RouteValue>,
+    ) -> io::Result<()> {
+        self.check_candidate_route_capacity(route)?;
+        self.verify_candidate_baseline(active, None)?;
+        if let Some(route) = route {
+            let value = NetworkValue::Route(route.clone());
+            let key = value.key();
+            if !value.valid() || find(&self.journal.owned, &key).is_some() {
+                return Err(conflict());
+            }
+            self.checkpoint_route_change(&key, None, Some(&value))?;
+            self.verify_candidate_baseline(active, Some(&key))?;
+            self.verify_owned_routes(std::slice::from_ref(&value), false)?;
+        }
+        Ok(())
+    }
+
+    /// Check the candidate together with the original routes and the Stop
+    /// checkpoint. A caller can do this before publishing any new uplink.
+    pub fn check_candidate_route_capacity(&self, route: Option<&RouteValue>) -> io::Result<()> {
+        let mut checkpoint = self.journal.clone();
+        if let Some(route) = route {
+            checkpoint.owned.push(Entry {
+                original: None,
+                current: NetworkValue::Route(route.clone()),
+            });
+        }
+        if checkpoint
+            .owned
+            .iter()
+            .any(|entry| entry.current.key().is_windows_route())
+        {
+            self.store.check_windows_cleanup_capacity(checkpoint)?;
+        }
+        Ok(())
+    }
+
+    /// The Windows worker can check both route-only plans against a proposed
+    /// uplink set before reconciliation writes either plan to the journal.
+    pub fn check_windows_route_plan_capacity(&self, routes: &[NetworkValue]) -> io::Result<()> {
+        let mut projected = self.journal.clone();
+        self.store
+            .check_windows_cleanup_capacity(projected.clone())?;
+        projected.owned = routes
+            .iter()
+            .map(|value| Entry {
+                original: None,
+                current: value.clone(),
+            })
+            .collect();
+        self.store.check_windows_cleanup_capacity(projected)
+    }
+
+    /// Remove only the positively owned candidate route. An unrelated row or
+    /// an unconfirmed write never grants permission to delete a matching row.
+    pub fn rollback_candidate_route(
+        &mut self,
+        active: Slot,
+        route: Option<&RouteValue>,
+    ) -> io::Result<()> {
+        let value = route.cloned().map(NetworkValue::Route);
+        let key = value.as_ref().map(NetworkValue::key);
+        self.verify_candidate_baseline(active, key.as_ref())?;
+        if let (Some(value), Some(key)) = (value.as_ref(), key.as_ref()) {
+            if let Some(entry) = find(&self.journal.owned, key) {
+                if &entry.current != value || entry.original.is_some() {
+                    return Err(conflict());
+                }
+                if key.is_windows_route() || self.system.read(key)?.as_ref() == Some(value) {
+                    self.checkpoint_route_change(key, Some(value), None)?;
+                } else {
+                    // The acknowledged row is gone. Leave any distinguishable
+                    // replacement outside both rollback and scoped Stop.
+                    self.journal.forget_route(key);
+                    self.store.save(&self.journal)?;
+                }
+                self.verify_candidate_baseline(active, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_candidate_baseline(
+        &mut self,
+        active: Slot,
+        candidate: Option<&ResourceKey>,
+    ) -> io::Result<()> {
+        if self.journal.stopping || self.active() != Some(active) {
+            return Err(conflict());
+        }
+        let expected: Vec<_> = self
+            .journal
+            .owned
+            .iter()
+            .filter(|entry| Some(&entry.current.key()) != candidate)
+            .map(|entry| entry.current.clone())
+            .collect();
+        self.verify_owned_routes(&expected, true)
+    }
+
+    /// A read can revoke Windows deletion authority. Fence recovery before the
+    /// snapshot, then checkpoint all its results together. The candidate is
+    /// checked separately so a lost candidate checkpoint never fences the
+    /// already verified primary routes on restart.
+    fn verify_owned_routes(&mut self, expected: &[NetworkValue], retained: bool) -> io::Result<()> {
+        if self.observe_owned_routes(expected, retained)? {
+            Ok(())
+        } else {
+            Err(conflict())
+        }
+    }
+
+    fn observe_owned_routes(
+        &mut self,
+        expected: &[NetworkValue],
+        retained: bool,
+    ) -> io::Result<bool> {
+        if expected.is_empty() {
+            return Ok(true);
+        }
+        self.observe_route_snapshot(expected, retained, |system, keys| {
+            let actual = system.read_owned_routes(keys)?;
+            if actual.len() != expected.len() {
+                return Err(invalid());
+            }
+            let matches = actual
+                .iter()
+                .zip(expected)
+                .map(|(actual, expected)| actual.as_ref() == Some(expected))
+                .collect();
+            Ok(((), matches))
+        })
+        .map(|(_, matched)| matched)
+    }
+
+    /// Physical discovery also observes owned bypasses. Publish the same
+    /// recovery fence before its native snapshot and consume that exact
+    /// snapshot's results before another observation can restore an old tuple.
+    /// The inspector may report WindowsRouteNotRead only if the entire
+    /// snapshot failed before the first native table was obtained.
+    pub fn inspect_windows_routes<T>(
+        &mut self,
+        include: impl Fn(&RouteValue) -> bool,
+        inspect: impl FnOnce(&[&RouteValue]) -> io::Result<(T, Vec<bool>)>,
+    ) -> io::Result<T> {
+        if self.journal.stopping || self.cleanup_pending() {
+            return Err(conflict());
+        }
+        let expected: Vec<_> = self
+            .journal
+            .owned
+            .iter()
+            .filter(|entry| {
+                matches!(&entry.current, NetworkValue::Route(r)
+                if matches!(r.scope, RouteScope::WindowsInterface(_)) && include(r))
+            })
+            .map(|entry| entry.current.clone())
+            .collect();
+        let routes: Vec<_> = expected
+            .iter()
+            .filter_map(|value| match value {
+                NetworkValue::Route(route) => Some(route),
+                _ => None,
+            })
+            .collect();
+        let (snapshot, matched) =
+            self.observe_route_snapshot(&expected, true, |_, _| inspect(&routes))?;
+        if !matched {
+            return Err(conflict());
+        }
+        Ok(snapshot)
+    }
+
+    fn observe_route_snapshot<T>(
+        &mut self,
+        expected: &[NetworkValue],
+        retained: bool,
+        read: impl FnOnce(&mut B, &[ResourceKey]) -> io::Result<(T, Vec<bool>)>,
+    ) -> io::Result<(T, bool)> {
+        let keys: Vec<_> = expected.iter().map(NetworkValue::key).collect();
+        let windows = keys.iter().any(ResourceKey::is_windows_route);
+        let previous = if windows {
+            let mut checkpoint = self.journal.clone();
+            let observed: HashSet<_> = keys.iter().filter(|key| key.is_windows_route()).collect();
+            if checkpoint
+                .route_intents
+                .iter()
+                .any(|intent| observed.contains(&intent.key()))
+            {
+                return Err(unconfirmed_route());
+            }
+            // The census may revoke these receipts. Store each addressed
+            // tuple once as a read-only intent until the census is complete.
+            checkpoint
+                .owned
+                .retain(|entry| !observed.contains(&entry.current.key()));
+            if let Some(pending) = &mut checkpoint.pending {
+                pending
+                    .target
+                    .retain(|entry| !observed.contains(&entry.current.key()));
+            }
+            checkpoint
+                .route_intents
+                .extend(expected.iter().zip(&keys).filter_map(|(value, key)| {
+                    key.is_windows_route()
+                        .then(|| RouteIntent::new(Some(value), None))
+                }));
+            if let Err(error) = self.store.save(&checkpoint) {
+                // No observation was dispatched. Only this live owner knows
+                // that the failed publication did not disprove its old rows.
+                self.journal
+                    .checkpoint_retained_resources(self.journal.active);
+                return Err(error);
+            }
+            Some(std::mem::replace(&mut self.journal, checkpoint))
+        } else {
+            None
+        };
+        // A failed aggregate read can discard an earlier observation of
+        // absence. Keep the durable fences until every key has a result.
+        let (snapshot, matches) = match read(&mut self.system, &keys) {
+            Err(error)
+                if error
+                    .get_ref()
+                    .is_some_and(|e| e.is::<WindowsRouteNotRead>()) =>
+            {
+                if let Some(previous) = previous {
+                    self.journal = previous;
+                    self.save_observed_routes()?;
+                }
+                return Err(error);
+            }
+            result => result?,
+        };
+        if matches.len() != keys.len() {
+            return Err(invalid());
+        }
+        if let Some(previous) = previous {
+            self.journal = previous;
+        }
+        let mut matched = true;
+        let mut lost = HashSet::new();
+        for (key, is_match) in keys.iter().zip(matches) {
+            if !is_match {
+                matched = false;
+                if key.is_windows_route() {
+                    lost.insert(key);
+                }
+            }
+        }
+        if !lost.is_empty() {
+            self.journal
+                .owned
+                .retain(|entry| !lost.contains(&entry.current.key()));
+            if let Some(pending) = &mut self.journal.pending {
+                pending
+                    .target
+                    .retain(|entry| !lost.contains(&entry.current.key()));
+            }
+            if retained {
+                self.journal.active = None;
+            }
+        }
+        if windows {
+            self.save_observed_routes()?;
+        }
+        Ok((snapshot, matched))
+    }
+
+    fn save_observed_routes(&mut self) -> io::Result<()> {
+        self.store.save(&self.journal).inspect_err(|_| {
+            self.journal
+                .checkpoint_retained_resources(self.journal.active);
+        })
+    }
+
+    fn checkpoint_route_change(
+        &mut self,
+        key: &ResourceKey,
+        before: Option<&NetworkValue>,
+        after: Option<&NetworkValue>,
+    ) -> io::Result<()> {
+        let outcome = match self.apply_route_change(key, before, after, false) {
+            Err(RouteRefreshError::Unchanged(error))
+                if before.is_some()
+                    && after.is_none()
+                    && error
+                        .get_ref()
+                        .is_some_and(|source| source.is::<NetworkPreconditionChanged>()) =>
+            {
+                // A successful preflight read proved the owned candidate is
+                // gone. A later identical row cannot restore its ownership.
+                self.journal.forget_route(key);
+                Ok(())
+            }
+            outcome => outcome,
+        };
+        // While the intent remains, its durable copy already fences cleanup.
+        // Readback can disprove an intent even if the public outcome is an error.
+        if !self
+            .journal
+            .route_intents
+            .iter()
+            .any(|intent| &intent.key() == key)
+        {
+            if let Err(error) = self.store.save(&self.journal) {
+                // Do not allow another candidate while the durable checkpoint
+                // could still contain the pre-operation intent.
+                self.journal
+                    .checkpoint_retained_resources(self.journal.active);
+                return Err(error);
+            }
+        }
+        outcome.map_err(Into::into)
     }
 
     /// Retire only owned routes, preserving every retained resource exactly.
@@ -721,28 +1160,14 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         }) {
             return Err(invalid());
         }
-        for entry in &self.journal.owned {
-            if self.system.read(&entry.current.key())?.as_ref() != Some(&entry.current) {
-                return Err(conflict());
-            }
-        }
-        self.journal.pending = Some(Pending {
-            target: target.clone(),
-            active: Some(active),
-        });
+        let retained: Vec<_> = target.iter().map(|entry| entry.current.clone()).collect();
+        self.verify_owned_routes(&retained, true)?;
+        self.journal.checkpoint_retained_resources(Some(active));
         self.store.save(&self.journal)?;
         for entry in removed {
-            self.system
-                .compare_exchange(&entry.current.key(), Some(&entry.current), None)?;
-            if self.system.read(&entry.current.key())?.is_some() {
-                return Err(conflict());
-            }
+            self.checkpoint_route_change(&entry.current.key(), Some(&entry.current), None)?;
         }
-        for entry in &target {
-            if self.system.read(&entry.current.key())?.as_ref() != Some(&entry.current) {
-                return Err(conflict());
-            }
-        }
+        self.verify_owned_routes(&retained, true)?;
         let committed = NetworkJournal {
             owned: target,
             active: Some(active),
@@ -759,20 +1184,32 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         if self.journal.active.is_some() || self.journal.stopping || self.cleanup_pending() {
             return Err(io::Error::other("network_prepare_fenced"));
         }
-        self.transition(None, values, self.system.journal_each_write())
+        self.transition(None, values, self.system.journal_each_write(), None)
             .map_err(Into::into)
     }
 
     pub fn cleanup(&mut self) -> io::Result<()> {
+        self.cleanup_with_deadline(None)
+    }
+
+    /// Stop at a row boundary and retain the remaining work for the next
+    /// scoped Stop. The caller supplies its original operation-wide deadline.
+    pub fn cleanup_until(&mut self, deadline: Instant) -> io::Result<()> {
+        self.cleanup_with_deadline(Some(deadline))
+    }
+
+    fn cleanup_with_deadline(&mut self, deadline: Option<Instant>) -> io::Result<()> {
         // Local Stop fences any promotion even if persistence or cleanup fails.
         self.journal.stopping = true;
+        check_deadline(deadline)?;
         if self.system.observe_routes_on_close() {
             self.journal = self.journal.clone().unix_recovery()?;
         }
         self.store.save(&self.journal)?;
-        self.prepare_pending_cleanup()?;
-        self.transition(None, Vec::new(), self.system.journal_each_write())?;
-        self.settle_route_intents()
+        check_deadline(deadline)?;
+        self.prepare_pending_cleanup(deadline)?;
+        self.transition(None, Vec::new(), self.system.journal_each_write(), deadline)?;
+        self.settle_route_intents(deadline)
     }
 
     /// The caller verified that the original link owners have exited. On a
@@ -826,17 +1263,13 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         Ok(())
     }
 
-    fn settle_route_intents(&mut self) -> io::Result<()> {
+    fn settle_route_intents(&mut self, deadline: Option<Instant>) -> io::Result<()> {
         if self.journal.route_intents.is_empty() {
             return Ok(());
         }
-        let keys: Vec<_> = self
-            .journal
-            .route_intents
-            .iter()
-            .map(RouteIntent::key)
-            .collect();
         let mut error = None;
+        let mut expired = None;
+        let mut inspected = 0;
         let mut retired = HashSet::new();
         let mut observe =
             |intent: &RouteIntent, current: io::Result<Option<NetworkValue>>| match current {
@@ -844,26 +1277,54 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                 Ok(_) => {
                     retired.insert(intent.key());
                 }
+                Err(err) if is_replaced_windows_route(&intent.key(), &err) => {
+                    retired.insert(intent.key());
+                }
                 Err(err) => {
                     error.get_or_insert(err);
                 }
             };
-        match self.system.read_many(&keys) {
-            Ok(values) if values.len() == keys.len() => {
-                for (intent, current) in self.journal.route_intents.iter().zip(values) {
-                    observe(intent, Ok(current));
-                }
+        let batch_size = if deadline.is_some() {
+            ROUTE_BATCH_SIZE
+        } else {
+            self.journal.route_intents.len()
+        };
+        'batches: for intents in self.journal.route_intents.chunks(batch_size) {
+            if let Err(limit) = check_deadline(deadline) {
+                expired = Some(limit);
+                break;
             }
-            Ok(_) => return Err(invalid()),
-            Err(_) => {
-                // Keep unrelated recovery moving when a single native row is ambiguous.
-                for (key, intent) in keys.iter().zip(&self.journal.route_intents) {
-                    observe(intent, self.system.read(key));
+            let keys: Vec<_> = intents.iter().map(RouteIntent::key).collect();
+            match self.system.read_owned_routes(&keys) {
+                Ok(values) if values.len() == keys.len() => {
+                    inspected += intents.len();
+                    for (intent, current) in intents.iter().zip(values) {
+                        observe(intent, Ok(current));
+                    }
+                }
+                Ok(_) => return Err(invalid()),
+                Err(_) => {
+                    // Keep independent rows moving if a batch was ambiguous.
+                    for (key, intent) in keys.iter().zip(intents) {
+                        if let Err(limit) = check_deadline(deadline) {
+                            expired = Some(limit);
+                            break 'batches;
+                        }
+                        observe(intent, self.system.read(key));
+                        inspected += 1;
+                    }
                 }
             }
         }
-        if !retired.is_empty() {
+        let resume =
+            expired.is_some() && inspected != 0 && inspected < self.journal.route_intents.len();
+        if resume || !retired.is_empty() {
             let mut next = self.journal.clone();
+            if resume {
+                // An unresolved prefix must not consume every Stop attempt.
+                // Order is durable progress only and grants no mutation rights.
+                next.route_intents.rotate_left(inspected);
+            }
             next.route_intents.retain(|i| !retired.contains(&i.key()));
             next.owned.retain(|e| !retired.contains(&e.current.key()));
             if let Some(pending) = &mut next.pending {
@@ -874,7 +1335,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             self.store.save(&next)?;
             self.journal = next;
         }
-        if let Some(error) = error {
+        if let Some(error) = expired.or(error) {
             return Err(error);
         }
         if !self.journal.route_intents.is_empty() {
@@ -888,10 +1349,25 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         active: Option<Slot>,
         values: Vec<NetworkValue>,
         journal_each_write: bool,
+        deadline: Option<Instant>,
     ) -> Result<(), RouteRefreshError> {
+        check_deadline(deadline)?;
         if values.len() > 32768 {
             return Err(RouteRefreshError::Unchanged(invalid()));
         }
+        // An initial Windows bypass can outlive the worker. Keep its
+        // acknowledged creation recoverable before dispatching another write.
+        let target_has_windows_routes = values.iter().any(|value| value.key().is_windows_route());
+        let starting_windows_routes = self.journal.active.is_none() && target_has_windows_routes;
+        // Refresh and compensation must checkpoint the release of previously
+        // owned Windows rows even if another writer immediately reinserts one.
+        let journal_each_write = journal_each_write
+            || starting_windows_routes
+            || self
+                .journal
+                .owned
+                .iter()
+                .any(|entry| entry.current.key().is_windows_route());
         let reconciled = self.reconcile_missing_routes()?;
         let preflight_error = |error| {
             if reconciled {
@@ -953,13 +1429,19 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             staged = changes.partition_point(stage_route);
         }
         // Detect foreign replacement before touching any other resource.
-        if !changes.is_empty() {
-            let keys: Vec<_> = changes.iter().map(|change| change.key.clone()).collect();
+        // Owned Windows rows were just observed under a durable fence.
+        // Their prepared CAS rechecks each row under its own write intent.
+        let preflight: Vec<_> = changes
+            .iter()
+            .filter(|change| !(change.before.is_some() && change.key.is_windows_route()))
+            .collect();
+        if !preflight.is_empty() {
+            let keys: Vec<_> = preflight.iter().map(|change| change.key.clone()).collect();
             let current = self.system.read_many(&keys).map_err(preflight_error)?;
-            if current.len() != changes.len() {
+            if current.len() != preflight.len() {
                 return Err(preflight_error(invalid()));
             }
-            for (change, current) in changes.iter().zip(current) {
+            for (change, current) in preflight.into_iter().zip(current) {
                 if current != change.before {
                     if owned_by_key.contains_key(&change.key) {
                         return Err(conflict().into());
@@ -976,13 +1458,29 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                 target.clone()
             },
             active,
+            windows_deletes_journaled: journal_each_write
+                && self
+                    .journal
+                    .owned
+                    .iter()
+                    .chain(&target)
+                    .any(|entry| entry.current.key().is_windows_route()),
         });
+        check_deadline(deadline)?;
+        if target_has_windows_routes && !self.journal.stopping {
+            let mut checkpoint = pending.clone();
+            checkpoint.owned = target.clone();
+            self.store
+                .check_windows_cleanup_capacity(checkpoint)
+                .map_err(preflight_error)?;
+        }
         self.store.save(&pending)?;
         self.journal = pending;
         let previous_active = self.journal.active;
         let mut attempted = 0;
         let result = (|| -> Result<(), RouteRefreshError> {
             loop {
+                check_deadline(deadline)?;
                 if linux_routes && staged != 0 && attempted == staged {
                     self.system.check_main_routes(
                         &main_route_values(&self.journal.owned),
@@ -1001,7 +1499,11 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                     changes[attempted..end]
                         .iter()
                         .take(ROUTE_BATCH_SIZE)
-                        .take_while(|change| matches!(change.key, ResourceKey::Route(..)))
+                        .take_while(|change| {
+                            matches!(change.key, ResourceKey::Route(..))
+                                && !(change.key.is_windows_route()
+                                    && (starting_windows_routes || self.journal.stopping))
+                        })
                         .count()
                 } else {
                     0
@@ -1052,6 +1554,9 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             {
                 // Stop is one-way. A failed initial activation on a platform
                 // with link-owned routes also ends by closing that link.
+                // Completed Windows rows already have durable checkpoints.
+                // A timed out Stop can resume at the first untouched key.
+                check_deadline(deadline)?;
                 self.store.save(&self.journal)?;
             } else if self
                 .rollback(&changes, attempted, staged, journal_each_write)
@@ -1086,19 +1591,13 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
     }
 
     fn committed_resources_match(&mut self) -> bool {
-        let keys: Vec<_> = self
+        let expected: Vec<_> = self
             .journal
             .owned
             .iter()
-            .map(|entry| entry.current.key())
+            .map(|entry| entry.current.clone())
             .collect();
-        self.system.read_many(&keys).is_ok_and(|current| {
-            current.len() == keys.len()
-                && current
-                    .iter()
-                    .zip(&self.journal.owned)
-                    .all(|(value, entry)| value.as_ref() == Some(&entry.current))
-        })
+        self.verify_owned_routes(&expected, true).is_ok()
     }
 
     fn apply_route_batch(
@@ -1126,6 +1625,24 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         );
         if let Err(error) = self.store.save(&self.journal) {
             self.journal.route_intents.truncate(previous_intents);
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<NetworkJournalTooLarge>())
+            {
+                // No batch checkpoint reached storage. The reserved room for
+                // an individual Windows intent still allows a shrinking plan.
+                for change in batch {
+                    self.apply_route_change(
+                        &change.key,
+                        change.before.as_ref(),
+                        change.after.as_ref(),
+                        false,
+                    )?;
+                    *attempted += 1;
+                }
+                self.store.save(&self.journal)?;
+                return Ok(());
+            }
             return Err(error.into());
         }
         // Remove just these old ownership rows in one pass. An interrupted
@@ -1185,6 +1702,17 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             return Err(unconfirmed_route().into());
         }
 
+        let windows_owned = before.is_some() && key.is_windows_route();
+        let windows_delete = windows_owned && after.is_none();
+        if windows_owned && !prejournaled {
+            // A proven replacement revokes ownership even when no delete is
+            // dispatched. Fence a restart before reading that precondition.
+            journal.route_intents.push(intent.clone());
+            if let Err(error) = store.save(journal) {
+                journal.clear_route_intent(key);
+                return Err(RouteRefreshError::Unchanged(error));
+            }
+        }
         let mut prepare = || {
             journal.route_intents.push(intent.clone());
             store.save(journal)
@@ -1193,9 +1721,40 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             key,
             before,
             after,
-            (!prejournaled).then_some(&mut prepare as &mut dyn FnMut() -> io::Result<()>),
+            (!prejournaled && !windows_owned)
+                .then_some(&mut prepare as &mut dyn FnMut() -> io::Result<()>),
         );
+        let replaced = windows_owned
+            && matches!(&outcome, Err(RouteRefreshError::Unchanged(error))
+            if is_replaced_windows_route(key, error)
+                || error.get_ref().is_some_and(|source| source.is::<NetworkPreconditionChanged>()));
+        if (windows_delete && outcome.is_ok()) || replaced {
+            // A native delete ACK (or a proven changed precondition) ends
+            // ownership. A later identical row can belong to another writer.
+            if !prejournaled {
+                journal.forget_route(key);
+            }
+            journal.clear_route_intent(key);
+            if !prejournaled {
+                store.save(journal)?;
+            }
+            return if windows_delete {
+                Ok(())
+            } else {
+                Err(conflict().into())
+            };
+        }
         match outcome {
+            // An incomplete snapshot is no proof that the previous Windows
+            // row survived. A later equal tuple cannot reacquire authority.
+            Err(RouteRefreshError::Unchanged(error))
+                if windows_owned
+                    && !error
+                        .get_ref()
+                        .is_some_and(|source| source.is::<WindowsRouteNotRead>()) =>
+            {
+                Err(error.into())
+            }
             Ok(()) => {
                 // The ACK retires the old ownership before any readback.
                 if !prejournaled {
@@ -1218,15 +1777,15 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                     });
                 }
                 if !prejournaled
-                    && intent
-                        .before
-                        .iter()
-                        .chain(&intent.after)
-                        .any(|route| route.gateway.is_some())
+                    && ((key.is_windows_route() && journal.active.is_none())
+                        || intent
+                            .before
+                            .iter()
+                            .chain(&intent.after)
+                            .any(|route| route.gateway.is_some()))
                 {
-                    // A route through an uplink gateway can outlive all VPN
-                    // interfaces. Record the verified outcome independently of
-                    // the final transaction commit.
+                    // Initial Windows routes and uplink gateway routes need a
+                    // durable receipt before the next native operation.
                     store.save(journal)?;
                 }
                 Ok(())
@@ -1323,7 +1882,11 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                     .iter()
                     .rev()
                     .take(ROUTE_BATCH_SIZE)
-                    .take_while(|change| matches!(change.key, ResourceKey::Route(..)))
+                    .take_while(|change| {
+                        // An initial Windows rollback fences only the dispatched delete.
+                        matches!(change.key, ResourceKey::Route(..))
+                            && (self.journal.active.is_some() || !change.key.is_windows_route())
+                    })
                     .count();
                 if route_count >= MIN_ROUTE_BATCH_SIZE {
                     let (earlier, batch) = remaining.split_at(remaining.len() - route_count);
@@ -1360,7 +1923,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             }
         }
         if live {
-            if let Err(err) = self.settle_route_intents() {
+            if let Err(err) = self.settle_route_intents(None) {
                 error.get_or_insert(err);
             }
         }
@@ -1448,19 +2011,54 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
 
     fn rollback_route(&mut self, change: &Change) -> io::Result<()> {
         if let Some(reverse) = self.prepare_route_rollback(change)? {
-            self.apply_route_change(
+            let result = self.apply_route_change(
                 &reverse.key,
                 reverse.before.as_ref(),
                 reverse.after.as_ref(),
                 false,
-            )?;
+            );
+            if result.is_err()
+                && self.journal.active.is_none()
+                && reverse.before.is_some()
+                && reverse.after.is_none()
+                && reverse.key.is_windows_route()
+                && self
+                    .journal
+                    .route_intents
+                    .iter()
+                    .any(|intent| intent.key() == reverse.key)
+            {
+                // This failed initial delete is read-only on recovery. The
+                // intent retains the tuple, so independent compensations can
+                // continue without accumulating duplicate journal entries.
+                self.journal.forget_route(&reverse.key);
+            }
+            result?;
         }
         Ok(())
     }
 
     fn prepare_route_rollback(&mut self, change: &Change) -> io::Result<Option<Change>> {
-        let current = self.system.read(&change.key)?;
         let owned = find(&self.journal.owned, &change.key);
+        if change.key.is_windows_route() {
+            if self
+                .journal
+                .route_intents
+                .iter()
+                .any(|intent| intent.key() == change.key)
+                || owned.map(|entry| &entry.current) != change.after.as_ref()
+            {
+                return Err(unconfirmed_route());
+            }
+            // The inverse prepared CAS performs the native observation under
+            // its own intent, including when the acknowledged row disappeared.
+            return Ok(Some(Change {
+                key: change.key.clone(),
+                before: change.after.clone(),
+                after: change.before.clone(),
+            }));
+        }
+        let current = self.system.read(&change.key)?;
         if current.is_some() && current.as_ref() != owned.map(|entry| &entry.current) {
             // An exact copy of the retired before-value is also a foreign row.
             self.journal.forget_route(&change.key);
@@ -1480,26 +2078,46 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
     }
 
     fn reconcile_missing_routes(&mut self) -> Result<bool, RouteRefreshError> {
-        if self.journal.owned.is_empty() {
-            return Ok(false);
+        // Stop observes each Windows row in its prepared delete. A running
+        // refresh can share a snapshot, but must fence any evidence lost if a
+        // later key or identity check invalidates the whole result.
+        let mut reconciled = false;
+        if !self.journal.stopping {
+            let windows: Vec<_> = self
+                .journal
+                .owned
+                .iter()
+                .filter(|entry| entry.current.key().is_windows_route())
+                .map(|entry| entry.current.clone())
+                .collect();
+            reconciled = !self.observe_owned_routes(&windows, false)?;
         }
         let keys: Vec<_> = self
             .journal
             .owned
             .iter()
             .map(|entry| entry.current.key())
+            .filter(|key| !key.is_windows_route())
             .collect();
+        if keys.is_empty() {
+            return Ok(reconciled);
+        }
         let current = self
             .system
             .read_many(&keys)
             .map_err(RouteRefreshError::Unchanged)?;
-        if current.len() != self.journal.owned.len() {
+        if current.len() != keys.len() {
             return Err(RouteRefreshError::Unchanged(invalid()));
         }
         let mut next = self.journal.clone();
         next.owned.clear();
-        for (entry, current) in self.journal.owned.iter().zip(current) {
-            match current {
+        let mut current = current.into_iter();
+        for entry in &self.journal.owned {
+            if entry.current.key().is_windows_route() {
+                next.owned.push(entry.clone());
+                continue;
+            }
+            match current.next().ok_or_else(invalid)? {
                 Some(value) if value == entry.current => next.owned.push(entry.clone()),
                 None if !matches!(entry.current, NetworkValue::Dns(_)) => {
                     if matches!(&entry.current, NetworkValue::Route(r)
@@ -1516,10 +2134,10 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             self.journal = next;
             return Ok(true);
         }
-        Ok(false)
+        Ok(reconciled)
     }
 
-    fn prepare_pending_cleanup(&mut self) -> io::Result<()> {
+    fn prepare_pending_cleanup(&mut self, deadline: Option<Instant>) -> io::Result<()> {
         if self.journal.pending.is_none() && self.journal.route_intents.is_empty() {
             return Ok(());
         }
@@ -1534,25 +2152,48 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             .iter()
             .map(RouteIntent::key)
             .collect();
+        let prior: HashMap<_, _> = self
+            .journal
+            .owned
+            .iter()
+            .map(|entry| (entry.current.key(), entry))
+            .collect();
+        let planned: HashMap<_, _> = target
+            .iter()
+            .map(|entry| (entry.current.key(), entry))
+            .collect();
+        let guarded_deletes = self
+            .journal
+            .pending
+            .as_ref()
+            .is_none_or(|pending| pending.windows_deletes_journaled);
         let mut seen = HashSet::new();
         let mut owned = Vec::new();
+        let mut intents = self.journal.route_intents.clone();
         for entry in self.journal.owned.iter().chain(target) {
+            check_deadline(deadline)?;
             let key = entry.current.key();
             if uncertain.contains(&key) || !seen.insert(key.clone()) {
                 continue;
             }
-            let before = find(&self.journal.owned, &key);
-            let after = find(target, &key);
-            let original = before
-                .map(|e| e.original.clone())
-                .unwrap_or_else(|| entry.original.clone());
-            let current = self.system.read(&key)?;
-            if current == original {
+            let before = prior.get(&key).copied();
+            let after = planned.get(&key).copied();
+            if key.is_windows_route() {
+                match (before, after) {
+                    (Some(before), None) if guarded_deletes => owned.push(before.clone()),
+                    (Some(before), Some(after)) if before == after => owned.push(before.clone()),
+                    // Older whole-plan journals have no create/set receipt.
+                    // Keep the possible values read-only through retry/restart.
+                    _ => intents.push(RouteIntent::new(
+                        before.map(|entry| &entry.current),
+                        after.map(|entry| &entry.current),
+                    )),
+                }
                 continue;
             }
-            // Lost links remove their routes automatically. Never recreate them
-            // just to roll back an interrupted transition before Stop.
-            if current.is_none() && !matches!(key, ResourceKey::Dns(..)) {
+            let original = before.unwrap_or(entry).original.clone();
+            let current = self.system.read(&key)?;
+            if current == original || (current.is_none() && !matches!(key, ResourceKey::Dns(..))) {
                 continue;
             }
             let known_before = before.map(|e| &e.current).or(original.as_ref());
@@ -1560,20 +2201,32 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             if current.as_ref() != known_before && current.as_ref() != known_after {
                 return Err(conflict());
             }
-            let current = current.ok_or_else(conflict)?;
-            owned.push(Entry { original, current });
+            owned.push(Entry {
+                original,
+                current: current.ok_or_else(conflict)?,
+            });
         }
         let stopped = NetworkJournal {
             owned,
             active: None,
             pending: None,
             stopping: true,
-            route_intents: self.journal.route_intents.clone(),
+            route_intents: intents,
         };
         self.store.save(&stopped)?;
         self.journal = stopped;
         Ok(())
     }
+}
+
+fn check_deadline(deadline: Option<Instant>) -> io::Result<()> {
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "network_cleanup_deadline",
+        ));
+    }
+    Ok(())
 }
 
 fn main_route_values(entries: &[Entry]) -> Vec<&RouteValue> {
@@ -1595,6 +2248,7 @@ struct Change {
     before: Option<NetworkValue>,
     after: Option<NetworkValue>,
 }
+
 fn find<'a>(entries: &'a [Entry], key: &ResourceKey) -> Option<&'a Entry> {
     entries.iter().find(|e| &e.current.key() == key)
 }
@@ -1667,6 +2321,40 @@ impl std::error::Error for RouteOwnershipUnconfirmed {}
 fn unconfirmed_route() -> io::Error {
     io::Error::other(RouteOwnershipUnconfirmed)
 }
+
+/// A single addressed row on a verified Windows interface differs from the
+/// owned native row. Ambiguous rows and failed observations use other errors.
+#[derive(Debug, thiserror::Error)]
+#[error("network_windows_route_replaced")]
+pub struct WindowsRouteReplaced;
+
+/// The addressed FIB query failed before returning any rows or absence.
+/// A definite no-write error carrying this evidence permits a fresh retry.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct WindowsRouteNotRead(pub io::Error);
+
+impl WindowsRouteNotRead {
+    /// A later failure cannot certify that an earlier addressed read saw nothing.
+    pub fn without_marker(error: io::Error) -> io::Error {
+        match error.downcast::<Self>() {
+            Ok(unread) => unread.0,
+            Err(other) => other,
+        }
+    }
+}
+
+fn is_replaced_windows_route(key: &ResourceKey, error: &io::Error) -> bool {
+    key.is_windows_route()
+        && error
+            .get_ref()
+            .is_some_and(|e| e.is::<WindowsRouteReplaced>())
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("network_resource_changed")]
+struct NetworkPreconditionChanged;
+
 fn conflict() -> io::Error {
     io::Error::new(io::ErrorKind::AlreadyExists, "network_resource_changed")
 }

@@ -222,6 +222,10 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
             Command::ConfirmRole { .. } => "confirm_role",
             Command::RefreshSplitTunnel { .. } => "refresh_split_tunnel",
         };
+        let stop_scope = match &command {
+            Command::Stop { scope } => Some(scope.clone()),
+            _ => None,
+        };
         let result = if let Command::Start {
             primary, options, ..
         } = &command
@@ -262,6 +266,17 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
         };
         // Refresh on failures too: no stale Running status or legacy fallback.
         self.refresh();
+        if let (Some(scope), Err(error), Some(snapshot)) =
+            (stop_scope, &result, self.snapshot.as_ref())
+        {
+            if crate::member_worker_stop::retry_worker_stop(error)
+                && snapshot.session.scope == scope
+                && snapshot.session.phase == SessionPhase::Stopping
+                && snapshot.cleanup_pending
+            {
+                return Ok(snapshot.clone());
+            }
+        }
         result.map_err(|e| operation_failed(stage, e))
     }
     fn tick(&mut self, now: u64) -> Result<(), ServiceError> {
@@ -438,6 +453,7 @@ mod tests {
         fail_status: bool,
         fail_start: bool,
         fail_close: bool,
+        defer_worker_close: bool,
         residual: bool,
         fail_save: bool,
         lose_starting_ack: bool,
@@ -608,6 +624,10 @@ mod tests {
             let mut w = self.0.borrow_mut();
             w.events.push("close".into());
             w.closed.push(scope.clone());
+            if std::mem::take(&mut w.defer_worker_close) {
+                let now = std::time::Instant::now();
+                crate::member_worker_stop::graceful_stop_timeout(now, now, true)?;
+            }
             if w.fail_close {
                 return Err(io::Error::other("private close"));
             }
@@ -921,6 +941,26 @@ mod tests {
         assert!(error.to_string().contains("stage=stop"));
         assert!(!error.to_string().contains("private"));
     }
+    #[test]
+    fn worker_stop_budget_returns_scoped_pending_snapshot_until_retry() {
+        let (mut actor, world) = setup();
+        actor.redundant(start(scope())).unwrap();
+        world.borrow_mut().defer_worker_close = true;
+
+        let pending = actor
+            .redundant(Command::Stop { scope: scope() })
+            .expect("the worker is still owned and scheduled for cleanup");
+        assert_eq!(pending.session.scope, scope());
+        assert_eq!(pending.session.phase, SessionPhase::Stopping);
+        assert!(pending.cleanup_pending);
+        assert!(single_start(&mut actor).is_err());
+
+        let stopped = actor.redundant(Command::Stop { scope: scope() }).unwrap();
+        assert_eq!(stopped.session.phase, SessionPhase::Stopped);
+        assert!(!stopped.cleanup_pending);
+        assert_eq!(world.borrow().closed, [scope(), scope()]);
+    }
+
     #[test]
     fn failed_native_start_retains_owner_and_exact_shutdown_retry() {
         let (mut a, w) = setup();

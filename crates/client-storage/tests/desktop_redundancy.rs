@@ -1,6 +1,6 @@
 use nelomai_client_storage::{
     ProtectedRecordStore, ProtectedRuntimeStore, RuntimeRecordOwner, RuntimeStateStore,
-    StorageError,
+    StorageError, StoredCompatibility,
 };
 use nelomai_client_storage::{RuntimePaths, RuntimeStateV1};
 use nelomai_contracts::RuntimeSlot;
@@ -23,10 +23,8 @@ impl ProtectedRecordStore for Raw {
     }
 }
 
-#[test]
-fn desktop_session_survives_roundtrip_and_is_not_an_empty_runtime() {
-    let paths = RuntimePaths::new("/synthetic", RuntimeSlot::Latest, "0.3.3").unwrap();
-    let mut raw = serde_json::to_value(RuntimeStateV1::empty(&paths, false)).unwrap();
+fn desktop_runtime(paths: &RuntimePaths) -> RuntimeStateV1 {
+    let mut raw = serde_json::to_value(RuntimeStateV1::empty(paths, false)).unwrap();
     let start: serde_json::Value = serde_json::from_str(include_str!(
         "../../../contracts/fixtures/valid/connection-start-redundant-response.json"
     ))
@@ -38,7 +36,13 @@ fn desktop_session_survives_roundtrip_and_is_not_an_empty_runtime() {
         "connection":start["connection"], "session":start["redundancy"],
         "pending_acquire":null, "candidate":null, "stop":null
     });
-    let mut state: RuntimeStateV1 = serde_json::from_value(raw.clone()).unwrap();
+    serde_json::from_value(raw).unwrap()
+}
+
+#[test]
+fn desktop_session_survives_roundtrip_and_is_not_an_empty_runtime() {
+    let paths = RuntimePaths::new("/synthetic", RuntimeSlot::Latest, "0.3.3").unwrap();
+    let mut state = desktop_runtime(&paths);
     assert!(!state.operationally_empty());
     let cleanup = state.cleanup_snapshot();
     assert_eq!(
@@ -61,6 +65,40 @@ fn desktop_session_survives_roundtrip_and_is_not_an_empty_runtime() {
     assert_eq!(owner.cleanup_snapshot().unwrap(), cleanup);
     state.complete_legacy_cleanup();
     assert!(state.operationally_empty());
+}
+
+#[test]
+fn coordinator_write_preserves_bootstrap_and_rejects_a_stale_pair() {
+    let paths = RuntimePaths::new("/synthetic", RuntimeSlot::Latest, "0.3.3").unwrap();
+    let expected = desktop_runtime(&paths);
+    let backend = ProtectedRuntimeStore::new(Raw::default(), paths);
+    backend.save(&expected).unwrap();
+    let owner = RuntimeRecordOwner::new(backend);
+    let operational = owner.operational();
+
+    let compatibility = StoredCompatibility {
+        update_required: true,
+        observed_at_unix: 102,
+    };
+    let mut latest = operational
+        .save_bootstrap(&expected, compatibility, None)
+        .unwrap();
+    let mut pair = expected.desktop_redundancy.clone().unwrap();
+    pair.primary_reported = true;
+    latest.desktop_redundancy = Some(pair.clone());
+    assert_eq!(
+        operational
+            .save_desktop_redundancy(&expected, &pair)
+            .unwrap(),
+        latest,
+    );
+
+    pair.connection_generation += 1;
+    assert!(matches!(
+        operational.save_desktop_redundancy(&expected, &pair),
+        Err(StorageError::RecoveryRequired(_))
+    ));
+    assert_eq!(operational.load().unwrap(), Some(latest));
 }
 
 #[test]

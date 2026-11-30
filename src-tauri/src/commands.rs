@@ -1088,6 +1088,10 @@ impl CommandError {
                     "tunnel_handshake_timeout",
                     "Stray-сервер не ответил через текущую сеть",
                 ),
+                nelomai_contracts::dispatcher::DISPATCHER_RECOVERY_PENDING => Self::new(
+                    code,
+                    "Служба VPN ещё завершает предыдущее подключение",
+                ),
                 code if tunnel_service_error(code) => Self::new(
                     "tunnel_service_unavailable",
                     "Служба подключения недоступна. Повторите действие и разрешите её восстановление",
@@ -1345,18 +1349,26 @@ async fn stop_connection(
         let runtime_cancelled = cancel_desktop_connection_intent(app).await;
         let pending_cancelled = application.signal_start_cancellation();
         let intent_cancelled = runtime_cancelled || pending_cancelled;
-        let result = match application.stop().await {
-            Ok(connection) => Ok(Some(connection)),
-            Err(ApplicationError::Core(CoreError::SavedConnectionUnavailable))
-                if intent_cancelled =>
-            {
-                Ok(None)
-            }
+        let stopped = match application.stop().await {
             Err(error) if repairable_stop_error(&error) => {
                 crate::platform::prepare_tunnel_for_stop(app.clone())
                     .await
                     .map_err(CommandError::from_tunnel)?;
-                application.stop().await.map(Some).map_err(Into::into)
+                application.stop().await
+            }
+            stopped => stopped,
+        };
+        let result = match stopped {
+            Ok(connection) => Ok(Some(connection)),
+            Err(ApplicationError::Core(CoreError::Tunnel(code)))
+                if code == "redundancy_stop_pending" =>
+            {
+                return Ok(Box::pin(application.state()).await.connection);
+            }
+            Err(ApplicationError::Core(CoreError::SavedConnectionUnavailable))
+                if intent_cancelled =>
+            {
+                Ok(None)
             }
             Err(error) => Err(error.into()),
         };
@@ -1411,8 +1423,7 @@ pub(crate) async fn stop_for_shutdown(
     let runtime_cancelled = cancel_desktop_connection_intent(app).await;
     let pending_cancelled = application.signal_start_cancellation();
     let intent_cancelled = runtime_cancelled || pending_cancelled;
-    let state = application.state().await;
-    if !shutdown_requires_stop(&state, intent_cancelled) {
+    if !shutdown_checks_application(application.state(), intent_cancelled).await {
         return Ok(());
     }
 
@@ -1440,7 +1451,16 @@ pub(crate) async fn stop_for_shutdown(
     result
 }
 
-fn shutdown_requires_stop(state: &CoreState, intent_cancelled: bool) -> bool {
+async fn shutdown_checks_application(
+    state: impl std::future::Future<Output = CoreState>,
+    intent_cancelled: bool,
+) -> bool {
+    // On desktop only Application can check both journals under the lifecycle
+    // writer. A quiet projection cannot rule out durable cleanup.
+    if cfg!(desktop) {
+        return true;
+    }
+    let state = state.await;
     intent_cancelled
         || state.connection.is_some()
         || matches!(
@@ -5968,15 +5988,30 @@ mod tests {
         assert_eq!(value["nextRetryAtUnix"], 42);
     }
 
-    #[test]
-    fn shutdown_stops_a_blocked_connection_even_after_core_enters_error() {
-        assert!(shutdown_requires_stop(
-            &CoreState {
+    #[tokio::test]
+    async fn shutdown_stops_a_blocked_connection_even_after_core_enters_error() {
+        let state = async {
+            CoreState {
                 phase: Phase::Error,
                 connection: None,
-            },
-            true,
-        ));
+            }
+        };
+        assert!(shutdown_checks_application(state, true).await);
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn desktop_shutdown_checks_durable_work_without_a_visible_connection() {
+        let mut state_polled = false;
+        let state = async {
+            state_polled = true;
+            CoreState {
+                phase: Phase::Ready,
+                connection: None,
+            }
+        };
+        assert!(shutdown_checks_application(state, false).await);
+        assert!(!state_polled);
     }
 
     #[test]
@@ -6066,6 +6101,16 @@ mod tests {
         }
         let route_error = ApplicationError::Core(CoreError::Tunnel("route_conflict".to_string()));
         assert!(!repairable_stop_error(&route_error));
+    }
+
+    #[test]
+    fn dispatcher_cleanup_pending_keeps_its_error_without_repair() {
+        let error = ApplicationError::Core(CoreError::Tunnel("dispatcher_recovery_pending".into()));
+        assert!(!repairable_stop_error(&error));
+        assert_eq!(
+            CommandError::from(error).code(),
+            "dispatcher_recovery_pending"
+        );
     }
 
     #[test]
@@ -7355,6 +7400,7 @@ mod tests {
         Connection {
             lease_id: lease_id.to_string(),
             session_id: None,
+            async_stop_v1: false,
             pool_id: None,
             layer: Layer::Stray,
             transport_protocol: Default::default(),

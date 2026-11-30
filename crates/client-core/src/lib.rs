@@ -25,6 +25,7 @@ use nelomai_contracts::{
     SplitTunnelAddressRuleUpdate, SplitTunnelApplyResult, SplitTunnelPolicy, SplitTunnelRevision,
     SplitTunnelSelectedPackage, SplitTunnelSettingsUpdate, TicConnectionMode,
 };
+use split_tunnel::RestoredSplitOwner;
 use std::collections::HashSet;
 use std::future::Future;
 use std::net::IpAddr;
@@ -264,6 +265,70 @@ pub struct ConnectionMetricsContext {
     pub probe_url: Option<String>,
 }
 
+#[derive(Debug)]
+pub struct ConnectionIntentAttemptResult {
+    pub connection: Connection,
+    #[cfg(not(target_os = "android"))]
+    pub compensation: Option<StaleStartCompensation>,
+}
+
+impl From<Connection> for ConnectionIntentAttemptResult {
+    fn from(connection: Connection) -> Self {
+        Self {
+            connection,
+            #[cfg(not(target_os = "android"))]
+            compensation: None,
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[derive(Debug)]
+pub struct StaleStartCompensation {
+    start_operation_id: String,
+    owner_revision: u64,
+    auth_scope: Option<nelomai_client_storage::RuntimeAuthScope>,
+    lease_id: String,
+    session_id: Option<String>,
+    stop: StaleStartStop,
+}
+
+#[cfg(not(target_os = "android"))]
+#[derive(Default)]
+struct DesktopConnectionOwner {
+    revision: u64,
+    connection: Option<Connection>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl DesktopConnectionOwner {
+    fn replace(&mut self, connection: Option<&Connection>) -> u64 {
+        self.revision += 1;
+        self.connection = connection.cloned();
+        self.revision
+    }
+
+    fn admit_local_restart(&mut self, connection: &Connection) {
+        // A repair can install a foreign Bootstrap connection with a reused
+        // lease ID. Only a repair of the original execution keeps its authority.
+        if self
+            .connection
+            .as_ref()
+            .is_some_and(|owner| !split_tunnel::same_local_recovery_execution(connection, owner))
+        {
+            self.replace(None);
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[derive(Debug)]
+enum StaleStartStop {
+    Undispatched,
+    NativeOnly,
+    Panel(String),
+}
+
 struct ActiveRecoveryEpisode {
     metrics: ConnectionMetricsContext,
     options: ConnectOptions,
@@ -282,6 +347,26 @@ pub enum ConnectionStartContract {
 enum PendingStartResolution<'a> {
     Admitted(&'a str),
     Retired(Option<&'a str>),
+    Cancelled {
+        lease_id: Option<&'a str>,
+        invalidated_lease_ids: Option<&'a [String]>,
+        previous_warm_releases_unknown: bool,
+    },
+}
+
+impl<'a> PendingStartResolution<'a> {
+    fn cancelled(response: &'a OperationReconcileResponse) -> Self {
+        Self::Cancelled {
+            lease_id: response.lease_id.as_deref(),
+            invalidated_lease_ids: if response.state == OperationState::NotFound {
+                Some(&[])
+            } else {
+                response.invalidated_lease_ids.as_deref()
+            },
+            previous_warm_releases_unknown: response.state != OperationState::NotFound
+                && response.previous_warm_releases_unknown,
+        }
+    }
 }
 
 fn inferred_pair_stop_matches(
@@ -857,6 +942,28 @@ fn preserves_structured_recovery_error(code: &str) -> bool {
     )
 }
 
+fn start_api_error(error: ClientApiError) -> CoreApiError {
+    match error {
+        ClientApiError::Api {
+            status,
+            code,
+            message,
+            retry_after_seconds,
+            ..
+        } if cfg!(not(target_os = "android"))
+            && status.as_u16() == 503
+            && code == "connection_retryable" =>
+        {
+            CoreApiError::Rejected {
+                code,
+                message,
+                retry_after_seconds,
+            }
+        }
+        other => other.into(),
+    }
+}
+
 #[async_trait]
 pub trait CoreApi: Send + Sync {
     fn reset_transport(&self) -> Result<(), CoreApiError> {
@@ -1050,7 +1157,7 @@ impl CoreApi for ClientApi {
             request,
         )
         .await
-        .map_err(Into::into)
+        .map_err(start_api_error)
     }
 
     async fn stop_connection(
@@ -1370,7 +1477,18 @@ struct FailedStartContext<'a> {
     operation_id: &'a str,
     redundant_session_id: Option<&'a str>,
     async_stop_v1: bool,
+    invalidated_lease_ids: Option<&'a [String]>,
+    #[cfg(not(target_os = "android"))]
+    desktop_pair: bool,
     cancel_epoch: StartCancellationEpoch,
+}
+
+#[derive(Default)]
+struct StopJournalOptions<'a> {
+    inferred_release: bool,
+    background_cleanup: bool,
+    start_operation_id: Option<&'a str>,
+    invalidated_lease_ids: Option<&'a [String]>,
 }
 
 impl FailedStartStage {
@@ -1491,6 +1609,10 @@ pub struct ClientCore<A, S, T, L> {
     intent_recovery_gate: Arc<Mutex<()>>,
     #[cfg(not(target_os = "android"))]
     desktop_sync_gate: Mutex<desktop_runtime::CandidateWatchdog>,
+    #[cfg(not(target_os = "android"))]
+    unscoped_bootstrap_stop_projection: Mutex<Option<(String, Connection)>>,
+    #[cfg(not(target_os = "android"))]
+    connection_owner: Mutex<DesktopConnectionOwner>,
     recovered_native_transition: Mutex<Option<(CoreState, StartCancellationEpoch)>>,
     foreground_sequence: AtomicU64,
     foreground_intent: Mutex<Option<(u64, NativeConnectionIntent)>>,
@@ -1565,6 +1687,10 @@ where
             intent_recovery_gate: local.writers.intent.clone(),
             #[cfg(not(target_os = "android"))]
             desktop_sync_gate: Mutex::default(),
+            #[cfg(not(target_os = "android"))]
+            unscoped_bootstrap_stop_projection: Mutex::new(None),
+            #[cfg(not(target_os = "android"))]
+            connection_owner: Mutex::default(),
             recovered_native_transition: Mutex::new(None),
             foreground_sequence: AtomicU64::new(0),
             foreground_intent: Mutex::new(None),
@@ -1709,7 +1835,7 @@ where
             {
                 return latest;
             }
-            let next = self.reconcile_tunnel_state(Some(&latest)).await;
+            let (next, owner) = self.reconcile_tunnel_state(Some(&latest)).await;
             if let Some((_, epoch)) = recovered {
                 let restore = {
                     let state = self.state.lock().await;
@@ -1731,14 +1857,14 @@ where
                     // to cancel it; the restore helpers fence their late writes.
                     drop(_guard);
                     if let Some(connection) = &next.connection {
-                        self.restore_running_connection_configuration(
-                            connection,
-                            time::OffsetDateTime::now_utc().unix_timestamp(),
-                            epoch,
-                            &|| true,
-                        )
-                        .await;
-                        self.restore_running_split_tunnel_options(connection, epoch)
+                        let _ = self
+                            .restore_running_connection(
+                                connection,
+                                time::OffsetDateTime::now_utc().unix_timestamp(),
+                                epoch,
+                                &|| true,
+                                owner,
+                            )
                             .await;
                     }
                 }
@@ -1884,7 +2010,7 @@ where
         if recovered {
             return self.state().await;
         }
-        self.reconcile_tunnel_state(None).await
+        self.reconcile_tunnel_state(None).await.0
     }
 
     pub async fn begin_foreground_observation(&self) -> ForegroundObservation {
@@ -2006,35 +2132,52 @@ where
         state.clone()
     }
 
-    async fn reconcile_tunnel_state(&self, expected: Option<&CoreState>) -> CoreState {
+    async fn reconcile_tunnel_state(
+        &self,
+        expected: Option<&CoreState>,
+    ) -> (CoreState, RestoredSplitOwner) {
         if self.runtime_channel_closed() {
-            return self.disconnected_presentation().await;
+            return (
+                self.disconnected_presentation().await,
+                RestoredSplitOwner::Unknown,
+            );
         }
         let epoch = self.start_cancel_epoch.load(Ordering::SeqCst);
         let foreground_sequence = self.foreground_sequence.load(Ordering::SeqCst);
         let current = self.state.lock().await.clone();
         let active = matches!(self.auth.state().await, Ok(RuntimeAuthState::Active));
         if self.runtime_channel_closed() {
-            return self.disconnected_presentation().await;
+            return (
+                self.disconnected_presentation().await,
+                RestoredSplitOwner::Unknown,
+            );
         }
         let status = match self.tunnel.status().await {
             Ok(status) => status,
-            Err(_) => return self.state.lock().await.clone(),
+            Err(_) => return (self.state.lock().await.clone(), RestoredSplitOwner::Unknown),
         };
         if self.runtime_channel_closed() {
-            return self.disconnected_presentation().await;
+            return (
+                self.disconnected_presentation().await,
+                RestoredSplitOwner::Unknown,
+            );
         }
         let mut state = self.state.lock().await;
-        if active
-            && self
-                .store
-                .load()
-                .ok()
-                .flatten()
-                .is_some_and(|stored| stored.start_or_recovery_allowed())
-            && !self
-                .has_stalled_local_restart(state.connection.as_ref())
-                .await
+        if !active {
+            return (state.clone(), RestoredSplitOwner::Unknown);
+        }
+        let owner = match self.store.load() {
+            Ok(Some(stored)) if stored.start_or_recovery_allowed() => state
+                .connection
+                .as_ref()
+                .map_or(RestoredSplitOwner::Unknown, |connection| {
+                    RestoredSplitOwner::from_runtime(&stored, connection)
+                }),
+            _ => return (state.clone(), RestoredSplitOwner::Unknown),
+        };
+        if !self
+            .has_stalled_local_restart(state.connection.as_ref())
+            .await
             && self.start_cancel_epoch.load(Ordering::SeqCst) == epoch
             && self.foreground_sequence.load(Ordering::SeqCst) == foreground_sequence
             && *state == current
@@ -2060,7 +2203,7 @@ where
                         .then(|| (state.clone(), StartCancellationEpoch(epoch)));
             }
         }
-        state.clone()
+        (state.clone(), owner)
     }
 
     pub fn record_tunnel_unavailable(&self, kind: &'static str, code: String) {
@@ -2168,32 +2311,28 @@ where
         allowed: &(impl Fn() -> bool + Sync),
     ) -> Result<Bootstrap, CoreError> {
         self.ensure_start_not_cancelled(cancel_epoch)?;
-        let mut current_stored = self.load_runtime()?;
-        current_stored.compatibility = Some(StoredCompatibility {
-            update_required: response.update.required,
-            observed_at_unix: now_unix,
-        });
-        if let Some(connection) = response.connection.as_ref() {
-            if connection.pinned {
-                if current_stored
-                    .pinned_connection
-                    .as_ref()
-                    .is_some_and(|saved| saved.lease_id != connection.lease_id)
-                {
-                    current_stored.pinned_connection = None;
-                }
-            } else if current_stored
-                .saved_connection
-                .as_ref()
-                .is_some_and(|saved| saved.lease_id != connection.lease_id)
-            {
-                current_stored.saved_connection = None;
-            }
+        let observed = self.read_runtime()?;
+        self.ensure_start_not_cancelled(cancel_epoch)?;
+        if !allowed() {
+            return Err(CoreError::RecoveryDeferred);
         }
-        self.store
-            .save(&current_stored)
+        let current_stored = self
+            .store
+            .save_bootstrap(
+                &observed,
+                StoredCompatibility {
+                    update_required: response.update.required,
+                    observed_at_unix: now_unix,
+                },
+                response.connection.as_ref(),
+            )
             .map_err(|_| CoreError::Storage)?;
-        let tunnel_status = match self.tunnel.status().await {
+        self.pending_start_active
+            .store(current_stored.pending_start.is_some(), Ordering::SeqCst);
+        let native_status = self.tunnel.status().await;
+        #[cfg(not(target_os = "android"))]
+        let native_stopped = matches!(&native_status, Ok(TunnelStatus::Stopped));
+        let tunnel_status = match native_status {
             Ok(status) => status,
             Err(TunnelError::Backend(code)) => {
                 self.logger.record(CoreLogEvent {
@@ -2246,10 +2385,43 @@ where
             } else {
                 phase
             };
+            #[cfg(not(target_os = "android"))]
+            if native_stopped
+                && current_stored.desktop_redundancy.is_none()
+                && !state
+                    .connection
+                    .as_ref()
+                    .zip(response.connection.as_ref())
+                    .is_some_and(|(previous, projected)| {
+                        previous.session_id == projected.session_id
+                            && (previous.session_id.is_some()
+                                || (previous.lease_id == projected.lease_id
+                                    && previous.stopped_at == projected.stopped_at))
+                    })
+            {
+                // A stopped helper still leaves Panel cleanup for the same
+                // lease or a protected pair. A changed projection cannot
+                // transfer that ownership after the native owner is gone.
+                self.connection_owner.lock().await.replace(None);
+            }
             *state = CoreState {
                 phase,
                 connection: response.connection.clone(),
             };
+            #[cfg(not(target_os = "android"))]
+            {
+                *self.unscoped_bootstrap_stop_projection.lock().await = current_stored
+                    .pending_compensation_stop
+                    .as_ref()
+                    .filter(|pending| pending.recovery_contract_version == Some(2))
+                    .and_then(|pending| {
+                        response
+                            .connection
+                            .as_ref()
+                            .filter(|connection| connection.session_id.is_none())
+                            .map(|connection| (pending.operation_id.clone(), connection.clone()))
+                    });
+            }
             *self.recovered_native_transition.lock().await = (!parked_restart
                 && matches!(phase, Phase::Connecting | Phase::Stopping))
             .then(|| (state.clone(), cancel_epoch));
@@ -2257,20 +2429,9 @@ where
         };
         if phase == Phase::Connected {
             if let Some(connection) = &response.connection {
-                self.restore_running_connection_configuration(
-                    connection,
-                    now_unix,
-                    cancel_epoch,
-                    allowed,
-                )
-                .await;
-                self.ensure_start_not_cancelled(cancel_epoch)?;
-                if !allowed() {
-                    return Err(CoreError::RecoveryDeferred);
-                }
-                self.restore_running_split_tunnel_options(connection, cancel_epoch)
-                    .await;
-                self.ensure_start_not_cancelled(cancel_epoch)?;
+                let owner = RestoredSplitOwner::from_runtime(&current_stored, connection);
+                self.restore_running_connection(connection, now_unix, cancel_epoch, allowed, owner)
+                    .await?;
             }
         }
         self.logger.record(CoreLogEvent {
@@ -2284,16 +2445,44 @@ where
         Ok(response)
     }
 
+    async fn restore_running_connection(
+        &self,
+        connection: &Connection,
+        now_unix: i64,
+        cancel_epoch: StartCancellationEpoch,
+        allowed: &(impl Fn() -> bool + Sync),
+        mut owner: RestoredSplitOwner,
+    ) -> Result<(), CoreError> {
+        // Preserve the owner observed when this connection recovered if the
+        // following configuration and split-recipe reads are both unavailable.
+        if let Ok(stored) = self.load_runtime() {
+            owner = RestoredSplitOwner::from_runtime(&stored, connection);
+            self.restore_running_connection_configuration(
+                connection,
+                now_unix,
+                cancel_epoch,
+                allowed,
+                &stored,
+            )
+            .await;
+        }
+        self.ensure_start_not_cancelled(cancel_epoch)?;
+        if !allowed() {
+            return Err(CoreError::RecoveryDeferred);
+        }
+        self.restore_running_split_tunnel_options(connection, cancel_epoch, owner)
+            .await;
+        self.ensure_start_not_cancelled(cancel_epoch)
+    }
+
     async fn restore_running_connection_configuration(
         &self,
         connection: &Connection,
         now_unix: i64,
         cancel_epoch: StartCancellationEpoch,
         allowed: &(impl Fn() -> bool + Sync),
+        stored: &nelomai_client_storage::RuntimeStateV1,
     ) {
-        let Ok(stored) = self.load_runtime() else {
-            return;
-        };
         if stored.desktop_redundancy.is_some() {
             // The protected desktop pair already owns both configurations;
             // bootstrap must not issue a legacy Start against either member.
@@ -2465,6 +2654,7 @@ where
             admission,
         )
         .await
+        .map(|attempt| attempt.connection)
     }
 
     pub async fn start_recovery_v2(
@@ -2508,6 +2698,7 @@ where
             &|| true,
         )
         .await
+        .map(|attempt| attempt.connection)
     }
 
     /// A new user request may supersede an old unresolved intent, but only
@@ -2544,8 +2735,16 @@ where
         }
         // The UI can lag behind a tunnel started by the tile. Never retire its
         // lease on the strength of the cached UI phase alone.
-        self.ensure_pending_cleanup_scope(Some((&pending, cancel_epoch)))
-            .await?;
+        if cfg!(not(target_os = "android")) && pending.cancel_operation_id.is_some() {
+            if !allowed() {
+                return Err(CoreError::RecoveryDeferred);
+            }
+            self.prepare_pending_start_cleanup(&pending, cancel_epoch)
+                .await?;
+        } else {
+            self.ensure_pending_cleanup_scope(Some((&pending, cancel_epoch)))
+                .await?;
+        }
         self.logger.record(CoreLogEvent {
             kind: "connection.explicit_retry_cleanup",
             operation_id: Some(pending.operation_id.clone()),
@@ -2653,6 +2852,26 @@ where
         cancel_epoch: StartCancellationEpoch,
         admission: &dyn StartAdmission,
     ) -> Result<Connection, CoreError> {
+        self.desktop_connection_intent_attempt_guarded_with_compensation(
+            options,
+            now_unix,
+            reserve_enabled,
+            cancel_epoch,
+            admission,
+        )
+        .await
+        .map(|attempt| attempt.connection)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn desktop_connection_intent_attempt_guarded_with_compensation(
+        &self,
+        options: ConnectOptions,
+        now_unix: i64,
+        reserve_enabled: bool,
+        cancel_epoch: StartCancellationEpoch,
+        admission: &dyn StartAdmission,
+    ) -> Result<ConnectionIntentAttemptResult, CoreError> {
         let _intent_recovery_guard = self.intent_recovery_gate.lock().await;
         self.ensure_start_not_cancelled(cancel_epoch)?;
         if reserve_enabled && !self.tunnel.desktop_redundancy_supported().await? {
@@ -2686,7 +2905,7 @@ where
         start_policy: StartPolicy,
         cancel_epoch: StartCancellationEpoch,
         admission: &dyn StartAdmission,
-    ) -> Result<Connection, CoreError> {
+    ) -> Result<ConnectionIntentAttemptResult, CoreError> {
         let allowed = &|| admission.allows_start();
         let requested_contract = start_policy.contract;
         let requested_reserve_enabled = start_policy.reserve;
@@ -2715,7 +2934,7 @@ where
             stored = self.load_runtime()?;
         }
         if let Some(connection) = self.connected_connection().await {
-            return Ok(connection);
+            return Ok(connection.into());
         }
         if self
             .has_stalled_local_restart(self.state.lock().await.connection.as_ref())
@@ -2770,8 +2989,8 @@ where
             }
         }
         let split_policy = self.cached_policy_for_start()?;
-        let preflight_tunnel_options = match &split_policy {
-            Some(policy) => Some(
+        let (preflight_tunnel_options, platform) = match &split_policy {
+            Some(policy) => {
                 self.effective_tunnel_options(
                     policy,
                     options.layer,
@@ -2779,9 +2998,9 @@ where
                     now_unix,
                     true,
                 )
-                .await?,
-            ),
-            None => Some(self.fallback_tunnel_options().await?),
+                .await?
+            }
+            None => self.fallback_tunnel_options().await?,
         };
         self.ensure_start_not_cancelled(cancel_epoch)?;
         if !allowed() {
@@ -2850,9 +3069,28 @@ where
                 )
             }
         };
+        let refresh_pending_probes = cfg!(not(target_os = "android"))
+            && stored
+                .pending_start
+                .as_ref()
+                .is_some_and(|pending| pending.refresh_probes_on_retry);
+        if refresh_pending_probes
+            && !options
+                .probes
+                .iter()
+                .any(|probe| probe.latency_ms.is_some())
+        {
+            return Err(CoreApiError::Rejected {
+                code: "probe_results_required".into(),
+                message: "Повторите проверку доступных серверов.".into(),
+                retry_after_seconds: None,
+            }
+            .into());
+        }
         let replay_probes = stored
             .pending_start
             .as_ref()
+            .filter(|_| !refresh_pending_probes)
             .map(|pending| pending.probes.clone())
             .unwrap_or_else(|| options.probes.clone());
         let require_measured_selection = matches!(
@@ -2880,6 +3118,7 @@ where
                 operation_id: operation_id.clone(),
                 issued_lease_id: None,
                 native_start_attempted: cfg!(not(target_os = "android")).then_some(false),
+                refresh_probes_on_retry: false,
                 layer: options.layer,
                 tic_connection_mode: options.tic_connection_mode,
                 route_mode: options.route_mode,
@@ -2897,6 +3136,18 @@ where
                 let _ = self.clear_pending_start(&operation_id);
                 return Err(CoreError::Storage);
             }
+        } else if refresh_pending_probes {
+            // Replace measurements before dispatch. A lost reply must replay
+            // the new request exactly until the panel asks for another retry.
+            let mut current = self.load_runtime()?;
+            let pending = current
+                .pending_start
+                .as_mut()
+                .filter(|pending| Some(&**pending) == stored.pending_start.as_ref())
+                .ok_or_else(unresolved_start_operation_error)?;
+            pending.probes.clone_from(&replay_probes);
+            pending.refresh_probes_on_retry = false;
+            self.store.save(&current).map_err(|_| CoreError::Storage)?;
         }
         self.pending_start_active.store(true, Ordering::SeqCst);
         self.set_phase(Phase::Connecting).await;
@@ -2939,9 +3190,48 @@ where
                     }
                     return Err(CoreError::StartCancelled);
                 }
-                if !start_error_preserves_operation(&error) {
-                    let _ = self.clear_pending_start(&operation_id);
-                }
+                // V1 uses this retry code during server selection. V2 also
+                // uses it for unconfirmed issuance and applied Start replays.
+                let refresh_probes = cfg!(not(target_os = "android"))
+                    && require_measured_selection
+                    && matches!(&error, CoreError::Api(CoreApiError::Rejected { code, .. })
+                    if match contract {
+                        ConnectionStartContract::RecoveryV1 => code == "connection_retryable",
+                        ConnectionStartContract::RecoveryV2 => redundant_start_probe_rejected(code),
+                        ConnectionStartContract::Legacy => false,
+                    });
+                let error = if refresh_probes {
+                    let mut current = self.load_runtime()?;
+                    if let Some(pending) = current.pending_start.as_mut().filter(|pending| {
+                        pending.operation_id == operation_id
+                            && pending.cancel_operation_id.is_none()
+                            && pending.native_start_attempted != Some(true)
+                            && pending.issued_lease_id.is_none()
+                    }) {
+                        pending.refresh_probes_on_retry = true;
+                        self.store.save(&current).map_err(|_| CoreError::Storage)?;
+                    }
+                    if contract == ConnectionStartContract::RecoveryV2 {
+                        CoreApiError::Rejected {
+                            code: "connection_retryable".into(),
+                            message: "Повторите проверку доступных серверов.".into(),
+                            retry_after_seconds: Some(2),
+                        }
+                        .into()
+                    } else {
+                        error
+                    }
+                } else {
+                    // Errors from a replay, including a failed token refresh,
+                    // do not settle a sent desktop redundant Start. Its
+                    // terminal reconciliation or Stop removes the journal.
+                    let needs_reconciliation = cfg!(not(target_os = "android"))
+                        && request.recovery_contract_version == Some(2);
+                    if !needs_reconciliation && !start_error_preserves_operation(&error) {
+                        let _ = self.clear_pending_start(&operation_id);
+                    }
+                    error
+                };
                 state.phase = phase_for_start_error(&error);
                 drop(state);
                 self.logger.record_timed(
@@ -2978,6 +3268,12 @@ where
                 .redundancy
                 .as_ref()
                 .is_some_and(|r| r.async_stop_v1),
+            invalidated_lease_ids: response
+                .redundancy
+                .as_ref()
+                .and_then(|session| session.invalidated_lease_ids.as_deref()),
+            #[cfg(not(target_os = "android"))]
+            desktop_pair: start_policy.desktop_pair,
             cancel_epoch,
         };
         if self.ensure_start_not_cancelled(cancel_epoch).is_err() {
@@ -3043,39 +3339,8 @@ where
                 connection: Some(response.connection.clone()),
             };
         }
-        let tunnel_options = match &split_policy {
-            Some(_)
-                if response.connection.layer == options.layer
-                    && response.connection.route_mode == options.route_mode =>
-            {
-                preflight_tunnel_options.unwrap_or_default()
-            }
-            Some(policy) => match self
-                .effective_tunnel_options(
-                    policy,
-                    response.connection.layer,
-                    response.connection.route_mode,
-                    now_unix,
-                    true,
-                )
-                .await
-            {
-                Ok(options) => options,
-                Err(error) => {
-                    let compensation_error = self
-                        .compensate_failed_start(
-                            failed_start,
-                            FailedStartStage::Preparation,
-                            &error,
-                        )
-                        .await
-                        .err();
-                    return Err(compensation_error.unwrap_or(error));
-                }
-            },
-            None => preflight_tunnel_options.unwrap_or_default(),
-        };
-        let tunnel_options = self.with_dns_servers(tunnel_options);
+        // The panel response has already matched the layer and route mode used for preflight.
+        let tunnel_options = self.with_dns_servers(preflight_tunnel_options);
         if split_policy.is_some() {
             self.clear_split_tunnel_warning(SplitTunnelWarningKind::Sync)
                 .await;
@@ -3176,7 +3441,7 @@ where
             redundancy: redundant_start,
         };
         #[cfg(not(target_os = "android"))]
-        let previous_connection = {
+        let (previous_connection, owner_revision) = {
             let mut state = self.state.lock().await;
             let can_start = allowed();
             if self.ensure_start_not_cancelled(cancel_epoch).is_err() {
@@ -3189,7 +3454,17 @@ where
                 state.phase = Phase::Ready;
                 return Err(CoreError::RecoveryDeferred);
             }
-            state.connection.replace(response.connection.clone())
+            // Fence a previous Start before native ownership can change, even
+            // when this attempt fails after partial native dispatch.
+            let owner_revision = self
+                .connection_owner
+                .lock()
+                .await
+                .replace(Some(&response.connection));
+            (
+                state.connection.replace(response.connection.clone()),
+                owner_revision,
+            )
         };
         #[cfg(not(target_os = "android"))]
         let local_start_result = self
@@ -3207,6 +3482,7 @@ where
             .tunnel
             .start(local_start_request)
             .await
+            .map(|()| None)
             .map_err(CoreError::from);
         if self.ensure_start_not_cancelled(cancel_epoch).is_err() {
             return Err(self
@@ -3223,32 +3499,34 @@ where
             };
             return Err(CoreError::RecoveryDeferred);
         }
-        if let Err(start_error) = local_start_result {
-            let error = start_error;
-            self.logger.record_timed(
-                CoreLogEvent {
-                    kind: "connection.local_start_rejected",
-                    operation_id: Some(operation_id.clone()),
-                    request_id: Some(response.request_id.clone()),
-                    code: Some(error.to_string()),
-                },
-                elapsed_millis(local_start_started),
-            );
-            let compensation_error = self
-                .compensate_failed_start(failed_start, FailedStartStage::Local, &error)
-                .await
-                .err();
-            // Cleanup remains durable and keeps Phase::Stopping. It must not
-            // replace the cause of a failed Start with an unrelated VPN hint.
-            if matches!(&error, CoreError::Tunnel(code)
+        let pair_receipt = match local_start_result {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                self.logger.record_timed(
+                    CoreLogEvent {
+                        kind: "connection.local_start_rejected",
+                        operation_id: Some(operation_id.clone()),
+                        request_id: Some(response.request_id.clone()),
+                        code: Some(error.to_string()),
+                    },
+                    elapsed_millis(local_start_started),
+                );
+                let compensation_error = self
+                    .compensate_failed_start(failed_start, FailedStartStage::Local, &error)
+                    .await
+                    .err();
+                // Cleanup remains durable and keeps Phase::Stopping. It must not
+                // replace the cause of a failed Start with an unrelated VPN hint.
+                if matches!(&error, CoreError::Tunnel(code)
                 if code == "tunnel_start_timeout" || code == "tunnel_handshake_timeout")
-                && matches!(&compensation_error, Some(CoreError::Tunnel(code))
-                    if code == "redundant_stop_pending")
-            {
-                return Err(error);
+                    && matches!(&compensation_error, Some(CoreError::Tunnel(code))
+                    if code == "redundancy_stop_pending")
+                {
+                    return Err(error);
+                }
+                return Err(compensation_error.unwrap_or(error));
             }
-            return Err(compensation_error.unwrap_or(error));
-        }
+        };
         self.logger.record_timed(
             CoreLogEvent {
                 kind: "connection.local_start_succeeded",
@@ -3304,6 +3582,15 @@ where
             &operation_id,
             PendingStartResolution::Admitted(&response.connection.lease_id),
         );
+        #[cfg(not(target_os = "android"))]
+        let compensation = StaleStartCompensation {
+            start_operation_id: operation_id.clone(),
+            owner_revision,
+            auth_scope: current_stored.auth_scope,
+            lease_id: response.connection.lease_id.clone(),
+            session_id: response.connection.session_id.clone(),
+            stop: StaleStartStop::Undispatched,
+        };
         *state = CoreState {
             phase: Phase::Connected,
             connection: Some(response.connection.clone()),
@@ -3314,16 +3601,20 @@ where
             .await;
         self.clear_split_tunnel_warning(SplitTunnelWarningKind::Runtime)
             .await;
+        let mut applied = split_tunnel::RunningSplitTunnelOptions::confirmed(
+            tunnel_options,
+            &response.connection.lease_id,
+            cancel_epoch,
+        );
+        if platform == nelomai_client_tunnel::TunnelPlatform::Windows {
+            applied.windows_refresh_base = pair_receipt;
+        }
         if let Some(policy) = &split_policy {
             let split_record_started = Instant::now();
             if let Err(record_error) = self
                 .record_started_split_tunnel_policy(
                     policy,
-                    split_tunnel::RunningSplitTunnelOptions::confirmed(
-                        tunnel_options,
-                        &response.connection.lease_id,
-                        cancel_epoch,
-                    ),
+                    applied,
                     applied_physical_network_fingerprint,
                     None,
                     now_unix,
@@ -3362,19 +3653,14 @@ where
                     .await;
             }
         } else {
-            if tunnel_options.exclude_local_networks && tunnel_options.policy_hash.is_none() {
+            if applied.options.exclude_local_networks && applied.options.policy_hash.is_none() {
                 self.set_split_tunnel_warning(
                     SplitTunnelWarningKind::Operation,
                     "split_tunnel_local_only",
                 )
                 .await;
             }
-            *self.split_tunnel_options.lock().await =
-                split_tunnel::RunningSplitTunnelOptions::confirmed(
-                    tunnel_options,
-                    &response.connection.lease_id,
-                    cancel_epoch,
-                );
+            *self.split_tunnel_options.lock().await = applied;
             self.clear_applied_physical_network_fingerprint();
         }
         self.logger.record_timed(
@@ -3386,7 +3672,11 @@ where
             },
             elapsed_millis(total_started),
         );
-        Ok(response.connection)
+        Ok(ConnectionIntentAttemptResult {
+            connection: response.connection,
+            #[cfg(not(target_os = "android"))]
+            compensation: Some(compensation),
+        })
     }
 
     pub async fn prepare_binding_change(&self) -> Result<(), CoreError> {
@@ -3499,7 +3789,17 @@ where
         let connection_guard = self.connection_gate.lock().await;
         let current_state = self.state.lock().await.clone();
         let current = current_state.connection.clone();
-        let stored = self.load_runtime();
+        let mut stored = self.load_runtime();
+        if let (Ok(stored), Some(current)) = (&mut stored, current.as_ref()) {
+            if let Some(pending) = stored.pending_compensation_stop.as_ref() {
+                if self.is_newer_panel_connection(pending, current).await? {
+                    self.close_previous_session_locally(stored, pending).await?;
+                    self.adopt_inferred_release_for_stop(stored, None)?;
+                    self.set_phase(Phase::Stopping).await;
+                    return Ok(current.clone());
+                }
+            }
+        }
         if stored
             .as_ref()
             .is_ok_and(|state| state.desktop_redundancy.is_some())
@@ -3508,17 +3808,19 @@ where
             self.adopt_inferred_release_for_stop(&mut stored, current.as_ref())?;
             return self.stop_desktop_locally(stored).await;
         }
-        if current_state.phase == Phase::Ready {
-            if let Some(mut pending) = stored
-                .as_ref()
-                .ok()
-                .filter(|state| state.pending_compensation_stop.is_none())
-                .and_then(|state| state.pending_start.clone())
-            {
-                self.mark_deferred_start_for_stop(&mut pending, self.start_cancellation_epoch())
+        if let Ok(stored) = &mut stored {
+            let epoch = self.start_cancellation_epoch();
+            let waiting = self.record_stop_before_native_start(stored, epoch)?;
+            let deferred = stored.pending_start.as_ref().filter(|pending| {
+                !pending_start_before_native_dispatch(pending)
+                    && current_state.phase == Phase::Ready
+                    && stored.pending_compensation_stop.is_none()
+            });
+            if let Some(mut pending) = waiting.or_else(|| deferred.cloned()) {
+                self.mark_deferred_start_for_stop(&mut pending, epoch)
                     .await?;
                 *self.active_recovery_episode.lock().await = None;
-                self.set_phase(Phase::Stopping).await;
+                self.set_start_phase(Phase::Stopping, epoch).await?;
                 return current.ok_or(CoreError::SavedConnectionUnavailable);
             }
         }
@@ -3552,13 +3854,8 @@ where
                         && matches!(current_state.phase, Phase::Connected | Phase::Stopping))
                     || !compensation_stop_confirms_finished(None, true, current.status)
                 {
-                    self.pending_compensation_stop_identity(
-                        &current.lease_id,
-                        true,
-                        None,
-                        current.session_id.as_deref(),
-                    )
-                    .map(|_| ())
+                    self.pending_projected_stop_identity(&current, true, false)
+                        .map(|_| ())
                 } else {
                     Ok(())
                 }
@@ -3666,6 +3963,36 @@ where
         }
     }
 
+    #[cfg(not(target_os = "android"))]
+    pub fn has_pending_start(&self) -> Result<bool, CoreError> {
+        match self.load_runtime() {
+            Ok(stored) => Ok(stored.pending_start.is_some()),
+            Err(CoreError::SignedOut) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// An empty, unbound startup record is owned by Common until admission.
+    /// Shutdown may leave it intact for Common's independent native Stop.
+    #[cfg(not(target_os = "android"))]
+    pub fn has_empty_startup_fence(&self) -> Result<bool, CoreError> {
+        let stored = self.store.load().map_err(|_| CoreError::Storage)?;
+        Ok(stored.is_some_and(|stored| {
+            stored.cleanup_only && stored.auth_scope.is_none() && stored.operationally_empty()
+        }))
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn pending_start_requires_probe_refresh(&self, options: &ConnectOptions) -> bool {
+        self.load_runtime().is_ok_and(|stored| {
+            stored.pending_start.as_ref().is_some_and(|pending| {
+                pending.refresh_probes_on_retry
+                    && pending.cancel_operation_id.is_none()
+                    && pending_start_matches_options(pending, options)
+            })
+        })
+    }
+
     async fn require_core_stop_ownership(&self) -> Result<(), CoreError> {
         if self.tunnel.owns_redundant_session().await? {
             return Err(TunnelError::Backend("redundant_session_service_owned".into()).into());
@@ -3711,6 +4038,17 @@ where
         self.signal_start_cancellation();
         let epoch = self.start_cancellation_epoch();
         let _intent = self.intent_recovery_gate.lock().await;
+        #[cfg(not(target_os = "android"))]
+        if self.load_runtime().is_ok_and(|stored| {
+            stored
+                .pending_start
+                .as_ref()
+                .is_some_and(pending_start_before_native_dispatch)
+        }) {
+            let _split = self.split_tunnel_gate.lock().await;
+            let _writer = self.connection_gate.lock().await;
+            self.record_stop_before_native_start(&mut self.load_runtime()?, epoch)?;
+        }
         #[cfg(target_os = "macos")]
         if self.load_runtime().is_ok_and(|stored| {
             stored
@@ -3720,10 +4058,18 @@ where
             let _split = self.split_tunnel_gate.lock().await;
             let _writer = self.connection_gate.lock().await;
             let mut stored = self.load_runtime()?;
-            self.adopt_inferred_release_for_stop(
-                &mut stored,
-                self.state.lock().await.connection.as_ref(),
-            )?;
+            let current = self.state.lock().await.connection.clone();
+            let mut projected = current.as_ref();
+            if let (Some(pending), Some(current)) =
+                (stored.pending_compensation_stop.as_ref(), projected)
+            {
+                if self.is_newer_panel_connection(pending, current).await? {
+                    self.close_previous_session_locally(&stored, pending)
+                        .await?;
+                    projected = None;
+                }
+            }
+            self.adopt_inferred_release_for_stop(&mut stored, projected)?;
         }
         self.complete_pending_stop_locked(epoch, None, None).await
     }
@@ -3779,10 +4125,7 @@ where
                 (cfg!(not(target_os = "android")) || pending.recovery_contract_version == Some(2))
                     && pending.cancel_operation_id.is_some()
             }) {
-                let mut auth_refresh_used = false;
-                return self
-                    .cancel_pending_start(&mut pending, Some(epoch), &mut auth_refresh_used, None)
-                    .await;
+                return self.resume_cancelled_start(&mut pending, epoch).await;
             }
         }
         #[cfg(not(target_os = "android"))]
@@ -3881,11 +4224,20 @@ where
             .ok()
             .and_then(|state| state.pending_start)
         {
+            if pending_start_before_native_dispatch(&pending)
+                && pending.cancel_operation_id.is_none()
+            {
+                return Err(unresolved_start_operation_error());
+            }
             if pending.cancel_operation_id.is_some()
                 || self.state.lock().await.phase == Phase::Ready
             {
-                self.mark_deferred_start_for_stop(&mut pending, cancel_epoch)
-                    .await?;
+                {
+                    let _split = self.split_tunnel_gate.lock().await;
+                    let _writer = self.connection_gate.lock().await;
+                    self.mark_deferred_start_for_stop(&mut pending, cancel_epoch)
+                        .await?;
+                }
                 let mut refreshed = false;
                 if let Some(connection) = self
                     .cancel_pending_start(&mut pending, Some(cancel_epoch), &mut refreshed, None)
@@ -3932,12 +4284,7 @@ where
             let current = self.state.lock().await.connection.clone();
             if let Some(current) = current {
                 let accept_warm = stored_connection_accepts_warm(&current);
-                let pending = self.pending_compensation_stop_identity(
-                    &current.lease_id,
-                    accept_warm,
-                    None,
-                    current.session_id.as_deref(),
-                )?;
+                let pending = self.pending_projected_stop_identity(&current, accept_warm, false)?;
                 return self
                     .resume_pending_compensation_stop(pending, &inferred_release_allowed)
                     .await;
@@ -4001,9 +4348,8 @@ where
         };
         if pending.cancel_operation_id.is_some() {
             let epoch = StartCancellationEpoch(self.start_cancel_epoch.load(Ordering::SeqCst));
-            let mut auth_refresh_used = false;
             return self
-                .cancel_pending_start(&mut pending, Some(epoch), &mut auth_refresh_used, None)
+                .resume_cancelled_start(&mut pending, epoch)
                 .await
                 .map(|_| ());
         }
@@ -4038,6 +4384,16 @@ where
                 allowed,
             )
             .await?;
+        if contract_version == 2
+            && ((!reconciliation.cancel_requested
+                && legacy_start_projects_only_lease(&reconciliation))
+                || legacy_cancelled_start_has_reused_lease(&reconciliation))
+        {
+            // The old panel may have reported only the original primary.
+            // Preserve the journal for the exact Start replay, which can
+            // still succeed if a member of that session remains active.
+            return Ok(());
+        }
         match reconciliation.state {
             OperationState::Pending | OperationState::Applying | OperationState::Compensating => {
                 Err(unresolved_start_operation_retry_error(
@@ -4053,24 +4409,25 @@ where
             OperationState::Applied => {
                 let lease_id = reconciliation
                     .lease_id
+                    .as_deref()
                     .ok_or_else(invalid_operation_reconcile_response)?;
                 let lease_status = reconciliation
                     .lease_status
                     .ok_or_else(invalid_operation_reconcile_response)?;
                 if terminal_lease_status(lease_status) {
                     if contract_version == 2 {
-                        self.pending_cancel_operation_id(&mut pending, Some(&lease_id))?;
+                        self.pending_cancel_operation_id(&mut pending, Some(lease_id))?;
                     }
                     return self.resolve_pending_start(
                         &pending.operation_id,
-                        PendingStartResolution::Retired(Some(&lease_id)),
+                        PendingStartResolution::cancelled(&reconciliation),
                     );
                 }
                 if reconciliation.cancel_requested {
                     self.stop_unknown_pending_lease(
                         &access_token,
                         &mut pending,
-                        &lease_id,
+                        lease_id,
                         None,
                         &mut auth_refresh_used,
                     )
@@ -4082,13 +4439,13 @@ where
                 if !reconcile_confirms_terminal_or_absent(
                     reconciliation.lease_id.as_deref(),
                     reconciliation.lease_status,
+                    contract_version == 2,
                 ) {
                     return Err(invalid_operation_reconcile_response());
                 }
                 if contract_version == 2 {
-                    // The server may retire the intent before this client
-                    // persists cancellation. Remove cached authority before
-                    // clearing even an unmarked unresolved v2 Start.
+                    // Persist cancellation for replay until cache eviction
+                    // and removal of the Start journal can commit together.
                     self.pending_cancel_operation_id(
                         &mut pending,
                         reconciliation.lease_id.as_deref(),
@@ -4096,7 +4453,7 @@ where
                 }
                 self.resolve_pending_start(
                     &pending.operation_id,
-                    PendingStartResolution::Retired(reconciliation.lease_id.as_deref()),
+                    PendingStartResolution::cancelled(&reconciliation),
                 )
             }
         }
@@ -4225,8 +4582,27 @@ where
         self.require_core_stop_ownership().await?;
         let current = self.state.lock().await.connection.clone();
         let session_id = pending_compensation_redundant_session(&pending)?;
+        #[cfg(not(target_os = "android"))]
+        if let (Some(session_id), Some(successor)) = (session_id, current.as_ref()) {
+            if self.is_newer_panel_connection(&pending, successor).await? {
+                return self
+                    .replay_pending_stop_for_previous_session(
+                        &pending, session_id, successor, &allowed,
+                    )
+                    .await;
+            }
+        }
         if current.as_ref().is_some_and(|current| {
             let same_session = session_id.is_some() && current.session_id.as_deref() == session_id;
+            #[cfg(not(target_os = "android"))]
+            let same_session = same_session
+                || (current.session_id.is_none()
+                    && self.load_runtime().is_ok_and(|stored| {
+                        stored.desktop_redundancy.as_ref().is_some_and(|pair| {
+                            Some(pair.session.session_id.as_str()) == session_id
+                                && projected_member_of_pair(pair, &current.lease_id)
+                        })
+                    }));
             (current.lease_id != pending.lease_id || current.session_id.is_some()) && !same_session
         }) {
             // Bootstrap may fall back to an older inactive lease after the
@@ -4273,6 +4649,197 @@ where
         Ok(stopped)
     }
 
+    #[cfg(not(target_os = "android"))]
+    async fn is_newer_panel_connection(
+        &self,
+        pending: &StoredPendingCompensationStop,
+        connection: &Connection,
+    ) -> Result<bool, CoreError> {
+        let Some(session_id) = pending_compensation_redundant_session(pending)? else {
+            return Ok(false);
+        };
+        let stored = self.load_runtime()?;
+        let pair = stored.desktop_redundancy.as_ref();
+        let live = matches!(
+            connection.status,
+            LeaseStatus::Allocating | LeaseStatus::Issued | LeaseStatus::Connected
+        );
+        let newer = match connection.session_id.as_deref() {
+            Some(projected) => projected != session_id && (live || pair.is_some()),
+            // A different lease outside the protected pair cannot be its
+            // projection, even when Bootstrap preceded the cleanup journal.
+            None if pair
+                .is_some_and(|pair| !projected_member_of_pair(pair, &connection.lease_id)) =>
+            {
+                true
+            }
+            None => {
+                live && self
+                    .unscoped_bootstrap_stop_projection
+                    .lock()
+                    .await
+                    .as_ref()
+                    .is_some_and(|(operation_id, projected)| {
+                        operation_id == &pending.operation_id && projected == connection
+                    })
+            }
+        };
+        if newer {
+            if stored.pending_compensation_stop.as_ref() != Some(pending)
+                || stored.desktop_redundancy.as_ref().is_some_and(|pair| {
+                    pair.session.session_id != session_id
+                        || pair.stop.as_ref().map_or_else(
+                            || pair.connection.lease_id != pending.lease_id,
+                            |stop| {
+                                stop.operation_id != pending.operation_id
+                                    || stop.active_lease_id != pending.lease_id
+                            },
+                        )
+                })
+            {
+                return Err(CoreError::Storage);
+            }
+            if let Some(pair) = stored.desktop_redundancy.as_ref().filter(|pair| {
+                connection.session_id.is_none()
+                    && projected_member_of_pair(pair, &connection.lease_id)
+            }) {
+                use nelomai_client_tunnel::redundancy::session::SessionPhase;
+
+                let scope = desktop_redundancy::scope(pair, stored.slot)?;
+                let stop_waits_for_role = pair
+                    .stop
+                    .as_ref()
+                    .is_some_and(|stop| stop.retain_active_peer && !stop.role_confirmed);
+                // The helper can still expose an old terminal snapshot after
+                // the panel reused a lease. Require live ownership, unfinished
+                // native cleanup, or a retaining Stop still waiting for role
+                // confirmation before treating the projection as the old pair.
+                if self
+                    .tunnel
+                    .desktop_redundancy_command(
+                        nelomai_client_tunnel::redundancy::protocol::Command::Status {
+                            scope: scope.clone(),
+                        },
+                    )
+                    .await
+                    .is_ok_and(|snapshot| {
+                        snapshot.session.scope == scope
+                            && (snapshot.session.phase != SessionPhase::Stopped
+                                || snapshot.cleanup_pending
+                                || stop_waits_for_role)
+                    })
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(newer)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    async fn close_previous_session_locally(
+        &self,
+        stored: &nelomai_client_storage::RuntimeStateV1,
+        pending: &StoredPendingCompensationStop,
+    ) -> Result<(), CoreError> {
+        if let Some(pair) = stored
+            .desktop_redundancy
+            .as_ref()
+            .filter(|_| !pending.inferred_release)
+        {
+            use nelomai_client_tunnel::redundancy::{protocol::Command, session::SessionPhase};
+
+            let scope = desktop_redundancy::scope(pair, stored.slot)?;
+            // Bootstrap replaced only the panel projection. The old native
+            // pair can still own traffic, including after an interrupted Stop.
+            let closed = self
+                .tunnel
+                .desktop_redundancy_command(Command::Status {
+                    scope: scope.clone(),
+                })
+                .await
+                .is_ok_and(|snapshot| {
+                    snapshot.session.scope == scope
+                        && snapshot.session.phase == SessionPhase::Stopped
+                        && !snapshot.cleanup_pending
+                });
+            if !closed {
+                self.close_desktop_pair(scope).await?;
+            }
+        }
+        if self.tunnel.status().await? != TunnelStatus::Stopped {
+            return Err(CoreError::RecoveryDeferred);
+        }
+        self.require_core_stop_ownership().await
+    }
+
+    #[cfg(not(target_os = "android"))]
+    async fn replay_pending_stop_for_previous_session(
+        &self,
+        pending: &StoredPendingCompensationStop,
+        original_session: &str,
+        successor: &Connection,
+        allowed: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Connection, CoreError> {
+        let _split = self.split_tunnel_gate.lock().await;
+        let _writer = self.connection_gate.lock().await;
+        let before = self.load_runtime()?;
+        if before.pending_compensation_stop.as_ref() != Some(pending)
+            || before
+                .desktop_redundancy
+                .as_ref()
+                .is_some_and(|pair| pair.session.session_id != original_session)
+        {
+            return Err(CoreError::Storage);
+        }
+        self.close_previous_session_locally(&before, pending)
+            .await?;
+        let access = self.access_snapshot().await?;
+        if !allowed() || self.state.lock().await.connection.as_ref() != Some(successor) {
+            return Err(CoreError::RecoveryDeferred);
+        }
+        let current = self.load_runtime()?;
+        if current.auth_scope != before.auth_scope
+            || current.pending_compensation_stop.as_ref() != Some(pending)
+            || current.desktop_redundancy != before.desktop_redundancy
+            || current.pending_start != before.pending_start
+        {
+            return Err(CoreError::Storage);
+        }
+        if !pending.inferred_release {
+            self.desktop_stop_retention(&access, pending).await?;
+        }
+        let before = self.load_runtime()?;
+        // The panel can project a successor under the old lease ID. Confirm
+        // the exact blocking operation separately if it has no Stop receipt.
+        let reused_lease = successor.lease_id == pending.lease_id;
+        let response = self
+            .retry_compensation_stop(&access, pending, false, reused_lease, allowed)
+            .await?;
+        if response.stop_acceptance.is_none() && !reused_lease {
+            require_compensation_stop_finished(
+                pending.failure_code.as_deref(),
+                pending.accept_warm,
+                response.connection.status,
+            )?;
+        }
+        if !allowed() {
+            return Err(CoreError::RecoveryDeferred);
+        }
+        let recorded = self.record_accepted_stop(&before, pending, &response)?;
+        let mut state = self.state.lock().await;
+        if state.connection.as_ref() == Some(successor)
+            && matches!(state.phase, Phase::Connected | Phase::Stopping)
+        {
+            state.phase = Phase::Ready;
+        }
+        let mut stopped = response.connection;
+        // The caller must not report cleanup of the successor singleton just
+        // because the panel's shared lease view no longer has a session_id.
+        stopped.session_id = Some(original_session.to_owned());
+        recorded.then_some(stopped).ok_or(CoreError::Storage)
+    }
+
     /// Close only the protected original scope. A restarted cleanup-only helper
     /// may have forgotten it, but neither an unknown status nor a newer pair is
     /// authority to abandon cleanup or send an unscoped/fresh-scope Stop.
@@ -4291,14 +4858,17 @@ where
             .await
         {
             Ok(stopped) => {
-                if stopped.session.scope != scope
-                    || stopped.session.phase
-                        != nelomai_client_tunnel::redundancy::session::SessionPhase::Stopped
-                    || stopped.cleanup_pending
-                {
-                    return Err(CoreError::Tunnel("redundancy_stop_pending".into()));
+                use nelomai_client_tunnel::redundancy::session::SessionPhase;
+                if stopped.session.scope != scope {
+                    return Err(CoreError::Tunnel("redundancy_scope_mismatch".into()));
                 }
-                Ok(())
+                match (stopped.session.phase, stopped.cleanup_pending) {
+                    (SessionPhase::Stopped, false) => Ok(()),
+                    (SessionPhase::Stopping | SessionPhase::Stopped, true) => {
+                        Err(CoreError::Tunnel("redundancy_stop_pending".into()))
+                    }
+                    _ => Err(CoreError::Tunnel("invalid_redundant_stop_snapshot".into())),
+                }
             }
             Err(error) => {
                 if self.tunnel.desktop_redundancy_absent().await? {
@@ -4411,13 +4981,13 @@ where
             }
         }
         let response = match self
-            .retry_compensation_stop(&access_token, &pending, true, allowed)
+            .retry_compensation_stop(&access_token, &pending, true, false, allowed)
             .await
         {
             Ok(response) => response,
             Err(error) => {
                 // A transient panel outage does not undo the confirmed local stop.
-                let desktop_cleanup_pending = desktop_stop
+                let desktop_cleanup_pending = (desktop_stop || pending.background_cleanup)
                     && self.load_runtime().is_ok_and(|current| {
                         current.auth_scope == stored.auth_scope
                             && current.pending_compensation_stop.as_ref() == Some(&pending)
@@ -4427,12 +4997,12 @@ where
                 {
                     self.set_phase(Phase::Stopping).await;
                 }
+                let panel_pending = matches!(
+                    &error,
+                    CoreError::AuthRefreshPending | CoreError::Api(CoreApiError::Retryable)
+                ) || compensation_stop_is_pending(&error);
                 self.logger.record(CoreLogEvent {
-                    kind: if desktop_cleanup_pending
-                        && matches!(
-                            error,
-                            CoreError::AuthRefreshPending | CoreError::Api(CoreApiError::Retryable)
-                        ) {
+                    kind: if desktop_cleanup_pending && panel_pending {
                         "connection.stop_cleanup_pending"
                     } else {
                         "connection.stop_failed"
@@ -4445,56 +5015,14 @@ where
             }
         };
         if response.stop_acceptance.is_some() {
-            // Acceptance transfers remote cleanup to the panel. It is not a
-            // terminal lease result and must not remain the current connection.
-            let mut current = self.load_runtime()?;
-            if current.auth_scope != stored.auth_scope
-                || current.pending_compensation_stop.as_ref() != Some(&pending)
-                || current.desktop_redundancy != stored.desktop_redundancy
-            {
-                return Err(CoreError::Storage);
-            }
-            let pair = stored
-                .desktop_redundancy
-                .as_ref()
-                .ok_or(CoreError::Storage)?;
-            let frozen = pair.stop.as_ref().ok_or(CoreError::Storage)?;
-            for cached in [
-                &mut current.saved_connection,
-                &mut current.pinned_connection,
-            ] {
-                if cached.as_ref().is_some_and(|saved| {
-                    saved.lease_id == pair.connection.lease_id
-                        || frozen
-                            .committed_leases
-                            .iter()
-                            .flatten()
-                            .any(|id| id == &saved.lease_id)
-                        || pair.candidate.as_ref().is_some_and(|candidate| {
-                            candidate.connection.lease_id == saved.lease_id
-                        })
-                }) {
-                    *cached = None;
-                }
-            }
-            current.pending_compensation_stop = None;
-            current.desktop_redundancy = None;
-            if self.store.save(&current).is_err()
-                && self.store.load().ok().flatten().as_ref() != Some(&current)
-            {
-                return Err(CoreError::Storage);
-            }
+            let recorded = self.record_accepted_stop(&stored, &pending, &response)?;
             *self.state.lock().await = CoreState {
                 phase: Phase::Ready,
                 connection: None,
             };
-            self.logger.record(CoreLogEvent {
-                kind: "connection.stop_accepted",
-                operation_id: Some(pending.operation_id),
-                request_id: Some(response.request_id),
-                code: None,
-            });
-            return Ok(response.connection);
+            return recorded
+                .then_some(response.connection)
+                .ok_or(CoreError::Storage);
         }
         require_compensation_stop_finished(
             pending.failure_code.as_deref(),
@@ -4507,10 +5035,15 @@ where
             self.clear_pending_start(&pending_start.operation_id)?;
         }
         self.clear_pending_compensation_stop(&pending.operation_id, &pending.lease_id)?;
-        *self.state.lock().await = CoreState {
-            phase: Phase::Ready,
-            connection: Some(response.connection.clone()),
-        };
+        {
+            let mut state = self.state.lock().await;
+            #[cfg(not(target_os = "android"))]
+            self.connection_owner.lock().await.replace(None);
+            *state = CoreState {
+                phase: Phase::Ready,
+                connection: Some(response.connection.clone()),
+            };
+        }
         self.logger.record(CoreLogEvent {
             kind: "connection.stopped",
             operation_id: Some(pending.operation_id.clone()),
@@ -4596,31 +5129,62 @@ where
         scope: Option<(&StoredPendingStart, StartCancellationEpoch)>,
     ) -> Result<(), CoreError> {
         if let Some((pending, epoch)) = scope {
-            self.ensure_start_not_cancelled(epoch)?;
-            let stored = self.load_runtime()?;
-            if stored.pending_start.as_ref() != Some(pending) || stored.desktop_redundancy.is_some()
-            {
-                return Err(unresolved_start_operation_error());
-            }
-            // The tile/service can activate native without changing this
-            // foreground journal or epoch. Do not cancel its live lease or
-            // accept old cleanup on the strength of a pre-await observation.
-            // Complete status IPC normally, then re-attest scope after awaits.
-            let native_status = self.tunnel.status().await?;
-            let native_owned = self.tunnel.owns_redundant_session().await?;
-            let connected = self.connected_connection().await.is_some();
-            self.ensure_start_not_cancelled(epoch)?;
-            let stored = self.load_runtime()?;
-            if stored.pending_start.as_ref() != Some(pending)
-                || stored.desktop_redundancy.is_some()
-                || connected
-                || native_owned
-                || native_status != TunnelStatus::Stopped
-            {
+            if self.pending_cleanup_tunnel_status(pending, epoch).await? != TunnelStatus::Stopped {
                 return Err(unresolved_start_operation_error());
             }
         }
         Ok(())
+    }
+
+    async fn pending_cleanup_tunnel_status(
+        &self,
+        pending: &StoredPendingStart,
+        epoch: StartCancellationEpoch,
+    ) -> Result<TunnelStatus, CoreError> {
+        self.ensure_start_not_cancelled(epoch)?;
+        let stored = self.load_runtime()?;
+        if stored.pending_start.as_ref() != Some(pending) || stored.desktop_redundancy.is_some() {
+            return Err(unresolved_start_operation_error());
+        }
+        // The service can activate a tunnel without changing this journal.
+        // Recheck the owner and exact cancellation scope after status IPC.
+        let status = self.tunnel.status().await?;
+        let owned = self.tunnel.owns_redundant_session().await?;
+        let connected = self.connected_connection().await.is_some();
+        self.ensure_start_not_cancelled(epoch)?;
+        let stored = self.load_runtime()?;
+        if stored.pending_start.as_ref() != Some(pending)
+            || stored.desktop_redundancy.is_some()
+            || connected
+            || owned
+        {
+            return Err(unresolved_start_operation_error());
+        }
+        Ok(status)
+    }
+
+    // Callers hold the intent, split tunnel and native connection writers.
+    async fn prepare_pending_start_cleanup(
+        &self,
+        pending: &StoredPendingStart,
+        epoch: StartCancellationEpoch,
+    ) -> Result<(), CoreError> {
+        match self.pending_cleanup_tunnel_status(pending, epoch).await? {
+            TunnelStatus::Stopped => Ok(()),
+            TunnelStatus::Failed => {
+                let stored = self.load_runtime()?;
+                if stored.pending_compensation_stop.is_some()
+                    || stored.pending_stalled_stop.is_some()
+                {
+                    return Err(unresolved_start_operation_error());
+                }
+                // The native Stop also checks pair ownership at dispatch.
+                self.tunnel.stop_if_unowned().await?;
+                self.ensure_pending_cleanup_scope(Some((pending, epoch)))
+                    .await
+            }
+            _ => Err(unresolved_start_operation_error()),
+        }
     }
 
     #[cfg(not(target_os = "android"))]
@@ -4727,26 +5291,72 @@ where
     }
 
     #[cfg(not(target_os = "android"))]
+    fn record_stop_before_native_start(
+        &self,
+        stored: &mut nelomai_client_storage::RuntimeStateV1,
+        epoch: StartCancellationEpoch,
+    ) -> Result<Option<StoredPendingStart>, CoreError> {
+        if stored.desktop_redundancy.is_some()
+            || stored.pending_compensation_stop.is_some()
+            || stored.pending_stalled_stop.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(pending) = stored
+            .pending_start
+            .as_mut()
+            .filter(|pending| pending_start_before_native_dispatch(pending))
+        else {
+            return Ok(None);
+        };
+        self.ensure_start_not_cancelled(epoch)?;
+        if pending.cancel_operation_id.is_some() {
+            return Ok(Some(pending.clone()));
+        }
+        // Seal the explicit Stop before IPC. This Start never installed a
+        // configuration, so recording cancellation needs no native mutation.
+        pending.cancel_operation_id = Some(Uuid::new_v4().to_string());
+        let pending = pending.clone();
+        if self.store.save(stored).is_err()
+            && self.store.load().ok().flatten().as_ref() != Some(stored)
+        {
+            return Err(CoreError::Storage);
+        }
+        Ok(Some(pending))
+    }
+
+    #[cfg(not(target_os = "android"))]
     async fn mark_deferred_start_for_stop(
         &self,
         pending: &mut StoredPendingStart,
         epoch: StartCancellationEpoch,
     ) -> Result<(), CoreError> {
-        if matches!(self.tunnel.status().await, Ok(TunnelStatus::Failed)) {
-            self.ensure_start_not_cancelled(epoch)?;
-            let stored = self.load_runtime()?;
-            if stored.pending_start.as_ref() != Some(pending) || stored.desktop_redundancy.is_some()
-            {
-                return Err(unresolved_start_operation_error());
-            }
-            // Failed can leave native resources behind. The helper must refuse
-            // this stop if an independent pair has taken ownership.
-            self.tunnel.stop_if_unowned().await?;
+        if pending_start_before_native_dispatch(pending) {
+            return self.prepare_pending_start_cleanup(pending, epoch).await;
         }
-        self.ensure_pending_cleanup_scope(Some((pending, epoch)))
-            .await?;
+        if matches!(self.tunnel.status().await, Ok(TunnelStatus::Failed)) {
+            self.prepare_pending_start_cleanup(pending, epoch).await?;
+        } else {
+            self.ensure_pending_cleanup_scope(Some((pending, epoch)))
+                .await?;
+        }
         self.pending_cancel_operation_id(pending, None)?;
         Ok(())
+    }
+
+    async fn resume_cancelled_start(
+        &self,
+        pending: &mut StoredPendingStart,
+        epoch: StartCancellationEpoch,
+    ) -> Result<Option<Connection>, CoreError> {
+        if cfg!(not(target_os = "android")) {
+            let _split = self.split_tunnel_gate.lock().await;
+            let _writer = self.connection_gate.lock().await;
+            self.prepare_pending_start_cleanup(pending, epoch).await?;
+        }
+        let mut auth_refresh_used = false;
+        self.cancel_pending_start(pending, Some(epoch), &mut auth_refresh_used, None)
+            .await
     }
 
     async fn cancel_unknown_pending_start(&self) -> Result<Option<Connection>, CoreError> {
@@ -4774,15 +5384,14 @@ where
             self.ensure_start_not_cancelled(epoch)?;
         }
         if lease_id.is_none() {
-            // Before evicting an unknown lease's cache, prove that no current
-            // pair or native owner can belong to another connection.
+            // Verify ownership before recording a cancellation with no
+            // known lease identity.
             self.ensure_pending_cleanup_scope(cancel_epoch.map(|epoch| (&*pending, epoch)))
                 .await?;
         }
         if pending.recovery_contract_version == Some(2) {
-            // Cache eviction cannot stop a live native owner. Persist it with
-            // cancellation intent before any await or remote dispatch; native
-            // ownership and the exact epoch still gate all remote cleanup.
+            // Persist cancellation and retire any known issued lease before
+            // remote dispatch. Other entries stay behind the pending barrier.
             self.pending_cancel_operation_id(pending, lease_id)?;
         }
         let scope = cancel_epoch.map(|epoch| (&*pending, epoch));
@@ -4841,17 +5450,27 @@ where
                 {
                     return Err(invalid_operation_reconcile_response());
                 }
-                self.finish_cancelled_start(pending, None).await
+                self.finish_cancelled_start(
+                    pending,
+                    PendingStartResolution::cancelled(&reconciliation),
+                )
+                .await
             }
             OperationState::Applied => {
                 let lease_id = reconciliation
                     .lease_id
+                    .as_deref()
                     .ok_or_else(invalid_operation_reconcile_response)?;
                 let lease_status = reconciliation
                     .lease_status
                     .ok_or_else(invalid_operation_reconcile_response)?;
                 if terminal_lease_status(lease_status) {
-                    return self.finish_cancelled_start(pending, Some(&lease_id)).await;
+                    return self
+                        .finish_cancelled_start(
+                            pending,
+                            PendingStartResolution::cancelled(&reconciliation),
+                        )
+                        .await;
                 }
                 if !reconciliation.cancel_requested {
                     return Err(invalid_operation_reconcile_response());
@@ -4859,7 +5478,7 @@ where
                 self.stop_unknown_pending_lease(
                     &access_token,
                     pending,
-                    &lease_id,
+                    lease_id,
                     cancel_epoch,
                     auth_refresh_used,
                 )
@@ -4867,17 +5486,29 @@ where
                 .map(Some)
             }
             OperationState::Terminal | OperationState::Cancelled => {
-                if !reconcile_confirms_terminal_or_absent(
+                let legacy_cancel_confirmed = cfg!(not(target_os = "android"))
+                    && contract_version == 2
+                    && legacy_cancelled_start_has_reused_lease(&reconciliation)
+                    && pending
+                        .issued_lease_id
+                        .as_ref()
+                        .is_none_or(|lease| reconciliation.lease_id.as_ref() == Some(lease));
+                let settled = reconcile_confirms_terminal_or_absent(
                     reconciliation.lease_id.as_deref(),
                     reconciliation.lease_status,
-                ) || (pending.recovery_contract_version == Some(2)
+                    cfg!(not(target_os = "android")) && contract_version == 2,
+                ) || legacy_cancel_confirmed;
+                let cancellation_unconfirmed = contract_version == 2
                     && pending.cancel_operation_id.is_some()
-                    && !reconciliation.cancel_requested)
-                {
+                    && !reconciliation.cancel_requested;
+                if !settled || cancellation_unconfirmed {
                     return Err(invalid_operation_reconcile_response());
                 }
-                self.finish_cancelled_start(pending, reconciliation.lease_id.as_deref())
-                    .await
+                self.finish_cancelled_start(
+                    pending,
+                    PendingStartResolution::cancelled(&reconciliation),
+                )
+                .await
             }
         }
     }
@@ -4885,12 +5516,9 @@ where
     async fn finish_cancelled_start(
         &self,
         pending: &StoredPendingStart,
-        terminal_lease: Option<&str>,
+        resolution: PendingStartResolution<'_>,
     ) -> Result<Option<Connection>, CoreError> {
-        self.resolve_pending_start(
-            &pending.operation_id,
-            PendingStartResolution::Retired(terminal_lease),
-        )?;
+        self.resolve_pending_start(&pending.operation_id, resolution)?;
         self.set_phase(Phase::Ready).await;
         Ok(None)
     }
@@ -4953,12 +5581,17 @@ where
                     .issued_lease_id
                     .clone()
                     .unwrap_or_else(|| pending.operation_id.clone());
-                return self.finish_cancelled_start(pending, Some(&lease_id)).await;
+                return self
+                    .finish_cancelled_start(
+                        pending,
+                        PendingStartResolution::Retired(Some(&lease_id)),
+                    )
+                    .await;
             }
-            Err(CoreApiError::Rejected { ref code, .. })
-                if legacy_replay_confirms_operation_absent(code) =>
-            {
-                return self.finish_cancelled_start(pending, None).await;
+            Err(CoreApiError::Rejected { ref code, .. }) if start_probe_rejected(code) => {
+                return self
+                    .finish_cancelled_start(pending, PendingStartResolution::Retired(None))
+                    .await;
             }
             Err(error @ CoreApiError::Retryable) | Err(error @ CoreApiError::Rejected { .. }) => {
                 self.set_phase(Phase::Stopping).await;
@@ -5204,7 +5837,10 @@ where
                 .await;
         }
         if panel_connection_finished {
-            *self.state.lock().await = CoreState {
+            let mut state = self.state.lock().await;
+            #[cfg(not(target_os = "android"))]
+            self.connection_owner.lock().await.replace(None);
+            *state = CoreState {
                 phase: Phase::Ready,
                 connection: Some(current.clone()),
             };
@@ -5259,10 +5895,15 @@ where
         if let Some(pending) = &stored.pending_start {
             self.clear_pending_start(&pending.operation_id)?;
         }
-        *self.state.lock().await = CoreState {
-            phase: Phase::Ready,
-            connection: Some(response.connection.clone()),
-        };
+        {
+            let mut state = self.state.lock().await;
+            #[cfg(not(target_os = "android"))]
+            self.connection_owner.lock().await.replace(None);
+            *state = CoreState {
+                phase: Phase::Ready,
+                connection: Some(response.connection.clone()),
+            };
+        }
         self.logger.record(CoreLogEvent {
             kind: "connection.stopped",
             operation_id: Some(request.operation_id),
@@ -5273,49 +5914,160 @@ where
     }
 
     #[cfg(not(target_os = "android"))]
-    pub async fn compensate_stale_connection_intent_result(&self) -> Result<(), CoreError> {
-        self.signal_start_cancellation();
+    pub async fn compensate_stale_connection_intent_result(
+        &self,
+        scope: &mut StaleStartCompensation,
+    ) -> Result<(), CoreError> {
         let _intent_recovery_guard = self.intent_recovery_gate.lock().await;
-        let current = self.state.lock().await.connection.clone();
-        let Some(current) = current else {
-            self.clear_pending_compensation_stop_if_absent()?;
-            return Ok(());
+        let pending = {
+            let _split = self.split_tunnel_gate.lock().await;
+            let _writer = self.connection_gate.lock().await;
+            let stored = match self.load_runtime() {
+                Ok(stored) => stored,
+                Err(CoreError::SignedOut) => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            if stored.auth_scope != scope.auth_scope {
+                return Ok(());
+            }
+            if let StaleStartStop::Panel(operation_id) = &scope.stop {
+                // A different caller can finish the durable Stop between retries.
+                // A settled operation cannot authorize a new Stop of the projection.
+                match stored.pending_compensation_stop {
+                    Some(pending) if &pending.operation_id == operation_id => pending,
+                    _ => return Ok(()),
+                }
+            } else {
+                let state = self.state.lock().await;
+                if self.connection_owner.lock().await.revision != scope.owner_revision {
+                    return Ok(());
+                }
+                let pair = stored.desktop_redundancy.as_ref();
+                let matches_pair = pair.is_some_and(|pair| {
+                    scope.session_id.as_deref() == Some(pair.session.session_id.as_str())
+                        && scope.start_operation_id == pair.start_operation_id
+                });
+                if pair.is_some() && !matches_pair {
+                    return Ok(());
+                }
+                let current = state
+                    .connection
+                    .as_ref()
+                    .or_else(|| pair.map(|pair| &pair.connection));
+                if scope.session_id.is_none()
+                    && (matches!(scope.stop, StaleStartStop::NativeOnly)
+                        || current.is_none_or(|connection| {
+                            connection.lease_id != scope.lease_id || connection.session_id.is_some()
+                        }))
+                {
+                    // Bootstrap can project another lease or session while this
+                    // Start still owns the native singleton. Freeze a local-only
+                    // Stop so a later projection cannot authorize a panel Stop.
+                    scope.stop = StaleStartStop::NativeOnly;
+                    if stored.pending_compensation_stop.is_some()
+                        || stored.pending_stalled_stop.is_some()
+                        || stored
+                            .pending_start
+                            .as_ref()
+                            .is_some_and(|start| start.operation_id != scope.start_operation_id)
+                    {
+                        return Err(CoreError::RecoveryDeferred);
+                    }
+                    let epoch = self.start_cancellation_epoch();
+                    drop(state);
+                    return self.close_unprojected_stale_singleton(epoch).await;
+                }
+                let Some(current) = current else {
+                    return Ok(());
+                };
+                // A protected pair with this exact Start and session still owns
+                // native cleanup even after Bootstrap projects another connection.
+                if !matches_pair
+                    && (scope.session_id != current.session_id
+                        || (scope.session_id.is_none() && current.lease_id != scope.lease_id))
+                {
+                    return Ok(());
+                }
+                if let Some(pending) = stored.pending_compensation_stop {
+                    if pending.redundant_session_id != scope.session_id
+                        || (!matches_pair && pending.lease_id != scope.lease_id)
+                    {
+                        return Ok(());
+                    }
+                    scope.stop = StaleStartStop::Panel(pending.operation_id.clone());
+                    pending
+                } else {
+                    let pending = if let Some(pair) = pair {
+                        self.pending_panel_stop_identity(
+                            &pair.connection.lease_id,
+                            stored_connection_accepts_warm(&pair.connection),
+                            None,
+                            Some(&pair.session.session_id),
+                            StopJournalOptions {
+                                background_cleanup: pair.session.async_stop_v1,
+                                start_operation_id: Some(&pair.start_operation_id),
+                                invalidated_lease_ids: pair
+                                    .session
+                                    .invalidated_lease_ids
+                                    .as_deref(),
+                                ..Default::default()
+                            },
+                        )?
+                    } else {
+                        self.pending_projected_stop_identity(
+                            current,
+                            stored_connection_accepts_warm(current),
+                            false,
+                        )?
+                    };
+                    scope.stop = StaleStartStop::Panel(pending.operation_id.clone());
+                    pending
+                }
+            }
         };
-        let accept_warm = stored_connection_accepts_warm(&current);
-        let pending = self.pending_compensation_stop_identity(
-            &current.lease_id,
-            accept_warm,
-            None,
-            current.session_id.as_deref(),
-        )?;
-        match self
-            .stop_internal(
-                None,
-                true,
-                Some(&pending.operation_id),
-                pending.accept_warm,
-                (self.start_cancellation_epoch(), &|| true),
-            )
+        *self.active_recovery_episode.lock().await = None;
+        self.resume_pending_compensation_stop(pending, &|| true)
             .await
-        {
-            Ok(stopped)
-                if terminal_lease_status(stopped.status)
-                    || pending.accept_warm && stopped.status == LeaseStatus::Warm =>
-            {
-                self.clear_pending_compensation_stop(&pending.operation_id, &pending.lease_id)?;
-                Ok(())
+            .map(|_| ())
+    }
+
+    // The caller holds the connection writer and has validated the Start's
+    // auth scope and native ownership revision.
+    #[cfg(not(target_os = "android"))]
+    async fn close_unprojected_stale_singleton(
+        &self,
+        epoch: StartCancellationEpoch,
+    ) -> Result<(), CoreError> {
+        if !matches!(self.tunnel.status().await, Ok(TunnelStatus::Stopped)) {
+            self.ensure_start_not_cancelled(epoch)?;
+            self.tunnel.stop_if_unowned().await?;
+            if let Err(error) = self.api.reset_transport() {
+                self.logger.record(CoreLogEvent {
+                    kind: "connection.transport_reset_failed",
+                    operation_id: None,
+                    request_id: None,
+                    code: Some(error.to_string()),
+                });
             }
-            Ok(_) => Err(CoreError::Api(CoreApiError::Rejected {
-                code: "connection_release_pending".to_string(),
-                message: "Панель ещё не завершила отменённое подключение.".to_string(),
-                retry_after_seconds: None,
-            })),
-            Err(CoreError::SavedConnectionUnavailable) => {
-                self.clear_pending_compensation_stop(&pending.operation_id, &pending.lease_id)?;
-                Ok(())
-            }
-            Err(error) => Err(error),
         }
+        self.physical_network_change.lock().await.reset();
+        self.clear_applied_physical_network_fingerprint();
+        self.clear_split_tunnel_warning(SplitTunnelWarningKind::Operation)
+            .await;
+        self.clear_split_tunnel_warning(SplitTunnelWarningKind::Runtime)
+            .await;
+        *self.active_recovery_episode.lock().await = None;
+        let mut state = self.state.lock().await;
+        if self.ensure_start_not_cancelled(epoch).is_ok() {
+            self.connection_owner.lock().await.replace(None);
+            if matches!(
+                state.phase,
+                Phase::Connecting | Phase::Connected | Phase::Stopping
+            ) {
+                state.phase = Phase::Ready;
+            }
+        }
+        Ok(())
     }
 
     #[cfg(not(target_os = "android"))]
@@ -5351,6 +6103,24 @@ where
         cancel_epoch: StartCancellationEpoch,
         admission: &dyn StartAdmission,
     ) -> Result<Connection, CoreError> {
+        self.replace_stalled_connection_guarded_with_compensation(
+            options,
+            now_unix,
+            cancel_epoch,
+            admission,
+        )
+        .await
+        .map(|attempt| attempt.connection)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn replace_stalled_connection_guarded_with_compensation(
+        &self,
+        options: ConnectOptions,
+        now_unix: i64,
+        cancel_epoch: StartCancellationEpoch,
+        admission: &dyn StartAdmission,
+    ) -> Result<ConnectionIntentAttemptResult, CoreError> {
         let allowed = &|| admission.allows_start();
         let _intent_recovery_guard = self.intent_recovery_gate.lock().await;
         self.ensure_start_not_cancelled(cancel_epoch)?;
@@ -5665,7 +6435,7 @@ where
             return Err(CoreError::SavedConnectionUnavailable);
         }
         let split_policy = self.cached_policy_for_start()?;
-        let tunnel_options = match &split_policy {
+        let (tunnel_options, _) = match &split_policy {
             Some(policy) => {
                 self.effective_tunnel_options(policy, saved.layer, saved.route_mode, now_unix, true)
                     .await?
@@ -5682,6 +6452,7 @@ where
         let connection = Connection {
             lease_id: saved.lease_id.clone(),
             session_id: None,
+            async_stop_v1: false,
             pool_id: saved.pool_id.clone(),
             layer: saved.layer,
             transport_protocol: match transport {
@@ -5699,6 +6470,8 @@ where
         {
             let mut state = self.state.lock().await;
             self.ensure_start_not_cancelled(cancel_epoch)?;
+            #[cfg(not(target_os = "android"))]
+            self.connection_owner.lock().await.replace(None);
             *state = CoreState {
                 phase: Phase::Connecting,
                 connection: Some(connection.clone()),
@@ -5766,6 +6539,7 @@ where
                         connection: Some(Connection {
                             lease_id: saved.lease_id.clone(),
                             session_id: None,
+                            async_stop_v1: false,
                             pool_id: saved.pool_id.clone(),
                             layer: saved.layer,
                             transport_protocol: match transport {
@@ -5940,8 +6714,8 @@ where
         Ok(())
     }
 
-    fn load_runtime(&self) -> Result<nelomai_client_storage::RuntimeStateV1, CoreError> {
-        let mut stored = self
+    fn read_runtime(&self) -> Result<nelomai_client_storage::RuntimeStateV1, CoreError> {
+        let stored = self
             .store
             .load()
             .map_err(|_| CoreError::Storage)?
@@ -5949,13 +6723,12 @@ where
         if !stored.start_or_recovery_allowed() {
             return Err(CoreError::AuthRecoveryRequired);
         }
-        if stored.pinned_connection.is_none()
-            && stored
-                .saved_connection
-                .as_ref()
-                .is_some_and(|connection| connection.kind == StoredConnectionKind::Pinned)
-        {
-            stored.pinned_connection = stored.saved_connection.take();
+        Ok(stored)
+    }
+
+    fn load_runtime(&self) -> Result<nelomai_client_storage::RuntimeStateV1, CoreError> {
+        let mut stored = self.read_runtime()?;
+        if stored.normalize_pinned_connection() {
             self.store.save(&stored).map_err(|_| CoreError::Storage)?;
         }
         self.pending_start_active
@@ -6023,7 +6796,10 @@ where
                     accept_warm,
                     None,
                     None,
-                    cfg!(target_os = "macos"),
+                    StopJournalOptions {
+                        inferred_release: cfg!(target_os = "macos"),
+                        ..Default::default()
+                    },
                 )
             })
             .transpose()?;
@@ -6079,11 +6855,9 @@ where
         allowed: &(dyn Fn() -> bool + Sync),
         inferred_release: bool,
     ) -> Result<Connection, CoreError> {
-        let pending = self.pending_panel_stop_identity(
-            &connection.lease_id,
+        let pending = self.pending_projected_stop_identity(
+            connection,
             stored_connection_accepts_warm(connection),
-            None,
-            connection.session_id.as_deref(),
             inferred_release,
         )?;
         self.set_phase(Phase::Stopping).await;
@@ -6091,9 +6865,20 @@ where
             return Err(CoreError::RecoveryDeferred);
         }
         let access = self.access_snapshot().await?;
+        let before_stop = self.load_runtime()?;
         let response = self
-            .retry_compensation_stop(&access, &pending, true, allowed)
+            .retry_compensation_stop(&access, &pending, true, false, allowed)
             .await?;
+        if response.stop_acceptance.is_some() {
+            let recorded = self.record_accepted_stop(&before_stop, &pending, &response)?;
+            *self.state.lock().await = CoreState {
+                phase: Phase::Ready,
+                connection: None,
+            };
+            return recorded
+                .then_some(response.connection)
+                .ok_or(CoreError::Storage);
+        }
         require_compensation_stop_finished(None, pending.accept_warm, response.connection.status)?;
         self.clear_pending_compensation_stop(&pending.operation_id, &pending.lease_id)?;
         *self.state.lock().await = CoreState {
@@ -6127,25 +6912,77 @@ where
         operation_id: &str,
         resolution: PendingStartResolution<'_>,
     ) -> Result<(), CoreError> {
+        self.resolve_or_replace_pending_start(operation_id, resolution, None)
+    }
+
+    fn resolve_or_replace_pending_start(
+        &self,
+        operation_id: &str,
+        resolution: PendingStartResolution<'_>,
+        replacement: Option<StoredPendingStart>,
+    ) -> Result<(), CoreError> {
         let Some(mut stored) = self.store.load().map_err(|_| CoreError::Storage)? else {
-            return Ok(());
+            return if replacement.is_some() {
+                Err(CoreError::Storage)
+            } else {
+                Ok(())
+            };
         };
         let Some(pending) = stored
             .pending_start
             .as_ref()
             .filter(|pending| pending.operation_id == operation_id)
         else {
-            return Ok(());
+            return if replacement.is_some() {
+                Err(CoreError::Storage)
+            } else {
+                Ok(())
+            };
         };
         if cfg!(not(target_os = "android")) {
             let issued_lease = pending.issued_lease_id.as_deref();
-            let (unadmitted_lease, terminal_lease) = match resolution {
-                PendingStartResolution::Admitted(lease_id) => {
-                    (issued_lease.filter(|issued| *issued != lease_id), None)
-                }
+            // Legacy panels can release a previous warm lease before
+            // allocating this Start's lease, even in another layer.
+            let legacy_warm_cleanup = pending.recovery_contract_version == Some(2)
+                && matches!(
+                    resolution,
+                    PendingStartResolution::Cancelled {
+                        invalidated_lease_ids: None,
+                        ..
+                    } | PendingStartResolution::Cancelled {
+                        previous_warm_releases_unknown: true,
+                        ..
+                    }
+                );
+            let unknown_cancelled_lease = pending.recovery_contract_version == Some(2)
+                && issued_lease.is_none()
+                && matches!(
+                    resolution,
+                    PendingStartResolution::Cancelled {
+                        lease_id: None,
+                        invalidated_lease_ids: None,
+                        ..
+                    }
+                );
+            let (unadmitted_lease, terminal_lease, invalidated_lease_ids) = match resolution {
+                PendingStartResolution::Admitted(lease_id) => (
+                    issued_lease.filter(|issued| *issued != lease_id),
+                    None,
+                    &[][..],
+                ),
                 PendingStartResolution::Retired(terminal_lease) => (
                     issued_lease,
                     terminal_lease.filter(|_| pending.recovery_contract_version != Some(2)),
+                    &[][..],
+                ),
+                PendingStartResolution::Cancelled {
+                    lease_id,
+                    invalidated_lease_ids,
+                    ..
+                } => (
+                    issued_lease,
+                    lease_id,
+                    invalidated_lease_ids.unwrap_or_default(),
                 ),
             };
             // Retire unaccepted configuration in the same write as its Start
@@ -6153,15 +6990,20 @@ where
             for cached in [&mut stored.saved_connection, &mut stored.pinned_connection] {
                 if cached.as_ref().is_some_and(|cached| {
                     let lease = Some(cached.lease_id.as_str());
-                    lease == unadmitted_lease || lease == terminal_lease
+                    lease == unadmitted_lease
+                        || lease == terminal_lease
+                        || invalidated_lease_ids.contains(&cached.lease_id)
+                        || (legacy_warm_cleanup && cached.kind == StoredConnectionKind::DynamicWarm)
+                        || (unknown_cancelled_lease && cached.layer == pending.layer)
                 }) {
                     *cached = None;
                 }
             }
         }
-        stored.pending_start = None;
+        stored.pending_start = replacement;
         self.store.save(&stored).map_err(|_| CoreError::Storage)?;
-        self.pending_start_active.store(false, Ordering::SeqCst);
+        self.pending_start_active
+            .store(stored.pending_start.is_some(), Ordering::SeqCst);
         Ok(())
     }
 
@@ -6180,18 +7022,26 @@ where
             .cancel_operation_id
             .get_or_insert_with(|| Uuid::new_v4().to_string())
             .clone();
+        #[cfg(not(target_os = "android"))]
+        if let Some(lease_id) = lease_id.filter(|_| {
+            updated.recovery_contract_version == Some(2) && updated.issued_lease_id.is_none()
+        }) {
+            updated.issued_lease_id = Some(lease_id.to_string());
+            changed = true;
+        }
         if updated.recovery_contract_version == Some(2)
             || (cfg!(not(target_os = "android")) && lease_id.is_some())
         {
+            let issued_lease_id = updated.issued_lease_id.as_deref();
             for cache in [&mut stored.saved_connection, &mut stored.pinned_connection] {
-                if cache.as_ref().is_some_and(|cached| match lease_id {
-                    Some(lease_id) => {
-                        cached.lease_id == lease_id
-                            || updated.issued_lease_id.as_deref() == Some(cached.lease_id.as_str())
+                if cache.as_ref().is_some_and(|cached| {
+                    let cached_lease_id = Some(cached.lease_id.as_str());
+                    if lease_id.is_some() || issued_lease_id.is_some() {
+                        return cached_lease_id == lease_id || cached_lease_id == issued_lease_id;
                     }
-                    // Reconstruction may not know the cancelled lease ID.
-                    // Do not retain a cache that could belong to that intent.
-                    None => cached.layer == updated.layer,
+                    // The pending Start blocks offline use until the panel
+                    // identifies which cached peers must be retired.
+                    cfg!(target_os = "android") && cached.layer == updated.layer
                 }) {
                     *cache = None;
                     changed = true;
@@ -6248,7 +7098,28 @@ where
             accept_warm,
             failure_code,
             redundant_session_id,
-            false,
+            StopJournalOptions::default(),
+        )
+    }
+
+    fn pending_projected_stop_identity(
+        &self,
+        connection: &Connection,
+        accept_warm: bool,
+        inferred_release: bool,
+    ) -> Result<StoredPendingCompensationStop, CoreError> {
+        self.pending_panel_stop_identity(
+            &connection.lease_id,
+            accept_warm,
+            None,
+            connection.session_id.as_deref(),
+            StopJournalOptions {
+                inferred_release,
+                background_cleanup: cfg!(not(target_os = "android"))
+                    && connection.session_id.is_some()
+                    && connection.async_stop_v1,
+                ..Default::default()
+            },
         )
     }
 
@@ -6258,7 +7129,7 @@ where
         accept_warm: bool,
         failure_code: Option<&str>,
         redundant_session_id: Option<&str>,
-        inferred_release: bool,
+        options: StopJournalOptions<'_>,
     ) -> Result<StoredPendingCompensationStop, CoreError> {
         if redundant_session_id.is_some_and(str::is_empty) {
             return Err(CoreError::Storage);
@@ -6276,8 +7147,32 @@ where
             }
             return Ok(pending.clone());
         }
+        if let Some(start) = stored
+            .pending_start
+            .as_ref()
+            .filter(|start| options.start_operation_id == Some(start.operation_id.as_str()))
+        {
+            // A legacy Start response cannot identify the warm lease it
+            // displaced. Seal cache invalidation together with the Stop.
+            let legacy_warm_cleanup = start.recovery_contract_version == Some(2)
+                && redundant_session_id.is_some()
+                && options.invalidated_lease_ids.is_none();
+            let invalidated_lease_ids = options.invalidated_lease_ids.unwrap_or_default();
+            for cached in [&mut stored.saved_connection, &mut stored.pinned_connection] {
+                if cached.as_ref().is_some_and(|cached| {
+                    cached.lease_id == lease_id
+                        || start.issued_lease_id.as_deref() == Some(cached.lease_id.as_str())
+                        || invalidated_lease_ids.contains(&cached.lease_id)
+                        || (legacy_warm_cleanup && cached.kind == StoredConnectionKind::DynamicWarm)
+                }) {
+                    *cached = None;
+                }
+            }
+        }
         let pending = StoredPendingCompensationStop {
-            inferred_release,
+            background_cleanup: options.background_cleanup,
+            start_operation_id: options.start_operation_id.map(str::to_string),
+            inferred_release: options.inferred_release,
             operation_id: Uuid::new_v4().to_string(),
             lease_id: lease_id.to_string(),
             recovery_contract_version,
@@ -6286,7 +7181,11 @@ where
             failure_code: failure_code.map(str::to_string),
         };
         stored.pending_compensation_stop = Some(pending.clone());
-        self.store.save(&stored).map_err(|_| CoreError::Storage)?;
+        if self.store.save(&stored).is_err()
+            && self.store.load().ok().flatten().as_ref() != Some(&stored)
+        {
+            return Err(CoreError::Storage);
+        }
         Ok(pending)
     }
 
@@ -6296,6 +7195,7 @@ where
         current: Option<&Connection>,
     ) -> Result<StoredPendingCompensationStop, CoreError> {
         if pending.inferred_release
+            || pending.background_cleanup
             || pending.accept_warm
             || !matches!(
                 pending.failure_code.as_deref(),
@@ -6374,16 +7274,95 @@ where
         Ok(())
     }
 
-    #[cfg(not(target_os = "android"))]
-    fn clear_pending_compensation_stop_if_absent(&self) -> Result<(), CoreError> {
-        let mut stored = self.load_runtime()?;
-        if stored.desktop_redundancy.is_some() {
+    fn record_accepted_stop(
+        &self,
+        before: &nelomai_client_storage::RuntimeStateV1,
+        pending: &StoredPendingCompensationStop,
+        response: &ConnectionOperationResponse,
+    ) -> Result<bool, CoreError> {
+        // The panel now owns cleanup. Remove the stopped pair and its offline
+        // configuration atomically, without clearing a different auth scope.
+        let mut current = self.load_runtime()?;
+        if current.auth_scope != before.auth_scope
+            || current.pending_compensation_stop.as_ref() != Some(pending)
+            || current.desktop_redundancy != before.desktop_redundancy
+            || current.pending_start != before.pending_start
+        {
             return Err(CoreError::Storage);
         }
-        if stored.pending_compensation_stop.take().is_some() {
-            self.store.save(&stored).map_err(|_| CoreError::Storage)?;
+        let pair = before.desktop_redundancy.as_ref();
+        let start_operation_id = pair
+            .map(|pair| pair.start_operation_id.as_str())
+            .or(pending.start_operation_id.as_deref());
+        let retire_start = current
+            .pending_start
+            .as_ref()
+            .is_some_and(|start| start_operation_id == Some(start.operation_id.as_str()));
+        let retired_lease = |lease_id: &str| {
+            lease_id == pending.lease_id
+                || pair.is_some_and(|pair| {
+                    pair.connection.lease_id == lease_id
+                        || pair
+                            .session
+                            .standby
+                            .as_ref()
+                            .is_some_and(|member| member.connection.lease_id == lease_id)
+                        || pair.stop.as_ref().is_some_and(|frozen| {
+                            frozen
+                                .committed_leases
+                                .iter()
+                                .flatten()
+                                .any(|id| id == lease_id)
+                        })
+                        || pair
+                            .candidate
+                            .as_ref()
+                            .is_some_and(|candidate| candidate.connection.lease_id == lease_id)
+                })
+                || retire_start
+                    && before
+                        .pending_start
+                        .as_ref()
+                        .and_then(|start| start.issued_lease_id.as_deref())
+                        == Some(lease_id)
+        };
+        for cached in [
+            &mut current.saved_connection,
+            &mut current.pinned_connection,
+        ] {
+            if cached
+                .as_ref()
+                .is_some_and(|saved| retired_lease(&saved.lease_id))
+            {
+                *cached = None;
+            }
         }
-        Ok(())
+        if retire_start {
+            current.pending_start = None;
+        }
+        current.pending_compensation_stop = None;
+        current.desktop_redundancy = None;
+        if self.store.save(&current).is_err()
+            && self.store.load().ok().flatten().as_ref() != Some(&current)
+        {
+            // The exact Stop has already closed locally and been accepted by
+            // the panel. Keep its presentation out of Stopping even when the
+            // write may have committed: a missing journal must not let the
+            // worker infer a Stop from a successor's connection projection.
+            // If the journal survived, it still blocks Start and replays.
+            return Ok(false);
+        }
+        if retire_start {
+            self.pending_start_active.store(false, Ordering::SeqCst);
+        }
+        self.clear_offline_connection_quarantine(&pending.lease_id);
+        self.logger.record(CoreLogEvent {
+            kind: "connection.stop_accepted",
+            operation_id: Some(pending.operation_id.clone()),
+            request_id: Some(response.request_id.clone()),
+            code: None,
+        });
+        Ok(true)
     }
 
     #[cfg(not(target_os = "android"))]
@@ -6523,6 +7502,7 @@ where
         }
         pending.operation_id = replacement_operation_id.to_string();
         pending.cancel_operation_id = None;
+        pending.refresh_probes_on_retry = false;
         pending.native_start_attempted = cfg!(not(target_os = "android")).then_some(false);
         if self.store.save(&stored).is_err() {
             #[cfg(not(target_os = "android"))]
@@ -6857,7 +7837,9 @@ where
         }
     }
 
-    async fn await_with_start_cancellation<Output, F>(
+    /// Wait for work that can be dropped when a Start is cancelled, such as
+    /// an HTTP request. Owner IPC exchanges must finish before this wait.
+    pub async fn await_with_start_cancellation<Output, F>(
         &self,
         cancel_epoch: Option<StartCancellationEpoch>,
         future: F,
@@ -6914,8 +7896,9 @@ where
             request_id,
             operation_id,
             redundant_session_id,
-            async_stop_v1: _,
-            cancel_epoch: _,
+            async_stop_v1,
+            invalidated_lease_ids,
+            ..
         } = context;
         self.physical_network_change.lock().await.reset();
         let failure_code = match error {
@@ -6924,11 +7907,21 @@ where
         };
         let mut storage_error = None;
         let accept_warm = stored_connection_accepts_warm(connection);
-        let durable_compensation = match self.pending_compensation_stop_identity(
+        let background_cleanup =
+            cfg!(not(target_os = "android")) && async_stop_v1 && redundant_session_id.is_some();
+        let durable_compensation = match self.pending_panel_stop_identity(
             &connection.lease_id,
             accept_warm,
             failure_code.as_deref(),
             redundant_session_id,
+            StopJournalOptions {
+                background_cleanup,
+                start_operation_id: (cfg!(not(target_os = "android"))
+                    && redundant_session_id.is_some())
+                .then_some(operation_id),
+                invalidated_lease_ids,
+                ..Default::default()
+            },
         ) {
             Ok(pending) => pending,
             Err(storage_error) => {
@@ -6995,6 +7988,17 @@ where
                     presentation_epoch,
                 )
                 .await;
+                if matches!(error, CoreError::StartCancelled)
+                    && matches!(&cleanup_error, CoreError::Tunnel(code) if code == "redundancy_stop_pending")
+                {
+                    self.logger.record(CoreLogEvent {
+                        kind: "connection.stop_cleanup_pending",
+                        operation_id: Some(durable_compensation.operation_id),
+                        request_id: None,
+                        code: Some("redundancy_stop_pending".into()),
+                    });
+                    return Ok(());
+                }
                 if matches!(error, CoreError::StartCancelled) {
                     self.logger.record(CoreLogEvent {
                         kind: "connection.cancelled_start_cleanup_failed",
@@ -7020,10 +8024,32 @@ where
                 return Err(cleanup_error);
             }
         }
+        let before_stop = self.load_runtime()?;
         let (connection, mut phase) = match self
-            .retry_compensation_stop(access_token, &durable_compensation, false, &|| true)
+            .retry_compensation_stop(access_token, &durable_compensation, false, false, &|| true)
             .await
         {
+            Ok(compensation) if compensation.stop_acceptance.is_some() => {
+                let recorded =
+                    self.record_accepted_stop(&before_stop, &durable_compensation, &compensation)?;
+                self.set_compensation_state(
+                    CoreState {
+                        phase: Phase::Ready,
+                        connection: None,
+                    },
+                    presentation_epoch,
+                )
+                .await;
+                if !matches!(error, CoreError::StartCancelled) {
+                    self.logger.record(CoreLogEvent {
+                        kind: stage.log_kind(),
+                        operation_id: Some(operation_id.to_string()),
+                        request_id: Some(request_id.to_string()),
+                        code: Some(error.to_string()),
+                    });
+                }
+                return recorded.then_some(()).ok_or(CoreError::Storage);
+            }
             Ok(compensation) => {
                 let authoritative = compensation_stop_confirms_finished(
                     durable_compensation.failure_code.as_deref(),
@@ -7071,6 +8097,34 @@ where
                         .err();
                 }
                 (compensation.connection, phase_for_start_error(error))
+            }
+            Err(compensation_error)
+                if cfg!(not(target_os = "android"))
+                    && compensation_stop_is_pending(&compensation_error) =>
+            {
+                self.set_compensation_state(
+                    CoreState {
+                        phase: Phase::Stopping,
+                        connection: Some(connection.clone()),
+                    },
+                    presentation_epoch,
+                )
+                .await;
+                self.logger.record(CoreLogEvent {
+                    kind: "connection.stop_cleanup_pending",
+                    operation_id: Some(durable_compensation.operation_id),
+                    request_id: None,
+                    code: Some(compensation_error.to_string()),
+                });
+                if !matches!(error, CoreError::StartCancelled) {
+                    self.logger.record(CoreLogEvent {
+                        kind: stage.log_kind(),
+                        operation_id: Some(operation_id.to_string()),
+                        request_id: Some(request_id.to_string()),
+                        code: Some(error.to_string()),
+                    });
+                }
+                return Ok(());
             }
             Err(compensation_error) => {
                 self.logger.record(CoreLogEvent {
@@ -7145,6 +8199,38 @@ where
                     })
                     .ok_or_else(unresolved_start_operation_error)?;
                 let epoch = StartCancellationEpoch(self.start_cancel_epoch.load(Ordering::SeqCst));
+                #[cfg(not(target_os = "android"))]
+                if context.desktop_pair
+                    && pending.cancel_operation_id.is_none()
+                    && context.redundant_session_id.is_some_and(|session_id| {
+                        !session_id.is_empty()
+                            && context.connection.session_id.as_deref() == Some(session_id)
+                    })
+                {
+                    // Record cancellation before IPC so a failed ownership
+                    // check leaves enough state for the normal cancel replay.
+                    self.pending_cancel_operation_id(
+                        &mut pending,
+                        Some(&context.connection.lease_id),
+                    )?;
+                    self.set_start_phase(Phase::Stopping, epoch).await?;
+                    if pending_start_before_native_dispatch(&pending) {
+                        self.prepare_pending_start_cleanup(&pending, epoch).await?;
+                    } else {
+                        self.ensure_pending_cleanup_scope(Some((&pending, epoch)))
+                            .await?;
+                    }
+                    return self
+                        .compensate_failed_start(
+                            FailedStartContext {
+                                cancel_epoch: epoch,
+                                ..context
+                            },
+                            stage,
+                            &cancellation_error,
+                        )
+                        .await;
+                }
                 let mut auth_refresh_used = false;
                 self.cancel_pending_start(
                     &mut pending,
@@ -7174,6 +8260,99 @@ where
         compensation_error.unwrap_or(cancellation_error)
     }
 
+    async fn reconcile_rejected_redundant_start(
+        &self,
+        request: &ConnectionStartRequest,
+        epoch: StartCancellationEpoch,
+        allowed: &(dyn Fn() -> bool + Sync),
+        error_code: &str,
+        replacement_id: Option<&str>,
+    ) -> Result<AccessSnapshot, CoreError> {
+        self.ensure_start_not_cancelled(epoch)?;
+        let pending = self
+            .load_runtime()?
+            .pending_start
+            .filter(|pending| {
+                pending.operation_id == request.operation_id
+                    && pending.recovery_contract_version == Some(2)
+                    && pending.request_fingerprint == request.request_fingerprint
+                    && pending.cancel_operation_id.is_none()
+            })
+            .ok_or_else(unresolved_start_operation_error)?;
+        let mut auth_refresh_used = false;
+        let mut reconciliation = OperationReconcileRequest {
+            operation_id: pending.operation_id.clone(),
+            kind: OperationKind::RedundantStart,
+            contract_version: 2,
+            request_fingerprint: pending
+                .request_fingerprint
+                .clone()
+                .ok_or(CoreError::Storage)?,
+            cancel_if_absent: false,
+        };
+        let (mut access, mut reply) = self
+            .reconcile_operation(
+                Some((&pending, epoch)),
+                reconciliation.clone(),
+                &mut auth_refresh_used,
+                allowed,
+            )
+            .await?;
+        let mut legacy_cancel_confirmed = false;
+        if error_code == "connection_no_longer_active"
+            && (legacy_start_projects_only_lease(&reply)
+                || legacy_cancelled_start_has_reused_lease(&reply))
+        {
+            // The old projection describes the lease, including when a
+            // successor has reused it. Confirm this exact Start's
+            // cancellation under the same local ownership and auth checks.
+            let projected_lease = reply.lease_id.clone();
+            reconciliation.cancel_if_absent = true;
+            (access, reply) = self
+                .reconcile_operation(
+                    Some((&pending, epoch)),
+                    reconciliation,
+                    &mut auth_refresh_used,
+                    allowed,
+                )
+                .await?;
+            if !reply.cancel_requested {
+                return Err(invalid_operation_reconcile_response());
+            }
+            legacy_cancel_confirmed = legacy_cancelled_start_has_reused_lease(&reply)
+                && reply.lease_id == projected_lease;
+        }
+        self.ensure_start_not_cancelled(epoch)?;
+        if !allowed() {
+            return Err(CoreError::RecoveryDeferred);
+        }
+        match reply.state {
+            OperationState::Terminal | OperationState::Cancelled
+                if legacy_cancel_confirmed
+                    || reconcile_confirms_terminal_or_absent(
+                        reply.lease_id.as_deref(),
+                        reply.lease_status,
+                        true,
+                    ) => {}
+            OperationState::Pending | OperationState::Applying | OperationState::Compensating => {
+                return Err(unresolved_start_operation_retry_error(reply.retry_count));
+            }
+            _ => return Err(invalid_operation_reconcile_response()),
+        }
+        let resolution = PendingStartResolution::cancelled(&reply);
+        let operation_id = pending.operation_id.clone();
+        let replacement = replacement_id.map(|id| StoredPendingStart {
+            operation_id: id.to_string(),
+            issued_lease_id: None,
+            native_start_attempted: Some(false),
+            refresh_probes_on_retry: false,
+            cancel_operation_id: None,
+            ..pending
+        });
+        self.resolve_or_replace_pending_start(&operation_id, resolution, replacement)?;
+        Ok(access)
+    }
+
     async fn retry_start(
         &self,
         access_token: &AccessSnapshot,
@@ -7192,6 +8371,8 @@ where
         let mut access_token = access_token.clone();
         let mut refreshed = false;
         let mut replaced_finished_operation = false;
+        let desktop_redundant =
+            cfg!(not(target_os = "android")) && request.recovery_contract_version == Some(2);
         loop {
             let may_send = allowed();
             let cancelled = self.start_cancel_epoch.load(Ordering::SeqCst) != cancel_epoch.0;
@@ -7199,11 +8380,12 @@ where
                 if pending_unsent {
                     self.clear_pending_start(&request.operation_id)?;
                 }
-                return Err(if cancelled {
+                let error = if cancelled {
                     CoreError::StartCancelled
                 } else {
                     CoreError::RecoveryDeferred
-                });
+                };
+                return Err(error);
             }
             pending_unsent = false;
             match self.api.start_connection(&access_token, request).await {
@@ -7218,39 +8400,65 @@ where
                     retry_index += 1;
                     self.wait_for_start_retry(delay, cancel_epoch).await?;
                 }
-                Err(CoreApiError::Rejected { ref code, .. })
-                    if allow_internal_retry
-                        && code == "connection_no_longer_active"
-                        && !replaced_finished_operation =>
-                {
-                    let previous_operation_id = request.operation_id.clone();
-                    let replacement_operation_id = Uuid::new_v4().to_string();
-                    self.replace_pending_start_operation(
-                        &previous_operation_id,
-                        &replacement_operation_id,
-                    )?;
-                    request.operation_id = replacement_operation_id.clone();
-                    pending_unsent = cfg!(not(target_os = "android"));
-                    replaced_finished_operation = true;
-                    retry_index = 0;
-                    self.logger.record(CoreLogEvent {
-                        kind: "connection.start_operation_replaced",
-                        operation_id: Some(replacement_operation_id),
-                        request_id: None,
-                        code: Some("connection_no_longer_active".to_string()),
-                    });
-                }
-                Err(error) if allow_internal_retry && retry_index < delays.len() => {
-                    let Some(server_delay) = structured_retry_delay_millis(&error) else {
-                        self.set_start_phase(phase_for_api_error(&error), cancel_epoch)
-                            .await?;
-                        return Err(error.into());
-                    };
-                    let delay = delays[retry_index].max(server_delay);
-                    retry_index += 1;
-                    self.wait_for_start_retry(delay, cancel_epoch).await?;
-                }
                 Err(error) => {
+                    let code = match &error {
+                        CoreApiError::Rejected { code, .. } => code.as_str(),
+                        _ => "",
+                    };
+                    let replace = allow_internal_retry
+                        && !replaced_finished_operation
+                        && code == "connection_no_longer_active";
+                    let reconcile = desktop_redundant
+                        && matches!(code, "connection_no_longer_active" | "operation_cancelled");
+                    if replace || reconcile {
+                        let replacement_id = replace.then(|| Uuid::new_v4().to_string());
+                        if reconcile {
+                            access_token = self
+                                .reconcile_rejected_redundant_start(
+                                    request,
+                                    cancel_epoch,
+                                    allowed,
+                                    code,
+                                    replacement_id.as_deref(),
+                                )
+                                .await?;
+                        } else if let Some(replacement_id) = &replacement_id {
+                            self.replace_pending_start_operation(
+                                &request.operation_id,
+                                replacement_id,
+                            )?;
+                        }
+                        let Some(replacement_id) = replacement_id else {
+                            return Err(error.into());
+                        };
+                        request.operation_id.clone_from(&replacement_id);
+                        pending_unsent = cfg!(not(target_os = "android"));
+                        replaced_finished_operation = true;
+                        retry_index = 0;
+                        self.logger.record(CoreLogEvent {
+                            kind: "connection.start_operation_replaced",
+                            operation_id: Some(replacement_id),
+                            request_id: None,
+                            code: Some("connection_no_longer_active".to_string()),
+                        });
+                        continue;
+                    }
+                    if desktop_redundant
+                        && request.require_measured_selection
+                        && redundant_start_probe_rejected(code)
+                    {
+                        // Keep the specific rejection until the journal records
+                        // the refresh, then map it to the intent's retry code.
+                        return Err(error.into());
+                    }
+                    if retry_index < delays.len() {
+                        if let Some(delay) = structured_retry_delay_millis(&error) {
+                            let delay = delays[retry_index].max(delay);
+                            retry_index += 1;
+                            self.wait_for_start_retry(delay, cancel_epoch).await?;
+                            continue;
+                        }
+                    }
                     self.set_start_phase(phase_for_api_error(&error), cancel_epoch)
                         .await?;
                     return Err(error.into());
@@ -7379,6 +8587,7 @@ where
         access_token: &AccessSnapshot,
         pending: &StoredPendingCompensationStop,
         present_error: bool,
+        reconcile_reused_lease: bool,
         allowed: &(dyn Fn() -> bool + Sync),
     ) -> Result<ConnectionOperationResponse, CoreError> {
         if !allowed() {
@@ -7410,6 +8619,10 @@ where
         #[cfg(target_os = "android")]
         let retain_active_peer = false;
         let stored = self.load_runtime()?;
+        if pending.background_cleanup && stored.pending_compensation_stop.as_ref() != Some(pending)
+        {
+            return Err(CoreError::Storage);
+        }
         if pending.inferred_release
             && (stored.pending_compensation_stop.as_ref() != Some(pending)
                 || (stored.desktop_redundancy.is_some()
@@ -7429,10 +8642,16 @@ where
                 {
                     stop.background_cleanup
                 }
-                None => false, // Failed Start keeps the full compensation path.
+                None if pending.background_cleanup
+                    && (pair.session.session_id != session_id
+                        || pair.connection.lease_id != pending.lease_id) =>
+                {
+                    return Err(CoreError::Storage);
+                }
+                None => pending.background_cleanup,
                 _ => return Err(CoreError::Storage),
             },
-            None => false,
+            None => pending.background_cleanup,
         };
         let request = RedundantStopRequest {
             background_cleanup,
@@ -7455,23 +8674,59 @@ where
                 .stop_redundant_connection(&access_token, &request)
                 .await
             {
-                Ok(response) => {
+                Ok(mut response) => {
                     if response.connection.lease_id != pending.lease_id {
                         return Err(invalid_operation_reconcile_response());
                     }
                     if let Some(acceptance) = response.stop_acceptance.as_ref() {
-                        if !request.background_cleanup
+                        if (!request.background_cleanup
+                            && (acceptance.cleanup_pending || cfg!(target_os = "android")))
                             || !acceptance.accepted
                             || acceptance.operation_id != request.operation_id
                             || acceptance.session_id != request.session_id
                             || acceptance.lease_id != request.lease_id
-                            || response
-                                .connection
-                                .session_id
-                                .as_deref()
-                                .is_some_and(|id| id != request.session_id)
                         {
                             return Err(invalid_operation_reconcile_response());
+                        }
+                        // The lease view can already describe a successor.
+                        // The persisted receipt is scoped to this exact Stop.
+                        if response
+                            .connection
+                            .session_id
+                            .as_ref()
+                            .is_some_and(|id| *id != request.session_id)
+                        {
+                            response.connection.session_id = Some(request.session_id.clone());
+                        }
+                        return Ok(response);
+                    }
+                    if reconcile_reused_lease {
+                        if request.background_cleanup {
+                            return Err(compensation_stop_not_terminal_error());
+                        }
+                        let (_, proof) = self.reconcile_operation(
+                            None,
+                            OperationReconcileRequest {
+                                operation_id: request.operation_id.clone(),
+                                kind: OperationKind::RedundantStop,
+                                contract_version: 2,
+                                request_fingerprint: connection_intent::blocking_redundant_stop_request_fingerprint(&request),
+                                cancel_if_absent: false,
+                            },
+                            &mut refreshed,
+                            allowed,
+                        ).await?;
+                        // Older panels validate the complete signature but may
+                        // omit lease metadata for blocking redundant Stop.
+                        let matching_lease = match proof.lease_id.as_deref() {
+                            Some(lease_id) => lease_id == request.lease_id,
+                            None => proof.lease_status.is_none(),
+                        };
+                        if proof.state != OperationState::Applied
+                            || proof.cancel_requested
+                            || !matching_lease
+                        {
+                            return Err(compensation_stop_not_terminal_error());
                         }
                         return Ok(response);
                     }
@@ -7554,6 +8809,36 @@ fn pending_compensation_redundant_session(
         (Some(2), Some(session_id)) if !session_id.is_empty() => Ok(Some(session_id)),
         _ => Err(CoreError::Storage),
     }
+}
+
+#[cfg(not(target_os = "android"))]
+fn projected_member_of_pair(
+    pair: &nelomai_client_storage::StoredDesktopRedundancy,
+    lease_id: &str,
+) -> bool {
+    pair.connection.lease_id == lease_id
+        || pair
+            .session
+            .standby
+            .as_ref()
+            .is_some_and(|member| member.connection.lease_id == lease_id)
+        || pair
+            .candidate
+            .as_ref()
+            .is_some_and(|member| member.connection.lease_id == lease_id)
+        || pair.stop.as_ref().is_some_and(|stop| {
+            stop.committed_leases
+                .iter()
+                .flatten()
+                .any(|id| id == lease_id)
+        })
+}
+
+fn pending_start_before_native_dispatch(pending: &StoredPendingStart) -> bool {
+    cfg!(not(target_os = "android"))
+        && (pending.refresh_probes_on_retry
+            || (matches!(pending.recovery_contract_version, Some(1 | 2))
+                && pending.native_start_attempted == Some(false)))
 }
 
 fn pending_start_matches_options(pending: &StoredPendingStart, options: &ConnectOptions) -> bool {
@@ -7650,6 +8935,11 @@ fn compensation_stop_not_terminal_error() -> CoreError {
     })
 }
 
+fn compensation_stop_is_pending(error: &CoreError) -> bool {
+    matches!(error, CoreError::Api(CoreApiError::Rejected { code, .. })
+        if code == "connection_release_pending")
+}
+
 fn terminal_lease_status(status: LeaseStatus) -> bool {
     matches!(status, LeaseStatus::Released | LeaseStatus::Failed)
 }
@@ -7677,18 +8967,46 @@ fn require_compensation_stop_finished(
     }
 }
 
+fn legacy_start_projects_only_lease(reply: &OperationReconcileResponse) -> bool {
+    reply.invalidated_lease_ids.is_none()
+        && reply.lease_id.is_some()
+        && reply.lease_status.is_some_and(|status| {
+            reply.state == OperationState::Applied
+                || (reply.state == OperationState::Terminal
+                    && (status == LeaseStatus::Warm || terminal_lease_status(status)))
+        })
+}
+
+fn legacy_cancelled_start_has_reused_lease(reply: &OperationReconcileResponse) -> bool {
+    // Old desktop panels commit Cancelled only after settling the original
+    // Start. Their lease projection can already belong to a successor.
+    reply.state == OperationState::Cancelled
+        && reply.cancel_requested
+        && reply.invalidated_lease_ids.is_none()
+        && reply.lease_id.is_some()
+        && matches!(
+            reply.lease_status,
+            Some(LeaseStatus::Allocating | LeaseStatus::Issued | LeaseStatus::Connected)
+        )
+}
+
 fn reconcile_confirms_terminal_or_absent(
     lease_id: Option<&str>,
     lease_status: Option<LeaseStatus>,
+    redundant: bool,
 ) -> bool {
     match (lease_id, lease_status) {
         (None, None) => true,
-        (Some(_), Some(status)) => terminal_lease_status(status),
+        // Old panels can project a retained or restored base peer even when
+        // the redundant operation and its session are already terminal.
+        (Some(_), Some(status)) => {
+            terminal_lease_status(status) || (redundant && status == LeaseStatus::Warm)
+        }
         _ => false,
     }
 }
 
-fn legacy_replay_confirms_operation_absent(code: &str) -> bool {
+fn start_probe_rejected(code: &str) -> bool {
     matches!(
         code,
         "probe_results_required"
@@ -7700,6 +9018,10 @@ fn legacy_replay_confirms_operation_absent(code: &str) -> bool {
             | "candidate_expired"
             | "candidate_unavailable"
     )
+}
+
+fn redundant_start_probe_rejected(code: &str) -> bool {
+    start_probe_rejected(code) || code == "probe_targets_unreachable"
 }
 
 fn stored_connection_kind(connection: &Connection) -> StoredConnectionKind {
@@ -7804,7 +9126,7 @@ fn structured_retry_delay_millis(error: &CoreApiError) -> Option<u64> {
 fn transient_start_rejection(code: &str) -> bool {
     matches!(
         code,
-        "configuration_fetch_failed" | "probe_targets_unreachable"
+        "configuration_fetch_failed" | "probe_targets_unreachable" | "connection_retryable"
     )
 }
 
@@ -8223,6 +9545,23 @@ mod tests {
 
             assert_eq!(CoreApiError::from(error), expected, "{status}: {code}");
         }
+    }
+
+    #[test]
+    #[cfg(not(target_os = "android"))]
+    fn start_cleanup_wait_keeps_its_code_and_retry_after() {
+        let error = ClientApiError::Api {
+            status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            request_id: "req".into(),
+            code: "connection_retryable".into(),
+            message: "Retry later".into(),
+            retry_after_seconds: Some(2),
+        };
+        assert!(matches!(
+            start_api_error(error),
+            CoreApiError::Rejected { code, retry_after_seconds: Some(2), .. }
+                if code == "connection_retryable"
+        ));
     }
 
     #[test]

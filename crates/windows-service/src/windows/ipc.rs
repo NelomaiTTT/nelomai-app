@@ -77,6 +77,7 @@ impl ServiceTransport for NamedPipeTransport {
                             matches!(
                                 request,
                                 Request::Stop { .. }
+                                    | Request::StopIfUnowned { .. }
                                     | Request::Status { .. }
                                     | Request::Version { .. }
                             ),

@@ -1,6 +1,7 @@
 //! Bounded pair failure metadata. Never format arbitrary native errors, paths,
 //! configuration, addresses or credentials into service diagnostics.
 #![cfg_attr(not(windows), allow(dead_code))]
+use nelomai_client_tunnel::redundancy::network::WindowsRouteNotRead;
 use std::io;
 
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -20,6 +21,10 @@ impl PairFailure {
                 ..previous.clone()
             };
         }
+        let error = error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<WindowsRouteNotRead>())
+            .map_or(&error, |unread| &unread.0);
         let cause = match error.kind() {
             io::ErrorKind::PermissionDenied => "permission_denied",
             io::ErrorKind::NotFound => "not_found",
@@ -162,6 +167,12 @@ mod tests {
         let failure = PairFailure::io("route_apply", io::Error::from_raw_os_error(5));
         assert_eq!(failure.status, Some(5));
         assert_eq!(failure.origin, "route_apply");
+    }
+    #[test]
+    fn unanswered_route_query_retains_its_native_status() {
+        let native = io::Error::from_raw_os_error(5);
+        let marked = io::Error::new(native.kind(), WindowsRouteNotRead(native));
+        assert_eq!(PairFailure::io("route_apply", marked).status, Some(5));
     }
     #[test]
     fn annotation_preserves_io_control_flow_kind() {

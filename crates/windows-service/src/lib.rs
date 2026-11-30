@@ -202,16 +202,22 @@ pub fn exchange_selected(
     let ready = lifecycle(&dispatcher::DispatcherRequest::Version {
         contract_version: 1,
     })?;
+    let recovery_pending = ready.is_recovery_pending();
     let reported = ready
         .identity
-        .filter(|_| ready.ok && ready.contract_version == 1)
+        .filter(|_| (ready.ok || recovery_pending) && ready.contract_version == 1)
         .ok_or(ServiceError::UnauthorizedClient)?;
     if expected.is_some_and(|expected| {
         expected.manifest_sha256 != reported.manifest_sha256
             || expected.container_version != reported.container_version
-            || ready.running && expected != &reported
+            || (ready.running || recovery_pending) && expected != &reported
     }) {
         return Err(ServiceError::UnauthorizedClient);
+    }
+    // Carry known cleanup through Common as a product response. Transport
+    // failure would look like a broken IPC channel to the runtime.
+    if recovery_pending {
+        return Ok(Response::failure(dispatcher::DISPATCHER_RECOVERY_PENDING));
     }
     if let Request::DefenderStatus { identity, .. } = &mut request {
         *identity = expected.cloned();
@@ -238,7 +244,9 @@ pub fn exchange_selected(
     if !starts_engine {
         if !ready.running {
             return match request {
-                Request::Status { .. } => Ok(Response::success(Some(ServiceTunnelState::Stopped))),
+                Request::Status { .. } | Request::StopIfUnowned { .. } => {
+                    Ok(Response::success(Some(ServiceTunnelState::Stopped)))
+                }
                 Request::Version { .. } => {
                     let mut response = Response::success(None);
                     response.service_version = Some(identity.runtime_version);
@@ -260,6 +268,11 @@ pub fn exchange_selected(
         {
             return Err(ServiceError::Backend("dispatcher_start_failed".into()));
         }
+    }
+    // Use the existing private wire command, including on Stable. It checks
+    // pair ownership in the engine instead of shutting down the entire engine.
+    if matches!(request, Request::StopIfUnowned { .. }) {
+        request = Request::stop();
     }
     private(request)
 }
@@ -418,6 +431,127 @@ mod selected_transport_tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn unowned_stop_routes_through_the_selected_engines_pair_guard() {
+        struct SelectedTransport {
+            running: bool,
+            pair_owns_tunnel: bool,
+        }
+
+        #[async_trait]
+        impl ServiceTransport for SelectedTransport {
+            async fn exchange(&self, request: Request) -> Result<Response, ServiceError> {
+                let identity = identity();
+                exchange_selected(
+                    request,
+                    Some(&identity),
+                    |request| match request {
+                        dispatcher::DispatcherRequest::Version { .. } => Ok(
+                            dispatcher::DispatcherResponse::success(identity.clone(), self.running),
+                        ),
+                        _ => panic!("unowned Stop must not start or retire the engine"),
+                    },
+                    |request| {
+                        assert!(self.running, "no private dispatch without an engine");
+                        assert_eq!(request, Request::stop(), "legacy private wire request");
+                        if self.pair_owns_tunnel {
+                            Ok(Response::failure("redundancy_session_owned"))
+                        } else {
+                            Ok(Response::success(Some(ServiceTunnelState::Stopped)))
+                        }
+                    },
+                )
+            }
+        }
+
+        for (running, pair_owns_tunnel) in [(true, true), (true, false), (false, false)] {
+            let tunnel = WindowsTunnelController::new(SelectedTransport {
+                running,
+                pair_owns_tunnel,
+            });
+            assert_eq!(tunnel.stop_if_unowned().await.is_err(), pair_owns_tunnel);
+        }
+    }
+
+    #[test]
+    fn dispatcher_cleanup_pending_stays_a_retryable_native_reply() {
+        let identity = identity();
+        for request in [
+            Request::status(),
+            Request::version(),
+            Request::stop(),
+            Request::stop_if_unowned(),
+            Request::start("unused".into()),
+        ] {
+            let response = exchange_selected(
+                request,
+                Some(&identity),
+                |request| {
+                    assert!(matches!(
+                        request,
+                        dispatcher::DispatcherRequest::Version { .. }
+                    ));
+                    Ok(dispatcher::DispatcherResponse {
+                        contract_version: 1,
+                        ok: false,
+                        identity: Some(identity.clone()),
+                        running: false,
+                        error: Some("dispatcher_recovery_pending".into()),
+                    })
+                },
+                |_| panic!("failed recovery cannot reach a private engine"),
+            )
+            .unwrap();
+            assert!(!response.ok);
+            assert_eq!(
+                response.error_code.as_deref(),
+                Some("dispatcher_recovery_pending")
+            );
+            assert_eq!(response.state, None);
+        }
+    }
+
+    #[test]
+    fn dispatcher_cleanup_pending_requires_the_selected_identity() {
+        let identity = identity();
+        let mut wrong = identity.clone();
+        wrong.slot = nelomai_contracts::RuntimeSlot::Stable;
+        for response in [
+            dispatcher::DispatcherResponse::failure(),
+            dispatcher::DispatcherResponse {
+                contract_version: 1,
+                ok: false,
+                identity: Some(wrong),
+                running: false,
+                error: Some("dispatcher_recovery_pending".into()),
+            },
+            dispatcher::DispatcherResponse {
+                contract_version: 2,
+                ok: false,
+                identity: Some(identity.clone()),
+                running: false,
+                error: Some("dispatcher_recovery_pending".into()),
+            },
+            dispatcher::DispatcherResponse {
+                contract_version: 1,
+                ok: false,
+                identity: Some(identity.clone()),
+                running: true,
+                error: Some("dispatcher_recovery_pending".into()),
+            },
+        ] {
+            assert!(matches!(
+                exchange_selected(
+                    Request::stop_if_unowned(),
+                    Some(&identity),
+                    |_| Ok(response.clone()),
+                    |_| panic!("invalid dispatcher response cannot reach a private engine"),
+                ),
+                Err(ServiceError::UnauthorizedClient)
+            ));
+        }
     }
 
     #[test]
@@ -714,6 +848,9 @@ pub enum Request {
     Stop {
         protocol_version: u16,
     },
+    StopIfUnowned {
+        protocol_version: u16,
+    },
     Status {
         protocol_version: u16,
     },
@@ -745,6 +882,7 @@ impl Request {
             Self::Redundant { .. } => "redundant",
             Self::Start { .. } => "start",
             Self::Stop { .. } => "stop",
+            Self::StopIfUnowned { .. } => "stop_if_unowned",
             Self::Status { .. } => "status",
             Self::Version { .. } => "version",
             Self::PhysicalNetworkFingerprint { .. } => "physical_network_fingerprint",
@@ -761,7 +899,10 @@ impl Request {
         }
         matches!(
             self,
-            Self::Start { .. } | Self::Stop { .. } | Self::RebindUdp { .. }
+            Self::Start { .. }
+                | Self::Stop { .. }
+                | Self::StopIfUnowned { .. }
+                | Self::RebindUdp { .. }
         )
     }
 
@@ -779,6 +920,12 @@ impl Request {
 
     pub fn stop() -> Self {
         Self::Stop {
+            protocol_version: PROTOCOL_VERSION,
+        }
+    }
+
+    pub fn stop_if_unowned() -> Self {
+        Self::StopIfUnowned {
             protocol_version: PROTOCOL_VERSION,
         }
     }
@@ -836,6 +983,7 @@ impl Request {
                 protocol_version, ..
             }
             | Self::Stop { protocol_version }
+            | Self::StopIfUnowned { protocol_version }
             | Self::Status { protocol_version }
             | Self::Version { protocol_version }
             | Self::PhysicalNetworkFingerprint { protocol_version }
@@ -885,6 +1033,14 @@ impl PartialEq for Request {
                     protocol_version: left,
                 },
                 Self::Stop {
+                    protocol_version: right,
+                },
+            )
+            | (
+                Self::StopIfUnowned {
+                    protocol_version: left,
+                },
+                Self::StopIfUnowned {
                     protocol_version: right,
                 },
             )
@@ -1168,6 +1324,10 @@ impl fmt::Debug for Request {
                 .debug_struct("Stop")
                 .field("protocol_version", protocol_version)
                 .finish(),
+            Self::StopIfUnowned { protocol_version } => formatter
+                .debug_struct("StopIfUnowned")
+                .field("protocol_version", protocol_version)
+                .finish(),
             Self::Status { protocol_version } => formatter
                 .debug_struct("Status")
                 .field("protocol_version", protocol_version)
@@ -1221,6 +1381,10 @@ enum RequestRef<'a> {
         options: &'a DesktopTunnelOptions,
     },
     Stop {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+    },
+    StopIfUnowned {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
     },
@@ -1282,6 +1446,9 @@ impl Serialize for Request {
             Self::Stop { protocol_version } => RequestRef::Stop {
                 protocol_version: *protocol_version,
             },
+            Self::StopIfUnowned { protocol_version } => RequestRef::StopIfUnowned {
+                protocol_version: *protocol_version,
+            },
             Self::Status { protocol_version } => RequestRef::Status {
                 protocol_version: *protocol_version,
             },
@@ -1334,6 +1501,10 @@ enum RequestOwned {
         options: DesktopTunnelOptions,
     },
     Stop {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+    },
+    StopIfUnowned {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
     },
@@ -1393,6 +1564,9 @@ impl<'de> Deserialize<'de> for Request {
                 options,
             },
             RequestOwned::Stop { protocol_version } => Self::Stop { protocol_version },
+            RequestOwned::StopIfUnowned { protocol_version } => {
+                Self::StopIfUnowned { protocol_version }
+            }
             RequestOwned::Status { protocol_version } => Self::Status { protocol_version },
             RequestOwned::Version { protocol_version } => Self::Version { protocol_version },
             RequestOwned::PhysicalNetworkFingerprint { protocol_version } => {
@@ -1625,7 +1799,7 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
                         .start(configuration.as_str(), &options, transport)
                 })
                 .map(|state| Response::success(Some(state))),
-            Request::Stop { .. } => self
+            Request::Stop { .. } | Request::StopIfUnowned { .. } => self
                 .backend
                 .stop()
                 .map(|state| Response::success(Some(state))),
@@ -1957,9 +2131,12 @@ impl<T: ServiceTransport> TunnelController for WindowsTunnelController<T> {
     }
 
     async fn stop_if_unowned(&self) -> Result<(), TunnelError> {
-        // Authority remains checked by the serialized backend at execution.
-        // Do not turn old ordinary cleanup into a Stop of a newer native pair.
-        self.retire_engine().await
+        let response = self
+            .transport
+            .exchange(Request::stop_if_unowned())
+            .await
+            .map_err(to_tunnel_error)?;
+        require_state(response, ServiceTunnelState::Stopped)
     }
 
     async fn status(&self) -> Result<TunnelStatus, TunnelError> {

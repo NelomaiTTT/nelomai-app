@@ -18,8 +18,8 @@ use nelomai_client_tunnel::{
         driver::{NativePair, RouteRefreshError, SessionStore},
         evidence::NativeHealthSample,
         network::{
-            NetworkJournal, NetworkJournalStore, NetworkOwner, NetworkSystem, NetworkValue,
-            ResourceKey, RouteScope, RouteValue,
+            NetworkJournal, NetworkJournalStore, NetworkJournalTooLarge, NetworkOwner,
+            NetworkSystem, NetworkValue, ResourceKey, RouteScope, RouteValue, WindowsRouteNotRead,
         },
         protocol::Member,
         session::{SessionPhase, SessionSnapshot},
@@ -48,7 +48,8 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        GetHandleInformation, FILETIME, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        GetHandleInformation, ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, FILETIME, HANDLE_FLAG_INHERIT,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
     },
     NetworkManagement::IpHelper::*,
     Networking::WinSock::*,
@@ -84,21 +85,206 @@ fn guid_text(bytes: [u8; 16]) -> String {
 fn identity_value(p: InterfaceProof) -> Value {
     json!({"guid":guid_text(p.guid),"luid":p.luid,"index":p.index})
 }
-fn same_mapping(p: InterfaceProof) -> io::Result<()> {
-    let by_index = super::member_physical::read_identity(p.index)?;
-    if by_index.guid != p.guid || by_index.luid != p.luid || by_index.index != p.index {
-        return Err(failed());
-    }
-    let mut row = MIB_IF_ROW2::default();
-    row.InterfaceLuid.Value = p.luid;
-    if unsafe { GetIfEntry2(&mut row) } != 0
-        || row.InterfaceIndex != p.index
-        || super::member_carrier_guard::key(row.InterfaceGuid).0 != p.guid
-    {
-        return Err(failed());
-    }
-    Ok(())
+fn worker_interface_name(scope: &SessionScope) -> io::Result<String> {
+    Ok(format!(
+        "NeloWorker-{}",
+        scope.session_id.get(..8).ok_or_else(failed)?
+    ))
 }
+
+fn verify_device_absent(scope: &SessionScope, requested: [u8; 16]) -> io::Result<()> {
+    super::member_carrier_provider::native::inspect_worker_absent(
+        requested,
+        &worker_interface_name(scope)?,
+    )
+    .map_err(|error| io::Error::other(format!("worker_PnP_absence:{error:?}")))
+}
+
+fn interface_dns_status(p: InterfaceProof) -> u32 {
+    #[cfg(test)]
+    if let Some(code) = cold_dns_tests::next_status() {
+        return code;
+    }
+    let mut settings = DNS_INTERFACE_SETTINGS {
+        Version: DNS_INTERFACE_SETTINGS_VERSION1,
+        ..Default::default()
+    };
+    let code = unsafe {
+        GetInterfaceDnsSettings(
+            windows_sys::core::GUID::from_u128(u128::from_be_bytes(p.guid)),
+            &mut settings,
+        )
+    };
+    if code == 0 {
+        unsafe { FreeInterfaceDnsSettings(&mut settings) };
+    }
+    code
+}
+
+// An absent DNS settings file alone says nothing about the owning interface.
+fn confirm_missing_dns_file(
+    mut verify_absent: impl FnMut() -> io::Result<()>,
+    read_status: impl FnOnce() -> u32,
+) -> io::Result<()> {
+    verify_absent()?;
+    if read_status() != ERROR_FILE_NOT_FOUND {
+        return Err(failed());
+    }
+    verify_absent()
+}
+
+#[test]
+fn missing_dns_file_requires_stable_status_and_two_adapter_absence_observations() {
+    for status in [ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, 0, 5] {
+        for unavailable in [None, Some(1), Some(2)] {
+            let mut count = 0;
+            let proof = confirm_missing_dns_file(
+                || {
+                    count += 1;
+                    if unavailable == Some(count) {
+                        Err(failed())
+                    } else {
+                        Ok(())
+                    }
+                },
+                || status,
+            );
+            assert_eq!(
+                proof.is_ok(),
+                status == ERROR_FILE_NOT_FOUND && unavailable.is_none()
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod cold_dns_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    thread_local! {
+        static DNS_STATUS: RefCell<VecDeque<u32>> = const { RefCell::new(VecDeque::new()) };
+    }
+
+    pub(super) fn next_status() -> Option<u32> {
+        DNS_STATUS.with(|statuses| statuses.borrow_mut().pop_front())
+    }
+
+    #[test]
+    #[ignore = "requires elevated Windows and a private signed worker runtime fixture"]
+    fn cold_dns_absence_must_still_hold_during_journal_save() {
+        use super::super::member_carrier_factory_test_os::Fixture;
+        let fixture = Fixture::new_worker_modules().unwrap();
+        let root = fixture.original_root();
+        let owner = Arc::new(MutationGuard::at(&root.join("engine-owner.lock")).unwrap());
+        let source = WorkerSource::new(root, owner.clone(), None).unwrap();
+        let scope = SessionScope {
+            runtime: source.identity().slot,
+            runtime_generation: 2,
+            session_id: "7ed05cab-0000-4000-8000-000000001d30".into(),
+            connection_generation: 1,
+        };
+        let files = NativeSessionFiles::new(
+            MemberFiles::new().unwrap(),
+            source.identity().clone(),
+            super::super::member_boot::boot_id().unwrap(),
+        )
+        .unwrap();
+        let (control, _store) = prepare(root, owner, files, scope.clone()).unwrap();
+        let journal = &control.journal;
+        let p = InterfaceProof {
+            guid: journal.borrow().current.requested_guid,
+            luid: (53 << 48) | (0xff_fffe << 24),
+            index: u32::MAX - 1,
+        };
+        let exited = || {
+            let mut child = Command::new("cmd.exe")
+                .args(["/D", "/C", "exit 0"])
+                .spawn()
+                .unwrap();
+            assert!(child.wait().unwrap().success());
+            process_proof(&child).unwrap()
+        };
+        let creator = exited();
+        let worker = exited();
+        let baseline = member_dns::Snapshot {
+            interface: member_dns::OwnedInterface {
+                scope,
+                guid: p.guid,
+                luid: p.luid,
+                index: p.index,
+            },
+            settings: member_dns::Settings {
+                version: 1,
+                flags: 0,
+                domain: None,
+                name_server: None,
+                search_list: None,
+                registration_enabled: 0,
+                register_adapter_name: 0,
+                enable_llmnr: 0,
+                query_adapter_name: 0,
+                profile_name_server: None,
+            },
+        };
+        let dns = DnsRecord {
+            current: baseline
+                .with_servers(&["192.0.2.53".parse().unwrap()])
+                .unwrap(),
+            baseline,
+            pending: None,
+        };
+        let mut private = MemberFiles::new().unwrap();
+        let mut read = || {
+            private
+                .transaction(|f| f.read(PrivateFile::Worker))
+                .unwrap()
+                .unwrap()
+        };
+        for (missing, reads_before_save) in [(ERROR_FILE_NOT_FOUND, 4), (ERROR_NOT_FOUND, 2)] {
+            journal
+                .borrow_mut()
+                .save(|r| {
+                    r.closing = true;
+                    r.creator = Some(creator);
+                    r.process = Some(worker);
+                    r.interface = Some(p);
+                    r.dns = Some(dns.clone());
+                })
+                .unwrap();
+            journal.borrow_mut().cold = true;
+            let retained = read();
+            // Initial cold verification and restore both observe absence. DNS
+            // reappears at the mandatory cold preflight inside the actual save.
+            DNS_STATUS.with(|codes| {
+                *codes.borrow_mut() = std::iter::repeat_n(missing, reads_before_save)
+                    .chain([0])
+                    .collect();
+            });
+            let result = Control::restore_dns(journal.clone(), None);
+            assert!(DNS_STATUS.with(|codes| codes.borrow().is_empty()));
+            assert!(
+                result.is_err(),
+                "cold save discarded DNS after observing success (initial status {missing})"
+            );
+            assert_eq!(
+                read(),
+                retained,
+                "CAS changed protected Worker after DNS reappeared"
+            );
+            assert!(journal.borrow().current.dns.is_some());
+            DNS_STATUS
+                .with(|codes| *codes.borrow_mut() = std::iter::repeat_n(missing, 8).collect());
+            Control::restore_dns(journal.clone(), None).expect("stable absence permits retry");
+            assert!(journal.borrow().current.dns.is_none());
+            let persisted: Record = serde_json::from_slice(&read()).unwrap();
+            assert!(persisted.dns.is_none());
+            Control::restore_dns(journal.clone(), None).expect("idempotent DNS retirement");
+            DNS_STATUS.with(|codes| codes.borrow_mut().clear());
+        }
+    }
+}
+
 pub(crate) fn absent(requested: [u8; 16], original: Option<InterfaceProof>) -> io::Result<bool> {
     let rows = super::member_carrier_provider::native::table().map_err(|_| failed())?;
     let mut present = false;
@@ -136,6 +322,8 @@ pub(crate) struct Record {
     pub(crate) scope: SessionScope,
     pub(crate) requested_guid: [u8; 16],
     pub(crate) process: Option<ProcessProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_rejected_before_adapter: Option<ProcessProof>,
     pub(crate) interface: Option<InterfaceProof>,
     pub(crate) closing: bool,
     pub(crate) stopped: bool,
@@ -149,6 +337,62 @@ pub(crate) struct Record {
     #[serde(default)]
     pub(crate) physical: Vec<super::member_session::PhysicalLease>,
 }
+impl Record {
+    fn confirm_missing_dns_file(&self, p: InterfaceProof) -> io::Result<()> {
+        if self.interface != Some(p) || p.guid != self.requested_guid {
+            return Err(failed());
+        }
+        confirm_missing_dns_file(
+            || {
+                if !absent(p.guid, Some(p))? {
+                    return Err(failed());
+                }
+                verify_device_absent(&self.scope, p.guid)
+            },
+            || interface_dns_status(p),
+        )
+    }
+    /// Earlier cold recovery ran route cleanup even after a pre-adapter
+    /// rejection. Only its empty intermediate checkpoint is recoverable here.
+    pub(crate) fn clear_empty_rejection_checkpoint(&mut self) -> bool {
+        self.closing
+            && !self.stopped
+            && self.start_rejected_before_adapter.is_some()
+            && self.network.clear_empty_stop_checkpoint()
+    }
+    /// The original worker explicitly rejected its first Start before calling
+    /// the adapter SDK. This receipt grants only retirement of an empty scope.
+    pub(crate) fn rejected_before_adapter(&self) -> io::Result<bool> {
+        let Some(process) = self.start_rejected_before_adapter else {
+            return Ok(false);
+        };
+        if self.version != 2
+            || !self.closing
+            || self
+                .creator
+                .is_none_or(|creator| creator.pid == 0 || creator.creation_time == 0)
+            || process.pid == 0
+            || process.creation_time == 0
+            || self.process != Some(process)
+            || self.interface.is_some()
+            || self.guard != Model::empty(self.scope.clone())
+            || self.guard_pending.is_some()
+            || !self.physical.is_empty()
+            || !self.network.read_view()?.is_empty()
+            || self.dns.is_some()
+            || self.address.is_some()
+        {
+            return Err(failed());
+        }
+        Ok(true)
+    }
+    pub(crate) fn verify_device_absent(&self) -> io::Result<()> {
+        if self.rejected_before_adapter()? {
+            return Ok(());
+        }
+        verify_device_absent(&self.scope, self.requested_guid)
+    }
+}
 pub(crate) struct Journal {
     pub(crate) private: MemberFiles,
     pub(crate) owner: Arc<MutationGuard>,
@@ -160,6 +404,8 @@ pub(crate) struct Journal {
     pub(crate) initial_attempt: Option<Vec<u8>>,
     // Unconfirmed cold Closing bytes have only retry/cleanup authority.
     pub(crate) closing_attempt: Option<Vec<u8>>,
+    pub(crate) retain_write_attempt: bool,
+    pub(crate) write_attempt: Option<(Record, Vec<u8>)>,
     pub(crate) source: Rc<WorkerSource>,
     pub(crate) cold: bool,
     pub(crate) retirement: Option<(
@@ -175,10 +421,35 @@ pub(crate) struct Journal {
 }
 impl Journal {
     pub(crate) fn save(&mut self, change: impl FnOnce(&mut Record)) -> io::Result<()> {
+        self.save_with_receipt(self.retain_write_attempt, change)
+    }
+    fn save_with_receipt(
+        &mut self,
+        retain_attempt: bool,
+        change: impl FnOnce(&mut Record),
+    ) -> io::Result<()> {
         if self.cold {
             self.verify()?;
         }
-        if self.initial_attempt.is_some() || self.closing_attempt.is_some() {
+        self.publish_with_receipt(retain_attempt, change)
+    }
+    fn clear_absent_dns(&mut self) -> io::Result<()> {
+        // Consume the DNS and interface observations from the cold preflight that
+        // authorizes this CAS. An available DNS configuration still needs restoration.
+        if self.cold {
+            self.verify_observing_routes(true, &mut |_| {})?;
+        }
+        self.publish_with_receipt(self.retain_write_attempt, |record| record.dns = None)
+    }
+    fn publish_with_receipt(
+        &mut self,
+        retain_attempt: bool,
+        change: impl FnOnce(&mut Record),
+    ) -> io::Result<()> {
+        if self.initial_attempt.is_some()
+            || self.closing_attempt.is_some()
+            || self.write_attempt.is_some()
+        {
             return Err(failed());
         }
         self.owner.verify_at(&self.root.join("engine-owner.lock"))?;
@@ -186,6 +457,18 @@ impl Journal {
         change(&mut next);
         let bytes = serde_json::to_vec(&next).map_err(|_| failed())?;
         if bytes.len() > PrivateFile::Worker.limit() {
+            return Err(io::Error::other(NetworkJournalTooLarge));
+        }
+        if retain_attempt {
+            self.write_attempt = Some((next.clone(), bytes.clone()));
+        }
+        #[cfg(test)]
+        if self.current.interface.is_none()
+            && next.interface.is_some()
+            && super::member_worker_factory_native_tests::take_stop_fault(
+                super::member_worker_factory_native_tests::StopFault::StartInterfaceBeforePublish,
+            )
+        {
             return Err(failed());
         }
         self.private.transaction(|files| {
@@ -195,6 +478,26 @@ impl Journal {
             }
             Ok(())
         })?;
+        #[cfg(test)]
+        if super::member_worker_factory_native_tests::STOP_FAULT.with(|fault| {
+            use super::member_worker_factory_native_tests::StopFault;
+            let lost = match fault.get() {
+                Some(StopFault::CandidateJournalAck) => self.retain_write_attempt && !next.closing,
+                Some(StopFault::ClosingWorkerJournalAck) => next.closing && !self.current.closing,
+                Some(StopFault::TerminalWorkerJournalAck) => next.stopped && !self.current.stopped,
+                Some(StopFault::StartInterfacePublishAck) => {
+                    self.current.interface.is_none() && next.interface.is_some()
+                }
+                _ => false,
+            };
+            if lost {
+                fault.set(None);
+            }
+            lost
+        }) {
+            return Err(failed());
+        }
+        self.write_attempt = None;
         self.current = next;
         self.expected = Some(bytes);
         if self.cold {
@@ -202,6 +505,27 @@ impl Journal {
         }
         Ok(())
     }
+    fn reconcile_write_for_stop(&mut self) -> io::Result<()> {
+        let Some((_, attempted)) = self.write_attempt.as_ref() else {
+            return Ok(());
+        };
+        self.owner.verify_at(&self.root.join("engine-owner.lock"))?;
+        let observed = self
+            .private
+            .transaction(|files| files.read(PrivateFile::Worker))?;
+        if observed.as_deref() == Some(attempted.as_slice()) {
+            let (record, bytes) = self.write_attempt.take().ok_or_else(failed)?;
+            // The attempted checkpoint can serve as the next cleanup CAS
+            // predecessor. Native receipts stay with their original owners.
+            self.current = record;
+            self.expected = Some(bytes);
+        } else if observed != self.expected {
+            return Err(failed());
+        }
+        self.write_attempt = None;
+        Ok(())
+    }
+
     /// Current cleanup target, never an adopted live interface. A historical
     /// numeric index can be reused by Windows; stable GUID/LUID/name and the
     /// exact terminal Wintun provider must independently agree on a new index.
@@ -267,16 +591,10 @@ impl Journal {
         }
         let mut seen = checked(provider::native::interfaces(current))?;
         checked(provider::validate_interfaces(current, &seen))?;
-        let targets = [provider::AbsenceTarget {
+        seen.devices = checked(provider::native::worker_devices(&provider::AbsenceTarget {
             guid: old.guid,
             name,
-        }];
-        let snapshot = checked(provider::native::device_snapshot(&targets))?;
-        for device in snapshot.nodes {
-            if checked(provider::device_related(&targets, &device))? {
-                seen.devices.push(device)
-            }
-        }
+        }))?;
         if seen.devices.is_empty() {
             // A previous process may have completed DIF_REMOVE but lost the
             // MIB-rundown ACK. No device/DNS write is authorized in this state;
@@ -301,9 +619,20 @@ impl Journal {
             || self.cold_interface()? != self.current.interface)
     }
     pub(crate) fn verify(&mut self) -> io::Result<()> {
-        if self.initial_attempt.is_some() || self.closing_attempt.is_some() {
+        self.verify_observing_routes(false, &mut |_| {}).map(|_| ())
+    }
+    fn verify_observing_routes(
+        &mut self,
+        clearing_absent_dns: bool,
+        observed: &mut dyn FnMut(&RouteValue),
+    ) -> io::Result<bool> {
+        if self.initial_attempt.is_some()
+            || self.closing_attempt.is_some()
+            || self.write_attempt.is_some()
+        {
             return Err(failed());
         }
+        let mut routes_absence_only = false;
         if self.cold {
             checked(self.source.verify())?;
             let mut hash = Sha256::new();
@@ -358,10 +687,11 @@ impl Journal {
             } else {
                 self.current.interface
             };
-            let gone = absent(self.current.requested_guid, cleanup_interface)?;
+            let gone = self.current.rejected_before_adapter()?
+                || absent(self.current.requested_guid, cleanup_interface)?;
             // Reindexed/retired mappings never authorize deleting historical
             // route indices, including old physical routes after a restart.
-            let routes_absence_only = absence_only || cleanup_interface != self.current.interface;
+            routes_absence_only = absence_only || cleanup_interface != self.current.interface;
             if (self.retirement_verified || absence_only) && !gone {
                 return Err(failed());
             }
@@ -404,10 +734,16 @@ impl Journal {
                         || routes_absence_only
                     {
                         use crate::member_routes::RowIo;
-                        if !super::member_routes::NativeRowIo
-                            .read(route.destination, route.interface)?
-                            .is_empty()
-                        {
+                        let rows = super::member_routes::NativeRowIo
+                            .read(route.destination, route.interface);
+                        if !rows.as_ref().is_err_and(|error| {
+                            error
+                                .get_ref()
+                                .is_some_and(|e| e.is::<WindowsRouteNotRead>())
+                        }) {
+                            observed(route);
+                        }
+                        if !rows?.is_empty() {
                             return Err(failed());
                         }
                     }
@@ -424,6 +760,9 @@ impl Journal {
                     }
                 }
                 if let Some(saved) = &self.current.dns {
+                    if clearing_absent_dns && (!gone || cleanup_interface.is_some()) {
+                        return Err(failed());
+                    }
                     for snapshot in [&saved.baseline, &saved.current]
                         .into_iter()
                         .chain(saved.pending.iter())
@@ -438,28 +777,19 @@ impl Journal {
                             return Err(failed());
                         }
                     }
-                    let mut settings = DNS_INTERFACE_SETTINGS {
-                        Version: DNS_INTERFACE_SETTINGS_VERSION1,
-                        ..Default::default()
-                    };
-                    let code = unsafe {
-                        GetInterfaceDnsSettings(
-                            windows_sys::core::GUID::from_u128(u128::from_be_bytes(p.guid)),
-                            &mut settings,
-                        )
-                    };
-                    if code == 0 {
-                        unsafe { FreeInterfaceDnsSettings(&mut settings) };
-                    }
+                    let code = interface_dns_status(p);
                     #[cfg(test)]
                     eprintln!("worker cold DNS absence status={code}");
                     // A proven same-boot owner may restore its exact retained
                     // DNS intent before WFP cleanup. Success means DNS exists,
                     // never absence; unknown owners remain absence-only.
-                    if code != windows_sys::Win32::Foundation::ERROR_NOT_FOUND
-                        && (code != 0 || absence_only || self.retirement_verified)
-                    {
-                        return Err(failed());
+                    match code {
+                        ERROR_NOT_FOUND => (),
+                        0 if !clearing_absent_dns && !absence_only && !self.retirement_verified => {
+                            ()
+                        }
+                        ERROR_FILE_NOT_FOUND => self.current.confirm_missing_dns_file(p)?,
+                        _ => return Err(failed()),
                     }
                 }
             } else if self.current.address.is_some() || self.current.dns.is_some() {
@@ -472,7 +802,8 @@ impl Journal {
                 return Err(failed());
             }
             Ok(())
-        })
+        })?;
+        Ok(routes_absence_only)
     }
 }
 // These issuers are NEW cleanup authority rooted in the current signed entry,
@@ -509,9 +840,7 @@ unsafe impl super::member_carrier_guard::ColdStaticAuthorization for RefCell<Jou
                 || journal.current.dns.is_some()
                 || journal.current.address.is_some()
                 || &journal.current.scope != scope
-                || network.current().next().is_some()
-                || network.pending().is_some()
-                || network.recorded_active().is_some()
+                || !network.is_empty()
             {
                 return Err(crate::member_carrier_guard::GuardError::Conflict);
             }
@@ -660,7 +989,17 @@ impl Rpc {
             failed: false,
         })
     }
-    fn call(&mut self, mut request: Value, budget: Duration) -> io::Result<Value> {
+    fn call(&mut self, request: Value, budget: Duration) -> io::Result<Value> {
+        self.call_with_dispatch(request, budget, || {})
+    }
+
+    fn call_with_dispatch(
+        &mut self,
+        mut request: Value,
+        budget: Duration,
+        on_dispatch: impl FnOnce(),
+    ) -> io::Result<Value> {
+        let first_start = self.next == 0 && request["op"].as_str() == Some("start");
         #[cfg(test)]
         let stop = request["op"].as_str() == Some("stop");
         if self.failed || budget.is_zero() {
@@ -681,6 +1020,7 @@ impl Rpc {
         bytes.push(b'\n');
         self.failed = true;
         self.send.try_send(bytes).map_err(|_| failed())?;
+        on_dispatch();
         let reply = self.receive.recv_timeout(budget).map_err(|_| failed())??;
         if reply["id"].as_u64() != Some(self.next)
             || reply["session"].as_u64() != Some(self.session)
@@ -706,11 +1046,54 @@ impl Rpc {
         // A valid command rejection leaves transport available for scoped Stop.
         self.failed = false;
         if reply["ok"].as_bool() != Some(true) {
+            if rejected_before_adapter_reply(first_start, &reply) {
+                return Err(io::Error::other(StartRejectedBeforeAdapter));
+            }
             return Err(failed());
         }
         Ok(reply)
     }
 }
+#[derive(Debug, thiserror::Error)]
+#[error("worker_start_rejected_before_adapter")]
+struct StartRejectedBeforeAdapter;
+
+fn rejected_before_adapter_reply(first_start: bool, reply: &Value) -> bool {
+    // nativeOwner.start retains pending.GUID before its first SDK call.
+    // A timeout also has a zero identity, but carries a different error.
+    first_start
+        && reply["ok"].as_bool() == Some(false)
+        && reply["error"].as_str() == Some("start_failed")
+        && reply["closed"].as_bool() == Some(false)
+        && reply["identity"] == json!({"guid":"","luid":0,"index":0})
+}
+
+#[test]
+fn only_an_explicit_first_start_rejection_before_the_sdk_has_no_adapter() {
+    let reply = json!({"ok":false,"error":"start_failed","closed":false,
+                       "identity":{"guid":"","luid":0,"index":0}});
+    assert!(rejected_before_adapter_reply(true, &reply));
+    assert!(!rejected_before_adapter_reply(false, &reply));
+    for (pointer, replacement) in [
+        ("/error", json!("start_timeout")),
+        ("/error", json!("attach_failed")),
+        ("/ok", json!(true)),
+        ("/closed", json!(true)),
+        (
+            "/identity/guid",
+            json!("{00112233-4455-6677-8899-aabbccddeeff}"),
+        ),
+        ("/identity/luid", json!(1)),
+        ("/identity/index", json!(1)),
+        ("/identity", json!({"guid":""})),
+        ("/identity", Value::Null),
+    ] {
+        let mut changed = reply.clone();
+        *changed.pointer_mut(pointer).unwrap() = replacement;
+        assert!(!rejected_before_adapter_reply(true, &changed), "{pointer}");
+    }
+}
+
 pub(crate) struct Original {
     source: Rc<WorkerSource>,
     child: RefCell<Option<Child>>,
@@ -723,6 +1106,7 @@ pub(crate) struct Original {
     // OS exit and exact absence remain separate cleanup completion evidence.
     close_ack: Cell<bool>,
     start_attempted: Cell<bool>,
+    start_rejected_before_adapter: Cell<bool>,
     address_ack: Cell<bool>,
 }
 impl Original {
@@ -730,9 +1114,12 @@ impl Original {
         checked(self.source.verify())?;
         let child = self.child.try_borrow().map_err(|_| failed())?;
         let child = child.as_ref().ok_or_else(failed)?;
-        if unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } != WAIT_TIMEOUT
-            || process_proof(child)? != self.process.get().ok_or_else(failed)?
-        {
+        match unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } {
+            WAIT_TIMEOUT => (),
+            WAIT_OBJECT_0 => return Err(io::Error::other(crate::member_routes::WorkerExited)),
+            _ => return Err(failed()),
+        }
+        if process_proof(child)? != self.process.get().ok_or_else(failed)? {
             return Err(failed());
         }
         let mut in_job = 0;
@@ -749,11 +1136,21 @@ impl Original {
             return Err(failed());
         }
         if let Some(p) = self.interface.get() {
-            same_mapping(p)?;
+            crate::member_routes::verify_worker_mapping(
+                p,
+                super::member_physical::read_identity_sample,
+                super::member_physical::read_identity_by_luid,
+            )?;
         }
         Ok(())
     }
     fn verify_process_exit(&self) -> io::Result<()> {
+        self.verify_process_exit_mapping().map(|_| ())
+    }
+
+    /// Some records the exact MIB absence result after checking the original
+    /// Child and its retained interface. None supplies no interface evidence.
+    fn verify_process_exit_mapping(&self) -> io::Result<Option<bool>> {
         checked(self.source.verify())?;
         if let Some(child) = self.child.try_borrow().map_err(|_| failed())?.as_ref() {
             if !self.exit_ack.get()
@@ -785,17 +1182,47 @@ impl Original {
                 // Our static filters can pin MIB rundown. This table check
                 // rejects identifier reuse before exact filter retirement;
                 // final completion still requires positive interface absence.
-                absent(self.requested, Some(p))?;
+                return absent(self.requested, Some(p)).map(Some);
             }
         }
-        Ok(())
+        Ok(None)
     }
     fn verify_exit(&self) -> io::Result<()> {
         self.verify_process_exit()?;
+        if self.start_rejected_before_adapter.get() {
+            if !self.exit_ack.get()
+                || !self.start_attempted.get()
+                || self.child.borrow().is_none()
+                || self.process.get().is_none()
+                || self.interface.get().is_some()
+            {
+                return Err(failed());
+            }
+            return Ok(());
+        }
         if !absent(self.requested, self.interface.get())? {
             return Err(failed());
         }
         Ok(())
+    }
+    fn exited_interface(&self, journal: &mut Journal) -> io::Result<Option<InterfaceProof>> {
+        let interface = self.interface.get().ok_or_else(failed)?;
+        let process = self.process.get().ok_or_else(failed)?;
+        journal.verify()?;
+        let record = &journal.current;
+        if journal.cold
+            || !record.closing
+            || record.stopped
+            || !Rc::ptr_eq(&self.source, &journal.source)
+            || record.process != Some(process)
+            || record.interface != Some(interface)
+            || record.requested_guid != self.requested
+            || interface.guid != self.requested
+        {
+            return Err(failed());
+        }
+        let gone = self.verify_process_exit_mapping()?.ok_or_else(failed)?;
+        Ok((!gone).then_some(interface))
     }
     fn spawn(&self, session: u64) -> io::Result<Rpc> {
         if self.child.borrow().is_some() {
@@ -953,18 +1380,23 @@ impl Completion {
         let record = &journal.current;
         let network = record.network.read_view()?;
         if &record.scope != scope
+            || record.requested_guid != self.original.requested
+            || record.start_rejected_before_adapter
+                != self
+                    .original
+                    .process
+                    .get()
+                    .filter(|_| self.original.start_rejected_before_adapter.get())
             || !record.stopped
             || record.guard.interface.is_some()
             || record.guard_pending.is_some()
-            || network.current().next().is_some()
-            || network.pending().is_some()
-            || network.recorded_active().is_some()
+            || !network.is_empty()
             || record.dns.is_some()
             || record.address.is_some()
         {
             return Err(failed());
         }
-        Ok(())
+        record.verify_device_absent()
     }
     pub(crate) fn bytes(&self) -> io::Result<Vec<u8>> {
         self.journal.borrow().expected.clone().ok_or_else(failed)
@@ -975,6 +1407,7 @@ pub(crate) fn terminal_identity(
     cold: bool,
 ) -> io::Result<(SessionScope, EngineIdentity, [u8; 16])> {
     let record: Record = serde_json::from_slice(bytes).map_err(|_| failed())?;
+    record.rejected_before_adapter()?;
     let mut hash = Sha256::new();
     hash.update(b"nelomai-worker-tun/v1\0");
     hash.update(serde_json::to_vec(&record.scope).map_err(|_| failed())?);
@@ -999,9 +1432,7 @@ pub(crate) fn terminal_identity(
                     .map_err(|_| failed())?
                     .sublayer
                     .is_some()))
-        || network.current().next().is_some()
-        || network.pending().is_some()
-        || network.recorded_active().is_some()
+        || !network.is_empty()
         || record.dns.is_some()
         || record.address.is_some()
     {
@@ -1012,10 +1443,10 @@ pub(crate) fn terminal_identity(
 pub(crate) fn verify_terminal_record(bytes: &[u8]) -> io::Result<()> {
     terminal_identity(bytes, true)?;
     let record: Record = serde_json::from_slice(bytes).map_err(|_| failed())?;
-    if !absent(record.requested_guid, None)? {
+    if !record.rejected_before_adapter()? && !absent(record.requested_guid, None)? {
         return Err(failed());
     }
-    Ok(())
+    record.verify_device_absent()
 }
 pub(crate) struct Store {
     session: Rc<RefCell<Option<WindowsSessionStore<NativeSessionFiles>>>>,
@@ -1104,114 +1535,213 @@ pub(crate) struct WorkerIdentity {
     pub(crate) journal: SharedJournal,
     pub(crate) physical: Rc<RefCell<Vec<crate::member_physical::PhysicalRoute>>>,
 }
+
+struct WorkerRoutePlan {
+    values: Vec<NetworkValue>,
+    physical: Vec<crate::member_physical::PhysicalRoute>,
+    common_routes: Vec<RouteValue>,
+    common_physical: Vec<crate::member_physical::PhysicalRoute>,
+}
+
+fn verify_bound_path(
+    routes: &mut Option<NetworkOwner<WorkerIdentity, RouteJournal>>,
+    path: &crate::member_physical::PhysicalRoute,
+    owned: &[crate::member_physical::InterfaceIdentity],
+) -> io::Result<()> {
+    crate::member_physical::verify_bound_path(routes.as_mut().ok_or_else(failed)?, path, || {
+        super::member_physical::read_worker_path(path, owned)
+    })
+}
 impl crate::member_routes::IdentityCheck for WorkerIdentity {
     fn verify(&mut self, index: u32) -> io::Result<crate::member_routes::NativeProof> {
-        if let Some(original) = &self.original {
-            original.verify_live()?;
-            if let Some(p) = original.interface.get().filter(|p| p.index == index) {
-                return Ok(crate::member_routes::NativeProof {
-                    index,
-                    luid: p.luid,
-                });
-            }
-        } else {
-            self.journal.borrow_mut().verify()?;
-        }
-        let path = self
-            .physical
-            .borrow()
-            .iter()
-            .find(|p| p.proof.identity.index == index)
-            .cloned()
-            .ok_or_else(failed)?;
-        if self.original.is_none() {
-            // Cleanup keeps the original physical identity, independently of a
-            // DHCP/default-route or interface metric change after engine death.
-            if super::member_physical::read_identity(index)? != path.proof.identity {
-                return Err(failed());
-            }
-        } else {
-            let journal = self.journal.borrow();
-            let stopping = journal.current.network.read_view()?.stopping();
-            let interface = journal.current.interface;
-            crate::member_physical::verify_route_path(
-                &path,
-                stopping,
-                super::member_physical::read_identity,
-                || {
-                    super::member_physical::capture(
-                        &interface
-                            .map(|p| crate::member_physical::InterfaceIdentity {
-                                index: p.index,
-                                luid: p.luid,
-                                guid: p.guid,
-                            })
-                            .into_iter()
-                            .collect::<Vec<_>>(),
-                    )
-                },
-            )?;
-        }
-        Ok(crate::member_routes::NativeProof {
-            index,
-            luid: path.proof.identity.luid,
-        })
+        // Only a present, verified mapping is eligible for a native mutation.
+        crate::member_routes::scoped_route_read(
+            |route| route.interface == index,
+            |observed| self.batch_read_identity(index, observed),
+        )?
+        .ok_or_else(failed)
     }
 }
 impl WorkerIdentity {
+    fn read_routes(
+        &mut self,
+        keys: &[ResourceKey],
+        owned_only: bool,
+    ) -> io::Result<Vec<Option<NetworkValue>>> {
+        let addressed = self
+            .original
+            .is_none()
+            .then(|| keys.iter().collect::<std::collections::HashSet<_>>());
+        crate::member_routes::scoped_route_read(
+            |route| {
+                addressed.as_ref().is_some_and(|keys| {
+                    keys.contains(&ResourceKey::Route(route.destination, route.scope))
+                })
+            },
+            |observed| {
+                crate::member_routes::read_proven_routes(
+                    &mut super::member_routes::NativeRowIo,
+                    keys,
+                    |index| self.batch_read_identity(index, observed),
+                    owned_only,
+                )
+            },
+        )
+    }
     fn batch_read_identity(
         &mut self,
         index: u32,
+        observed: &mut dyn FnMut(&RouteValue),
     ) -> io::Result<Option<crate::member_routes::NativeProof>> {
-        if self.original.is_none() {
-            self.journal.borrow_mut().verify()?;
-            let journal = self.journal.borrow();
-            let interface = journal.current.interface;
-            let absence_only = journal.cold_routes_absence_only()?;
-            if absence_only || interface.is_some_and(|p| p.index == index) {
+        if let Some(original) = &self.original {
+            let tunnel = if original.exit_ack.get() {
+                let mut journal = self.journal.borrow_mut();
+                if !journal.current.network.read_view()?.stopping() {
+                    return Err(failed());
+                }
+                original.exited_interface(&mut journal)?
+            } else {
+                let verify = || original.verify_live();
+                #[cfg(test)]
+                let verify = || {
+                    super::member_worker_factory_native_tests::during_stop_route_identity(verify)
+                };
+                verify()?;
+                original.interface.get()
+            };
+            if original.interface.get().is_some_and(|p| p.index == index) {
+                return Ok(tunnel.map(|p| crate::member_routes::NativeProof {
+                    index,
+                    luid: p.luid,
+                }));
+            }
+        } else {
+            let mut journal = self.journal.borrow_mut();
+            // A reindex may change between the two checks. A pass that
+            // inspected physical rows for absence grants no mutation proof.
+            if journal.verify_observing_routes(false, observed)?
+                || journal.cold_routes_absence_only()?
+                || journal.current.interface.is_some_and(|p| p.index == index)
+            {
                 return Ok(None);
             }
         }
-        crate::member_routes::IdentityCheck::verify(self, index).map(Some)
+        let journal = self.journal.borrow();
+        let network = journal.current.network.read_view()?;
+        let paths = self.physical.borrow();
+        let identity_only = self.original.is_none() || network.stopping();
+        let interface =
+            journal
+                .current
+                .interface
+                .map(|p| crate::member_physical::InterfaceIdentity {
+                    index: p.index,
+                    luid: p.luid,
+                    guid: p.guid,
+                });
+        let verify = |path: &crate::member_physical::PhysicalRoute| {
+            crate::member_physical::verify_route_path(
+                path,
+                identity_only,
+                super::member_physical::read_identity_sample,
+                || {
+                    let row = super::member_physical::read_worker_path(path, interface.as_slice())?;
+                    #[cfg(test)]
+                    if super::member_worker_factory_native_tests::take_stop_fault(
+                        super::member_worker_factory_native_tests::StopFault::IndependentPathPostRead,
+                    ) {
+                        return Err(failed());
+                    }
+
+                    if row != path.row {
+                        return Err(failed());
+                    }
+                    Ok(())
+                },
+            )
+        };
+        let path = if identity_only {
+            // Cold and stopping owners retain the NIC identity across changes
+            // to the gateway/metric. They do not obtain forwarding authority.
+            let path = paths
+                .iter()
+                .find(|p| p.proof.identity.index == index)
+                .ok_or_else(failed)?;
+            verify(path)?;
+            path
+        } else {
+            crate::member_physical::verify_independent_path(&paths, index, &network, verify)?
+        };
+        Ok(Some(crate::member_routes::NativeProof {
+            index,
+            luid: path.proof.identity.luid,
+        }))
     }
 }
 impl NetworkSystem for WorkerIdentity {
     fn read(&mut self, key: &ResourceKey) -> io::Result<Option<NetworkValue>> {
-        if self.original.is_none() {
-            self.journal.borrow_mut().verify()?;
-            let interface = self.journal.borrow().current.interface;
-            let absence_only = {
-                let journal = self.journal.borrow();
-                journal.cold_routes_absence_only()?
-            };
-            if absence_only
-                || matches!(key, ResourceKey::Route(_, RouteScope::WindowsInterface(index)) if interface.is_some_and(|p| p.index == *index))
-            {
-                if let ResourceKey::Route(destination, RouteScope::WindowsInterface(index)) = key {
-                    use crate::member_routes::RowIo;
-                    if !super::member_routes::NativeRowIo
-                        .read(*destination, *index)?
-                        .is_empty()
-                    {
-                        return Err(failed());
-                    }
-                    self.journal.borrow_mut().verify()?;
-                    return Ok(None);
-                }
-            }
-        }
-        crate::member_routes::MemberRoutes::new(super::member_routes::NativeRowIo, |index| {
-            crate::member_routes::IdentityCheck::verify(self, index)
-        })
-        .read(key)
+        // An absent interface yields None only with an empty addressed FIB
+        // between two matching identity observations.
+        self.read_many(std::slice::from_ref(key))?
+            .pop()
+            .ok_or_else(failed)
     }
     fn read_many(&mut self, keys: &[ResourceKey]) -> io::Result<Vec<Option<NetworkValue>>> {
-        crate::member_routes::read_many_routes(
-            &mut super::member_routes::NativeRowIo,
-            keys,
-            |index| self.batch_read_identity(index),
-        )
+        self.read_routes(keys, false)
     }
+    fn read_owned_routes(&mut self, keys: &[ResourceKey]) -> io::Result<Vec<Option<NetworkValue>>> {
+        self.read_routes(keys, true)
+    }
+    fn compare_exchange_prepared(
+        &mut self,
+        key: &ResourceKey,
+        before: Option<&NetworkValue>,
+        after: Option<&NetworkValue>,
+        prepare: Option<&mut dyn FnMut() -> io::Result<()>>,
+    ) -> Result<(), RouteRefreshError> {
+        let creating = before.is_none() && after.is_some();
+        let deleting = before.is_some() && after.is_none();
+        if let (Some(owned), None) = (before, after) {
+            // The cold owner and the exited worker can attest an absent tunnel.
+            // Their physical routes still need a typed, present-interface CAS.
+            let optional_identity = self.original.as_ref().is_none_or(|original| {
+                original.exit_ack.get()
+                    && matches!(key, ResourceKey::Route(_, RouteScope::WindowsInterface(index))
+                        if original.interface.get().is_some_and(|p| p.index == *index))
+            });
+            if optional_identity {
+                return crate::member_routes::delete_worker_route(
+                    self,
+                    super::member_routes::NativeRowIo,
+                    key,
+                    owned,
+                    prepare,
+                );
+            }
+        }
+        if self.original.is_some() && (creating || deleting) {
+            if creating
+                && self
+                    .journal
+                    .borrow()
+                    .current
+                    .network
+                    .read_view()?
+                    .stopping()
+            {
+                return Err(RouteRefreshError::Unchanged(failed()));
+            }
+            return crate::member_routes::MemberRoutes::new(
+                super::member_routes::NativeRowIo,
+                |index| crate::member_routes::IdentityCheck::verify(self, index),
+            )
+            .compare_exchange_prepared(key, before, after, prepare);
+        }
+        self.prepare_exchange(key, before, prepare)?;
+        self.compare_exchange(key, before, after)
+            .map_err(Into::into)
+    }
+
     fn compare_exchange(
         &mut self,
         key: &ResourceKey,
@@ -1258,15 +1788,37 @@ pub(crate) struct RouteJournal(
     pub(crate) SharedJournal,
     pub(crate) Rc<RefCell<Vec<crate::member_physical::PhysicalRoute>>>,
 );
-impl NetworkJournalStore for RouteJournal {
-    fn save(&mut self, network: &NetworkJournal) -> io::Result<()> {
-        let physical = self
-            .1
+impl RouteJournal {
+    fn physical_leases(&self) -> Vec<super::member_session::PhysicalLease> {
+        self.1
             .borrow()
             .iter()
             .map(super::member_session::PhysicalLease::capture)
-            .collect();
-        self.0.borrow_mut().save(|record| {
+            .collect()
+    }
+}
+impl NetworkJournalStore for RouteJournal {
+    fn check_windows_cleanup_capacity(&self, checkpoint: NetworkJournal) -> io::Result<()> {
+        let mut record = self.0.borrow().current.clone();
+        record.network = checkpoint.with_windows_cleanup_capacity(|route| {
+            serde_json::to_vec(route)
+                .map(|bytes| bytes.len())
+                .map_err(|_| failed())
+        })?;
+        record.physical = self.physical_leases();
+        if serde_json::to_vec(&record).map_err(|_| failed())?.len() > PrivateFile::Worker.limit() {
+            return Err(io::Error::other(NetworkJournalTooLarge));
+        }
+        Ok(())
+    }
+
+    fn save(&mut self, network: &NetworkJournal) -> io::Result<()> {
+        let physical = self.physical_leases();
+        let mut journal = self.0.borrow_mut();
+        // Stop can reconcile a lost live route publication against exactly
+        // this predecessor or attempt, including during physical discovery.
+        let retain_attempt = journal.retain_write_attempt || !journal.cold;
+        journal.save_with_receipt(retain_attempt, |record| {
             record.network = network.clone();
             record.physical = physical;
         })
@@ -1289,9 +1841,9 @@ pub(crate) fn prepare(
     let mut requested: [u8; 16] = hash.finalize()[..16].try_into().map_err(|_| failed())?;
     requested[6] = (requested[6] & 15) | 64;
     requested[8] = (requested[8] & 63) | 128;
-    if !absent(requested, None)? {
-        return Err(failed());
-    }
+    // Reject a pre-existing MIB or PnP alias before claiming the session.
+    // Its owner could otherwise outlive every Stop of the rejected Start.
+    verify_device_absent(&scope, requested)?;
     let mut times = [FILETIME::default(); 4];
     if unsafe {
         GetProcessTimes(
@@ -1320,6 +1872,7 @@ pub(crate) fn prepare(
         scope: scope.clone(),
         requested_guid: requested,
         process: None,
+        start_rejected_before_adapter: None,
         interface: None,
         closing: false,
         stopped: false,
@@ -1338,9 +1891,7 @@ pub(crate) fn prepare(
         if old.scope == scope {
             return Err(failed());
         }
-        if !old.stopped {
-            files.clone().verify_completed_worker()?;
-        }
+        files.clone().verify_completed_worker()?;
     }
     let journal = Rc::new(RefCell::new(Journal {
         private,
@@ -1350,6 +1901,8 @@ pub(crate) fn prepare(
         expected,
         initial_attempt: None,
         closing_attempt: None,
+        retain_write_attempt: false,
+        write_attempt: None,
         source: source.clone(),
         cold: false,
         retirement: None,
@@ -1370,6 +1923,7 @@ pub(crate) fn prepare(
         exit_ack: Cell::new(false),
         close_ack: Cell::new(false),
         start_attempted: Cell::new(false),
+        start_rejected_before_adapter: Cell::new(false),
         address_ack: Cell::new(false),
     });
     let completed = Rc::new(RefCell::new(None));
@@ -1454,10 +2008,18 @@ impl Control {
         member: &Member,
         params: MemberParameters,
         path: &crate::member_physical::PhysicalRoute,
+        on_dispatch: impl FnOnce(),
     ) -> io::Result<()> {
         let uapi = uapi(member.configuration.expose(), params.mtu)?;
         let p = self.original.interface.get().ok_or_else(failed)?;
-        super::member_physical::verify(
+        #[cfg(test)]
+        if super::member_worker_factory_native_tests::take_stop_fault(
+            super::member_worker_factory_native_tests::StopFault::CandidateBeforeAttach,
+        ) {
+            return Err(io::Error::other("injected candidate path check failure"));
+        }
+        verify_bound_path(
+            &mut self.routes,
             path,
             &[crate::member_physical::InterfaceIdentity {
                 index: p.index,
@@ -1466,13 +2028,38 @@ impl Control {
             }],
         )?;
         self.authorize()?;
-        let reply=self.call(json!({"op":"attach","slot":slot_index(member.slot),"configuration":uapi.as_str(),"physical":identity_value(InterfaceProof {index:path.proof.identity.index,luid:path.proof.identity.luid,guid:path.proof.identity.guid})}), Duration::from_secs(10))?;
+        let reply = self
+            .rpc
+            .borrow_mut()
+            .as_mut()
+            .ok_or_else(failed)?
+            .call_with_dispatch(
+                json!({
+                    "op": "attach",
+                    "slot": slot_index(member.slot),
+                    "configuration": uapi.as_str(),
+                    "physical": identity_value(InterfaceProof {
+                        index: path.proof.identity.index,
+                        luid: path.proof.identity.luid,
+                        guid: path.proof.identity.guid,
+                    }),
+                }),
+                Duration::from_secs(10),
+                on_dispatch,
+            )?;
+        #[cfg(test)]
+        if super::member_worker_factory_native_tests::take_stop_fault(
+            super::member_worker_factory_native_tests::StopFault::CandidateAfterAttach,
+        ) {
+            return Err(io::Error::other("injected candidate attach reply failure"));
+        }
         let generation = reply["slot_stats"][slot_index(member.slot)]["generation"]
             .as_u64()
             .filter(|value| *value > 0)
             .ok_or_else(failed)?;
         self.authorize()?;
-        super::member_physical::verify(
+        verify_bound_path(
+            &mut self.routes,
             path,
             &[crate::member_physical::InterfaceIdentity {
                 index: p.index,
@@ -1569,6 +2156,20 @@ impl Control {
             .as_ref()
             .map(|a| a.source);
         if let Some(source) = source {
+            if self.original.exit_ack.get() {
+                let mut journal = self.journal.borrow_mut();
+                let before = self.original.exited_interface(&mut journal)?;
+                let p = self.original.interface.get().ok_or_else(failed)?;
+                // Wintun may already have removed this address. Without its
+                // live owner, only two-sided evidence of absence clears it.
+                let code = unsafe { GetUnicastIpAddressEntry(&mut address_row(p, source)) };
+                if code != windows_sys::Win32::Foundation::ERROR_NOT_FOUND
+                    || self.original.exited_interface(&mut journal)? != before
+                {
+                    return Err(failed());
+                }
+                return journal.save(|r| r.address = None);
+            }
             if !self.original.address_ack.get()
                 || !self
                     .journal
@@ -1661,40 +2262,55 @@ impl Control {
     ) -> io::Result<()> {
         let saved = journal.borrow().current.dns.clone();
         if let Some(saved) = saved {
-            if original.is_none() {
+            let exited = original.as_ref().filter(|original| original.exit_ack.get());
+            if original.is_none() || exited.is_some() {
                 let mut state = journal.borrow_mut();
-                state.verify()?;
-                let p = state.current.interface.ok_or_else(failed)?;
-                let mut settings = DNS_INTERFACE_SETTINGS {
-                    Version: DNS_INTERFACE_SETTINGS_VERSION1,
-                    ..Default::default()
-                };
-                let code = unsafe {
-                    GetInterfaceDnsSettings(
-                        windows_sys::core::GUID::from_u128(u128::from_be_bytes(p.guid)),
-                        &mut settings,
-                    )
-                };
-                if code == 0 {
-                    unsafe { FreeInterfaceDnsSettings(&mut settings) };
-                } else if code == windows_sys::Win32::Foundation::ERROR_NOT_FOUND
-                    && state.cold_interface()?.is_none()
-                {
-                    state.save(|record| record.dns = None)?;
-                    return Ok(());
+                let mapping = if let Some(original) = exited {
+                    original.exited_interface(&mut state)?
                 } else {
+                    state.verify()?;
+                    state.cold_interface()?
+                };
+                let p = state.current.interface.ok_or_else(failed)?;
+                let code = interface_dns_status(p);
+                if code == ERROR_FILE_NOT_FOUND {
+                    state.current.confirm_missing_dns_file(p)?;
+                    if let Some(original) = exited {
+                        // Recheck the same Child/Job and protected Closing bytes before the CAS.
+                        if original.exited_interface(&mut state)?.is_some() {
+                            return Err(failed());
+                        }
+                    }
+                    state.clear_absent_dns()?;
+                    return Ok(());
+                } else if code == ERROR_NOT_FOUND {
+                    let gone = if let Some(original) = exited {
+                        original.exited_interface(&mut state)? == mapping
+                    } else {
+                        mapping.is_none() && state.cold_interface()?.is_none()
+                    };
+                    if gone {
+                        state.clear_absent_dns()?;
+                        return Ok(());
+                    }
+                    return Err(failed());
+                } else if code != 0 {
                     return Err(io::Error::from_raw_os_error(code as i32));
                 }
             }
+            let after_exit = exited.is_some();
             let mut owner = Self::dns(journal.clone(), original)?;
             let actual = owner.snapshot().map_err(|e| {
                 crate::member_diagnostic::PairFailure::dns("worker_dns_restore_read", e)
             })?;
+            let baseline = checked(saved.baseline.at_mapping(&actual.interface))?;
+            if after_exit && actual == baseline {
+                return journal.borrow_mut().save(|r| r.dns = None);
+            }
             let expected = checked(actual.at_mapping(&saved.current.interface))?;
             if expected != saved.current && saved.pending.as_ref() != Some(&expected) {
                 return Err(failed());
             }
-            let baseline = checked(saved.baseline.at_mapping(&actual.interface))?;
             journal.borrow_mut().save(|r| {
                 let dns = r.dns.as_mut().expect("retained DNS");
                 // Preserve the independently read predecessor even when an
@@ -1729,7 +2345,7 @@ impl Control {
             .filter_map(|(params, path)| Some((params.as_ref()?, path.as_ref()?)))
             .chain(additional)
         {
-            super::member_physical::verify(path, &owned)?;
+            verify_bound_path(&mut self.routes, path, &owned)?;
             if params.endpoint_port == 53 {
                 endpoints.push((params.endpoint, path.proof.identity.luid));
             }
@@ -1755,43 +2371,74 @@ impl Control {
             .replace(p.luid, &bypasses, &endpoints)?;
         self.authorize()
     }
+    fn rollback_candidate_network(
+        &mut self,
+        active: Slot,
+        added_route: Option<&RouteValue>,
+        physical_before: usize,
+        dns_attempted: bool,
+        options: &DesktopTunnelOptions,
+    ) -> io::Result<()> {
+        self.authorize()?;
+        if dns_attempted {
+            self.dns_policy
+                .as_mut()
+                .ok_or_else(failed)?
+                .verify_for_rollback()?;
+        }
+        self.check_integrity()?;
+        if dns_attempted {
+            self.replace_dns_policy(options, None)?;
+        }
+        self.routes
+            .as_mut()
+            .ok_or_else(failed)?
+            .rollback_candidate_route(active, added_route)?;
+        let mut physical = self.physical.borrow_mut();
+        if physical.len() != physical_before {
+            self.journal.borrow_mut().save(|record| {
+                record.physical = physical[..physical_before]
+                    .iter()
+                    .map(super::member_session::PhysicalLease::capture)
+                    .collect();
+            })?;
+            physical.truncate(physical_before);
+        }
+        drop(physical);
+        self.check_integrity()
+    }
+
     fn physical_snapshot(
-        &self,
+        &mut self,
         owned: &[crate::member_physical::InterfaceIdentity],
     ) -> io::Result<crate::member_physical::PhysicalSnapshot> {
-        let captured = super::member_physical::capture(owned)?;
-        let mut excluded = Vec::new();
-        for route in self.routes.as_ref().ok_or_else(failed)?.excluded_routes() {
-            if owned.iter().any(|p| p.index == route.interface) {
-                continue;
-            }
-            let physical = self.physical.borrow();
-            let retained = physical
-                .iter()
-                .find(|path| path.proof.identity.index == route.interface)
-                .ok_or_else(failed)?;
-            let identity = super::member_physical::read_identity(route.interface)?;
-            if identity != retained.proof.identity {
-                return Err(failed());
-            }
-            excluded.push(crate::member_routes::Row::static_route(
-                route,
-                crate::member_routes::NativeProof {
-                    index: identity.index,
+        let routes = self.routes.as_mut().ok_or_else(failed)?;
+        crate::member_physical::capture_for_plan(
+            routes,
+            owned,
+            || super::member_physical::capture_for_plan(owned),
+            |index| {
+                let physical = self.physical.borrow();
+                let retained = physical
+                    .iter()
+                    .find(|p| p.proof.identity.index == index)
+                    .ok_or_else(failed)?;
+                let identity = super::member_physical::read_identity(index)?;
+                if identity != retained.proof.identity {
+                    return Err(failed());
+                }
+                Ok(crate::member_routes::NativeProof {
+                    index,
                     luid: identity.luid,
-                },
-            ));
-        }
-        captured.without_owned_rows(&excluded).map_err(|_| failed())
+                })
+            },
+        )
     }
     fn route_values(
         &mut self,
         params: &MemberParameters,
         options: &DesktopTunnelOptions,
-    ) -> io::Result<(
-        Vec<NetworkValue>,
-        Vec<crate::member_physical::PhysicalRoute>,
-    )> {
+    ) -> io::Result<WorkerRoutePlan> {
         let p = self.original.interface.get().ok_or_else(failed)?;
         let owned = [crate::member_physical::InterfaceIdentity {
             index: p.index,
@@ -1869,9 +2516,12 @@ impl Control {
                 }
             }
         }
-        self.common_routes = common_routes;
-        self.common_physical = common_physical;
-        Ok((values, paths))
+        Ok(WorkerRoutePlan {
+            values,
+            physical: paths,
+            common_routes,
+            common_physical,
+        })
     }
 }
 fn address_row(p: InterfaceProof, source: [u8; 4]) -> MIB_UNICASTIPADDRESS_ROW {
@@ -1920,13 +2570,54 @@ impl member_dns::Identity for WorkerDns {
         interface: &member_dns::OwnedInterface,
     ) -> member_dns::Result<member_dns::Ownership> {
         let p = if let Some(original) = &self.original {
-            original
-                .verify_live()
+            if original.exit_ack.get() {
+                let mut journal = self
+                    .journal
+                    .try_borrow_mut()
+                    .map_err(|_| member_dns::DnsError::Ownership)?;
+                if journal.current.scope != self.scope || journal.current.dns.is_none() {
+                    return Err(member_dns::DnsError::Ownership);
+                }
+                let p = original
+                    .exited_interface(&mut journal)
+                    .map_err(|_| member_dns::DnsError::Ownership)?
+                    .ok_or(member_dns::DnsError::Ownership)?;
+                // A residual MIB tuple alone cannot authorize DNS writes.
+                // Require the original Wintun's exact terminal PnP identity.
+                use super::member_carrier_provider as provider;
+                let name = worker_interface_name(&self.scope)
+                    .map_err(|_| member_dns::DnsError::Ownership)?;
+                let want = provider::Expected {
+                    guid: p.guid,
+                    luid: p.luid,
+                    index: p.index,
+                    name: name.clone(),
+                    description: "WireGuard Tunnel".into(),
+                    if_type: 53,
+                    tunnel_type: 0,
+                };
+                let mut seen = provider::native::interfaces(&want)
+                    .map_err(|_| member_dns::DnsError::Ownership)?;
+                seen.devices = provider::native::worker_devices(&provider::AbsenceTarget {
+                    guid: p.guid,
+                    name,
+                })
                 .map_err(|_| member_dns::DnsError::Ownership)?;
-            original
-                .interface
-                .get()
-                .ok_or(member_dns::DnsError::Ownership)?
+                let actual = provider::validate_phantom_reindex(&want, &seen)
+                    .map_err(|_| member_dns::DnsError::Ownership)?;
+                if actual.index != p.index {
+                    return Err(member_dns::DnsError::Ownership);
+                }
+                p
+            } else {
+                original
+                    .verify_live()
+                    .map_err(|_| member_dns::DnsError::Ownership)?;
+                original
+                    .interface
+                    .get()
+                    .ok_or(member_dns::DnsError::Ownership)?
+            }
         } else {
             let mut journal = self
                 .journal
@@ -2169,7 +2860,32 @@ impl PairControl for Control {
             .borrow_mut()
             .save(|r| r.process = self.original.process.get())?;
         self.original.start_attempted.set(true);
-        let reply=self.call(json!({"op":"start","name":format!("NeloWorker-{}",&self.scope.session_id[..8]),"guid":guid_text(self.original.requested),"dll_sha256":self.original.source.dll_sha256(),"mtu":params.mtu}),Duration::from_secs(30))?;
+        let request = json!({"op":"start","name":worker_interface_name(scope)?,"guid":guid_text(self.original.requested),"dll_sha256":self.original.source.dll_sha256(),"mtu":params.mtu});
+        let reply = match self.call(request, Duration::from_secs(30)) {
+            Err(error)
+                if error
+                    .get_ref()
+                    .is_some_and(|e| e.is::<StartRejectedBeforeAdapter>()) =>
+            {
+                #[cfg(test)]
+                {
+                    use super::member_worker_factory_native_tests::{take_stop_fault, StopFault};
+                    if take_stop_fault(StopFault::ExitAfterStartRejection) {
+                        self.original
+                            .terminate()
+                            .expect("terminate rejecting child");
+                        self.original
+                            .wait_exit(Instant::now() + STOP)
+                            .expect("observe exit of the original rejecting child");
+                    }
+                }
+                // The reply came over the original child's pipe. Keep it even
+                // if that child exits before Stop can authenticate the receipt.
+                self.original.start_rejected_before_adapter.set(true);
+                return Err(error);
+            }
+            other => other?,
+        };
         if reply["mtu"].as_u64() != Some(u64::from(params.mtu)) {
             return Err(failed());
         }
@@ -2195,8 +2911,12 @@ impl PairControl for Control {
             return Err(failed());
         }
         self.original.interface.set(Some(p));
+        #[cfg(test)]
+        super::member_worker_factory_native_tests::interrupt_start_interface_read(p.index);
         self.original.verify_live()?;
-        self.journal.borrow_mut().save(|r| r.interface = Some(p))?;
+        self.journal
+            .borrow_mut()
+            .save_with_receipt(true, |r| r.interface = Some(p))?;
         self.guard = Some(Rc::new(RefCell::new(checked(Guard::open(Model::empty(
             self.scope.clone(),
         )))?)));
@@ -2213,7 +2933,12 @@ impl PairControl for Control {
         if !params.dns.is_empty() {
             self.set_dns(&params.dns)?;
         }
-        let (values, physical) = self.route_values(&params, options)?;
+        let WorkerRoutePlan {
+            values,
+            physical,
+            common_routes,
+            common_physical,
+        } = self.route_values(&params, options)?;
         let binding =
             super::member_physical::capture(&[crate::member_physical::InterfaceIdentity {
                 index: p.index,
@@ -2249,11 +2974,13 @@ impl PairControl for Control {
         admitted.admitted = true;
         self.guard_transition(admitted, false)?;
         self.replace_dns_policy(options, Some((&params, &binding)))?;
-        self.attach_device(member, params, &binding)?;
+        self.attach_device(member, params, &binding, || {})?;
         self.call(
             json!({"op":"switch","slot":slot_index(member.slot)}),
             Duration::from_secs(1),
         )?;
+        self.common_routes = common_routes;
+        self.common_physical = common_physical;
         self.options = Some(options.clone());
         Ok(())
     }
@@ -2301,8 +3028,8 @@ impl PairControl for Control {
             .resolve_host(params.endpoint)
             .map_err(|_| failed())?
             .path;
-        super::member_physical::verify(&path, &owned)?;
-        let (mut values, active) = {
+        verify_bound_path(&mut self.routes, &path, &owned)?;
+        let (values, active) = {
             let journal = self.journal.borrow();
             let network = journal.current.network.read_view()?;
             if network.pending().is_some() || network.stopping() {
@@ -2313,23 +3040,28 @@ impl PairControl for Control {
                 network.recorded_active().ok_or_else(failed)?,
             )
         };
-        let desired = NetworkValue::Route(RouteValue {
+        let options = self.options.clone().ok_or_else(failed)?;
+        let route = RouteValue {
             destination: ipnet::IpNet::from(params.endpoint),
             scope: RouteScope::WindowsInterface(path.proof.identity.index),
             interface: path.proof.identity.index,
             gateway: path.row.route.gateway,
             metric: path.row.route.metric,
-        });
-        // Preserve A and all common routes. An existing exact physical row is
-        // evidence only; do not adopt it into our deletable owned set.
-        if desired != NetworkValue::Route(path.row.route.clone()) && !values.contains(&desired) {
+        };
+        let desired = NetworkValue::Route(route.clone());
+        // An existing exact physical row is evidence only. It never becomes
+        // a route that candidate rollback can delete.
+        let added_route = if route != path.row.route && !values.contains(&desired) {
             if values.iter().any(|old| old.key() == desired.key()) {
                 return Err(failed());
             }
-            values.push(desired);
-        }
-        {
+            Some(route)
+        } else {
+            None
+        };
+        let physical_before = {
             let mut physical = self.physical.borrow_mut();
+            let before = physical.len();
             if physical.iter().any(|old| {
                 old.proof.identity.index == path.proof.identity.index
                     && old.proof.identity != path.proof.identity
@@ -2342,20 +3074,54 @@ impl PairControl for Control {
                 }
                 physical.push(path.clone());
             }
+            before
+        };
+        // The staged physical lease is included in the capacity proof and
+        // can still be discarded without touching any protected record.
+        if let Err(error) = self
+            .routes
+            .as_ref()
+            .ok_or_else(failed)
+            .and_then(|routes| routes.check_candidate_route_capacity(added_route.as_ref()))
+        {
+            self.physical.borrow_mut().truncate(physical_before);
+            return Err(error);
         }
-        // Retain every new proof before effects, including ambiguous ACKs; an
-        // error is cleanup-only and the caller closes this SAME original pair.
         self.fenced = true;
-        super::member_physical::verify(&path, &owned)?;
-        self.routes
-            .as_mut()
-            .ok_or_else(failed)?
-            .select(active, values)?;
-        self.replace_dns_policy(
-            &self.options.clone().ok_or_else(failed)?,
-            Some((&params, &path)),
-        )?;
-        self.attach_device(member, params, &path)?;
+        self.journal.borrow_mut().retain_write_attempt = true;
+        let mut dns_attempted = false;
+        let mut attach_dispatched = false;
+        let prepared = (|| {
+            verify_bound_path(&mut self.routes, &path, &owned)?;
+            self.routes
+                .as_mut()
+                .ok_or_else(failed)?
+                .stage_candidate_route(active, added_route.as_ref())?;
+            dns_attempted = true;
+            self.replace_dns_policy(&options, Some((&params, &path)))?;
+            self.attach_device(member, params, &path, || attach_dispatched = true)
+        })();
+        if prepared.is_err()
+            && !attach_dispatched
+            && self.rpc.borrow().as_ref().is_some_and(|rpc| !rpc.failed)
+        {
+            // Before dispatch, the peer is untouched. A queued request may
+            // already have reached the worker even if its reply was lost.
+            if self
+                .rollback_candidate_network(
+                    active,
+                    added_route.as_ref(),
+                    physical_before,
+                    dns_attempted,
+                    &options,
+                )
+                .is_ok()
+            {
+                self.fenced = false;
+            }
+        }
+        self.journal.borrow_mut().retain_write_attempt = false;
+        prepared?;
         self.check_integrity()?;
         self.fenced = false;
         Ok(())
@@ -2384,31 +3150,51 @@ impl PairControl for Control {
         // Build from fresh physical rows with our deletable bypass rows removed.
         // Both installed crypto endpoints and the ordinary TUN data routes stay.
         self.fenced = true;
-        let (values, paths) = self.route_values(&params, options)?;
-        {
-            let mut retained = self.physical.borrow_mut();
-            for path in paths {
-                if retained.iter().any(|old| {
-                    old.proof.identity.index == path.proof.identity.index
-                        && old.proof.identity != path.proof.identity
-                }) {
-                    return Err(failed().into());
-                }
-                if !retained.contains(&path) {
-                    retained.push(path);
-                }
+        let WorkerRoutePlan {
+            values,
+            physical: paths,
+            common_routes,
+            common_physical,
+        } = self.route_values(&params, options).map_err(|error| {
+            // Discovery returns this marker only after cancelling its journal
+            // intent. No FIB rows were observed and the old plan is still live.
+            if error
+                .get_ref()
+                .is_some_and(|source| source.is::<WindowsRouteNotRead>())
+            {
+                self.fenced = false;
+                RouteRefreshError::Unchanged(error)
+            } else {
+                error.into()
             }
-            if retained.len() > crate::member_plan::MAX_ROUTES {
+        })?;
+        let mut retained = self.physical.borrow().clone();
+        for path in paths {
+            if retained.iter().any(|old| {
+                old.proof.identity.index == path.proof.identity.index
+                    && old.proof.identity != path.proof.identity
+            }) {
                 return Err(failed().into());
             }
+            if !retained.contains(&path) {
+                retained.push(path);
+            }
         }
-        self.fenced = true;
-        self.routes
-            .as_mut()
-            .ok_or_else(failed)?
-            .select(active, values)?;
+        if retained.len() > crate::member_plan::MAX_ROUTES {
+            return Err(failed().into());
+        }
+        let previous = std::mem::replace(&mut *self.physical.borrow_mut(), retained);
+        let routes = self.routes.as_mut().ok_or_else(failed)?;
+        if let Err(error) = routes.check_windows_route_plan_capacity(&values) {
+            *self.physical.borrow_mut() = previous;
+            self.fenced = false;
+            return Err(RouteRefreshError::Unchanged(error));
+        }
+        routes.select(active, values)?;
         self.check_integrity()?;
         self.replace_dns_policy(options, None)?;
+        self.common_routes = common_routes;
+        self.common_physical = common_physical;
         self.options = Some(options.clone());
         self.fenced = false;
         Ok(())
@@ -2488,10 +3274,11 @@ impl PairControl for Control {
             return Err(failed());
         }
         self.check_integrity()?;
-        self.routes
-            .as_mut()
-            .ok_or_else(failed)?
-            .retire_owned_route(active, (!shared).then_some(&retired))?;
+        let routes = self.routes.as_mut().ok_or_else(failed)?;
+        self.journal.borrow_mut().retain_write_attempt = true;
+        let retirement = routes.retire_owned_route(active, (!shared).then_some(&retired));
+        self.journal.borrow_mut().retain_write_attempt = false;
+        retirement?;
         self.check_integrity()?;
         self.members[index] = None;
         self.parameters[index] = None;
@@ -2670,7 +3457,8 @@ impl NativePair for Control {
                 .ok_or_else(failed)?
                 .verify(scope);
         }
-        let deadline = Instant::now() + STOP;
+        let stop_started = Instant::now();
+        let deadline = stop_started + STOP;
         let wake_interface_cleanup = |original: &Original| -> io::Result<()> {
             original.verify_process_exit()?;
             if absent(original.requested, original.interface.get())? {
@@ -2706,6 +3494,22 @@ impl NativePair for Control {
         };
         self.ready = false;
         self.fenced = true;
+        // A worker can exit between commands or after a fail-closed Stop.
+        // Read its original handle before trying any operation that requires it live.
+        let worker_exited =
+            self.original.start_attempted.get() && self.original.wait_exit(Instant::now()).is_ok();
+        if worker_exited {
+            self.rpc.borrow_mut().take();
+        }
+        let retrying_worker_shutdown =
+            self.rpc.borrow().is_none() && self.original.start_attempted.get();
+        // A protected-record conflict forbids route writes. Still reach the
+        // fail-closed worker shutdown if DATA withdrawal cannot be proved.
+        let mut error = {
+            let mut journal = self.journal.borrow_mut();
+            journal.retain_write_attempt = true;
+            journal.reconcile_write_for_stop().err()
+        };
         let closing_published = self.journal.borrow().initial_attempt.is_some();
         if closing_published {
             // This exception is only the retained first publication, before
@@ -2733,9 +3537,7 @@ impl NativePair for Control {
                 || record.stopped
                 || record.guard != Model::empty(self.scope.clone())
                 || record.guard_pending.is_some()
-                || network.current().next().is_some()
-                || network.pending().is_some()
-                || network.recorded_active().is_some()
+                || !network.is_empty()
                 || record.address.is_some()
                 || record.dns.is_some()
             {
@@ -2790,23 +3592,60 @@ impl NativePair for Control {
             journal.initial_attempt = None;
             journal.closing_attempt = None;
         }
-        let mut error = None;
         let mut withdrawn = false;
         if !closing_published {
-            if let Err(e) = self.journal.borrow_mut().save(|r| r.closing = true) {
-                error = Some(e);
+            let rejected = self.original.start_rejected_before_adapter.get();
+            let process = self.original.process.get();
+            if rejected {
+                // wait_exit already checked the exited child's proof and Job.
+                // A live child must still attest the same handles before CAS.
+                if !worker_exited {
+                    self.original.verify_live()?;
+                }
+                if process.is_none() || self.journal.borrow().current.process != process {
+                    return Err(failed());
+                }
+            }
+            let mark_closing = |record: &mut Record| {
+                record.closing = true;
+                if rejected {
+                    record.start_rejected_before_adapter = process;
+                }
+            };
+            let mut journal = self.journal.borrow_mut();
+            if let Err(write_error) = journal.save(mark_closing) {
+                error = Some(write_error);
+                // Confirm Closing before the remaining cleanup. Otherwise the
+                // unknown predecessor blocks withdrawal and causes forced exit
+                // before the original can restore its routes, DNS and address.
+                if let Err(e) = journal
+                    .reconcile_write_for_stop()
+                    .and_then(|_| journal.save(mark_closing))
+                {
+                    error = Some(e);
+                }
             }
         }
-        if let Some(guard) = &self.guard {
+        if let Some(guard) = self.guard.as_ref().filter(|_| !worker_exited) {
             let mut deny = guard.borrow().current.clone();
             deny.admitted = false;
             if deny.interface.is_some() {
                 match self.guard_transition(deny, false) {
                     Ok(()) => withdrawn = true,
-                    Err(e) => error = Some(e),
+                    Err(e) => {
+                        if !retrying_worker_shutdown {
+                            error = Some(e);
+                        }
+                        // An unconfirmed guard write cannot prove withdrawal.
+                        // Allow the independent cleanup to use an exact CAS.
+                        if let Err(e) = self.journal.borrow_mut().reconcile_write_for_stop() {
+                            error.get_or_insert(e);
+                        }
+                    }
                 }
             }
         }
+        let guard_finished = Instant::now();
         // DNS NextHop filters can pin MIB rundown too. Close this original
         // engine with ACK before waiting for exact interface absence.
         let mut dns_closed = true;
@@ -2816,7 +3655,22 @@ impl NativePair for Control {
                 error = Some(e);
             }
         }
+        let dns_policy_finished = Instant::now();
+        // Expire the same route budget used in production.
+        #[cfg(test)]
+        let deadline = super::member_worker_factory_native_tests::STOP_FAULT.with(|fault| {
+            if fault.get()
+                == Some(super::member_worker_factory_native_tests::StopFault::RouteBudgetExhausted)
+            {
+                fault.set(None);
+                Instant::now()
+            } else {
+                deadline
+            }
+        });
         if let Some(routes) = &mut self.routes {
+            // Keep the original route owner's in-memory native results. Its
+            // cleanup publishes them against the reconciled Worker bytes.
             #[cfg(test)]
             let interrupted = super::member_worker_factory_native_tests::STOP_FAULT.with(|fault| {
                 if fault.get()
@@ -2833,29 +3687,29 @@ impl NativePair for Control {
             if let Err(e) = if interrupted {
                 Err(failed())
             } else {
-                routes.cleanup()
+                routes.cleanup_until(deadline)
             } {
+                if withdrawn && e.kind() == io::ErrorKind::TimedOut && Instant::now() >= deadline {
+                    // DATA is withdrawn. Keep the live owner and its durable
+                    // route progress for the next Stop on this session.
+                    return Err(error.unwrap_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            crate::member_worker_stop::RetryWorkerStop,
+                        )
+                    }));
+                }
                 error = Some(e);
             }
         }
+        let routes_finished = Instant::now();
         if let Err(e) = Self::restore_dns(self.journal.clone(), Some(self.original.clone())) {
             error = Some(e);
         }
+        let dns_restore_finished = Instant::now();
         if let Err(e) = self.delete_address() {
             error = Some(e);
         }
-        // Exercise the real preserve/retry path without sleeping in native tests.
-        #[cfg(test)]
-        let deadline = super::member_worker_factory_native_tests::STOP_FAULT.with(|fault| {
-            if fault.get()
-                == Some(super::member_worker_factory_native_tests::StopFault::RouteBudgetExhausted)
-            {
-                fault.set(None);
-                Instant::now()
-            } else {
-                deadline
-            }
-        });
         // Cleanup needs this original live worker/interface. After DATA
         // withdrawal, preserve that prerequisite for the same scoped retry.
         if withdrawn
@@ -2870,11 +3724,22 @@ impl NativePair for Control {
             if self.rpc.borrow().is_some() {
                 // Local cleanup may exhaust this attempt. Return BEFORE consuming
                 // the RPC or terminating: the same retained owner retries Stop.
-                let budget = crate::member_worker_stop::graceful_stop_timeout(
-                    deadline,
-                    Instant::now(),
-                    withdrawn,
-                )?;
+                let now = Instant::now();
+                let budget =
+                    crate::member_worker_stop::graceful_stop_timeout(deadline, now, withdrawn)
+                        .inspect_err(|_| {
+                            super::install::record_service_message(
+                                "worker stop deferred",
+                                &format!(
+                                    "prepare_and_guard_ms={} dns_policy_ms={} routes_ms={} dns_restore_ms={} address_ms={}",
+                                    (guard_finished - stop_started).as_millis(),
+                                    (dns_policy_finished - guard_finished).as_millis(),
+                                    (routes_finished - dns_policy_finished).as_millis(),
+                                    (dns_restore_finished - routes_finished).as_millis(),
+                                    (now - dns_restore_finished).as_millis(),
+                                ),
+                            );
+                        })?;
                 match self.call(json!({"op":"stop","await_absence":false}), budget) {
                     Ok(reply)
                         if reply["closed"].as_bool() == Some(true)
@@ -2885,14 +3750,6 @@ impl NativePair for Control {
                     _ => {
                         error = Some(failed());
                     }
-                }
-            } else {
-                // No Start bytes were ever sent (e.g. Job assignment Err).
-                if let Err(e) = self.original.terminate() {
-                    error = Some(e);
-                }
-                if self.original.start_attempted.get() {
-                    error = Some(failed());
                 }
             }
             self.rpc.borrow_mut().take();
@@ -2908,31 +3765,35 @@ impl NativePair for Control {
         }
         // Static index filters may themselves pin MIB rundown. Original Child
         // exit (not interface absence) authorizes exact owned filter retirement.
-        let network_empty = {
+        let network_retired = {
             let journal = self.journal.borrow();
-            let network = journal.current.network.read_view()?;
-            network.current().next().is_none()
-                && network.pending().is_none()
-                && network.recorded_active().is_none()
+            journal.current.network.read_view()?.is_empty()
+                && journal.current.dns.is_none()
+                && journal.current.address.is_none()
         };
-        if self.original.verify_process_exit().is_ok()
-            && network_empty
-            && self.journal.borrow().current.dns.is_none()
-            && self.journal.borrow().current.address.is_none()
-            && self.guard.is_some()
+        if !network_retired {
+            // Owned filters can pin this interface until network cleanup succeeds.
+            // Waiting for its disappearance here would consume the whole retry.
+            return Err(error.unwrap_or_else(failed));
+        }
+        let mut cold_retirement = None;
+        if let Some(guard) = self
+            .guard
+            .clone()
+            .filter(|_| self.original.verify_process_exit().is_ok())
         {
-            if self
-                .guard
-                .as_ref()
-                .unwrap()
-                .borrow()
-                .current
-                .interface
-                .is_some()
-            {
+            if let Some(cold) = &self.cold_guard {
+                if cold.disposition() != (true, true, false) {
+                    return Err(failed());
+                }
+                if guard.borrow().verify_terminal(false).is_err() {
+                    cold_retirement = Some((guard.clone(), cold.clone()));
+                }
+            } else if guard.borrow().needs_retirement() {
                 if let Err(e) = self.guard_transition(Model::empty(self.scope.clone()), true) {
-                    error = Some(e);
-                    let guard = self.guard.as_ref().ok_or_else(failed)?.clone();
+                    if !retrying_worker_shutdown {
+                        error.get_or_insert(e);
+                    }
                     if guard.borrow().verify_terminal(true).is_err() {
                         checked(guard.borrow_mut().close(true, None))?;
                     }
@@ -2942,68 +3803,84 @@ impl NativePair for Control {
                         journal.retained = Some((self.original.clone(), guard.clone()));
                     }
                     self.journal.borrow_mut().verify()?;
-                    let cold = match &self.cold_guard {
-                        Some(cold) if cold.disposition() == (true, true, false) => cold.clone(),
-                        Some(_) => return Err(failed()),
-                        None => {
-                            let cold =
-                                checked(super::member_carrier_guard::issue_cold_static_cleanup(
-                                    self.scope.clone(),
-                                    self.journal.clone(),
-                                    |cold| {
-                                        self.cold_guard = Some(cold);
-                                        Ok(())
-                                    },
-                                ))?;
-                            checked(cold.cleanup(true))?;
-                            cold
-                        }
-                    };
-                    // Wake deferred Windows interface inventory retirement only
-                    // after the original worker and owned index filters close.
-                    // SCM success is a hint; exact absence still proves cleanup.
-                    wake_interface_cleanup(&self.original)?;
-                    while !absent(self.original.requested, self.original.interface.get())? {
-                        if Instant::now() >= deadline {
-                            return Err(failed());
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    self.journal.borrow_mut().retirement_verified = true;
-                    self.journal.borrow_mut().verify()?;
-                    checked(guard.borrow_mut().close(false, Some(cold.as_ref())))?;
-                    self.journal.borrow_mut().save(|r| {
-                        r.guard = Model::empty(r.scope.clone());
-                        r.guard_pending = None;
-                    })?;
+                    let cold = checked(super::member_carrier_guard::issue_cold_static_cleanup(
+                        self.scope.clone(),
+                        self.journal.clone(),
+                        |cold| {
+                            self.cold_guard = Some(cold);
+                            Ok(())
+                        },
+                    ))?;
+                    checked(cold.cleanup(true))?;
+                    cold_retirement = Some((guard.clone(), cold));
                 }
             }
-            if error.is_none()
-                && self
-                    .guard
-                    .as_ref()
-                    .unwrap()
-                    .borrow()
-                    .verify_terminal(false)
-                    .is_err()
+            if cold_retirement.is_none()
+                && error.is_none()
+                && guard.borrow().verify_terminal(false).is_err()
             {
-                if let Err(e) =
-                    checked(self.guard.as_ref().unwrap().borrow_mut().close(false, None))
-                {
+                if let Err(e) = checked(guard.borrow_mut().close(false, None)) {
                     error = Some(e);
                 }
             }
         }
-        if error.is_none()
-            && network_empty
-            && self.journal.borrow().current.dns.is_none()
-            && self.journal.borrow().current.address.is_none()
-            && self
-                .guard
-                .as_ref()
-                .is_none_or(|guard| guard.borrow().verify_terminal(false).is_ok())
+
+        let verify_retired_guard = || {
+            if let Some((guard, cold)) = &cold_retirement {
+                if cold.scope != *scope || cold.disposition() != (true, true, false) {
+                    return Err(failed());
+                }
+                checked(guard.borrow().verify_terminal(true))
+            } else if let Some(guard) = &self.guard {
+                checked(guard.borrow().verify_terminal(false))
+            } else {
+                Ok(())
+            }
+        };
+        // A failed initial identity check or publication can leave only the
+        // original pipe receipt. It permits checking the original Child's exit
+        // and exact adapter absence below. PnP removal needs the protected tuple.
+        let unpublished_interface = self.original.interface.get().is_some()
+            && self.journal.borrow().current.interface.is_none();
+        if !unpublished_interface
+            && (cold_retirement.is_some() || error.is_none())
+            && verify_retired_guard().is_ok()
         {
-            wake_interface_cleanup(&self.original)?;
+            // The worker acknowledges closing its handle with await_absence=false.
+            // Windows may still retain its exact phantom, even after the MIB row disappears.
+            if let Some(proof) = self.original.interface.get() {
+                let name = worker_interface_name(scope)?;
+                let expected = self.journal.borrow().expected.clone();
+                let authorize = || {
+                    self.original.verify_process_exit()?;
+                    verify_retired_guard()?;
+                    let mut journal = self.journal.borrow_mut();
+                    journal.verify()?;
+                    if journal.expected != expected
+                        || !journal.current.closing
+                        || journal.current.scope != *scope
+                        || journal.current.interface != Some(proof)
+                        || journal.current.dns.is_some()
+                        || journal.current.address.is_some()
+                        || !journal.current.network.read_view()?.is_empty()
+                    {
+                        return Err(failed());
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    Ok(())
+                };
+                authorize()?;
+                super::member_worker_factory::remove_terminal_wintun(
+                    proof, &name, true, authorize,
+                )?;
+            }
+            // Waking NetSetupSvc can advance deferred inventory retirement.
+            // Exact absence is still required for completion.
+            if !self.original.start_rejected_before_adapter.get() {
+                wake_interface_cleanup(&self.original)?;
+            }
         }
         loop {
             match self.original.verify_exit() {
@@ -3016,8 +3893,24 @@ impl NativePair for Control {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+        self.journal.borrow().current.verify_device_absent()?;
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if let Some((guard, cold)) = cold_retirement {
+            self.journal.borrow_mut().retirement_verified = true;
+            self.journal.borrow_mut().verify()?;
+            checked(guard.borrow_mut().close(false, Some(cold.as_ref())))?;
+            self.journal.borrow_mut().save(|r| {
+                r.guard = Model::empty(r.scope.clone());
+                r.guard_pending = None;
+            })?;
+        }
         if let Some(e) = error {
             return Err(e);
+        }
+        if let Some(guard) = &self.guard {
+            checked(guard.borrow().verify_terminal(false))?;
         }
         self.journal.borrow_mut().save(|r| {
             r.stopped = true;
