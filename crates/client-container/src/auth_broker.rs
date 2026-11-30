@@ -786,7 +786,10 @@ impl AuthBroker {
             (ticket, refresh)
         };
         self.recheck_ticket(&ticket).await?;
-        let response = self.api.legacy_refresh(refresh).await?;
+        let response = self.api.legacy_refresh(refresh).await;
+        let response = self
+            .transition_refresh_response(&ticket, allowed_transition, response)
+            .await?;
         let _state = self.state.lock().await;
         let mut auth = self.fenced(&ticket)?;
         let expected = auth
@@ -884,7 +887,10 @@ impl AuthBroker {
             (ticket, refresh)
         };
         self.recheck_ticket(&ticket).await?;
-        let response = self.api.refresh(refresh).await?;
+        let response = self.api.refresh(refresh).await;
+        let response = self
+            .transition_refresh_response(&ticket, Some(operation_id), response)
+            .await?;
         let _state = self.state.lock().await;
         let mut auth = self.fenced(&ticket)?;
         let confirmed = response.device.confirmed_identity()?;
@@ -922,6 +928,38 @@ impl AuthBroker {
         authority.dispatch_state = TransitionDispatchStateV1::DispatchIntent;
         self.save_transition_write(&auth)?;
         Ok(())
+    }
+
+    async fn transition_refresh_response(
+        &self,
+        ticket: &BrokerRequestV1,
+        transition: Option<&str>,
+        response: Result<TokenResponse, ClientApiError>,
+    ) -> Result<TokenResponse, BrokerError> {
+        let credential_rejected = matches!(
+            &response,
+            Err(ClientApiError::Api { status, code, .. }) if status.as_u16() == 401
+                && matches!(code.as_str(), "invalid_refresh_token" | "refresh_token_reused")
+        );
+        let Some(operation_id) = transition.filter(|_| credential_rejected) else {
+            return Ok(response?);
+        };
+        let _state = self.state.lock().await;
+        let mut auth = self.fenced(ticket)?;
+        let meta = auth.broker.as_mut().ok_or(BrokerError::RecoveryRequired)?;
+        let authority = meta
+            .transition_authorities
+            .iter_mut()
+            .find(|entry| entry.reconcile_operation_id == operation_id)
+            .filter(|entry| {
+                entry.dispatch_state == TransitionDispatchStateV1::InvalidAccessRejected
+            })
+            .ok_or(BrokerError::RecoveryRequired)?;
+        // Keep the exact source authority for the normal, scoped logout path.
+        authority.dispatch_state = TransitionDispatchStateV1::RefreshRejected;
+        meta.pending_request = None;
+        self.save_transition_write(&auth)?;
+        Err(BrokerError::RefreshRejected)
     }
 
     pub async fn reconcile_transition(
@@ -985,6 +1023,9 @@ impl AuthBroker {
                     Self::match_transition_authority(authority, &frozen)?;
                     authority.dispatch_state
                 };
+                if state == TransitionDispatchStateV1::RefreshRejected {
+                    return Err(BrokerError::RefreshRejected);
+                }
                 if state == TransitionDispatchStateV1::InvalidAccessRejected {
                     let authority = &auth
                         .broker
@@ -2572,10 +2613,27 @@ impl AuthBroker {
             let (ticket, request) = {
                 let _state = self.state.lock().await;
                 let mut auth = self.load()?;
-                let Some(mut ticket) = auth.broker.as_ref().and_then(|m| m.pending_request.clone())
-                else {
+                let Some(meta) = auth.broker.as_ref() else {
                     return Ok(());
                 };
+                let Some(mut ticket) = meta.pending_request.clone() else {
+                    return Ok(());
+                };
+                // Older builds retain a non-idempotent refresh ticket when the
+                // transition cannot finish. Keep that evidence for scoped logout.
+                if matches!(
+                    ticket.kind,
+                    BrokerRequestKind::Refresh | BrokerRequestKind::LegacyRefresh
+                ) && ticket.refresh.is_none()
+                    && Self::owns_ticket(&auth, &ticket)
+                    && meta.transition_authorities.iter().any(|authority| {
+                        authority.dispatch_state == TransitionDispatchStateV1::InvalidAccessRejected
+                            && authority.superseded_by.is_none()
+                            && Self::match_current_transition_scope(&auth, authority).is_ok()
+                    })
+                {
+                    return Err(BrokerError::AuthenticationOutcomeUnknown);
+                }
                 if ticket.kind != BrokerRequestKind::Refresh {
                     return Ok(());
                 }

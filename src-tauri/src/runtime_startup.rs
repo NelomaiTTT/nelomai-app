@@ -23,6 +23,7 @@ pub(crate) async fn request_ready(
                     PrivateError::Service => "runtime_admission_service_unavailable",
                     PrivateError::RefreshPending => "auth_refresh_pending",
                     PrivateError::RefreshRejected => "auth_refresh_rejected",
+                    PrivateError::OutcomeUnknown => "auth_recovery_required",
                     _ => "runtime_admission_rejected",
                 }),
             );

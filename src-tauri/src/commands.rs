@@ -2959,7 +2959,7 @@ pub async fn app_login(
             now_unix(),
         )),
         async {
-            #[cfg(any(target_os = "android", windows))]
+            #[cfg(any(target_os = "android", desktop))]
             {
                 let owner =
                     app.state::<Arc<nelomai_client_container::ipc::PrivateRuntimeAuthClient>>();

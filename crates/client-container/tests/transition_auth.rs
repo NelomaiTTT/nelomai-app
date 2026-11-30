@@ -444,6 +444,7 @@ struct Panel {
     reject_bootstrap_access: AtomicUsize,
     fail_bootstrap: AtomicUsize,
     fail_refresh: AtomicUsize,
+    reject_refresh: AtomicUsize,
     bound_refresh: AtomicUsize,
     hold_refresh: AtomicUsize,
     refresh_entered: Notify,
@@ -490,14 +491,20 @@ async fn bootstrap(
 async fn refresh(
     State(state): State<Arc<Panel>>,
     Json(_): Json<Value>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     state.refresh_calls.fetch_add(1, Ordering::SeqCst);
     if state.hold_refresh.load(Ordering::SeqCst) == 1 {
         state.refresh_entered.notify_one();
         state.refresh_release.notified().await;
     }
     if state.fail_refresh.load(Ordering::SeqCst) == 1 {
-        return Err(StatusCode::BAD_GATEWAY);
+        return Err((StatusCode::BAD_GATEWAY, Json(Value::Null)));
+    }
+    if state.reject_refresh.load(Ordering::SeqCst) == 1 {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"request_id":"r","code":"refresh_token_reused","message":"revoked"})),
+        ));
     }
     Ok(Json(
         json!({"api_version":"1","request_id":"r","token_type":"Bearer",
@@ -943,7 +950,9 @@ async fn panel(state: Arc<Panel>) -> (nelomai_client_api::ClientApi, tokio::task
             "/api/client/v1/auth/refresh-recoverable",
             post(
                 |state: State<Arc<Panel>>, Json(body): Json<Value>| async move {
-                    let Json(mut reply) = refresh(state, Json(body.clone())).await?;
+                    let Json(mut reply) = refresh(state, Json(body.clone()))
+                        .await
+                        .map_err(|(status, _)| status)?;
                     let mut device = body["source_identity"].clone();
                     device["id"] = body["device_id"].clone();
                     device["name"] = json!("synthetic");
@@ -1310,6 +1319,44 @@ async fn bound_uncertain_dispatch_recovers_without_rotating_its_proof() {
 }
 
 #[tokio::test]
+async fn rejected_transition_refresh_remains_actionable_after_restart() {
+    for bound in [false, true] {
+        let state = Arc::new(Panel::default());
+        state.reject_reconcile_access.store(1, Ordering::SeqCst);
+        state.reject_refresh.store(1, Ordering::SeqCst);
+        let (api, server) = panel(state.clone()).await;
+        let store = if bound {
+            enrolled_store()
+        } else {
+            legacy_store()
+        };
+        let broker = AuthBroker::new(api.clone(), store.clone(), Arc::new(Stop)).unwrap();
+        let source = broker.transition_source().await.unwrap();
+        let frozen = FrozenReconcileRequest::new(reconcile_request(&source), &source).unwrap();
+        assert!(matches!(
+            broker.reconcile_transition(frozen.clone()).await,
+            Err(BrokerError::RefreshRejected)
+        ));
+        drop(broker);
+
+        let saved = store.load().unwrap().unwrap();
+        let meta = saved.broker.as_ref().unwrap();
+        assert!(meta.pending_request.is_none());
+        assert_eq!(meta.transition_authorities.len(), 1);
+        let broker = AuthBroker::new(api, store.clone(), Arc::new(Stop)).unwrap();
+        broker.recover_pending_refresh().await.unwrap();
+        assert!(matches!(
+            broker.reconcile_transition(frozen).await,
+            Err(BrokerError::RefreshRejected)
+        ));
+        assert_eq!(state.refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state.reconcile_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.load().unwrap().unwrap(), saved);
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn lost_bound_refresh_response_keeps_pending_ticket_and_never_rotates_again() {
     let state = Arc::new(Panel::default());
     state.bound_refresh.store(1, Ordering::SeqCst);
@@ -1348,6 +1395,10 @@ async fn lost_bound_refresh_response_keeps_pending_ticket_and_never_rotates_agai
     );
     state.fail_refresh.store(0, Ordering::SeqCst);
     let broker = AuthBroker::new(api, store.clone(), Arc::new(Stop)).unwrap();
+    assert!(matches!(
+        broker.recover_pending_refresh().await,
+        Err(BrokerError::AuthenticationOutcomeUnknown)
+    ));
     assert!(broker.reconcile_transition(frozen).await.is_err());
     assert_eq!(state.refresh_calls.load(Ordering::SeqCst), 1);
     assert_eq!(before, store.load().unwrap().unwrap());
@@ -1812,6 +1863,10 @@ async fn unknown_transition_legacy_refresh_never_resends_the_rejected_bearer() {
     drop(broker);
 
     let reopened = AuthBroker::new(api, store, Arc::new(Stop)).unwrap();
+    assert!(matches!(
+        reopened.recover_pending_refresh().await,
+        Err(BrokerError::AuthenticationOutcomeUnknown)
+    ));
     assert!(matches!(
         reopened.reconcile_transition(frozen).await,
         Err(BrokerError::RecoveryRequired)

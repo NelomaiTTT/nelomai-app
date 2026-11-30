@@ -368,13 +368,21 @@ impl PrivateOwnerCommands for HostCommands {
                     crate::SwitchError::Broker(crate::BrokerError::RefreshRejected) => {
                         PrivateError::RefreshRejected
                     }
+                    crate::SwitchError::Broker(
+                        crate::BrokerError::AuthenticationOutcomeUnknown,
+                    ) => PrivateError::OutcomeUnknown,
                     _ => PrivateError::RecoveryRequired,
                 })?;
                 self.updater.recover(Some(recovery_deadline)).await?;
                 self.coordinator
                     .before_tunnel_start_until(recovery_deadline)
                     .await
-                    .map_err(|_| PrivateError::RecoveryRequired)?;
+                    .map_err(|error| match error {
+                        crate::SwitchError::Broker(crate::BrokerError::RefreshRejected) => {
+                            PrivateError::RefreshRejected
+                        }
+                        _ => PrivateError::RecoveryRequired,
+                    })?;
                 let active = timeout_at(deadline, broker.observe())
                     .await
                     .map_err(|_| PrivateError::RecoveryRequired)?
