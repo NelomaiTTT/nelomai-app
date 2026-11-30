@@ -1,5 +1,7 @@
 // Portable selector only: no native API or host discovery.
 use nelomai_windows_service::member_routes;
+// The test copy leaves the Windows worker's helpers to the production module.
+#[cfg_attr(windows, allow(dead_code))]
 #[path = "../src/member_physical.rs"]
 mod member_physical;
 use member_physical::*;

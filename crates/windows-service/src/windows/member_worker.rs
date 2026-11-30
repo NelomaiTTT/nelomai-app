@@ -786,7 +786,6 @@ impl Journal {
                     match code {
                         ERROR_NOT_FOUND => (),
                         0 if !clearing_absent_dns && !absence_only && !self.retirement_verified => {
-                            ()
                         }
                         ERROR_FILE_NOT_FOUND => self.current.confirm_missing_dns_file(p)?,
                         _ => return Err(failed()),
