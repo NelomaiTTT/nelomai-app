@@ -1008,12 +1008,13 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                     .target
                     .retain(|entry| !observed.contains(&entry.current.key()));
             }
-            checkpoint
-                .route_intents
-                .extend(expected.iter().zip(&keys).filter_map(|(value, key)| {
-                    key.is_windows_route()
-                        .then(|| RouteIntent::new(Some(value), None))
-                }));
+            checkpoint.route_intents.extend(
+                expected
+                    .iter()
+                    .zip(&keys)
+                    .filter(|(_, key)| key.is_windows_route())
+                    .map(|(value, _)| RouteIntent::new(Some(value), None)),
+            );
             if let Err(error) = self.store.save(&checkpoint) {
                 // No observation was dispatched. Only this live owner knows
                 // that the failed publication did not disprove its old rows.

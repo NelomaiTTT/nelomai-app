@@ -9400,19 +9400,21 @@ async fn reconstructed_stop_reconciles_a_legacy_blocking_receipt_for_reused_leas
         core.bootstrap_without_refresh(1_700_000_000).await.unwrap();
         let outcome = core.retry_pending_stop_cleanup().await;
         assert_eq!(outcome.is_ok(), verified, "{outcome:?}");
-        let requests = api.reconcile_requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].operation_id, pending.operation_id);
-        assert_eq!(
-            requests[0].kind,
-            nelomai_contracts::OperationKind::RedundantStop
-        );
-        assert_eq!(requests[0].contract_version, 2);
-        assert!(!requests[0].cancel_if_absent);
-        assert_eq!(
-            requests[0].request_fingerprint,
-            "6e5fd471fc45541cd12c36eb354c9342208214ad9055514998d3cbce4920e5fb"
-        );
+        {
+            let requests = api.reconcile_requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].operation_id, pending.operation_id);
+            assert_eq!(
+                requests[0].kind,
+                nelomai_contracts::OperationKind::RedundantStop
+            );
+            assert_eq!(requests[0].contract_version, 2);
+            assert!(!requests[0].cancel_if_absent);
+            assert_eq!(
+                requests[0].request_fingerprint,
+                "6e5fd471fc45541cd12c36eb354c9342208214ad9055514998d3cbce4920e5fb"
+            );
+        }
         assert_eq!(core.state().await.connection, Some(successor));
         assert_eq!(
             store.load().unwrap().unwrap().pending_compensation_stop,
@@ -15531,14 +15533,15 @@ async fn cancelled_desktop_start_with_legacy_panel_stop_retires_the_previous_war
     );
     assert!(tunnel.commands.lock().unwrap().is_empty());
     assert!(api.reconcile_requests.lock().unwrap().is_empty());
-    let requests = api.redundant_stop_requests.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(
-        requests[0].session_id,
-        "20000000-0000-4000-8000-000000000001"
-    );
-    assert_eq!(requests[0].lease_id, "20000000-0000-4000-8000-000000000002");
-    drop(requests);
+    {
+        let requests = api.redundant_stop_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].session_id,
+            "20000000-0000-4000-8000-000000000001"
+        );
+        assert_eq!(requests[0].lease_id, "20000000-0000-4000-8000-000000000002");
+    }
     assert_eq!(core.state().await.phase, Phase::Ready);
 
     let stored = store.value.lock().unwrap().clone();
