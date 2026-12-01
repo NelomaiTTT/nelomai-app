@@ -1,20 +1,19 @@
-# Runtime artifacts — current 0.3.0 packaging (2026-09-20)
+# Runtime artifacts — unified 0.5.0 packaging
 
-Current release workflow produces latest **0.3.0** plus the already published
-stable **0.2.20**. It downloads stable from `NelomaiTTT/nelomai-app` release
-`v0.2.20`; `scripts/release-candidate-gates.py` pins its source and root SHA-256.
-Signing and native staging independently verify that root and preserve its
-archives, manifests, signatures and extracted payload bytes. Android links the
-archived stable AAR instead of rebuilding it for the installed stable slot.
+`release.yml` builds **0.5.0** with `release_scope=all` for Android, Linux,
+macOS and Windows. Each installer contains only the latest slot. The public
+release also carries the signed runtime set for all four targets, including the
+namespaced Android AAR and libraries for a future stable slot.
 
-New namespaced 0.3.0 runtime artifacts are still built for the existing release
-asset set (possible future stable); they are **not** the installed stable slot.
-The historical synthetic 0.2.21 acceptance path remains a fixture, not the 0.3.0
-shipping path. Build-only uses test trust; installation over production requires
-`sign_candidate` (or `build_and_publish`) and the existing Android certificate.
+Before preparing **0.5.1**, pin the verified public `v0.5.0` source commit and
+the SHA-256 of its signed release-set manifest in
+`scripts/release-candidate-gates.py`. Signing and native staging verify that
+set and retain the original archive bytes. Android links the archived stable
+AAR. Installation over production requires a release-trust build and the
+existing Android certificate.
 
 The sections below describe the original artifact mechanism and historical
-0.2.16 examples; they do not override the current stable/source pins above.
+0.2.16 examples.
 
 ## Historical: immutable 0.2.16 runtime artifacts
 

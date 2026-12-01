@@ -17,10 +17,18 @@ import scripts.tests.test_runtime_release_set as release_fixtures
 
 class ReleaseSimplificationTest(ArtifactFixture):
     def test_shipping_only_finalizer_produces_complete_publishable_file_set(self):
-        self.check_finalizer("all")
+        self.check_finalizer("all", "0.3.16")
 
     def test_android_only_finalizer_preserves_exact_signatures_and_inventory(self):
-        self.check_finalizer("android")
+        self.check_finalizer("android", "0.3.16")
+
+    def test_unified_finalizer_keeps_android_and_signed_dmg_in_same_release(self):
+        self.check_finalizer("all", "0.5.0")
+        candidate = self.root / "finalized/candidate"
+        self.assertEqual(len(json.loads((candidate / "candidate-inventory.json").read_bytes())["assets"]), 23)
+        self.assertTrue((candidate / "nelomai-0.5.0-android-aarch64.apk").is_file())
+        self.assertTrue((candidate / "nelomai-0.5.0-macos-aarch64.dmg.sig").is_file())
+        self.assertFalse((candidate / "nelomai-0.5.0-macos-aarch64.app.tar.gz").exists())
 
     def test_bridge_finalizer_preserves_archive_and_adds_dmg_to_signed_manifest(self):
         self.check_finalizer("desktop", "0.4.1")

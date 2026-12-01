@@ -21,8 +21,11 @@ STABLE_ARCHIVE_SOURCE = "44cad72fc9579012d7fbb26c174ffbc50f12660c"
 def download(output, public_key):
     if output.exists() or output.is_symlink():
         raise ValueError("immutable confirmed stable output exists")
+    if not gates.requires_confirmed_stable(gates.VERSION):
+        raise ValueError(f"{gates.VERSION} does not embed a confirmed stable release-set")
+    gates.require_confirmed_stable_pins()
     output.parent.mkdir(parents=True, exist_ok=True)
-    if gates.STABLE_VERSION == "0.3.11":
+    if gates.STABLE_VERSION in ("0.3.11", "0.5.0"):
         with tempfile.TemporaryDirectory(prefix=".confirmed-stable-", dir=output.parent) as temporary:
             staged = Path(temporary) / "release"
             subprocess.run(["gh", "release", "download", "v" + gates.STABLE_VERSION,

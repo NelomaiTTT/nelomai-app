@@ -192,13 +192,13 @@ def assert_windows_release_member_file_gate(workflow: dict) -> None:
     test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
     test -z "$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)"
     case "$RELEASE_SCOPE:$RELEASE_VERSION" in
-      android:0.3.*|all:0.3.*|desktop:0.4.*) ;;
+      android:0.3.*|all:0.3.*|desktop:0.4.*|all:0.5.*) ;;
       *) echo "Release scope does not match the release version" >&2; exit 1 ;;
     esac
     python - <<'PY'
     import os
     lines = [line.strip() for line in os.environ["RELEASE_NOTES"].splitlines() if line.strip()]
-    if os.environ["RELEASE_SCOPE"] == "desktop" and (not lines or any(not line.startswith("- ") or not line[2:].strip() for line in lines)):
+    if (os.environ["RELEASE_SCOPE"] == "desktop" or os.environ["RELEASE_VERSION"].startswith("0.5.")) and (not lines or any(not line.startswith("- ") or not line[2:].strip() for line in lines)):
         raise SystemExit("release_notes: required nonempty bullet list (- пункт)")
     PY
 -
@@ -221,6 +221,10 @@ def assert_windows_release_member_file_gate(workflow: dict) -> None:
 -
   name: "Native final payloads; ephemeral draft signatures only"
   if: "matrix.platform != 'windows'"
+  env:
+    NELOMAI_FIREBASE_APPLICATION_ID: "${{ matrix.platform == 'android' && (inputs.mode == 'sign_candidate' || inputs.mode == 'build_and_publish') && secrets.NELOMAI_FIREBASE_APPLICATION_ID || '' }}"
+    NELOMAI_FIREBASE_API_KEY: "${{ matrix.platform == 'android' && (inputs.mode == 'sign_candidate' || inputs.mode == 'build_and_publish') && secrets.NELOMAI_FIREBASE_API_KEY || '' }}"
+    NELOMAI_FIREBASE_PROJECT_ID: "${{ matrix.platform == 'android' && (inputs.mode == 'sign_candidate' || inputs.mode == 'build_and_publish') && secrets.NELOMAI_FIREBASE_PROJECT_ID || '' }}"
   run: |
     extra=()
     if [ "$PLATFORM" = android ]; then

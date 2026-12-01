@@ -13,7 +13,10 @@ from scripts.tests.test_runtime_artifact import ROOT, module
 class DmgReleaseTransitionTest(unittest.TestCase):
     def test_bridge_retains_archive_and_later_release_has_only_dmg_installer(self):
         gates = module("release-candidate-gates")
-        for version, archive in (("0.4.0", True), ("0.4.1", True), ("0.4.2", False), ("0.5.0", False), ("1.0.0", False)):
+        for version, archive, android, asset_count in (
+            ("0.4.0", True, False, 18), ("0.4.1", True, False, 18), ("0.4.2", False, False, 17),
+            ("0.5.0", False, True, 23), ("1.0.0", False, False, 17),
+        ):
             with self.subTest(version=version):
                 expected = {
                     ("linux", "x86_64", "appimage"): f"nelomai-{version}-linux-x86_64.AppImage",
@@ -22,13 +25,15 @@ class DmgReleaseTransitionTest(unittest.TestCase):
                 }
                 if archive:
                     expected[("macos", "aarch64", "app")] = f"nelomai-{version}-macos-aarch64.app.tar.gz"
+                if android:
+                    expected[("android", "aarch64", "apk")] = f"nelomai-{version}-android-aarch64.apk"
                 self.assertEqual(gates.updater_packages(version), expected)
                 assets = gates.publication_assets(version)
-                self.assertEqual(len(assets), 18 if archive else 17)
+                self.assertEqual(len(assets), asset_count)
                 self.assertEqual(f"nelomai-{version}-macos-aarch64.app.tar.gz" in assets, archive)
                 self.assertIn(f"nelomai-{version}-macos-aarch64.dmg.sig", assets)
                 # Runtime archives are consumed as future stable inputs.
-                for platform, architecture in (("macos", "aarch64"), ("windows", "x86_64"), ("linux", "x86_64")):
+                for platform, architecture in {(p, a) for p, a, _ in expected}:
                     self.assertIn(f"nelomai-runtime-{version}-{platform}-{architecture}.zip", assets)
         for version in ("0.4.2-beta.1", "v0.4.2", "0.4", "0.04.2", "unknown"):
             with self.subTest(version=version), self.assertRaises(ValueError):

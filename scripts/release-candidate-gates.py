@@ -23,7 +23,12 @@ import zipfile
 
 BASE = "632cc4b40872c559a75e5d7104b72bae17ac91c3"
 VERSION = json.loads((Path(__file__).resolve().parents[1] / "package.json").read_text())["version"]
-if VERSION.startswith("0.4."):
+if VERSION.startswith("0.5."):
+    STABLE_VERSION = "0.5.0"
+    # Pin these from the verified public 0.5.0 release before preparing 0.5.1.
+    STABLE_SOURCE = None
+    STABLE_ROOT_SHA256 = None
+elif VERSION.startswith("0.4."):
     STABLE_VERSION = "0.3.11"
     STABLE_SOURCE = "c6bb7a719846c11edfb7d058f19e2da99837aad7"
     STABLE_ROOT_SHA256 = "deb059042cfb1ac7357c5855711e7b2616f7332ed0a19522470f20f6634cde2f"
@@ -46,9 +51,25 @@ PACKAGE_NAMES = {
 MACOS_DMG_NAME = f"nelomai-{VERSION}-macos-aarch64.dmg"
 
 
+def requires_confirmed_stable(version):
+    return version not in ("0.2.20", "0.5.0")
+
+
+def require_confirmed_stable_pins():
+    if not STABLE_SOURCE or not STABLE_ROOT_SHA256:
+        raise ValueError(f"pin the verified public {STABLE_VERSION} source SHA and release-set SHA-256")
+    full_source(STABLE_SOURCE)
+    if not re.fullmatch(r"[0-9a-f]{64}", STABLE_ROOT_SHA256):
+        raise ValueError("invalid confirmed stable release-set SHA-256")
+
+
 def release_targets(scope="all", version=None):
     version = VERSION if version is None else version
     desktops = (("linux", "x86_64"), ("macos", "aarch64"), ("windows", "x86_64"))
+    if version.startswith("0.5."):
+        if scope == "all":
+            return (("android", "aarch64"), *desktops)
+        raise ValueError("0.5.x requires a combined four-platform release")
     desktop_version = tuple(map(int, version.split("."))) >= (0, 4)
     if desktop_version:
         if scope in ("all", "desktop"):

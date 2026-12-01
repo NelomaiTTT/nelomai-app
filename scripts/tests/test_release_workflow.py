@@ -480,7 +480,8 @@ class ReleaseWorkflowTest(unittest.TestCase):
         expression = expression.replace("&&", " and ").replace("||", " or ")
         expression = re.sub(r"!(?!=)", " not ", expression)
         return eval(expression.strip(), {"__builtins__": {}}, {
-            "inputs": SimpleNamespace(mode=mode, candidate_run_id="42", release_scope="desktop", source_sha="a" * 40),
+            "inputs": SimpleNamespace(mode=mode, candidate_run_id="42", version="0.4.6",
+                                      release_scope="desktop", source_sha="a" * 40),
             "github": SimpleNamespace(run_id="99", repository="NelomaiTTT/nelomai-app", ref="refs/heads/main", event_name="workflow_dispatch", sha="a" * 40),
             "needs": SimpleNamespace(finalize=SimpleNamespace(result=result, outputs=SimpleNamespace(
                 artifact_id="123", inventory_sha256="a" * 64))),
@@ -491,7 +492,8 @@ class ReleaseWorkflowTest(unittest.TestCase):
                 "NELOMAI_MACOS_SIGNING_P12_BASE64", "NELOMAI_MACOS_SIGNING_P12_PASSWORD",
                 "ANDROID_KEY_ALIAS", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_PASSWORD")}),
             "always": lambda: True, "cancelled": lambda: cancelled,
-            "fromJSON": json.loads, "toJSON": json.dumps, **(context or {}),
+            "fromJSON": json.loads, "toJSON": json.dumps,
+            "startsWith": str.startswith, **(context or {}),
         })
 
     def test_windows_candidate_build_and_package_use_hosted_runners(self):
@@ -539,24 +541,38 @@ class ReleaseWorkflowTest(unittest.TestCase):
     def test_finalization_consumes_only_common_signed_macos_artifact(self):
         jobs = self.workflow()["jobs"]
         self.assertIn("macos_common_sign", jobs["finalize"]["needs"])
-        downloads = [s["with"] for s in jobs["finalize"]["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
-        signed = [d for d in downloads if d.get("name") == "signed-common-macos"]
-        self.assertEqual(signed, [{"name": "signed-common-macos", "path": "packages/macos"}])
+        signed = next(s for s in jobs["finalize"]["steps"] if s.get("with", {}).get("name") == "signed-common-macos")
+        self.assertEqual(signed["with"]["path"], "packages/macos")
         # Execute the actual platform separation shell in a scratch tree. The
         # unsigned macOS artifact must not be moved into the final input.
         step = next(s for s in jobs["finalize"]["steps"] if s.get("name") == "Keep platform and purpose separation")
-        import tempfile
-        from pathlib import Path
-        with tempfile.TemporaryDirectory() as tmp:
-            for platform in ("macos", "linux", "windows", "android"):
-                p = Path(tmp) / "package-downloads" / ("packages-" + platform)
-                p.mkdir(parents=True)
-                (p / "marker").write_text(platform)
-            subprocess.run(["bash", "-eu", "-c", step["run"]], cwd=tmp, check=True,
-                           env={**os.environ, "RELEASE_SCOPE": "desktop"})
-            self.assertFalse((Path(tmp) / "packages/macos").exists())
-            for platform in ("linux", "windows"):
-                self.assertEqual((Path(tmp) / "packages" / platform / "marker").read_text(), platform)
+        for scope, version, packages, uses_signed_macos in (
+            ("desktop", "0.4.6", {"linux", "windows"}, True),
+            ("all", "0.5.0", {"android", "linux", "windows"}, True),
+            ("all", "0.3.16", {"android", "linux", "macos", "windows"}, False),
+            ("android", "0.3.16", {"android"}, False),
+        ):
+            with self.subTest(scope=scope, version=version), tempfile.TemporaryDirectory() as tmp:
+                context = {"inputs": SimpleNamespace(mode="sign_candidate", release_scope=scope,
+                                                     version=version, source_sha="a" * 40)}
+                for condition in (jobs["macos_common_sign"]["if"], signed["if"]):
+                    self.assertEqual(self.expression(condition, mode="sign_candidate", context=context), uses_signed_macos)
+                for result in ("success", "failure", "skipped"):
+                    needs = SimpleNamespace(native_packages=SimpleNamespace(result="success"),
+                                            sign=SimpleNamespace(result="success"),
+                                            macos_common_sign=SimpleNamespace(result=result))
+                    self.assertEqual(self.expression(jobs["finalize"]["if"], mode="sign_candidate",
+                        context={**context, "needs": needs}), result == "success" or not uses_signed_macos)
+                for platform in ("macos", "linux", "windows", "android"):
+                    p = Path(tmp) / "package-downloads" / ("packages-" + platform)
+                    p.mkdir(parents=True)
+                    (p / "marker").write_text(platform)
+                subprocess.run(["bash", "-eu", "-c", step["run"]], cwd=tmp, check=True,
+                               env={**os.environ, "RELEASE_SCOPE": scope, "RELEASE_VERSION": version})
+                inputs = Path(tmp) / "packages"
+                self.assertEqual({p.name for p in inputs.iterdir()}, packages)
+                for platform in packages:
+                    self.assertEqual((inputs / platform / "marker").read_text(), platform)
 
     def test_publication_waits_for_finalization_but_retained_promotion_needs_no_build(self):
         job = self.workflow()["jobs"]["publish"]
@@ -643,12 +659,23 @@ class ReleaseWorkflowTest(unittest.TestCase):
     def test_current_signing_downloads_pinned_stable_before_signing_containers(self):
         workflow = self.workflow()
         self.assertNotIn("default", workflow[True]["workflow_dispatch"]["inputs"]["version"])
-        commands = "\n".join(step.get("run", "") for step in workflow["jobs"]["sign"]["steps"])
-        self.assertLess(commands.index("scripts/download-confirmed-stable.py"),
-                        commands.index("scripts/sign-runtime-candidate.py"))
-        signing = commands[commands.index("scripts/sign-runtime-candidate.py"):]
-        for argument in ("--confirmed-stable", "--stable-public-key", '--version "$RELEASE_VERSION"'):
-            self.assertIn(argument, signing)
+        signing = next(step["run"] for step in workflow["jobs"]["sign"]["steps"] if step.get("id") == "sign")
+        trace_commands = 'python() { printf "%s\\n" "$*" >> "$RUNNER_TEMP/trace"; printf "fixture-digest"; }\n'
+        for version in ("0.3.16", "0.4.6", "0.5.0", "0.5.1"):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "output"
+                subprocess.run(["bash", "-eo", "pipefail", "-c", trace_commands + signing],
+                    check=True, env={**os.environ, "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output),
+                        "SOURCE_SHA": "a" * 40, "RELEASE_MODE": "sign_candidate", "RELEASE_SCOPE": "all",
+                        "RELEASE_VERSION": version}, stdout=subprocess.PIPE)
+                calls = (Path(tmp) / "trace").read_text().splitlines()
+                self.assertEqual([call.split()[0] for call in calls],
+                    ([] if version == "0.5.0" else ["scripts/prepare-release-trust.py",
+                        "scripts/download-confirmed-stable.py"]) + ["scripts/sign-runtime-candidate.py"])
+                self.assertIn("--version " + version, calls[-1])
+                for argument in ("--confirmed-stable", "--stable-public-key"):
+                    self.assertEqual(argument in calls[-1], version != "0.5.0")
+                self.assertEqual(output.read_text(), "root_sha256=fixture-digest\n")
 
     def test_checks_android_setup_does_not_request_retired_sdk_tools(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/checks.yml").read_text())
@@ -702,6 +729,23 @@ class ReleaseWorkflowTest(unittest.TestCase):
         for name in ("NELOMAI_UPDATER_PUBLIC_KEY",):
             with self.subTest(name=name):
                 self.assertEqual(environment[name], "${{ secrets." + name + " }}")
+
+    def test_android_release_packager_receives_all_firebase_values(self):
+        workflow = self.workflow()
+        values = SimpleNamespace(
+            NELOMAI_FIREBASE_APPLICATION_ID="fixture-id",
+            NELOMAI_FIREBASE_API_KEY="fixture-key",
+            NELOMAI_FIREBASE_PROJECT_ID="fixture-project")
+        for job, step in (("native_drafts", "Native final payloads; ephemeral draft signatures only"),
+                          ("native_packages", "Keyless native packaging and exact re-extraction")):
+            bindings = next(s["env"] for s in workflow["jobs"][job]["steps"] if s.get("name") == step)
+            for name, value in vars(values).items():
+                for platform in ("android", "linux", "macos", "windows"):
+                    for mode in ("build_only", "sign_candidate", "build_and_publish", "publish_approved_candidate"):
+                        with self.subTest(job=job, name=name, platform=platform, mode=mode):
+                            context = {"matrix": SimpleNamespace(platform=platform), "secrets": values}
+                            expected = value if platform == "android" and mode in ("sign_candidate", "build_and_publish") else ""
+                            self.assertEqual(self.expression(bindings[name], mode=mode, context=context), expected)
 
     def test_native_host_node24_opt_in_preserves_legacy_default_and_signing_exclusion(self):
         action = yaml.safe_load((ROOT / ".github/actions/release-native-host/action.yml").read_text())
@@ -924,7 +968,8 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertEqual(dispatch["release_scope"]["options"], ["all", "android", "desktop"])
         self.assertEqual(dispatch["release_scope"]["default"], "all")
         build = yaml.safe_dump([workflow["jobs"][name] for name in ("native_drafts", "native_packages")])
-        self.assertNotIn("secrets.", build)
+        self.assertLessEqual(set(re.findall(r"secrets\.([A-Z0-9_]+)", build)), {
+            "NELOMAI_FIREBASE_APPLICATION_ID", "NELOMAI_FIREBASE_API_KEY", "NELOMAI_FIREBASE_PROJECT_ID"})
         self.assertNotIn("contents: write", build)
         self.assertNotIn("panel_notification_ready", build)
         self.assertNotIn("candidate_acceptance", workflow["jobs"])

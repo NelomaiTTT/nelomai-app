@@ -50,6 +50,7 @@ def main():
     parser.add_argument("--scope", choices=("all", "android", "desktop"), default="all")
     args = parser.parse_args()
     targets = gates.release_targets(args.scope)
+    updater_packages = gates.updater_packages(gates.VERSION, args.scope)
     if {path.name for path in args.packages.iterdir()} != {platform for platform, _ in targets}:
         raise ValueError("exact selected package directories required")
     policy = builder.build_trust(args.mode, args.private_key, args.public_key)
@@ -76,7 +77,7 @@ def main():
         expected = index["packages"]["shipping"]
         if expected != dict(name=name, sha256=verifier.digest(path), size_bytes=path.stat().st_size):
             raise ValueError("native package changed before final signing")
-        if platform == "macos" and gates.VERSION.startswith("0.4."):
+        if (platform, architecture, "dmg") in updater_packages:
             macos_common_signature = verify_macos_common_signature(
                 index, args.mode, os.environ.get("NELOMAI_MACOS_SIGNER_SHA1", ""))
             image = common.require_dmg(index, folder, gates.MACOS_DMG_NAME)
@@ -91,7 +92,7 @@ def main():
             builder.script("collect-release-artifact.py", "--search-root", args.work, "--output-dir", final_inputs,
                 "--version", gates.VERSION, "--platform", platform, "--architecture", architecture,
                 "--package-kind", "dmg")
-            if (platform, architecture, "app") not in gates.updater_packages(gates.VERSION):
+            if (platform, architecture, "app") not in updater_packages:
                 # The native archive was verified above as a signing input, but
                 # releases after the compatibility bridge ship only the DMG.
                 continue

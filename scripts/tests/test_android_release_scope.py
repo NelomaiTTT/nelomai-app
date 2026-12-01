@@ -2,6 +2,7 @@
 import json
 import shutil
 import subprocess
+from unittest.mock import patch
 
 from scripts.tests.test_runtime_artifact import ArtifactFixture, SOURCE, module
 import scripts.tests.test_runtime_release_set as fixtures
@@ -55,6 +56,7 @@ class AndroidReleaseScopeTest(ArtifactFixture):
     def test_publication_requires_exact_scope_and_asset_inventory(self):
         consumer = module("check-publication-inputs")
         gates = consumer.gates
+        self.enterContext(patch.object(gates, "VERSION", "0.3.16"))
         assets = gates.publish_assets("android")
         self.assertEqual(len(assets), 10)
         self.assertFalse(any(token in name for name in assets for token in ("windows", "macos", "linux")))

@@ -13,7 +13,7 @@ on:
         default: "build_only"
         required: true
       release_scope:
-        description: "Состав выпуска: Android, desktop или все платформы для 0.3.x"
+        description: "Состав выпуска: Android для 0.3.x, desktop для 0.4.x, all для общего выпуска"
         type: "choice"
         options:
           - "all"
@@ -89,13 +89,13 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test -z "$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)"
           case "$RELEASE_SCOPE:$RELEASE_VERSION" in
-            android:0.3.*|all:0.3.*|desktop:0.4.*) ;;
+            android:0.3.*|all:0.3.*|desktop:0.4.*|all:0.5.*) ;;
             *) echo "Release scope does not match the release version" >&2; exit 1 ;;
           esac
           python - <<'PY'
           import os
           lines = [line.strip() for line in os.environ["RELEASE_NOTES"].splitlines() if line.strip()]
-          if os.environ["RELEASE_SCOPE"] == "desktop" and (not lines or any(not line.startswith("- ") or not line[2:].strip() for line in lines)):
+          if (os.environ["RELEASE_SCOPE"] == "desktop" or os.environ["RELEASE_VERSION"].startswith("0.5.")) and (not lines or any(not line.startswith("- ") or not line[2:].strip() for line in lines)):
               raise SystemExit("release_notes: required nonempty bullet list (- пункт)")
           PY
       -
@@ -164,13 +164,13 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test -z "$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)"
           case "$RELEASE_SCOPE:$RELEASE_VERSION" in
-            android:0.3.*|all:0.3.*|desktop:0.4.*) ;;
+            android:0.3.*|all:0.3.*|desktop:0.4.*|all:0.5.*) ;;
             *) echo "Release scope does not match the release version" >&2; exit 1 ;;
           esac
           python - <<'PY'
           import os
           lines = [line.strip() for line in os.environ["RELEASE_NOTES"].splitlines() if line.strip()]
-          if os.environ["RELEASE_SCOPE"] == "desktop" and (not lines or any(not line.startswith("- ") or not line[2:].strip() for line in lines)):
+          if (os.environ["RELEASE_SCOPE"] == "desktop" or os.environ["RELEASE_VERSION"].startswith("0.5.")) and (not lines or any(not line.startswith("- ") or not line[2:].strip() for line in lines)):
               raise SystemExit("release_notes: required nonempty bullet list (- пункт)")
           PY
       -
@@ -193,6 +193,10 @@ jobs:
       -
         name: "Native final payloads; ephemeral draft signatures only"
         if: "matrix.platform != 'windows'"
+        env:
+          NELOMAI_FIREBASE_APPLICATION_ID: "${{ matrix.platform == 'android' && (inputs.mode == 'sign_candidate' || inputs.mode == 'build_and_publish') && secrets.NELOMAI_FIREBASE_APPLICATION_ID || '' }}"
+          NELOMAI_FIREBASE_API_KEY: "${{ matrix.platform == 'android' && (inputs.mode == 'sign_candidate' || inputs.mode == 'build_and_publish') && secrets.NELOMAI_FIREBASE_API_KEY || '' }}"
+          NELOMAI_FIREBASE_PROJECT_ID: "${{ matrix.platform == 'android' && (inputs.mode == 'sign_candidate' || inputs.mode == 'build_and_publish') && secrets.NELOMAI_FIREBASE_PROJECT_ID || '' }}"
         run: |
           extra=()
           if [ "$PLATFORM" = android ]; then
@@ -249,13 +253,13 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test -z "$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)"
           case "$RELEASE_SCOPE:$RELEASE_VERSION" in
-            android:0.3.*|all:0.3.*|desktop:0.4.*) ;;
+            android:0.3.*|all:0.3.*|desktop:0.4.*|all:0.5.*) ;;
             *) echo "Release scope does not match the release version" >&2; exit 1 ;;
           esac
           python - <<'PY'
           import os
           lines = [line.strip() for line in os.environ["RELEASE_NOTES"].splitlines() if line.strip()]
-          if os.environ["RELEASE_SCOPE"] == "desktop" and (not lines or any(not line.startswith("- ") or not line[2:].strip() for line in lines)):
+          if (os.environ["RELEASE_SCOPE"] == "desktop" or os.environ["RELEASE_VERSION"].startswith("0.5.")) and (not lines or any(not line.startswith("- ") or not line[2:].strip() for line in lines)):
               raise SystemExit("release_notes: required nonempty bullet list (- пункт)")
           PY
       -
@@ -287,11 +291,15 @@ jobs:
       -
         name: "Final runtime/root/container documents via build-runtime-release-set.py"
         run: |
-          python scripts/prepare-release-trust.py --mode sign_candidate --public-key "$RUNNER_TEMP/stable-public.raw"
-          python scripts/download-confirmed-stable.py --output "$RUNNER_TEMP/confirmed-stable" --public-key "$RUNNER_TEMP/stable-public.raw"
+          stable_args=()
+          if [ "$RELEASE_VERSION" != 0.5.0 ]; then
+            python scripts/prepare-release-trust.py --mode sign_candidate --public-key "$RUNNER_TEMP/stable-public.raw"
+            python scripts/download-confirmed-stable.py --output "$RUNNER_TEMP/confirmed-stable" --public-key "$RUNNER_TEMP/stable-public.raw"
+            stable_args+=(--confirmed-stable "$RUNNER_TEMP/confirmed-stable" --stable-public-key "$RUNNER_TEMP/stable-public.raw")
+          fi
           root_sha=$(python scripts/sign-runtime-candidate.py --mode "$RELEASE_MODE" --source-sha "$SOURCE_SHA" \
-            --version "$RELEASE_VERSION" --confirmed-stable "$RUNNER_TEMP/confirmed-stable" --stable-public-key "$RUNNER_TEMP/stable-public.raw" \
-            --scope "$RELEASE_SCOPE" --drafts drafts --output signed --signing-key "$RUNNER_TEMP/runtime-private.raw" --public-key "$RUNNER_TEMP/runtime-public.raw")
+            --version "$RELEASE_VERSION" --scope "$RELEASE_SCOPE" --drafts drafts --output signed \
+            --signing-key "$RUNNER_TEMP/runtime-private.raw" --public-key "$RUNNER_TEMP/runtime-public.raw" "${stable_args[@]}")
           echo "root_sha256=$root_sha" >> "$GITHUB_OUTPUT"
         id: "sign"
       -
@@ -335,13 +343,13 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test -z "$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)"
           case "$RELEASE_SCOPE:$RELEASE_VERSION" in
-            android:0.3.*|all:0.3.*|desktop:0.4.*) ;;
+            android:0.3.*|all:0.3.*|desktop:0.4.*|all:0.5.*) ;;
             *) echo "Release scope does not match the release version" >&2; exit 1 ;;
           esac
           python - <<'PY'
           import os
           lines = [line.strip() for line in os.environ["RELEASE_NOTES"].splitlines() if line.strip()]
-          if os.environ["RELEASE_SCOPE"] == "desktop" and (not lines or any(not line.startswith("- ") or not line[2:].strip() for line in lines)):
+          if (os.environ["RELEASE_SCOPE"] == "desktop" or os.environ["RELEASE_VERSION"].startswith("0.5.")) and (not lines or any(not line.startswith("- ") or not line[2:].strip() for line in lines)):
               raise SystemExit("release_notes: required nonempty bullet list (- пункт)")
           PY
       -
@@ -373,6 +381,10 @@ jobs:
       -
         name: "Keyless native packaging and exact re-extraction"
         if: "matrix.platform != 'windows'"
+        env:
+          NELOMAI_FIREBASE_APPLICATION_ID: "${{ matrix.platform == 'android' && (inputs.mode == 'sign_candidate' || inputs.mode == 'build_and_publish') && secrets.NELOMAI_FIREBASE_APPLICATION_ID || '' }}"
+          NELOMAI_FIREBASE_API_KEY: "${{ matrix.platform == 'android' && (inputs.mode == 'sign_candidate' || inputs.mode == 'build_and_publish') && secrets.NELOMAI_FIREBASE_API_KEY || '' }}"
+          NELOMAI_FIREBASE_PROJECT_ID: "${{ matrix.platform == 'android' && (inputs.mode == 'sign_candidate' || inputs.mode == 'build_and_publish') && secrets.NELOMAI_FIREBASE_PROJECT_ID || '' }}"
         run: |
           extra=()
           if [ "$PLATFORM" = android ]; then extra+=(--ndk "$NDK_HOME"); fi
@@ -400,7 +412,7 @@ jobs:
           overwrite: true
           retention-days: 14
   macos_common_sign:
-    if: "github.repository == 'NelomaiTTT/nelomai-app' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.sha == inputs.source_sha && inputs.release_scope == 'desktop' && (inputs.mode != 'publish_approved_candidate')"
+    if: "github.repository == 'NelomaiTTT/nelomai-app' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.sha == inputs.source_sha && (inputs.release_scope == 'desktop' || (inputs.release_scope == 'all' && startsWith(inputs.version, '0.5.'))) && (inputs.mode != 'publish_approved_candidate')"
     needs:
       - "native_packages"
       - "sign"
@@ -426,13 +438,13 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test -z "$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)"
           case "$RELEASE_SCOPE:$RELEASE_VERSION" in
-            android:0.3.*|all:0.3.*|desktop:0.4.*) ;;
+            android:0.3.*|all:0.3.*|desktop:0.4.*|all:0.5.*) ;;
             *) echo "Release scope does not match the release version" >&2; exit 1 ;;
           esac
           python - <<'PY'
           import os
           lines = [line.strip() for line in os.environ["RELEASE_NOTES"].splitlines() if line.strip()]
-          if os.environ["RELEASE_SCOPE"] == "desktop" and (not lines or any(not line.startswith("- ") or not line[2:].strip() for line in lines)):
+          if (os.environ["RELEASE_SCOPE"] == "desktop" or os.environ["RELEASE_VERSION"].startswith("0.5.")) and (not lines or any(not line.startswith("- ") or not line[2:].strip() for line in lines)):
               raise SystemExit("release_notes: required nonempty bullet list (- пункт)")
           PY
       - uses: "actions/setup-python@v5"
@@ -467,7 +479,7 @@ jobs:
           overwrite: true
           retention-days: 14
   finalize:
-    if: "always() && !cancelled() && needs.native_packages.result == 'success' && needs.sign.result == 'success' && (inputs.release_scope != 'desktop' || needs.macos_common_sign.result == 'success') && github.repository == 'NelomaiTTT/nelomai-app' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.sha == inputs.source_sha"
+    if: "always() && !cancelled() && needs.native_packages.result == 'success' && needs.sign.result == 'success' && (!(inputs.release_scope == 'desktop' || (inputs.release_scope == 'all' && startsWith(inputs.version, '0.5.'))) || needs.macos_common_sign.result == 'success') && github.repository == 'NelomaiTTT/nelomai-app' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && github.sha == inputs.source_sha"
     needs:
       - "native_packages"
       - "sign"
@@ -502,13 +514,13 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test -z "$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)"
           case "$RELEASE_SCOPE:$RELEASE_VERSION" in
-            android:0.3.*|all:0.3.*|desktop:0.4.*) ;;
+            android:0.3.*|all:0.3.*|desktop:0.4.*|all:0.5.*) ;;
             *) echo "Release scope does not match the release version" >&2; exit 1 ;;
           esac
           python - <<'PY'
           import os
           lines = [line.strip() for line in os.environ["RELEASE_NOTES"].splitlines() if line.strip()]
-          if os.environ["RELEASE_SCOPE"] == "desktop" and (not lines or any(not line.startswith("- ") or not line[2:].strip() for line in lines)):
+          if (os.environ["RELEASE_SCOPE"] == "desktop" or os.environ["RELEASE_VERSION"].startswith("0.5.")) and (not lines or any(not line.startswith("- ") or not line[2:].strip() for line in lines)):
               raise SystemExit("release_notes: required nonempty bullet list (- пункт)")
           PY
       -
@@ -539,15 +551,16 @@ jobs:
         name: "Keep platform and purpose separation"
         run: |
           mkdir packages
-          case "$RELEASE_SCOPE" in
-            android) platforms=(android) ;;
-            desktop) platforms=(linux windows) ;;
-            all) platforms=(linux windows macos android) ;;
+          case "$RELEASE_SCOPE:$RELEASE_VERSION" in
+            android:*) platforms=(android) ;;
+            desktop:*) platforms=(linux windows) ;;
+            all:0.5.*) platforms=(linux windows android) ;;
+            all:*) platforms=(linux windows macos android) ;;
             *) exit 1 ;;
           esac
           for platform in "${platforms[@]}"; do mv "package-downloads/packages-$platform" "packages/$platform"; done
       - uses: "actions/download-artifact@v4"
-        if: "inputs.release_scope == 'desktop'"
+        if: "(inputs.release_scope == 'desktop' || (inputs.release_scope == 'all' && startsWith(inputs.version, '0.5.')))"
         with:
           name: "signed-common-macos"
           path: "packages/macos"
@@ -634,13 +647,13 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test -z "$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)"
           case "$RELEASE_SCOPE:$RELEASE_VERSION" in
-            android:0.3.*|all:0.3.*|desktop:0.4.*) ;;
+            android:0.3.*|all:0.3.*|desktop:0.4.*|all:0.5.*) ;;
             *) echo "Release scope does not match the release version" >&2; exit 1 ;;
           esac
           python - <<'PY'
           import os
           lines = [line.strip() for line in os.environ["RELEASE_NOTES"].splitlines() if line.strip()]
-          if os.environ["RELEASE_SCOPE"] == "desktop" and (not lines or any(not line.startswith("- ") or not line[2:].strip() for line in lines)):
+          if (os.environ["RELEASE_SCOPE"] == "desktop" or os.environ["RELEASE_VERSION"].startswith("0.5.")) and (not lines or any(not line.startswith("- ") or not line[2:].strip() for line in lines)):
               raise SystemExit("release_notes: required nonempty bullet list (- пункт)")
           PY
       -
@@ -697,10 +710,12 @@ jobs:
             --run-id "$CANDIDATE_RUN" --scope "$RELEASE_SCOPE" "${inventory_args[@]}"
           python scripts/release-candidate-gates.py tag --repository "$GITHUB_REPOSITORY" --version "$RELEASE_VERSION" --source-sha "$SOURCE_SHA"
           mapfile -t assets < <(python -c 'import importlib.util,os; s=importlib.util.spec_from_file_location("g","scripts/release-candidate-gates.py"); g=importlib.util.module_from_spec(s); s.loader.exec_module(g); print("\n".join("candidate/"+n for n in sorted(g.publish_assets(os.environ["RELEASE_SCOPE"]))))')
-          case "$RELEASE_SCOPE" in
-            android) expected=10 ;;
-            desktop) expected=$(python -c 'import importlib.util,os; s=importlib.util.spec_from_file_location("g","scripts/release-candidate-gates.py"); g=importlib.util.module_from_spec(s); s.loader.exec_module(g); print(len(g.publish_assets(os.environ["RELEASE_SCOPE"])))') ;;
-            all) expected=22 ;;
+          case "$RELEASE_SCOPE:$RELEASE_VERSION" in
+            android:*) expected=10 ;;
+            desktop:*) expected=$(python -c 'import importlib.util,os; s=importlib.util.spec_from_file_location("g","scripts/release-candidate-gates.py"); g=importlib.util.module_from_spec(s); s.loader.exec_module(g); print(len(g.publish_assets(os.environ["RELEASE_SCOPE"])))') ;;
+            all:0.5.*) expected=23 ;;
+            all:*) expected=22 ;;
+            *) exit 1 ;;
           esac
           test "${#assets[@]}" -eq "$expected"
           gh release create "v$RELEASE_VERSION" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "Nelomai $RELEASE_VERSION" --notes "$RELEASE_NOTES" --latest

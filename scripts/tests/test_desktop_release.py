@@ -85,10 +85,13 @@ class DesktopReleaseTest(ArtifactFixture):
             return subprocess.run(["bash", "-c", program], cwd=repo,
                 env={**environment, **changes}, capture_output=True).returncode
         self.assertEqual(run({}), 0)
+        self.assertEqual(run({"RELEASE_SCOPE": "all", "RELEASE_VERSION": "0.5.0"}), 0)
+        self.assertEqual(run({"RELEASE_SCOPE": "all", "RELEASE_VERSION": "0.5.1"}), 0)
         for changes in ({"GITHUB_EVENT_NAME": "push"}, {"GITHUB_REPOSITORY": "foreign/repo"},
                         {"GITHUB_REF": "refs/heads/Future/desktop-0.4.0"}, {"GITHUB_REF": "refs/tags/v0.4.0"},
                         {"SOURCE_SHA": "a" * 40}, {"GITHUB_SHA": "a" * 40}, {"SOURCE_SHA": "main"},
-                        {"RELEASE_VERSION": "0.3.16"}, {"RELEASE_SCOPE": "android"}, {"RELEASE_NOTES": ""}, {"RELEASE_NOTES": "- "}):
+                        {"RELEASE_VERSION": "0.3.16"}, {"RELEASE_VERSION": "0.5.0"},
+                        {"RELEASE_SCOPE": "android"}, {"RELEASE_NOTES": ""}, {"RELEASE_NOTES": "- "}):
             with self.subTest(changes=changes):
                 self.assertNotEqual(run(changes), 0)
         (repo / "untracked.txt").write_text("dirty")

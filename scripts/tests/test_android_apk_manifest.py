@@ -1,10 +1,23 @@
 import unittest
+from unittest.mock import patch
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from scripts.tests.test_android_runtime_collisions import module
 
 
 class ApkManifestTest(unittest.TestCase):
+    def test_unified_shipping_apk_accepts_only_latest(self):
+        verifier = module("check-container-apk")
+        latest = dict(slot="latest", manifest=dict(runtime_version="0.5.0"))
+        with patch.object(verifier.gates, "VERSION", "0.5.0"):
+            manifest = dict(container_version="0.5.0", slots=[latest])
+            verifier.verify_slots(manifest)
+            for change in ({"slots": [dict(slot="latest", manifest=dict(runtime_version="0.3.16"))]},
+                           {"slots": [latest, dict(slot="stable", manifest=dict(runtime_version="0.2.21"))]},
+                           {"stable_release_set_sha256": "a" * 64}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    verifier.verify_slots({**manifest, **change})
+
     def test_apk_version_code_must_follow_release_version(self):
         check = module('check-container-apk')
         for version, code in [('0.2.15', '2015'), ('0.2.16', '2016'), ('0.2.17', '2017'), ('0.2.18', '2018'), ('0.2.19', '2019'), ('0.2.20', '2020'), ('0.3.0', '3000'), ('1.0.0', '1000000')]:

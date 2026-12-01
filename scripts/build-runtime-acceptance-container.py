@@ -43,9 +43,10 @@ def stage_signed(signed, root_digest, output, public_key, platform, architecture
     version = container["container_version"]
     if version not in ("0.2.20", gates.VERSION) or (version == gates.VERSION and kind != "shipping"):
         raise ValueError("unsupported container version/purpose")
-    confirmed = version == gates.VERSION
+    confirmed = gates.requires_confirmed_stable(version)
     gates.verify_runtime_release(signed / "release", version, source, root_digest, public_key, scope=scope)
     if confirmed:
+        gates.require_confirmed_stable_pins()
         gates.verify_runtime_release(signed / "confirmed-stable", gates.STABLE_VERSION, gates.STABLE_SOURCE,
                                      gates.STABLE_ROOT_SHA256, signed / "stable-public-key.raw")
     slots = [slot["slot"] for slot in container["slots"]]
@@ -382,7 +383,7 @@ def package_android(staged, output, public_key, readelf, apkanalyzer, common_hos
     runtime = staged / "runtime"
     manifest = verifier.authenticated("container", runtime / "container-manifest-v1.json",
         runtime / "container-manifest-v1.sig", public_key, "android", "aarch64")
-    confirmed = manifest["container_version"] == gates.VERSION
+    confirmed = gates.requires_confirmed_stable(manifest["container_version"])
     if variant not in ("Debug", "Release") or len(manifest["slots"]) != (2 if acceptance or confirmed else 1):
         raise ValueError("APK purpose or build variant mismatch")
     inputs = output / "inputs"

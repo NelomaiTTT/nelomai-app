@@ -76,7 +76,7 @@ def verify_manifest(xml, acceptance=False):
         if stable is None or stable.get(ANDROID + 'exported') != 'false' or stable.get(ANDROID + 'process') != ':runtime':
             raise ValueError('acceptance APK stable Activity must be private and isolated')
     elif any(name.startswith('ru.nelomai.runtime.stable.') for name in components):
-        raise ValueError('0.2.20 shipping manifest must be latest-only')
+        raise ValueError('shipping manifest must be latest-only')
 
 
 def verify_classes(classes, acceptance=False):
@@ -97,12 +97,14 @@ def verify_classes(classes, acceptance=False):
         if not stable <= classes:
             raise ValueError('acceptance APK omits compiled stable entrypoints: ' + ', '.join(sorted(stable - classes)))
     elif any(name.startswith('ru.nelomai.runtime.stable.') for name in classes):
-        raise ValueError('0.2.20 container must be latest-only')
+        raise ValueError('container must be latest-only')
 
 
 def verify_slots(manifest, acceptance=False, root_digest=None, stable_digest=None):
     slots = manifest['slots']
-    if manifest.get('container_version') == gates.VERSION:
+    version = manifest.get('container_version')
+    if version == gates.VERSION and gates.requires_confirmed_stable(version):
+        gates.require_confirmed_stable_pins()
         if (acceptance or root_digest != gates.STABLE_ROOT_SHA256
                 or manifest.get('stable_release_set_sha256') != root_digest
                 or not isinstance(stable_digest, str) or not re.fullmatch(r'[0-9a-f]{64}', stable_digest)
@@ -111,6 +113,13 @@ def verify_slots(manifest, acceptance=False, root_digest=None, stable_digest=Non
                    != [('latest', gates.VERSION), ('stable', gates.STABLE_VERSION)]
                 or slots[1]['manifest'].get('source_commit') != gates.STABLE_SOURCE):
             raise ValueError('shipping APK does not bind confirmed stable and current latest')
+        return
+    if version == gates.VERSION and version != '0.2.20':
+        if (acceptance or root_digest is not None or stable_digest is not None
+                or manifest.get('stable_release_set_sha256') is not None
+                or manifest.get('stable_platform_manifest_sha256') is not None
+                or [(slot['slot'], slot['manifest']['runtime_version']) for slot in slots] != [('latest', version)]):
+            raise ValueError('shipping APK must contain only the current latest runtime')
         return
     if not acceptance:
         if [slot['slot'] for slot in slots] != ['latest']:

@@ -2148,34 +2148,49 @@ fn bad_manifest_never_creates_or_defaults_selection() {
 
 #[test]
 fn container_reset_clears_pending_preference_but_preserves_unfinished_journal() {
-    let app_data = tempfile::tempdir().unwrap();
-    let resources = tempfile::tempdir().unwrap();
-    let key = install_manifest(resources.path(), "0.2.16", false);
-    let lock = ContainerOwnerLock::try_acquire(app_data.path()).unwrap();
-    let path = selection_path(app_data.path());
-    let old = SlotSelectionV1 {
-        container_version: "0.2.15".to_owned(),
-        selected_slot: RuntimeSlot::Stable,
-        pending_slot: Some(RuntimeSlot::Latest),
-    };
-    std::fs::write(&path, old.to_persisted_bytes().unwrap()).unwrap();
-    let journal_path = app_data.path().join("common/runtime-switch-v1.json");
-    let unfinished = br#"{"unfinished":"must-survive-selection-reset"}"#;
-    std::fs::write(&journal_path, unfinished).unwrap();
+    for (old_version, new_version, platform, architecture) in [
+        ("0.2.15", "0.2.16", "linux", "x86_64"),
+        ("0.3.16", "0.5.0", "android", "aarch64"),
+        ("0.4.6", "0.5.0", "linux", "x86_64"),
+        ("0.4.6", "0.5.0", "macos", "aarch64"),
+        ("0.4.6", "0.5.0", "windows", "x86_64"),
+    ] {
+        let app_data = tempfile::tempdir().unwrap();
+        let resources = tempfile::tempdir().unwrap();
+        let key =
+            install_manifest_platform(resources.path(), new_version, false, platform, architecture);
+        let lock = ContainerOwnerLock::try_acquire(app_data.path()).unwrap();
+        let path = selection_path(app_data.path());
+        let old = SlotSelectionV1 {
+            container_version: old_version.to_owned(),
+            selected_slot: RuntimeSlot::Stable,
+            pending_slot: Some(RuntimeSlot::Latest),
+        };
+        std::fs::write(&path, old.to_persisted_bytes().unwrap()).unwrap();
+        let journal_path = app_data.path().join("common/runtime-switch-v1.json");
+        let unfinished = br#"{"unfinished":"must-survive-selection-reset"}"#;
+        std::fs::write(&journal_path, unfinished).unwrap();
 
-    let prepared =
-        InstalledRuntimeSelection::prepare(resources.path(), &lock, Some(&key), "linux", "x86_64")
-            .unwrap();
-    assert_eq!(
-        prepared.recovery(),
-        Some(&SelectionRecovery::ContainerVersionChanged)
-    );
-    let (selection, _storage) = prepared
-        .prepare_runtime_storage(&lock, &Records::default())
+        let prepared = InstalledRuntimeSelection::prepare(
+            resources.path(),
+            &lock,
+            Some(&key),
+            platform,
+            architecture,
+        )
         .unwrap();
-    assert_eq!(selection.state().selected_slot, RuntimeSlot::Latest);
-    assert_eq!(selection.state().pending_slot, None);
-    assert_eq!(std::fs::read(journal_path).unwrap(), unfinished);
+        assert_eq!(
+            prepared.recovery(),
+            Some(&SelectionRecovery::ContainerVersionChanged)
+        );
+        let (selection, _storage) = prepared
+            .prepare_runtime_storage(&lock, &Records::default())
+            .unwrap();
+        assert_eq!(selection.state().container_version, new_version);
+        assert_eq!(selection.state().selected_slot, RuntimeSlot::Latest);
+        assert_eq!(selection.state().pending_slot, None);
+        assert_eq!(std::fs::read(journal_path).unwrap(), unfinished);
+    }
 }
 
 #[test]

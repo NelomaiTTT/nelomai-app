@@ -29,8 +29,12 @@ def sign(drafts, output, source, signing_key, public_key, *, version="0.2.20",
     gates.full_source(source)
     if version not in ("0.2.20", gates.VERSION):
         raise ValueError("unsupported candidate version")
-    if version == gates.VERSION and (confirmed_stable is None or stable_public_key is None):
-        raise ValueError(f"{gates.VERSION} requires the published confirmed stable release-set")
+    if gates.requires_confirmed_stable(version):
+        if confirmed_stable is None or stable_public_key is None:
+            raise ValueError(f"{version} requires the published confirmed stable release-set")
+        gates.require_confirmed_stable_pins()
+    elif confirmed_stable is not None or stable_public_key is not None:
+        raise ValueError(f"{version} does not accept a confirmed stable release-set")
     if output.exists() or output.is_symlink():
         raise ValueError("immutable signed candidate output exists")
     if signing_key.is_symlink() or signing_key.resolve().is_relative_to(drafts.resolve()):
@@ -89,9 +93,8 @@ def sign(drafts, output, source, signing_key, public_key, *, version="0.2.20",
                                          gates.STABLE_ROOT_SHA256, staged / "stable-public-key.raw")
         for platform, architecture in targets:
             prefix = f"nelomai-runtime-{version}-{platform}-{architecture}"
-            # Current shipping already exercises two slots; synthetic identities
-            # remain only for the historical maintenance acceptance fixture.
-            for kind in (("shipping",) if confirmed_stable is not None else ("shipping", "acceptance")):
+            # Synthetic identities remain only for the historical maintenance acceptance fixture.
+            for kind in (("shipping", "acceptance") if version == "0.2.20" else ("shipping",)):
                 latest = documents[platform, "latest"]
                 if kind == "acceptance":
                     latest = {**latest, "runtime_version": "0.2.21"}
