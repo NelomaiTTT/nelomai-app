@@ -338,6 +338,7 @@ impl ServiceTransport for RecordingTransport {
             Request::RebindUdp { .. } => "rebind_udp",
             Request::Redundant { .. } => "redundant",
             Request::KillSwitch { .. } => "kill_switch",
+            Request::UpdateBlockedSplit { .. } => "update_blocked_split",
         };
         self.requests.lock().unwrap().push(command);
         Ok(self.response.clone())
@@ -386,6 +387,70 @@ async fn killswitch_fences_mutations_to_supporting_helpers_and_requires_a_receip
         *supporting.transport().requests.lock().unwrap(),
         ["version", "kill_switch", "kill_switch"],
     );
+}
+
+#[tokio::test]
+async fn blocked_split_requires_its_own_capability_and_preserves_wire_options() {
+    let options = nelomai_client_tunnel::DesktopTunnelOptions {
+        excluded_ipv4_cidrs: vec!["192.0.2.10/32".into()],
+        policy_hash: Some("approved-policy".into()),
+        ..Default::default()
+    };
+    let request = Request::update_blocked_split(options.clone());
+    let decoded = decode_request(&encode_request(&request).unwrap()).unwrap();
+    assert!(matches!(decoded, Request::UpdateBlockedSplit {
+        options: received, protocol_version: PROTOCOL_VERSION
+    } if received == options));
+    let mut response = Response::success(None);
+    response.desktop_killswitch_v1 = true;
+    let legacy = UnixTunnelController::new(RecordingTransport {
+        requests: Mutex::new(Vec::new()),
+        response: response.clone(),
+    });
+    assert!(legacy
+        .refresh_blocked_killswitch_split(options.clone())
+        .await
+        .is_err());
+    assert_eq!(*legacy.transport().requests.lock().unwrap(), ["version"]);
+
+    response.desktop_killswitch_split_v1 = true;
+    response.killswitch = Some(KillSwitchState::Enforced);
+    let supported = UnixTunnelController::new(RecordingTransport {
+        requests: Mutex::new(Vec::new()),
+        response,
+    });
+    for _ in 0..2 {
+        assert_eq!(
+            supported
+                .refresh_blocked_killswitch_split(options.clone())
+                .await
+                .unwrap(),
+            KillSwitchState::Enforced
+        );
+    }
+    assert_eq!(
+        *supported.transport().requests.lock().unwrap(),
+        ["version", "update_blocked_split", "update_blocked_split"]
+    );
+    #[cfg(target_os = "macos")]
+    {
+        use nelomai_client_tunnel::{WakeDispatchGuard, WAKE_DISPATCH_DEFERRED};
+        let expired = WakeDispatchGuard::new(None, || false);
+        assert!(matches!(
+            supported.refresh_blocked_killswitch_split_guarded(options.clone(), expired).await,
+            Err(TunnelError::Backend(code)) if code == WAKE_DISPATCH_DEFERRED
+        ));
+        assert_eq!(supported.transport().requests.lock().unwrap().len(), 3);
+        let current = WakeDispatchGuard::new(None, || true);
+        assert_eq!(
+            supported
+                .refresh_blocked_killswitch_split_guarded(options, current)
+                .await
+                .unwrap(),
+            KillSwitchState::Enforced
+        );
+        assert_eq!(supported.transport().requests.lock().unwrap().len(), 4);
+    }
 }
 
 #[tokio::test]

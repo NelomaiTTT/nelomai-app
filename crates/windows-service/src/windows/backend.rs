@@ -120,7 +120,50 @@ impl WindowsServiceBackend {
     }
 }
 
+fn verify_blocked_split_ready(routes: &WindowsRouteManager) -> Result<(), ServiceError> {
+    if routes.has_routes() {
+        return Err(ServiceError::Backend(
+            "desktop_killswitch_split_busy".into(),
+        ));
+    }
+    if let Some(service) = open_tunnel_service()? {
+        let state = service
+            .query_status()
+            .map_err(|error| ServiceError::Backend(format!("query tunnel service: {error}")))?;
+        if state.current_state != ServiceState::Stopped {
+            return Err(ServiceError::Backend(
+                "desktop_killswitch_split_busy".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn update_blocked_split_without_engine(
+    options: &DesktopTunnelOptions,
+) -> Result<KillSwitchState, ServiceError> {
+    verify_blocked_split_ready(&WindowsRouteManager::new()?)?;
+    killswitch::update_blocked_split(options)
+}
+
 impl ServiceTunnelBackend for WindowsServiceBackend {
+    fn supports_blocked_split_refresh(&self) -> bool {
+        self.killswitch.is_some()
+    }
+
+    fn update_blocked_split(
+        &mut self,
+        options: DesktopTunnelOptions,
+    ) -> Result<KillSwitchState, ServiceError> {
+        if !self.supports_blocked_split_refresh() {
+            return Err(ServiceError::Backend(
+                "desktop_killswitch_unsupported".into(),
+            ));
+        }
+        verify_blocked_split_ready(&self.routes)?;
+        killswitch::update_blocked_split(&options)
+    }
+
     fn supports_killswitch(&self) -> bool {
         self.killswitch.is_some()
     }

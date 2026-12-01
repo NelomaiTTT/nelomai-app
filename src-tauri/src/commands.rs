@@ -4543,28 +4543,9 @@ pub async fn app_update_check(
 }
 #[tauri::command]
 pub async fn app_update_confirm(
-    app: AppHandle,
     updater: State<'_, Arc<NativeUpdater>>,
-    application: State<'_, Arc<NativeApplication>>,
     offer_id: String,
-    confirmed: Option<bool>,
 ) -> Result<UpdateStatusResponse, CommandError> {
-    #[cfg(desktop)]
-    if confirmed != Some(true)
-        && (matches!(
-            Box::pin(application.state()).await.phase,
-            Phase::Connecting | Phase::Connected | Phase::Stopping
-        ) || match application.killswitch_status().await {
-            Ok(Some(nelomai_client_tunnel::KillSwitchState::Enforced)) => true,
-            Err(_) => app
-                .try_state::<Arc<crate::preferences::KillSwitchStore>>()
-                .is_some_and(|store| store.get().enabled),
-            _ => false,
-        })
-    {
-        return Err(protection_release_confirmation_required());
-    }
-    let _ = (app, application, confirmed);
     updater
         .confirm(offer_id)
         .await
@@ -4656,7 +4637,6 @@ pub async fn runtime_select(
     coordinator: State<'_, Arc<RuntimeControls>>,
     diagnostics: State<'_, Arc<AppDiagnostics>>,
     use_stable: bool,
-    confirmed: Option<bool>,
 ) -> Result<RuntimeSwitchStatusV1, CommandError> {
     let current = coordinator
         .status()
@@ -4669,10 +4649,6 @@ pub async fn runtime_select(
             .await
             .map_err(|_| runtime_switch_error())?;
     } else if desired != current.selected_slot || current.pending_slot.is_some() {
-        #[cfg(desktop)]
-        if confirmed != Some(true) {
-            return Err(protection_release_confirmation_required());
-        }
         coordinator
             .request(desired)
             .await
@@ -4683,16 +4659,7 @@ pub async fn runtime_select(
         .await
         .map_err(|_| runtime_switch_error())?;
     diagnostics.record_runtime_status(&status, RuntimeActionSource::Selection);
-    let _ = confirmed;
     Ok(status)
-}
-
-#[cfg(desktop)]
-fn protection_release_confirmation_required() -> CommandError {
-    CommandError::new(
-        "killswitch_confirmation_required",
-        "Подтвердите временное отключение VPN и Kill Switch",
-    )
 }
 
 #[tauri::command]
@@ -4736,13 +4703,7 @@ pub async fn app_runtime_switch_status(
 pub async fn app_runtime_switch_request(
     coordinator: State<'_, Arc<RuntimeControls>>,
     slot: RuntimeSlot,
-    confirmed: Option<bool>,
 ) -> Result<RuntimeSwitchStatusV1, CommandError> {
-    #[cfg(desktop)]
-    if confirmed != Some(true) {
-        return Err(protection_release_confirmation_required());
-    }
-    let _ = confirmed;
     coordinator
         .request(slot)
         .await

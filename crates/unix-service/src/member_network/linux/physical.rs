@@ -23,9 +23,35 @@ impl<C: LinuxNetworkCommands> LinuxNetwork<C> {
         endpoints: &[IpAddr],
         owned: &[RouteValue],
     ) -> io::Result<PhysicalRoutes> {
+        if endpoints.is_empty() {
+            return Err(invalid());
+        }
+        self.resolve_routes(options, endpoints, owned)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn resolve_blocked_split(
+        &mut self,
+        options: &DesktopTunnelOptions,
+    ) -> io::Result<Vec<IpNet>> {
+        if !options.exclude_local_networks {
+            let plan = Ipv4RoutePlan::from_options(options).map_err(|_| invalid())?;
+            return Ok(plan.excluded_networks.into_iter().map(IpNet::V4).collect());
+        }
+        // A missing physical route for an old peer must not prevent changing
+        // explicit split destinations. Recovery tuples remain in the guard.
+        self.resolve_routes(options, &[], &[])
+            .map(|routes| routes.split_bypasses)
+    }
+
+    fn resolve_routes(
+        &mut self,
+        options: &DesktopTunnelOptions,
+        endpoints: &[IpAddr],
+        owned: &[RouteValue],
+    ) -> io::Result<PhysicalRoutes> {
         let plan = Ipv4RoutePlan::from_options(options).map_err(|_| invalid())?;
-        if endpoints.is_empty()
-            || endpoints.len() > 2
+        if endpoints.len() > 2
             || owned.len() > 32768
             || endpoints
                 .iter()

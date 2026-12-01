@@ -161,6 +161,11 @@ fn ordinary_killswitch_keeps_foreign_routes_through_cold_stop_and_recovery() {
     };
     let mut backend = open();
     let options = DesktopTunnelOptions::default();
+    let excluded = DesktopTunnelOptions {
+        policy_hash: Some("new-split".into()),
+        excluded_ipv4_cidrs: vec!["198.18.5.3/32".into()],
+        ..Default::default()
+    };
     assert_eq!(
         backend.killswitch(KillSwitchAction::Status).unwrap(),
         KillSwitchState::Off
@@ -173,6 +178,16 @@ fn ordinary_killswitch_keeps_foreign_routes_through_cold_stop_and_recovery() {
     );
     probe();
     blocked();
+    let mut cold_guard = Guard::open(root.path(), &boot_identity().unwrap(), 1000).unwrap();
+    assert_eq!(
+        cold_guard
+            .refresh_blocked_split(&excluded)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock,
+        "the cold dispatcher cannot assume an engine exit removed its tunnel"
+    );
+    drop(cold_guard);
 
     // The automatic native Stop leaves enforcement, including on cold open.
     backend.stop().unwrap();
@@ -183,6 +198,34 @@ fn ordinary_killswitch_keeps_foreign_routes_through_cold_stop_and_recovery() {
         backend.killswitch(KillSwitchAction::Status).unwrap(),
         KillSwitchState::Enforced
     );
+    assert_eq!(
+        backend.refresh_blocked_killswitch_split(&excluded).unwrap(),
+        KillSwitchState::Enforced
+    );
+    physical_send().unwrap();
+    physical.send_to(b"kept peer", "198.18.5.2:49218").unwrap();
+    assert_eq!(
+        physical
+            .send_to(b"other port", "198.18.5.2:49220")
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EPERM)
+    );
+    let invalid = DesktopTunnelOptions {
+        excluded_ipv4_cidrs: vec!["198.18.5.3/24".into()],
+        ..excluded.clone()
+    };
+    assert!(backend.refresh_blocked_killswitch_split(&invalid).is_err());
+    physical_send().unwrap();
+    assert_eq!(foreign_route(), foreign);
+    drop(backend);
+    let mut backend = open();
+    physical_send().unwrap();
+    assert_eq!(
+        backend.refresh_blocked_killswitch_split(&options).unwrap(),
+        KillSwitchState::Enforced
+    );
+    blocked();
     backend.start(&local, &options).unwrap();
     probe();
     blocked();

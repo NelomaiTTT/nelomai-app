@@ -3,6 +3,7 @@ import ts from "typescript";
 import { parse } from "svelte/compiler";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StartupRetry } from "./startup-retry";
+import { RuntimeStatusRefresher } from "./runtime-status-refresher";
 import { beginConnectionStop, beginRuntimeStateSync, initialConnectionActionState,
   initialRuntimeStateSync, isCurrentConnectionAction } from "./connection-action";
 import { clearOwnedConnectionIntentNotice } from "./connection-intent-notice";
@@ -84,11 +85,11 @@ function fixture(bootstrap: () => Promise<unknown>) {
     window: { setTimeout, clearTimeout, confirm: () => true }, commandCode, commandMessage, isCurrentConnectionAction,
     viewForAppState, loadSplitTunnel: async () => {}, refreshProbes: async () => {},
     refreshUpdateOffer: async () => {}, refreshNotifications: () => {}, refreshRuntimeStatus: async () => {},
-    scheduleRuntimeStatusRefresh: () => {}, runtimeStatusRefresher: { commit: () => {} },
+    scheduleRuntimeStatusRefresh: () => {}, runtimeStatusRefresher: new RuntimeStatusRefresher(),
     nativeClient: { bootstrap, state: async () => ({ phase: "ready", connection: null, warning: null,
       metrics: null, reserveState: null, connectionIntentStatus: "none", nextRetryAtUnix: null,
       localStopPendingCleanup: false }),
-      recordStartupStage: () => {}, runtimeSelect: async () => ({}), restartRuntime: async () => {},
+      recordStartupStage: () => {}, runtimeSelect: async () => ({ selectedSlot: "stable", pendingSlot: "stable" }), restartRuntime: async () => {},
       logout: async () => {},
       updateStatus: vi.fn(async () => ({ ...installedUpdate, phase: "idle", version: null, updateAvailable: false })),
       restartForUpdate: vi.fn(async () => {}) },
@@ -396,13 +397,20 @@ describe("bounded bootstrap recovery", () => {
   });
 
   it("keeps the active runtime when the user declines temporary release", async () => {
-    const f = fixture(async () => response);
+    let calls = 0;
+    const f = fixture(async () => { calls++; throw { code: "temporarily_unavailable" }; });
     f.context.navigator.userAgent = "Macintosh";
-    f.context.window.confirm = vi.fn(() => false);
-    f.context.nativeClient.runtimeSelect = vi.fn();
+    f.context.window.confirm = vi.fn();
+    const current = { activeSlot: "latest", selectedSlot: "latest", pendingSlot: null };
+    f.context.runtimeStatus = current;
+    f.context.nativeClient.runtimeSelect = vi.fn(async () => current);
+    await f.page.restore();
     await f.page.selectRuntime(true);
-    expect(f.context.window.confirm).toHaveBeenCalledOnce();
-    expect(f.context.nativeClient.runtimeSelect).not.toHaveBeenCalled();
+    expect(f.context.window.confirm).not.toHaveBeenCalled();
+    expect(f.context.nativeClient.runtimeSelect).toHaveBeenCalledExactlyOnceWith(true);
+    expect(f.context.runtimeStatus).toEqual(current);
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(calls).toBeGreaterThan(1);
   });
 
   it("does not rearm or apply a late response after runtime selection", async () => {

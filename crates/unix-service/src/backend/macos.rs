@@ -744,6 +744,29 @@ impl MacosBackend {
 }
 
 impl ServiceTunnelBackend for MacosBackend {
+    fn supports_blocked_killswitch_split(&self) -> bool {
+        self.supports_killswitch()
+    }
+
+    fn refresh_blocked_killswitch_split(
+        &mut self,
+        options: &DesktopTunnelOptions,
+    ) -> Result<KillSwitchState, ServiceError> {
+        if self.status()? != ServiceTunnelState::Stopped {
+            return Err(ServiceError::Backend(
+                "desktop_killswitch_split_busy".into(),
+            ));
+        }
+        if !self.supports_blocked_killswitch_split() {
+            return Err(killswitch_unavailable());
+        }
+        self.killswitch
+            .as_mut()
+            .ok_or_else(killswitch_unavailable)?
+            .refresh_blocked_split(options)
+            .map_err(crate::blocked_split_error)
+    }
+
     fn supports_killswitch(&self) -> bool {
         self.mode.owns_network() && self.killswitch.is_some()
     }

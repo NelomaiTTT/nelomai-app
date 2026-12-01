@@ -25,12 +25,15 @@
     () => onrestart(),
   );
 
-  async function select(useStable: boolean) {
+  async function select(input: HTMLInputElement) {
+    const previous = status.pendingSlot ?? status.selectedSlot;
     requestBusy = true;
-    restartDismissed = false;
     try {
-      await actions.select(useStable);
+      await actions.select(input.checked);
     } finally {
+      const current = status.pendingSlot ?? status.selectedSlot;
+      input.checked = current === "stable";
+      if (current !== previous) restartDismissed = false;
       requestBusy = false;
     }
   }
@@ -70,7 +73,7 @@
         type="checkbox"
         checked={(status.pendingSlot ?? status.selectedSlot) === "stable"}
         disabled={busy || requestBusy}
-        onchange={(event) => select(event.currentTarget.checked)}
+        onchange={(event) => select(event.currentTarget)}
       />
     </label>
   </section>

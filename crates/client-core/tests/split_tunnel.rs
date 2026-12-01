@@ -13,9 +13,9 @@ use nelomai_client_storage::{
     StoredSplitTunnelDomainResolution, StoredSplitTunnelState,
 };
 use nelomai_client_tunnel::{
-    OwnedRedundantPolicyOutcome, OwnedRedundantPolicyRequest, QuickConnection, QuickReconnect,
-    TunnelCapabilities, TunnelController, TunnelError, TunnelOptions, TunnelPlatform,
-    TunnelStartRequest, TunnelStatus,
+    DesktopTunnelOptions, KillSwitchAction, KillSwitchState, OwnedRedundantPolicyOutcome,
+    OwnedRedundantPolicyRequest, QuickConnection, QuickReconnect, TunnelCapabilities,
+    TunnelController, TunnelError, TunnelOptions, TunnelPlatform, TunnelStartRequest, TunnelStatus,
 };
 use nelomai_contracts::{
     Access, AccessState, ApiVersion, Bootstrap, BootstrapDefaults, Connection,
@@ -5156,6 +5156,151 @@ fn same_split_settings() -> SplitTunnelSettingsUpdate {
     }
 }
 
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn split_save_replaces_confirmed_blocked_scope_without_starting_a_tunnel() {
+    for platform in [
+        TunnelPlatform::Linux,
+        TunnelPlatform::Macos,
+        TunnelPlatform::Windows,
+    ] {
+        let fixture = coordinator_fixture(capabilities(platform, None, true, false));
+        fixture.core.set_killswitch_preference(true);
+        fixture
+            .tunnel
+            .killswitch_enforced
+            .store(true, Ordering::SeqCst);
+        let mut allowed = policy(SplitTunnelMode::ExcludeSelected);
+        allowed.excluded_ipv4_cidrs = vec!["192.0.2.10/32".into()];
+        fixture.api.set_policy(allowed.clone());
+        fixture
+            .core
+            .save_split_tunnel_settings(&same_split_settings(), 1_100)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.tunnel.blocked_split.lock().unwrap()[0].excluded_ipv4_cidrs,
+            ["192.0.2.10/32"]
+        );
+        assert_eq!(fixture.tunnel.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.tunnel.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fixture
+                .api
+                .apply_results
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .status,
+            SplitTunnelApplyStatus::Applied
+        );
+
+        let mut removed = allowed.clone();
+        removed.excluded_ipv4_cidrs.clear();
+        removed.revision += 1;
+        removed.policy_hash = format!("sha256:{}", "b".repeat(64));
+        fixture.api.set_policy(removed.clone());
+        fixture
+            .tunnel
+            .fail_blocked_split
+            .store(true, Ordering::SeqCst);
+        fixture
+            .core
+            .save_split_tunnel_settings(&same_split_settings(), 1_200)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.core.split_tunnel_warning().await.as_deref(),
+            Some("split_tunnel_refresh_unconfirmed")
+        );
+        assert_eq!(fixture.tunnel.blocked_split.lock().unwrap().len(), 1);
+        assert_eq!(fixture.api.apply_results.lock().unwrap().len(), 1);
+        let failed = fixture.split_store.load().unwrap();
+        assert_eq!(
+            failed.cached_policy.as_ref().unwrap().policy_hash,
+            removed.policy_hash
+        );
+        assert_eq!(
+            failed.working_policy_hash.as_deref(),
+            Some(allowed.policy_hash.as_str())
+        );
+
+        fixture
+            .core
+            .save_split_tunnel_settings(&same_split_settings(), 1_300)
+            .await
+            .unwrap();
+        assert!(fixture.tunnel.blocked_split.lock().unwrap()[1]
+            .excluded_ipv4_cidrs
+            .is_empty());
+        assert_eq!(
+            fixture.split_store.load().unwrap().working_policy_hash,
+            Some(removed.policy_hash)
+        );
+        assert!(fixture.core.split_tunnel_warning().await.is_none());
+
+        allowed.revision = removed.revision + 1;
+        allowed.policy_hash = format!("sha256:{}", "c".repeat(64));
+        fixture.api.set_policy(allowed.clone());
+        fixture
+            .api
+            .set_revision(allowed.revision, allowed.force_revision);
+        fixture
+            .tunnel
+            .fail_blocked_split
+            .store(true, Ordering::SeqCst);
+        fixture
+            .core
+            .save_split_tunnel_settings(&same_split_settings(), 1_400)
+            .await
+            .unwrap();
+        let cached = fixture.split_store.load().unwrap();
+        let retry_at = cached.failed_policy_retry_after_unix.unwrap();
+        let fetched = fixture.api.policy_calls.load(Ordering::SeqCst);
+        assert_eq!(fixture.tunnel.blocked_split.lock().unwrap().len(), 2);
+        assert_eq!(
+            fixture
+                .core
+                .synchronize_split_tunnel(retry_at, false)
+                .await
+                .unwrap(),
+            SplitTunnelSyncOutcome::Updated { reconnected: false }
+        );
+        assert_eq!(fixture.api.policy_calls.load(Ordering::SeqCst), fetched);
+        assert_eq!(fixture.tunnel.blocked_split.lock().unwrap().len(), 3);
+
+        fixture.core.set_killswitch_preference(false);
+        fixture
+            .core
+            .start(ConnectOptions::windows_default(), retry_at + 100)
+            .await
+            .unwrap();
+        fixture.core.set_killswitch_preference(true);
+        assert_eq!(fixture.core.state().await.phase, Phase::Connected);
+        *fixture.tunnel.status.lock().unwrap() = TunnelStatus::Stopped;
+        let mut settings = same_split_settings();
+        settings.exclude_local_networks = !settings.exclude_local_networks;
+        assert!(!fixture
+            .core
+            .split_tunnel_settings_require_reconnect(&settings)
+            .await
+            .unwrap());
+
+        fixture
+            .tunnel
+            .fail_next_status
+            .store(true, Ordering::SeqCst);
+        assert!(matches!(
+            fixture.core.save_split_tunnel_settings(&settings, retry_at + 200).await,
+            Err(CoreError::SplitTunnel(code)) if code == "split_tunnel_apply_deferred"
+        ));
+        assert_eq!(fixture.tunnel.blocked_split.lock().unwrap().len(), 3);
+        assert_eq!(fixture.tunnel.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.tunnel.stops.load(Ordering::SeqCst), 0);
+    }
+}
+
 #[tokio::test]
 async fn restored_android33_or_unknown_api_still_requires_confirmed_native_plan() {
     for api_level in [Some(33), None] {
@@ -6498,6 +6643,9 @@ struct CoordinatorTunnel {
     capabilities: TunnelCapabilities,
     starts: AtomicUsize,
     stops: AtomicUsize,
+    killswitch_enforced: AtomicBool,
+    blocked_split: Mutex<Vec<DesktopTunnelOptions>>,
+    fail_blocked_split: AtomicBool,
     fail_next_starts: AtomicUsize,
     fail_next_stops: AtomicUsize,
     keep_running_on_stop_failure: AtomicBool,
@@ -6552,6 +6700,32 @@ impl CoordinatorTunnel {
 
 #[async_trait]
 impl TunnelController for CoordinatorTunnel {
+    async fn desktop_killswitch_supported(&self) -> Result<bool, TunnelError> {
+        Ok(self.killswitch_enforced.load(Ordering::SeqCst))
+    }
+
+    async fn desktop_killswitch(
+        &self,
+        action: KillSwitchAction,
+    ) -> Result<KillSwitchState, TunnelError> {
+        assert_eq!(action, KillSwitchAction::Status);
+        Ok(KillSwitchState::Enforced)
+    }
+
+    async fn refresh_blocked_killswitch_split(
+        &self,
+        options: DesktopTunnelOptions,
+    ) -> Result<KillSwitchState, TunnelError> {
+        assert_eq!(*self.status.lock().unwrap(), TunnelStatus::Stopped);
+        if self.fail_blocked_split.swap(false, Ordering::SeqCst) {
+            return Err(TunnelError::Backend(
+                "desktop_killswitch_unconfirmed".into(),
+            ));
+        }
+        self.blocked_split.lock().unwrap().push(options);
+        Ok(KillSwitchState::Enforced)
+    }
+
     async fn stop_if_unowned(&self) -> Result<(), TunnelError> {
         if self.independent_native_owner.load(Ordering::SeqCst) {
             return Err(TunnelError::Backend("runtime_v2_owned".into()));

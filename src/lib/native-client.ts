@@ -225,8 +225,8 @@ export function createNativeClient(
       invoke("app_update_set_automatic", { enabled }) as Promise<UpdateStatus>,
     checkUpdate: (reason: "startup" | "manual") =>
       invoke("app_update_check", { reason }) as Promise<UpdateStatus>,
-    confirmUpdate: (offerId: string, confirmed?: boolean) =>
-      invoke("app_update_confirm", confirmed ? { offerId, confirmed } : { offerId }) as Promise<UpdateStatus>,
+    confirmUpdate: (offerId: string) =>
+      invoke("app_update_confirm", { offerId }) as Promise<UpdateStatus>,
     deferUpdate: (offerId: string) =>
       invoke("app_update_defer", { offerId }) as Promise<UpdateStatus>,
     presentedUpdate: (offerId: string) =>
@@ -234,8 +234,8 @@ export function createNativeClient(
     restartForUpdate: () =>
       invoke("app_update_restart") as Promise<void>,
     runtimeStatus: () => invoke("runtime_status") as Promise<RuntimeStatus>,
-    runtimeSelect: (useStable: boolean, confirmed?: boolean) =>
-      invoke("runtime_select", confirmed ? { useStable, confirmed } : { useStable }) as Promise<RuntimeStatus>,
+    runtimeSelect: (useStable: boolean) =>
+      invoke("runtime_select", { useStable }) as Promise<RuntimeStatus>,
     restartRuntime: () => invoke("runtime_restart") as Promise<void>,
     splitTunnelState: () =>
       invoke("app_split_tunnel_state") as Promise<SplitTunnelState>,

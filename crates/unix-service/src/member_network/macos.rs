@@ -288,10 +288,35 @@ impl<C: MacNetworkCommands> MacNetwork<C> {
         endpoints: &[IpAddr],
         owned: &[RouteValue],
     ) -> io::Result<super::session::NetworkPolicy> {
+        if endpoints.is_empty() {
+            return Err(invalid());
+        }
+        self.resolve_routes(options, endpoints, owned)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn resolve_blocked_split(
+        &mut self,
+        options: &nelomai_client_tunnel::DesktopTunnelOptions,
+    ) -> io::Result<Vec<IpNet>> {
+        if !options.exclude_local_networks {
+            let plan = nelomai_client_tunnel::Ipv4RoutePlan::from_options(options)
+                .map_err(|_| invalid())?;
+            return Ok(plan.excluded_networks.into_iter().map(IpNet::V4).collect());
+        }
+        self.resolve_routes(options, &[], &[])
+            .map(|policy| policy.split_bypasses)
+    }
+
+    fn resolve_routes(
+        &mut self,
+        options: &nelomai_client_tunnel::DesktopTunnelOptions,
+        endpoints: &[IpAddr],
+        owned: &[RouteValue],
+    ) -> io::Result<super::session::NetworkPolicy> {
         let plan =
             nelomai_client_tunnel::Ipv4RoutePlan::from_options(options).map_err(|_| invalid())?;
-        if endpoints.is_empty()
-            || endpoints.len() > 2
+        if endpoints.len() > 2
             || owned.len() > 32768
             || endpoints
                 .iter()

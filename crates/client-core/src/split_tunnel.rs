@@ -14,8 +14,10 @@ use nelomai_client_tunnel::{
     QuickConnection, QuickReconnect, TunnelCapabilities, TunnelConfiguration, TunnelOptions,
     TunnelPlatform, TunnelStartRequest, TunnelStatus, TunnelTransport,
 };
+#[cfg(not(target_os = "android"))]
+use nelomai_client_tunnel::{KillSwitchState, TunnelError};
 #[cfg(target_os = "macos")]
-use nelomai_client_tunnel::{TunnelError, WakeDispatchGuard, WAKE_DISPATCH_DEFERRED};
+use nelomai_client_tunnel::{WakeDispatchGuard, WAKE_DISPATCH_DEFERRED};
 use nelomai_contracts::{
     Connection, Layer, RouteMode, SplitTunnelAddressRuleKind, SplitTunnelAddressRuleScope,
     SplitTunnelAddressRuleUpdate, SplitTunnelApplyResult, SplitTunnelApplyStatus, SplitTunnelMode,
@@ -2800,6 +2802,12 @@ where
         {
             return Ok(false);
         }
+        #[cfg(not(target_os = "android"))]
+        if self.split_killswitch_may_be_enforced().await
+            && matches!(self.tunnel.status().await, Ok(TunnelStatus::Stopped))
+        {
+            return Ok(false);
+        }
         let running = self.split_tunnel_options.lock().await.clone();
         let confirmed = running.is_confirmed_for(
             &connection.lease_id,
@@ -3499,11 +3507,11 @@ where
         if !full_sync_due {
             state.last_seen_force_revision = revision.force_revision;
             state.last_seen_address_revision = revision.address_revision;
-            let needs_retry = self.connected_connection().await.is_some()
-                && state.cached_policy.as_ref().is_some_and(|policy| {
-                    state.working_policy_hash.as_deref() != Some(policy.policy_hash.as_str())
-                        && policy_retry_due(&state, policy, now_unix)
-                });
+            let needs_retry = state.cached_policy.as_ref().is_some_and(|policy| {
+                state.working_policy_hash.as_deref() != Some(policy.policy_hash.as_str())
+                    && policy_retry_due(&state, policy, now_unix)
+            }) && (self.killswitch_requested()
+                || self.connected_connection().await.is_some());
             if let Some(policy) = (needs_retry
                 && self.ensure_start_not_cancelled(epochs.start).is_ok())
             .then(|| state.cached_policy.clone())
@@ -3796,7 +3804,8 @@ where
             || state.working_policy_hash.as_deref() != Some(policy.policy_hash.as_str())
             // Explicit Save must check the live plan even when the cache and
             // working hash agree: both can predate a native background Start.
-            || self.state.lock().await.phase == Phase::Connected;
+            || self.state.lock().await.phase == Phase::Connected
+            || self.killswitch_requested();
         let outcome = if needs_apply {
             // Settings preflight compares cached domain addresses. Refreshing
             // them here could introduce an unconfirmed route replacement.
@@ -4278,13 +4287,27 @@ where
                 .then(|| current_state.connection.clone())
                 .flatten()
         };
-        let protected_without_projection = current.is_none()
-            && self.killswitch_requested()
-            && !matches!(
-                self.killswitch_status().await,
-                Ok(None | Some(nelomai_client_tunnel::KillSwitchState::Off))
-            );
-        if current.is_none() && !protected_without_projection {
+        #[cfg(not(target_os = "android"))]
+        if self.split_killswitch_may_be_enforced().await {
+            match self.tunnel.status().await {
+                Ok(TunnelStatus::Stopped) => {
+                    return self
+                        .apply_blocked_killswitch_policy(
+                            policy,
+                            state,
+                            access_token,
+                            apply,
+                            allowed,
+                            #[cfg(target_os = "macos")]
+                            wake_scope,
+                        )
+                        .await;
+                }
+                Ok(TunnelStatus::Running) if current.is_some() => (),
+                _ => return Ok(ConnectedPolicyApplyOutcome::Deferred),
+            }
+        }
+        if current.is_none() {
             return Ok(ConnectedPolicyApplyOutcome::Unchanged);
         }
         let stored = self.load_runtime()?;
@@ -4927,6 +4950,116 @@ where
         )
         .await?;
         Ok(outcome)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    async fn split_killswitch_may_be_enforced(&self) -> bool {
+        self.killswitch_requested()
+            && !matches!(
+                self.killswitch_status().await,
+                Ok(None | Some(KillSwitchState::Off))
+            )
+    }
+
+    #[cfg(not(target_os = "android"))]
+    async fn apply_blocked_killswitch_policy(
+        &self,
+        policy: &SplitTunnelPolicy,
+        state: &mut StoredSplitTunnelState,
+        access_token: &mut AccessSnapshot,
+        apply: PolicyApplyContext,
+        allowed: &(impl Fn() -> bool + Sync),
+        #[cfg(target_os = "macos")] wake_scope: Option<&MacosStartWake>,
+    ) -> Result<ConnectedPolicyApplyOutcome, CoreError> {
+        let mut proposed_state = state.clone();
+        // Desktop address scope is independent of the last lease's layer and
+        // routing mode. Compile it even when the previous lease is gone.
+        let options = self
+            .effective_tunnel_options_with_state(
+                policy,
+                Layer::Tic,
+                RouteMode::Standalone,
+                &mut proposed_state,
+                apply.now_unix,
+                apply.domain_resolution,
+            )
+            .await;
+        let options = match options {
+            Ok((options, _)) => DesktopTunnelOptions::from_tunnel_options(&options),
+            Err(CoreError::SplitTunnel(code)) => {
+                self.set_split_tunnel_warning(SplitTunnelWarningKind::Sync, code.clone())
+                    .await;
+                mark_policy_failure(state, policy, apply.now_unix);
+                return Ok(ConnectedPolicyApplyOutcome::PreparationFailed(code));
+            }
+            Err(error) => return Err(error),
+        };
+        let _connection = self.connection_gate.lock().await;
+        self.ensure_start_not_cancelled(apply.cancel_epoch)?;
+        if !matches!(self.tunnel.status().await, Ok(TunnelStatus::Stopped)) {
+            return Ok(ConnectedPolicyApplyOutcome::Deferred);
+        }
+        self.ensure_start_not_cancelled(apply.cancel_epoch)?;
+        if !allowed() {
+            return Ok(ConnectedPolicyApplyOutcome::Deferred);
+        }
+        #[cfg(target_os = "macos")]
+        let result = if let Some(scope) = wake_scope {
+            let guard = self
+                .stalled_start_guard(apply.cancel_epoch, Some(scope))
+                .with_cancellation(self.desktop_epoch_cancelled(apply.cancel_epoch));
+            self.tunnel
+                .refresh_blocked_killswitch_split_guarded(options, guard)
+                .await
+        } else {
+            self.tunnel.refresh_blocked_killswitch_split(options).await
+        };
+        #[cfg(not(target_os = "macos"))]
+        let result = self.tunnel.refresh_blocked_killswitch_split(options).await;
+        #[cfg(target_os = "macos")]
+        if matches!(&result, Err(TunnelError::Backend(code)) if code == WAKE_DISPATCH_DEFERRED) {
+            return Ok(ConnectedPolicyApplyOutcome::Deferred);
+        }
+        match result {
+            Ok(KillSwitchState::Off) => return Ok(ConnectedPolicyApplyOutcome::Unchanged),
+            Ok(KillSwitchState::Enforced) => (),
+            Err(TunnelError::Backend(code))
+                if matches!(
+                    code.as_str(),
+                    "desktop_killswitch_split_busy" | "desktop_killswitch_unsupported"
+                ) =>
+            {
+                return Ok(ConnectedPolicyApplyOutcome::Deferred);
+            }
+            Err(_) => {
+                let code = "split_tunnel_refresh_unconfirmed".to_owned();
+                self.set_split_tunnel_warning(SplitTunnelWarningKind::Operation, code.clone())
+                    .await;
+                mark_policy_failure(state, policy, apply.now_unix);
+                return Ok(ConnectedPolicyApplyOutcome::PreparationFailed(code));
+            }
+        }
+        self.ensure_start_not_cancelled(apply.cancel_epoch)?;
+        if !allowed() {
+            return Ok(ConnectedPolicyApplyOutcome::Deferred);
+        }
+        state.domain_resolutions = proposed_state.domain_resolutions;
+        record_working_policy(state, policy);
+        clear_policy_failure(state);
+        self.split_tunnel_store
+            .save(state)
+            .map_err(|_| CoreError::Storage)?;
+        self.clear_split_tunnel_warning(SplitTunnelWarningKind::Operation)
+            .await;
+        drop(_connection);
+        self.report_or_queue_apply_result(
+            access_token,
+            state,
+            applied_policy_result(policy, apply.now_unix)?,
+            allowed,
+        )
+        .await;
+        Ok(ConnectedPolicyApplyOutcome::AppliedWithoutReconnect)
     }
 
     async fn publish_owned_policy_state(

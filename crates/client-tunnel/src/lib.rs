@@ -614,6 +614,25 @@ pub trait TunnelController: Send + Sync {
             "desktop_killswitch_unsupported".into(),
         ))
     }
+    async fn refresh_blocked_killswitch_split(
+        &self,
+        _: DesktopTunnelOptions,
+    ) -> Result<KillSwitchState, TunnelError> {
+        Err(TunnelError::Backend(
+            "desktop_killswitch_unsupported".into(),
+        ))
+    }
+    #[cfg(target_os = "macos")]
+    async fn refresh_blocked_killswitch_split_guarded(
+        &self,
+        options: DesktopTunnelOptions,
+        guard: WakeDispatchGuard,
+    ) -> Result<KillSwitchState, TunnelError> {
+        if !guard.is_current() {
+            return Err(TunnelError::Backend(WAKE_DISPATCH_DEFERRED.into()));
+        }
+        self.refresh_blocked_killswitch_split(options).await
+    }
     /// Positive, authenticated proof that desktop cleanup left no pair and the
     /// helper is stopped. Unknown/unsupported is never absence or Stop authority.
     async fn desktop_redundancy_absent(&self) -> Result<bool, TunnelError> {

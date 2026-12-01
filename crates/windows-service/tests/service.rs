@@ -321,6 +321,7 @@ impl ServiceTransport for RecordingTransport {
     async fn exchange(&self, request: Request) -> Result<Response, ServiceError> {
         let summary = match request {
             Request::KillSwitch { .. } => "kill_switch",
+            Request::UpdateBlockedSplit { .. } => "update_blocked_split",
             Request::Redundant { .. } => "redundant",
             Request::Start { configuration, .. } => {
                 assert_eq!(configuration.as_str(), "PrivateKey = client-only");

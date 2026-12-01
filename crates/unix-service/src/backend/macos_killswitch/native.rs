@@ -537,9 +537,20 @@ fn safe_anchor_call(parent: &str, rule: &str) -> bool {
     valid_anchor_name(path)
 }
 
-fn interface_index(name: &str) -> io::Result<u32> {
+pub(super) fn interface_index(name: &str) -> io::Result<u32> {
     let name = CString::new(name).map_err(|_| invalid())?;
-    Ok(unsafe { libc::if_nametoindex(name.as_ptr()) })
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if index != 0 {
+        return Ok(index);
+    }
+    let error = io::Error::last_os_error();
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::ENODEV | libc::ENXIO | libc::ENOENT)
+    ) {
+        return Ok(0);
+    }
+    Err(error)
 }
 
 fn link_addresses(name: &str, index: u32) -> io::Result<Vec<IpAddr>> {

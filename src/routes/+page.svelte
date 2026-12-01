@@ -620,21 +620,20 @@
 
   async function selectRuntime(useStable: boolean) {
     if (runtimeSelectionBusy) return;
-    const cancelling = runtimeStatus?.activeSlot === (useStable ? "stable" : "latest") &&
-      runtimeStatus.pendingSlot !== null;
-    const needsWarning = !isAndroidRuntime() && !cancelling &&
-      runtimeStatus?.selectedSlot !== (useStable ? "stable" : "latest");
-    const confirmed = Boolean(needsWarning) && window.confirm(
-      "При смене runtime VPN и Kill Switch будут отключены. Если выбранный runtime не поддерживает защиту, трафик сможет идти напрямую. Продолжить?",
-    );
-    if (needsWarning && !confirmed) return;
-    startupRetry.cancel();
+    const previous = runtimeStatus;
+    const desired = useStable ? "stable" : "latest";
     runtimeSelectionBusy = true;
     error = null;
     try {
       runtimeStatusRefresher.commit(
-        await nativeClient.runtimeSelect(useStable, confirmed),
-        (status) => { runtimeStatus = status; },
+        await nativeClient.runtimeSelect(useStable),
+        (status) => {
+          if ((status.pendingSlot ?? status.selectedSlot) === desired &&
+            (previous?.selectedSlot !== status.selectedSlot || previous?.pendingSlot !== status.pendingSlot)) {
+            startupRetry.cancel();
+          }
+          runtimeStatus = status;
+        },
       );
       scheduleRuntimeStatusRefresh();
     } catch (reason) {
@@ -1568,21 +1567,12 @@
   async function installUpdate() {
     const id=updateDialogId;
     if (updateBusy || !id) return;
-    const needsWarning = supportAvailable && (
-      phase === "connected" || phase === "connecting" || phase === "stopping" ||
-      killSwitch?.state === "armed" || killSwitch?.state === "blocked" ||
-      (killSwitch?.enabled && killSwitch.state === "unknown")
-    );
-    const confirmed = needsWarning && window.confirm(
-      "Для установки обновления VPN и защита от утечки будут отключены. Во время установки трафик сможет идти напрямую. Продолжить?",
-    );
-    if (needsWarning && !confirmed) return;
     updateBusy = true;
     error = null;
     void nativeClient.recordStartupStage("update_install_requested");
     updateTimer = window.setTimeout(refreshUpdateStatus, 100);
     try {
-      observeUpdateStatus(await nativeClient.confirmUpdate(id, confirmed));
+      observeUpdateStatus(await nativeClient.confirmUpdate(id));
       updateDialogId=null;
     } catch (reason) {
       error = commandMessage(reason, "update");

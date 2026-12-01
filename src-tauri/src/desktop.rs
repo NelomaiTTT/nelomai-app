@@ -519,16 +519,34 @@ pub fn quit_application(app: AppHandle) {
 }
 
 pub(crate) async fn confirm_application_quit(app: &AppHandle) -> bool {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
     let (respond, answer) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .message("При выходе VPN и Kill Switch будут отключены. Трафик сможет идти напрямую. Выйти из Nelomai?")
-        .title("Выход из Nelomai")
-        .buttons(MessageDialogButtons::OkCancel)
-        .show(move |confirmed| {
+    show_shutdown_confirmation(
+        app,
+        "Выход из Nelomai",
+        "При выходе VPN и Kill Switch будут отключены. Трафик сможет идти напрямую. Выйти из Nelomai?",
+        move |confirmed| {
             let _ = respond.send(confirmed);
-        });
+        },
+    );
     answer.await.unwrap_or(false)
+}
+
+pub(crate) fn show_shutdown_confirmation(
+    app: &AppHandle,
+    title: &str,
+    message: &str,
+    respond: impl FnOnce(bool) + Send + 'static,
+) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    app.dialog()
+        .message(message)
+        .title(title)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Продолжить".into(),
+            "Отмена".into(),
+        ))
+        .show(respond);
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ mod native;
 #[cfg(test)]
 mod tests;
 
-use self::native::{Native, Reference};
+use self::native::{interface_index, Native, Reference};
 use crate::member_network::journal::ScopedJournal;
 use defguard_wireguard_rs::peer::Peer;
 use ipnet::IpNet;
@@ -93,18 +93,33 @@ impl Guard {
     }
 
     pub(crate) fn apply(&mut self, policy: &PeerPolicy, links: &[(&str, u32)]) -> io::Result<()> {
+        self.apply_projection(policy, links, None)
+    }
+
+    fn apply_projection(
+        &mut self,
+        policy: &PeerPolicy,
+        links: &[(&str, u32)],
+        replacing: Option<&Projection>,
+    ) -> io::Result<()> {
         policy.validate()?;
         let native = Native::new();
         let actual = native.inspect_anchor()?;
         let mut record = match self.read()? {
             Some(record) => record,
-            None if actual.is_empty() => Record::new(&self.boot)?,
+            None if actual.is_empty() && replacing.is_none() => Record::new(&self.boot)?,
             None => return Err(conflict()),
         };
         let previous = record
             .match_projection(&actual)?
             .cloned()
             .unwrap_or_default();
+        if let Some(expected) = replacing {
+            if &previous != expected {
+                return Err(conflict());
+            }
+            native.verify_enforcement(native.resolve_reference(&record.reference)?)?;
+        }
         native.verify_environment()?;
         let links = native.links(links)?;
         let body = render(policy, &links, self.broker_uid, &record.label);
@@ -137,6 +152,7 @@ impl Guard {
 
         let reference = match native.resolve_reference(&record.reference)? {
             Some(reference) => reference,
+            None if replacing.is_some() => return Err(conflict()),
             None => {
                 let pending = native.prepare_reference()?;
                 record.reference = RefOwnership::Acquiring(pending.clone());
@@ -183,6 +199,40 @@ impl Guard {
         record.pending = None;
         record.reference = RefOwnership::None;
         self.file.save_state(&record)
+    }
+
+    pub(crate) fn refresh_blocked_split(
+        &mut self,
+        options: &DesktopTunnelOptions,
+    ) -> io::Result<KillSwitchState> {
+        if self.status()? == KillSwitchState::Off {
+            return Ok(KillSwitchState::Off);
+        }
+        let record = self.read()?.ok_or_else(conflict)?;
+        let actual = Native::new().inspect_anchor()?;
+        let previous = record.match_projection(&actual)?.ok_or_else(conflict)?;
+        for link in &previous.links {
+            if interface_index(&link.name)? != 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+        }
+        let peers = previous
+            .rules
+            .iter()
+            .filter(|rule| rule.contains(" proto udp ") && rule.contains(" user "))
+            .map(|rule| recovery_peer(rule).ok_or_else(conflict))
+            .collect::<Result<Vec<_>, _>>()?;
+        use crate::member_network::macos::{MacNetwork, NativeMacCommands};
+        let bypass = MacNetwork {
+            commands: NativeMacCommands,
+        }
+        .resolve_blocked_split(options)?;
+        self.apply_projection(
+            &PeerPolicy::from_endpoints(peers, bypass),
+            &[],
+            Some(previous),
+        )?;
+        Ok(KillSwitchState::Enforced)
     }
 
     fn read(&self) -> io::Result<Option<Record>> {
@@ -318,6 +368,17 @@ fn owned_rules(rules: &[String], label: &str) -> bool {
 pub(crate) struct PeerPolicy {
     peers: Vec<SocketAddr>,
     pub(crate) bypass: Vec<IpNet>,
+}
+
+fn recovery_peer(rule: &str) -> Option<SocketAddr> {
+    let fields = rule.split_whitespace().collect::<Vec<_>>();
+    let ["pass", "out", "quick", ip_family, "proto", "udp", "from", "any", "to", address, "port", "=", port, "user", "=", "0", "no", "state"] =
+        fields.as_slice()
+    else {
+        return None;
+    };
+    let address = address.parse().ok()?;
+    (*ip_family == family(address)).then_some(SocketAddr::new(address, port.parse().ok()?))
 }
 
 impl PeerPolicy {

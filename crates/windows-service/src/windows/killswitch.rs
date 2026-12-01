@@ -95,6 +95,15 @@ impl Images {
     pub(crate) fn engine(&self) -> &Path {
         &self.engine
     }
+
+    #[cfg(test)]
+    pub(super) fn test_images() -> Self {
+        let image = std::env::current_exe().unwrap();
+        Self {
+            control: [image.clone(), image.clone()],
+            engine: image,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -122,17 +131,24 @@ fn unconfirmed() -> io::Error {
     io::Error::other("windows_killswitch_unconfirmed")
 }
 
+#[derive(Clone, Copy)]
+struct Generation {
+    count: u32,
+    weight: u16,
+}
+
 pub(crate) fn present() -> io::Result<bool> {
     Engine::open()?.transaction(FWPM_TXN_READ_ONLY, |engine| {
-        let Some(count) = engine.read_sublayer()? else {
+        let Some(generation) = engine.read_sublayer()? else {
             return Ok(false);
         };
         // Losing a permit leaves a block. Losing or disabling any base block
         // means enforcement is unknown, even if the sublayer is still present.
         for (index, layer) in LAYERS.into_iter().enumerate() {
             let rule = engine.get_filter(index as u32)?;
-            validates(rule.get()?, index as u32, count, layer, true)?;
+            validates(rule.get()?, index as u32, generation.count, layer, true)?;
         }
+        engine.verify_priorities(generation)?;
         Ok(true)
     })
 }
@@ -166,16 +182,219 @@ pub(crate) fn replace(
         if !arm && engine.read_sublayer()?.is_none() {
             return Ok(());
         }
-        engine.verify_priorities()?;
         engine.remove_policy()?;
         engine.install(&rules)?;
-        let count = rules.rows.len().try_into().map_err(|_| unconfirmed())?;
-        for (index, layer) in LAYERS.into_iter().enumerate() {
-            let raw = engine.get_filter(index as u32)?;
-            validates(raw.get()?, index as u32, count, layer, true)?;
+        let generation = engine.read_sublayer()?.ok_or_else(unconfirmed)?;
+        if generation.count as usize != rules.rows.len() {
+            return Err(unconfirmed());
         }
-        Ok(())
+        engine.verify_priorities(generation)
     })
+}
+
+pub(crate) fn update_blocked_split(
+    options: &nelomai_client_tunnel::DesktopTunnelOptions,
+) -> Result<KillSwitchState, ServiceError> {
+    let mut bypasses = nelomai_client_tunnel::Ipv4RoutePlan::from_options(options)
+        .map_err(|_| ServiceError::InvalidRequest)?
+        .excluded_networks
+        .into_iter()
+        .map(IpNet::V4)
+        .collect::<Vec<_>>();
+    if !present().map_err(service_error)? {
+        return Ok(KillSwitchState::Off);
+    }
+    if options.exclude_local_networks {
+        bypasses.extend(
+            super::member_physical::capture(&[])
+                .map_err(service_error)?
+                .lan_prefixes(),
+        );
+    }
+    update_bypasses(&IpNet::aggregate(&bypasses)).map_err(service_error)
+}
+
+fn update_bypasses(bypasses: &[IpNet]) -> io::Result<KillSwitchState> {
+    if bypasses.len() > 16_384 {
+        return Err(unconfirmed());
+    }
+    Engine::open()?.transaction(0, |engine| {
+        let Some(old) = engine.read_sublayer()? else {
+            return Ok(KillSwitchState::Off);
+        };
+        let old_count = old.count;
+        engine.verify_priorities(old)?;
+        let mut retained = Vec::new();
+        let mut old_links = std::collections::BTreeSet::new();
+        for index in 0..old_count {
+            let rule = engine.get_filter(index)?;
+            let raw = rule.get()?;
+            let layer = layer_for_filter(raw, index)?;
+            let block = index < LAYERS.len() as u32;
+            validates(raw, index, old_count, layer, block)?;
+            match cold_filter(raw, layer, block)? {
+                ColdFilter::Split => {}
+                ColdFilter::Link(luid) => {
+                    old_links.insert(luid);
+                }
+                ColdFilter::Retain => retained.push(rule),
+            }
+        }
+        // The manager/engine also checks route ownership. Here independently
+        // reject live instances of the exact old WFP interface permits.
+        for luid in old_links {
+            require_absent_link(luid)?;
+        }
+        let split = LAYERS
+            .into_iter()
+            .flat_map(|layer| {
+                bypasses
+                    .iter()
+                    .filter(move |net| net.addr().is_ipv6() == layer.ipv6())
+                    .map(move |&net| Rule {
+                        layer,
+                        conditions: vec![split_condition(layer, net)],
+                    })
+            })
+            .collect::<Vec<_>>();
+        let count = u32::try_from(retained.len() + split.len()).map_err(|_| unconfirmed())?;
+        if count > MAX_RULES {
+            return Err(unconfirmed());
+        }
+        engine.delete_generation(old_count)?;
+        engine.create_generation(count)?;
+        for (index, filter) in retained.iter().enumerate() {
+            engine.add_filter(index as u32, count, *filter.get()?)?;
+        }
+        for (index, rule) in split.iter().enumerate() {
+            engine.add_rule((retained.len() + index) as u32, count, rule, &[])?;
+        }
+        let generation = engine.read_sublayer()?.ok_or_else(unconfirmed)?;
+        if generation.count != count {
+            return Err(unconfirmed());
+        }
+        engine.verify_generation(count)?;
+        engine.verify_priorities(generation)?;
+        Ok(KillSwitchState::Enforced)
+    })
+}
+
+fn require_absent_link(luid: u64) -> io::Result<()> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetIfEntry2, MIB_IF_ROW2};
+    let mut row = MIB_IF_ROW2::default();
+    row.InterfaceLuid.Value = luid;
+    match unsafe { GetIfEntry2(&mut row) } {
+        ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND => Ok(()),
+        NO_ERROR => Err(unconfirmed()),
+        code => check(code),
+    }
+}
+
+fn layer_for_filter(raw: &FWPM_FILTER0, index: u32) -> io::Result<Layer> {
+    let layer = LAYERS
+        .into_iter()
+        .find(|layer| same(layer.native(), raw.layerKey))
+        .ok_or_else(unconfirmed)?;
+    if LAYERS
+        .get(index as usize)
+        .is_some_and(|base| !same(base.native(), layer.native()))
+    {
+        return Err(unconfirmed());
+    }
+    Ok(layer)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ColdFilter {
+    Retain,
+    Split,
+    Link(u64),
+}
+
+fn cold_filter(raw: &FWPM_FILTER0, layer: Layer, block: bool) -> io::Result<ColdFilter> {
+    if block {
+        return Ok(ColdFilter::Retain);
+    }
+    if raw.numFilterConditions == 0 || raw.numFilterConditions > 4 || raw.filterCondition.is_null()
+    {
+        return Err(unconfirmed());
+    }
+    let conditions = unsafe {
+        std::slice::from_raw_parts(raw.filterCondition, raw.numFilterConditions as usize)
+    };
+    let match_field = |field| {
+        conditions
+            .iter()
+            .find(|condition| same(condition.fieldKey, field))
+    };
+    let remote = if matches!(layer, Layer::Forward(_)) {
+        FWPM_CONDITION_IP_DESTINATION_ADDRESS
+    } else {
+        FWPM_CONDITION_IP_REMOTE_ADDRESS
+    };
+    if conditions.len() == 1 && match_field(remote).is_some() {
+        let condition = &conditions[0];
+        let kind = if layer.ipv6() {
+            FWP_V6_ADDR_MASK
+        } else {
+            FWP_V4_ADDR_MASK
+        };
+        if condition.matchType != FWP_MATCH_EQUAL || condition.conditionValue.r#type != kind {
+            return Err(unconfirmed());
+        }
+        return Ok(ColdFilter::Split);
+    }
+    let link_fields = [
+        FWPM_CONDITION_IP_LOCAL_INTERFACE,
+        FWPM_CONDITION_IP_ARRIVAL_INTERFACE,
+        FWPM_CONDITION_IP_NEXTHOP_INTERFACE,
+        FWPM_CONDITION_IP_FORWARD_INTERFACE,
+    ];
+    let mut link = link_fields.into_iter().filter_map(match_field);
+    if let Some(condition) = link.next() {
+        if link.next().is_some()
+            || condition.matchType != FWP_MATCH_EQUAL
+            || condition.conditionValue.r#type != FWP_UINT64
+        {
+            return Err(unconfirmed());
+        }
+        let luid = unsafe { condition.conditionValue.Anonymous.uint64.as_ref() }
+            .copied()
+            .filter(|luid| *luid != 0)
+            .ok_or_else(unconfirmed)?;
+        if matches!(layer, Layer::Packet(_)) {
+            let index = match_field(FWPM_CONDITION_INTERFACE_INDEX).ok_or_else(unconfirmed)?;
+            if conditions.len() != 2
+                || index.conditionValue.r#type != FWP_UINT32
+                || index.matchType != FWP_MATCH_EQUAL
+                || unsafe { index.conditionValue.Anonymous.uint32 } == 0
+            {
+                return Err(unconfirmed());
+            }
+        } else if conditions.len() != 1 {
+            return Err(unconfirmed());
+        }
+        return Ok(ColdFilter::Link(luid));
+    }
+    if conditions.len() == 1
+        && !match_field(FWPM_CONDITION_FLAGS).is_some_and(|condition| {
+            condition.matchType == FWP_MATCH_FLAGS_ALL_SET
+                && condition.conditionValue.r#type == FWP_UINT32
+                && unsafe { condition.conditionValue.Anonymous.uint32 }
+                    == FWP_CONDITION_FLAG_IS_LOOPBACK
+        })
+    {
+        return Err(unconfirmed());
+    }
+    Ok(ColdFilter::Retain)
+}
+
+fn split_condition(layer: Layer, net: IpNet) -> Condition {
+    if matches!(layer, Layer::Forward(_)) {
+        Condition::ForwardDestination(net)
+    } else {
+        Condition::Remote(net)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -476,22 +695,26 @@ impl Engine {
         result
     }
 
-    fn verify_priorities(&self) -> io::Result<()> {
+    fn verify_priorities(&self, generation: Generation) -> io::Result<()> {
         // Match the existing worker/carrier arbitration policy. An opaque
         // callout or hard permit at our priority can make the enforcement
         // result ambiguous even if every owned filter was added successfully.
         use super::member_carrier_guard::key;
-        let owned_count = self.read_sublayer()?;
         let mut weights = std::collections::BTreeMap::new();
         for layer in LAYERS {
             self.visit_layer(layer, |filter| {
                 if same(filter.subLayerKey, SUBLAYER) {
                     let index = u32::from_be_bytes(filter.filterKey.data4[4..].try_into().unwrap());
-                    let count = owned_count.ok_or_else(unconfirmed)?;
-                    if index >= count {
+                    if index >= generation.count {
                         return Err(unconfirmed());
                     }
-                    return validates(filter, index, count, layer, index < LAYERS.len() as u32);
+                    return validates(
+                        filter,
+                        index,
+                        generation.count,
+                        layer_for_filter(filter, index)?,
+                        index < LAYERS.len() as u32,
+                    );
                 }
                 if !could_precede_block(filter.action.r#type, filter.flags) {
                     return Ok(());
@@ -512,7 +735,7 @@ impl Engine {
                         native.weight
                     }
                 };
-                if weight == u16::MAX {
+                if weight >= generation.weight {
                     return Err(unconfirmed());
                 }
                 Ok(())
@@ -562,7 +785,7 @@ impl Engine {
         result.and(closed)
     }
 
-    fn read_sublayer(&self) -> io::Result<Option<u32>> {
+    fn read_sublayer(&self) -> io::Result<Option<Generation>> {
         let mut sub = Memory::default();
         let mut provider = Memory::default();
         let sub_status = unsafe { FwpmSubLayerGetByKey0(self.0, &SUBLAYER, &mut sub.0) };
@@ -579,7 +802,6 @@ impl Engine {
         if !same(sub.subLayerKey, SUBLAYER)
             || !same(provider.providerKey, PROVIDER)
             || sub.flags != 0
-            || sub.weight != u16::MAX
             || !provider_key(sub.providerKey)
             || provider.flags != 0
             || !provider.serviceName.is_null()
@@ -593,7 +815,13 @@ impl Engine {
         if count < LAYERS.len() as u32 || count > MAX_RULES {
             return Err(unconfirmed());
         }
-        Ok(Some(count))
+        // BFE may assign a different priority than the requested maximum
+        // when other high-priority sublayers are present. Verify arbitration
+        // against the observed priority in the same transaction.
+        Ok(Some(Generation {
+            count,
+            weight: sub.weight,
+        }))
     }
 
     fn get_filter(&self, index: u32) -> io::Result<Memory<FWPM_FILTER0>> {
@@ -603,24 +831,24 @@ impl Engine {
     }
 
     fn remove_policy(&self) -> io::Result<()> {
-        let Some(count) = self.read_sublayer()? else {
+        let Some(generation) = self.read_sublayer()? else {
             return Ok(());
         };
-        // Check the whole claimed generation before mutating anything. A key
-        // reused by another owner, or a partial generation, aborts the change.
+        self.verify_generation(generation.count)?;
+        self.delete_generation(generation.count)
+    }
+
+    fn verify_generation(&self, count: u32) -> io::Result<()> {
         for index in 0..count {
             let rule = self.get_filter(index)?;
             let raw = rule.get()?;
-            let layer = LAYERS
-                .iter()
-                .find(|layer| same(layer.native(), raw.layerKey))
-                .ok_or_else(unconfirmed)?;
-            let base = LAYERS.get(index as usize);
-            if base.is_some_and(|base| !same(base.native(), layer.native())) {
-                return Err(unconfirmed());
-            }
-            validates(raw, index, count, *layer, base.is_some())?;
+            let layer = layer_for_filter(raw, index)?;
+            validates(raw, index, count, layer, index < LAYERS.len() as u32)?;
         }
+        Ok(())
+    }
+
+    fn delete_generation(&self, count: u32) -> io::Result<()> {
         for index in 0..count {
             check(unsafe { FwpmFilterDeleteByKey0(self.0, &filter_key(index)) })?;
         }
@@ -628,7 +856,7 @@ impl Engine {
         check(unsafe { FwpmProviderDeleteByKey0(self.0, &PROVIDER) })
     }
 
-    fn install(&self, policy: &Policy) -> io::Result<()> {
+    fn create_generation(&self, count: u32) -> io::Result<()> {
         let mut name = super::wide(NAME);
         let display = FWPM_DISPLAY_DATA0 {
             name: name.as_mut_ptr(),
@@ -641,7 +869,7 @@ impl Engine {
         };
         check(unsafe { FwpmProviderAdd0(self.0, &provider, ptr::null_mut()) })?;
         let mut provider_key = PROVIDER;
-        let mut count = (policy.rows.len() as u32).to_be_bytes();
+        let mut count = count.to_be_bytes();
         let sublayer = FWPM_SUBLAYER0 {
             subLayerKey: SUBLAYER,
             displayData: display,
@@ -653,52 +881,79 @@ impl Engine {
             },
             ..Default::default()
         };
-        check(unsafe { FwpmSubLayerAdd0(self.0, &sublayer, ptr::null_mut()) })?;
-        for (index, rule) in policy.rows.iter().enumerate() {
-            let (mut conditions, _backing) = encode_conditions(&rule.conditions, &policy.images)?;
-            let mut weight = if index < LAYERS.len() {
-                0
-            } else {
-                PERMIT_WEIGHT
-            };
-            let block = index < LAYERS.len();
-            let raw = FWPM_FILTER0 {
-                filterKey: filter_key(index as u32),
-                displayData: display,
-                flags: if block { HARD_BLOCK } else { 0 },
-                providerKey: &mut provider_key,
-                providerData: FWP_BYTE_BLOB {
-                    size: 4,
-                    data: count.as_mut_ptr(),
-                },
-                layerKey: rule.layer.native(),
-                subLayerKey: SUBLAYER,
-                action: FWPM_ACTION0 {
-                    r#type: if block {
-                        FWP_ACTION_BLOCK
-                    } else {
-                        FWP_ACTION_PERMIT
-                    },
-                    ..Default::default()
-                },
-                weight: FWP_VALUE0 {
-                    r#type: FWP_UINT64,
-                    Anonymous: FWP_VALUE0_0 {
-                        uint64: &mut weight,
-                    },
-                },
-                numFilterConditions: conditions.len() as u32,
-                filterCondition: if conditions.is_empty() {
-                    ptr::null_mut()
+        check(unsafe { FwpmSubLayerAdd0(self.0, &sublayer, ptr::null_mut()) })
+    }
+
+    fn add_filter(&self, index: u32, count: u32, mut raw: FWPM_FILTER0) -> io::Result<()> {
+        let mut name = super::wide(NAME);
+        let mut provider = PROVIDER;
+        let mut ownership = filter_ownership(count);
+        raw.filterKey = filter_key(index);
+        raw.displayData = FWPM_DISPLAY_DATA0 {
+            name: name.as_mut_ptr(),
+            description: ptr::null_mut(),
+        };
+        // BFE may index a compatible condition array while reading back the
+        // installed filter. Indexing has no bearing on the policy.
+        raw.flags &= !FWPM_FILTER_FLAG_INDEXED;
+        raw.providerKey = &mut provider;
+        raw.providerData = FWP_BYTE_BLOB {
+            size: ownership.len() as u32,
+            data: ownership.as_mut_ptr(),
+        };
+        raw.subLayerKey = SUBLAYER;
+        // Ownership is provider metadata. BFE requires a zero raw context
+        // at layers that do not support a filtering context.
+        raw.Anonymous = FWPM_FILTER0_0 { rawContext: 0 };
+        raw.filterId = 0;
+        raw.reserved = ptr::null_mut();
+        raw.effectiveWeight = FWP_VALUE0::default();
+        check(unsafe { FwpmFilterAdd0(self.0, &raw, ptr::null_mut(), ptr::null_mut()) })
+    }
+
+    fn add_rule(
+        &self,
+        index: u32,
+        count: u32,
+        rule: &Rule,
+        images: &[Memory<FWP_BYTE_BLOB>],
+    ) -> io::Result<()> {
+        let (mut conditions, _backing) = encode_conditions(&rule.conditions, images)?;
+        let block = index < LAYERS.len() as u32;
+        let mut weight = if block { 0 } else { PERMIT_WEIGHT };
+        let raw = FWPM_FILTER0 {
+            flags: if block { HARD_BLOCK } else { 0 },
+            layerKey: rule.layer.native(),
+            action: FWPM_ACTION0 {
+                r#type: if block {
+                    FWP_ACTION_BLOCK
                 } else {
-                    conditions.as_mut_ptr()
-                },
-                Anonymous: FWPM_FILTER0_0 {
-                    rawContext: CONTENT_LABEL,
+                    FWP_ACTION_PERMIT
                 },
                 ..Default::default()
-            };
-            check(unsafe { FwpmFilterAdd0(self.0, &raw, ptr::null_mut(), ptr::null_mut()) })?;
+            },
+            weight: FWP_VALUE0 {
+                r#type: FWP_UINT64,
+                Anonymous: FWP_VALUE0_0 {
+                    uint64: &mut weight,
+                },
+            },
+            numFilterConditions: conditions.len() as u32,
+            filterCondition: if conditions.is_empty() {
+                ptr::null_mut()
+            } else {
+                conditions.as_mut_ptr()
+            },
+            ..Default::default()
+        };
+        self.add_filter(index, count, raw)
+    }
+
+    fn install(&self, policy: &Policy) -> io::Result<()> {
+        let count = u32::try_from(policy.rows.len()).map_err(|_| unconfirmed())?;
+        self.create_generation(count)?;
+        for (index, rule) in policy.rows.iter().enumerate() {
+            self.add_rule(index as u32, count, rule, &policy.images)?;
         }
         Ok(())
     }
@@ -836,7 +1091,7 @@ fn validates(
         || !same(rule.layerKey, layer.native())
         || !provider_key(rule.providerKey)
         || !name_matches(rule.displayData.name)
-        || rule.flags != if block { HARD_BLOCK } else { 0 }
+        || rule.flags & !FWPM_FILTER_FLAG_INDEXED != if block { HARD_BLOCK } else { 0 }
         || rule.action.r#type
             != if block {
                 FWP_ACTION_BLOCK
@@ -846,8 +1101,8 @@ fn validates(
         || weight != Some(if block { 0 } else { PERMIT_WEIGHT })
         || (block && !validates_block(rule, layer))
         || (!block && (rule.numFilterConditions == 0 || rule.filterCondition.is_null()))
-        || unsafe { rule.Anonymous.rawContext } != CONTENT_LABEL
-        || blob(&rule.providerData, 4)? != count.to_be_bytes()
+        || unsafe { rule.Anonymous.rawContext } != 0
+        || blob(&rule.providerData, 12)? != filter_ownership(count)
     {
         return Err(unconfirmed());
     }
@@ -873,6 +1128,13 @@ fn validates_block(rule: &FWPM_FILTER0, layer: Layer) -> bool {
                 && unsafe { condition.conditionValue.Anonymous.uint32 }
                     == FWP_CONDITION_FLAG_IS_OUTBOUND_PASS_THRU
         })
+}
+
+fn filter_ownership(count: u32) -> [u8; 12] {
+    let mut ownership = [0; 12];
+    ownership[..8].copy_from_slice(&CONTENT_LABEL.to_be_bytes());
+    ownership[8..].copy_from_slice(&count.to_be_bytes());
+    ownership
 }
 
 fn filter_key(index: u32) -> GUID {
@@ -968,7 +1230,7 @@ mod tests {
         let layer = Layer::Connect(false);
         let mut name = super::super::wide(NAME);
         let mut provider = PROVIDER;
-        let mut count = 8_u32.to_be_bytes();
+        let mut ownership = filter_ownership(8);
         let mut weight = 0;
         let mut filter = FWPM_FILTER0 {
             filterKey: filter_key(0),
@@ -981,8 +1243,8 @@ mod tests {
             },
             flags: HARD_BLOCK,
             providerData: FWP_BYTE_BLOB {
-                size: 4,
-                data: count.as_mut_ptr(),
+                size: ownership.len() as u32,
+                data: ownership.as_mut_ptr(),
             },
             weight: FWP_VALUE0 {
                 r#type: FWP_UINT64,
@@ -994,13 +1256,20 @@ mod tests {
                 r#type: FWP_ACTION_BLOCK,
                 ..Default::default()
             },
-            Anonymous: FWPM_FILTER0_0 {
-                rawContext: CONTENT_LABEL,
-            },
+            Anonymous: FWPM_FILTER0_0 { rawContext: 0 },
             ..Default::default()
         };
         assert!(validates(&filter, 0, 8, layer, true).is_ok());
+        filter.flags |= FWPM_FILTER_FLAG_INDEXED;
+        assert!(validates(&filter, 0, 8, layer, true).is_ok());
+        filter.flags |= FWPM_FILTER_FLAG_DISABLED;
+        assert!(validates(&filter, 0, 8, layer, true).is_err());
+        filter.flags = HARD_BLOCK;
         filter.subLayerKey = GUID::from_u128(123);
         assert!(validates(&filter, 0, 8, layer, true).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "killswitch_native_tests.rs"]
+mod native_tests;

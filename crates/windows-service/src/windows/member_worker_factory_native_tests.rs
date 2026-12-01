@@ -561,6 +561,9 @@ fn prepare_competing_start(
 // Pair commands must never enter the unused single-tunnel backend.
 struct SingleStopped;
 impl ServiceTunnelBackend for SingleStopped {
+    fn supports_killswitch(&self) -> bool {
+        true
+    }
     fn start(
         &mut self,
         _: &str,
@@ -575,6 +578,158 @@ impl ServiceTunnelBackend for SingleStopped {
     fn status(&mut self) -> Result<ServiceTunnelState, ServiceError> {
         Ok(ServiceTunnelState::Stopped)
     }
+}
+
+#[test]
+#[ignore = "requires an isolated Windows VM, signed AWG worker fixture and external test peers"]
+fn worker_factory_killswitch_arms_and_recovers_through_real_wintun() {
+    use super::killswitch;
+    use nelomai_client_tunnel::{KillSwitchAction, KillSwitchState};
+    use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+
+    assert_eq!(killswitch::status().unwrap(), KillSwitchState::Off);
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = killswitch::release();
+        }
+    }
+    let _guard = Guard;
+    let sink: IpAddr = std::env::var("NELOMAI_WFP_TEST_SINK")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let direct = SocketAddr::new(sink, 41677);
+    let tcp = || TcpStream::connect_timeout(&direct, Duration::from_secs(2));
+    tcp().expect("direct path works before initial Start");
+    let fixture = Fixture::new_worker_modules().expect("authenticated worker fixture");
+    let factory = fixture
+        .worker_factory()
+        .unwrap()
+        .with_killswitch_images(Some(killswitch::Images::test_images()));
+    let mut actor = CompositeBackend::new(RuntimeSlot::Latest, SingleStopped, factory).unwrap();
+
+    let peers: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(std::env::var_os("NELOMAI_WORKER_PROOF_PEERS_JSON").unwrap()).unwrap(),
+    )
+    .unwrap();
+    let primary_address = peers[0]["endpoint"].as_str().unwrap();
+    let primary_key = peers[0]["public_key"].as_str().unwrap();
+    let probe = RedundantHealthProbe {
+        kind: HealthProbeKind::DnsA,
+        target_ipv4: "198.51.100.53".parse().unwrap(),
+        query_name: "example.com".into(),
+        timeout_ms: 2000,
+    };
+    let elapsed = Instant::now();
+    for pass in 1..=2 {
+        let scope = SessionScope {
+            runtime: RuntimeSlot::Latest,
+            runtime_generation: 2,
+            session_id: format!("{:08x}-0000-4000-8000-{:012x}", std::process::id(), pass),
+            connection_generation: pass,
+        };
+        let session = actor.redundant(Command::Start {
+            scope: scope.clone(),
+            primary: Member {
+                slot: Slot::A,
+                lease_id: format!("22222222-2222-4222-8222-{pass:012x}"),
+                configuration: TunnelConfiguration::new(format!(
+                    "[Interface]\nPrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nAddress = 10.7.0.2/32\nDNS = 1.1.1.1\nMTU = 1280\nJc = 2\nJmin = 40\nJmax = 80\nS1 = 12\nS2 = 12\nS3 = 12\nS4 = 12\nH1 = 111111\nH2 = 222222\nH3 = 333333\nH4 = 444444\nHeaderProtectionKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\nContentPaddingAddition = 0-32\n[Peer]\nPublicKey = {primary_key}\nAllowedIPs = 198.51.100.0/24\nEndpoint = {primary_address}\nPersistentKeepalive = 1\n"
+                )),
+                probe: probe.clone(),
+            },
+            role_generation: 1,
+            membership_generation: 1,
+            warm_stop_v1: true,
+            options: DesktopTunnelOptions::default(),
+        }).expect("scoped real AWG Start");
+        assert_eq!(session.session.phase, SessionPhase::Running);
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            actor.tick(elapsed.elapsed().as_millis() as u64).unwrap();
+            let status = actor
+                .redundant(Command::Status {
+                    scope: scope.clone(),
+                })
+                .unwrap();
+            if status.primary_ready {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "authenticated AWG readiness deadline"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let result = (|| {
+            assert_eq!(
+                actor.killswitch(KillSwitchAction::Arm).unwrap(),
+                KillSwitchState::Enforced
+            );
+            assert!(tcp().is_err(), "WFP blocked the known direct TCP baseline");
+            let socket = UdpSocket::bind("0.0.0.0:0")?;
+            socket.connect((probe.target_ipv4, 53))?;
+            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let dns = b"\xcd\x38\x01\0\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01";
+            socket.send(dns)?;
+            let mut answer = [0; 512];
+            let mut positive = false;
+            // The test peer deliberately sends one negative response before
+            // the positive answer over the same authenticated transport.
+            for _ in 0..2 {
+                let bytes = socket.recv(&mut answer)?;
+                if bytes >= 12
+                    && answer[..2] == dns[..2]
+                    && answer[2] & 0x80 != 0
+                    && answer[3] & 0x0f == 0
+                    && answer[6..8] == [0, 1]
+                {
+                    positive = true;
+                    break;
+                }
+            }
+            assert!(
+                positive,
+                "received the positive authenticated DNS answer over the real Wintun route"
+            );
+            Ok::<_, std::io::Error>(())
+        })();
+        let stopped = actor
+            .redundant(Command::Stop { scope })
+            .expect("exact scoped worker Stop");
+        assert_eq!(stopped.session.phase, SessionPhase::Stopped);
+        assert!(!stopped.cleanup_pending);
+        result.expect("data over armed AWG across initial and recovered sessions");
+        eprintln!("AWG pass {pass} passed readiness, protected data flow and exact worker Stop");
+        assert_eq!(killswitch::status().unwrap(), KillSwitchState::Enforced);
+        assert!(
+            tcp().is_err(),
+            "automatic tunnel teardown retained the direct block"
+        );
+        if pass == 1 {
+            let options = DesktopTunnelOptions {
+                excluded_ipv4_cidrs: vec![format!("{}/32", direct.ip())],
+                policy_hash: Some("native-blocked-split".into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                killswitch::update_blocked_split(&options).unwrap(),
+                KillSwitchState::Enforced
+            );
+            tcp().expect("explicit split exception works after the real adapter is gone");
+            assert_eq!(
+                killswitch::update_blocked_split(&DesktopTunnelOptions::default()).unwrap(),
+                KillSwitchState::Enforced
+            );
+            assert!(
+                tcp().is_err(),
+                "removing the split exception restores the block"
+            );
+        }
+    }
+    assert_eq!(killswitch::release().unwrap(), KillSwitchState::Off);
+    tcp().expect("explicit release restored the independent TCP baseline");
 }
 
 #[test]

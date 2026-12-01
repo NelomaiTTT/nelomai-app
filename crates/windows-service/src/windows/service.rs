@@ -330,6 +330,54 @@ fn serve_owned_frame(
         let mut dispatcher = owner.lock().map_err(|_| d::blocked())?;
         if private {
             let request = crate::decode_request(frame).map_err(|_| d::blocked())?;
+            if let crate::Request::UpdateBlockedSplit {
+                protocol_version,
+                ref options,
+                ref identity,
+            } = request
+            {
+                let identity = identity.as_ref().ok_or_else(d::blocked)?;
+                if protocol_version != crate::PROTOCOL_VERSION || options.validate().is_err() {
+                    return Err(d::blocked());
+                }
+                let ready = dispatcher.handle(
+                    d::DispatcherRequest::Version {
+                        contract_version: 1,
+                    },
+                    &mut |action, engine| super::install::engine_primitive(action, engine),
+                );
+                if !ready.ok || ready.running && ready.identity.as_ref() != Some(identity) {
+                    return Err(d::blocked());
+                }
+                if ready.running {
+                    // The running actor knows whether any retained tunnel or
+                    // pending route cleanup still owns the data plane.
+                    return dispatcher.relay(frame, &mut |action, engine| {
+                        super::install::engine_primitive(action, engine)
+                    });
+                }
+                // Independent direct cold cases must exclude another engine
+                // start or installer mutation until the WFP transaction commits.
+                let _guard = d::MutationGuard::acquire(&dispatcher.installation.root)?;
+                dispatcher
+                    .installation
+                    .load_slot(identity.slot)?
+                    .authorize(identity)?;
+                let result = if dispatcher
+                    .installation
+                    .root
+                    .join(d::ACTIVE_ENGINE_NAME)
+                    .try_exists()?
+                {
+                    Err(ServiceError::Backend(
+                        "desktop_killswitch_split_busy".into(),
+                    ))
+                } else {
+                    super::backend::update_blocked_split_without_engine(options)
+                };
+                let response = killswitch_response(result);
+                return crate::encode_response(&response).map_err(|_| d::blocked());
+            }
             if let crate::Request::KillSwitch {
                 protocol_version,
                 action:
@@ -366,16 +414,8 @@ fn serve_owned_frame(
                 } else {
                     super::killswitch::status()
                 };
-                let response = match result {
-                    Ok(state) => {
-                        let mut response = crate::Response::success(None);
-                        response.killswitch = Some(state);
-                        response
-                    }
-                    Err(error) => {
-                        crate::Response::failure(super::killswitch::service_error(error).code())
-                    }
-                };
+                let response =
+                    killswitch_response(result.map_err(super::killswitch::service_error));
                 return crate::encode_response(&response).map_err(|_| d::blocked());
             }
             if matches!(
@@ -424,6 +464,19 @@ fn serve_owned_frame(
     .unwrap_or_else(|_: std::io::Error| failure());
     watchdog.complete();
     output
+}
+
+fn killswitch_response(
+    result: Result<nelomai_client_tunnel::KillSwitchState, ServiceError>,
+) -> crate::Response {
+    match result {
+        Ok(state) => {
+            let mut response = crate::Response::success(None);
+            response.killswitch = Some(state);
+            response
+        }
+        Err(error) => crate::Response::failure(error.code()),
+    }
 }
 
 pub fn run_engine_mode(root: &Path) -> Result<(), ServiceError> {

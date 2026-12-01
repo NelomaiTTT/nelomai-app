@@ -231,6 +231,44 @@ impl<N: Nft> Owner<N> {
         Ok(true)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn stopped_recovery_peers(
+        &mut self,
+    ) -> io::Result<Option<Vec<std::net::SocketAddr>>> {
+        if !self.applied()? {
+            return Ok(None);
+        }
+        let claim = self.record()?.claim.ok_or_else(conflict)?;
+        self.nft.begin_operation();
+        let table = self.nft.inspect()?.ok_or_else(conflict)?;
+        if owned_table(&table, &claim)?.1 != claim.rule_count {
+            return Err(conflict());
+        }
+        // A running claim predating split updates has only a batch hash
+        // in the journal. Recover exact transport tuples from its own rules.
+        let mut peers = Vec::new();
+        for rule in entries(&table)?.iter().filter_map(|row| row.get("rule")) {
+            if let Some(name) = tunnel_permit(rule) {
+                let name = std::ffi::CString::new(name).map_err(|_| invalid())?;
+                if unsafe { libc::if_nametoindex(name.as_ptr()) } != 0 {
+                    // A vanished engine can leave its kernel tunnel live.
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                let error = io::Error::last_os_error();
+                if !matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENODEV | libc::ENXIO | libc::ENOENT)
+                ) {
+                    return Err(error);
+                }
+            }
+            if let Some(peer) = recovery_peer(rule) {
+                peers.push(peer);
+            }
+        }
+        Ok(Some(peers))
+    }
+
     /// Only call from an explicit, authorized local teardown. Native errors
     /// leave the claim intact until the owner can verify table absence.
     pub(super) fn disarm(&mut self) -> io::Result<()> {
@@ -336,6 +374,52 @@ fn render_claim(
         return Err(conflict());
     }
     Ok((claim, batch))
+}
+
+#[cfg(target_os = "linux")]
+fn recovery_peer(rule: &Value) -> Option<std::net::SocketAddr> {
+    let [address, port, verdict] = rule.get("expr")?.as_array()?.as_slice() else {
+        return None;
+    };
+    if verdict.as_object()?.len() != 1 || !verdict.get("accept")?.is_null() {
+        return None;
+    }
+    let address: std::net::IpAddr = address.pointer("/match/right")?.as_str()?.parse().ok()?;
+    let port_number: u16 = port.pointer("/match/right")?.as_u64()?.try_into().ok()?;
+    let address_protocol = if address.is_ipv4() { "ip" } else { "ip6" };
+    let expressions = rule.get("expr")?;
+    if expressions.pointer("/0/match/op")?.as_str()? != "=="
+        || expressions
+            .pointer("/0/match/left/payload/protocol")?
+            .as_str()?
+            != address_protocol
+        || expressions
+            .pointer("/0/match/left/payload/field")?
+            .as_str()?
+            != "daddr"
+        || port.pointer("/match/op")?.as_str()? != "=="
+        || port.pointer("/match/left/payload/protocol")?.as_str()? != "udp"
+        || port.pointer("/match/left/payload/field")?.as_str()? != "dport"
+    {
+        return None;
+    }
+    let peer = std::net::SocketAddr::new(address, port_number);
+    super::valid_peer(peer).then_some(peer)
+}
+
+#[cfg(target_os = "linux")]
+fn tunnel_permit(rule: &Value) -> Option<&str> {
+    let [interface, name, verdict] = rule.get("expr")?.as_array()?.as_slice() else {
+        return None;
+    };
+    if interface.pointer("/match/left/meta/key")?.as_str()? != "oif"
+        || name.pointer("/match/left/meta/key")?.as_str()? != "oifname"
+        || !verdict.get("accept")?.is_null()
+    {
+        return None;
+    }
+    let name = name.pointer("/match/right")?.as_str()?;
+    super::owned_name(name).then_some(name)
 }
 
 fn valid_boot(boot: &str) -> bool {

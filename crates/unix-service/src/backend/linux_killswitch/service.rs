@@ -11,10 +11,16 @@ use nelomai_contracts::RuntimeSlot;
 use std::{
     fs::{self, File},
     io,
-    net::SocketAddr,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::fs::DirBuilderExt,
     path::Path,
 };
+
+// Keep both families fenced, including a family unavailable through the VPN.
+const PROTECTED: [IpNet; 2] = [
+    IpNet::V4(ipnet::Ipv4Net::new_assert(Ipv4Addr::UNSPECIFIED, 0)),
+    IpNet::V6(ipnet::Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, 0)),
+];
 
 /// Device-owned within the boot, independent of tunnel members and panel leases.
 pub(crate) struct Guard {
@@ -61,23 +67,40 @@ impl Guard {
     }
 
     pub(crate) fn apply(&mut self, policy: &PeerPolicy, links: &[(&str, u32)]) -> io::Result<()> {
-        // Keep both families fenced, including a family unavailable through the
-        // VPN. Only deliberate split destinations authorize direct egress.
-        let protected = [
-            IpNet::V4(ipnet::Ipv4Net::default()),
-            IpNet::V6(ipnet::Ipv6Net::default()),
-        ];
         let traffic = RecoveryTraffic {
             peers: &policy.peers,
             panel_uid: Some(self.broker_uid),
         };
         if self.owner.applied()? {
             self.owner
-                .replace_policy(&protected, &policy.bypass, links, traffic)
+                .replace_policy(&PROTECTED, &policy.bypass, links, traffic)
         } else {
             self.owner
-                .arm_policy(&protected, &policy.bypass, links, traffic)
+                .arm_policy(&PROTECTED, &policy.bypass, links, traffic)
         }
+    }
+
+    pub(crate) fn refresh_blocked_split(
+        &mut self,
+        options: &DesktopTunnelOptions,
+    ) -> io::Result<KillSwitchState> {
+        let Some(peers) = self.owner.stopped_recovery_peers()? else {
+            return Ok(KillSwitchState::Off);
+        };
+        use crate::member_network::linux::{LinuxNetwork, NativeLinuxCommands};
+        let bypass =
+            LinuxNetwork::new(NativeLinuxCommands::new()?, [])?.resolve_blocked_split(options)?;
+        let policy = PeerPolicy::from_endpoints(peers, bypass);
+        self.owner.replace_policy(
+            &PROTECTED,
+            &policy.bypass,
+            &[],
+            RecoveryTraffic {
+                peers: &policy.peers,
+                panel_uid: Some(self.broker_uid),
+            },
+        )?;
+        Ok(KillSwitchState::Enforced)
     }
 
     pub(crate) fn release(&mut self) -> io::Result<()> {

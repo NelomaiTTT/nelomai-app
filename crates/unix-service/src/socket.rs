@@ -239,6 +239,7 @@ impl UnixSocketTransport {
                                 | nelomai_client_tunnel::KillSwitchAction::Release,
                             ..
                         } => {}
+                        Request::UpdateBlockedSplit { .. } => {}
                         _ => return Err(ServiceError::Backend("engine_not_running".into())),
                     }
                 }
@@ -628,53 +629,74 @@ fn serve_dispatcher_stream(
     .map_err(transport_error)?;
     let output = if private {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Ok(Request::KillSwitch {
-            protocol_version: crate::PROTOCOL_VERSION,
-            action,
-        }) = decode_request(&frame)
-        {
-            use nelomai_client_tunnel::KillSwitchAction;
-            if matches!(action, KillSwitchAction::Status | KillSwitchAction::Release)
-                && !dispatcher
-                    .handle(
-                        d::DispatcherRequest::Status {
-                            contract_version: 1,
-                        },
-                        &mut |_, _| Err(d::blocked()),
-                    )
-                    .running
+        if let Ok(request) = decode_request(&frame) {
+            use nelomai_client_tunnel::{KillSwitchAction, KillSwitchState};
+            if request.protocol_version() == crate::PROTOCOL_VERSION
+                && matches!(
+                    request,
+                    Request::KillSwitch {
+                        action: KillSwitchAction::Status | KillSwitchAction::Release,
+                        ..
+                    } | Request::UpdateBlockedSplit { .. }
+                )
             {
-                let operation = (|| -> Result<_, ServiceError> {
-                    let _engine = d::MutationGuard::at(
-                        &dispatcher.installation.root.join("engine-owner.lock"),
-                    )
-                    .map_err(transport_error)?;
-                    let boot = crate::backend::platform_boot_identity()?;
-                    let mut guard = crate::backend::platform_killswitch::Guard::open(
-                        _runtime_directory,
-                        &boot,
-                        identity.uid,
-                    )
-                    .map_err(transport_error)?;
-                    if action == KillSwitchAction::Release {
-                        guard.release().map_err(transport_error)?;
-                        return Ok(nelomai_client_tunnel::KillSwitchState::Off);
-                    }
-                    guard.status().map_err(transport_error)
-                })();
-                let mut response = match operation {
-                    Ok(state) => {
-                        let mut response = Response::success(None);
-                        response.killswitch = Some(state);
-                        response
-                    }
-                    Err(error) => Response::failure(error.code()),
-                };
-                response.desktop_killswitch_v1 = true;
-                let output = encode_response(&response)?;
-                drop(dispatcher);
-                stream.write_all(&output).map_err(transport_error)?;
-                return stream.flush().map_err(transport_error);
+                let lifecycle = dispatcher.handle(
+                    d::DispatcherRequest::Status {
+                        contract_version: 1,
+                    },
+                    &mut |_, _| Err(d::blocked()),
+                );
+                if lifecycle.ok && !lifecycle.running {
+                    let operation = (|| -> Result<_, ServiceError> {
+                        let _engine = d::MutationGuard::at(
+                            &dispatcher.installation.root.join("engine-owner.lock"),
+                        )
+                        .map_err(transport_error)?;
+                        let boot = crate::backend::platform_boot_identity()?;
+                        let mut guard = crate::backend::platform_killswitch::Guard::open(
+                            _runtime_directory,
+                            &boot,
+                            identity.uid,
+                        )
+                        .map_err(transport_error)?;
+                        match request {
+                            Request::KillSwitch {
+                                action: KillSwitchAction::Release,
+                                ..
+                            } => {
+                                guard.release().map_err(transport_error)?;
+                                Ok(KillSwitchState::Off)
+                            }
+                            Request::KillSwitch {
+                                action: KillSwitchAction::Status,
+                                ..
+                            } => guard.status().map_err(transport_error),
+                            Request::UpdateBlockedSplit { options, .. } => {
+                                options
+                                    .validate()
+                                    .map_err(|_| ServiceError::InvalidRequest)?;
+                                guard
+                                    .refresh_blocked_split(&options)
+                                    .map_err(crate::blocked_split_error)
+                            }
+                            _ => Err(ServiceError::InvalidRequest),
+                        }
+                    })();
+                    let mut response = match operation {
+                        Ok(state) => {
+                            let mut response = Response::success(None);
+                            response.killswitch = Some(state);
+                            response
+                        }
+                        Err(error) => Response::failure(error.code()),
+                    };
+                    response.desktop_killswitch_v1 = true;
+                    response.desktop_killswitch_split_v1 = true;
+                    let output = encode_response(&response)?;
+                    drop(dispatcher);
+                    stream.write_all(&output).map_err(transport_error)?;
+                    return stream.flush().map_err(transport_error);
+                }
             }
         }
         #[cfg(any(target_os = "linux", test))]

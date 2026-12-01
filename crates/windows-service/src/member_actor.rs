@@ -194,6 +194,22 @@ impl<B: ServiceTunnelBackend, F: PairFactory> CompositeBackend<B, F> {
     }
 }
 impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for CompositeBackend<B, F> {
+    fn supports_blocked_split_refresh(&self) -> bool {
+        self.single.supports_blocked_split_refresh()
+    }
+
+    fn update_blocked_split(
+        &mut self,
+        options: DesktopTunnelOptions,
+    ) -> Result<KillSwitchState, ServiceError> {
+        if self.pair_blocks_single() {
+            return Err(ServiceError::Backend(
+                "desktop_killswitch_split_busy".into(),
+            ));
+        }
+        self.single.update_blocked_split(options)
+    }
+
     fn supports_killswitch(&self) -> bool {
         self.single.supports_killswitch()
     }

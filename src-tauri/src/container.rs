@@ -13,7 +13,7 @@ use nelomai_client_container::host::prepare_host;
 use nelomai_client_container::host::prepare_macos_host;
 use nelomai_client_container::startup_diagnostics as startup;
 use nelomai_client_container::{
-    host::{CommonHost, HostError, HostNativePorts},
+    host::{CommonHost, DesktopShutdownAction, DesktopShutdownConsent, HostError, HostNativePorts},
     ipc::{BackgroundAction, PrivateBackgroundDispatcher},
     BrokerError, LocalAuthStop, NativeAuthFailure, NativeAuthRequest, RuntimeClientProfile,
     RuntimeForceStop,
@@ -298,7 +298,11 @@ impl NativeOperationState {
         if !guard.is_current() {
             return wake_dispatch_deferred();
         }
-        self.begin_start(start_blocked)?;
+        if matches!(request, Request::UpdateBlockedSplit { .. }) {
+            self.check_start(start_blocked)?;
+        } else {
+            self.begin_start(start_blocked)?;
+        }
         match transport.exchange_wake_mutation(request, guard).await {
             Ok(response) => serde_json::to_vec(&response).map_err(Into::into),
             Err(nelomai_unix_service::ServiceError::WakeDispatchDeferred) => {
@@ -557,6 +561,39 @@ impl RuntimeForceStop for NativeStop {
             .map_err(|_| BrokerError::RecoveryRequired)
     }
 }
+
+struct DesktopShutdownPrompt {
+    app: tauri::AppHandle,
+    active: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[async_trait::async_trait]
+impl DesktopShutdownConsent for DesktopShutdownPrompt {
+    async fn confirm(&self, action: DesktopShutdownAction) -> bool {
+        let Ok(dialog) = self.active.clone().try_lock_owned() else {
+            return false;
+        };
+        let (title, message) = match action {
+            DesktopShutdownAction::RuntimeSwitch => (
+                "Смена версии runtime",
+                "При смене runtime VPN и Kill Switch будут отключены, и трафик сможет идти напрямую. В выбранной версии защита может быть недоступна. Продолжить?",
+            ),
+            // An update can still be downloading when the user confirms.
+            // The tunnel may start before the installation takes its stop gate.
+            DesktopShutdownAction::Update => (
+                "Установка обновления",
+                "Если к началу установки VPN или Kill Switch будут включены, они отключатся и трафик сможет идти напрямую. Продолжить?",
+            ),
+        };
+        let (respond, answer) = tokio::sync::oneshot::channel();
+        crate::desktop::show_shutdown_confirmation(&self.app, title, message, move |confirmed| {
+            let _dialog = dialog;
+            let _ = respond.send(confirmed);
+        });
+        answer.await.unwrap_or(false)
+    }
+}
+
 struct DesktopBackground;
 #[async_trait::async_trait]
 impl PrivateBackgroundDispatcher for DesktopBackground {
@@ -960,6 +997,10 @@ pub fn run() {
                         relaunch: None,
                     },
                 )?);
+                host.set_desktop_shutdown_consent(Arc::new(DesktopShutdownPrompt {
+                    app: app.handle().clone(),
+                    active: Arc::new(tokio::sync::Mutex::new(())),
+                }))?;
                 stage = "native.bind_identity";
                 startup::stage(stage);
                 let target = host.native_target();
@@ -1459,6 +1500,7 @@ async fn admit_native_start(
     if matches!(
         request,
         Request::Start { .. }
+            | Request::UpdateBlockedSplit { .. }
             | Request::KillSwitch {
                 action: nelomai_client_tunnel::KillSwitchAction::Arm,
                 ..
@@ -1499,6 +1541,8 @@ async fn engine_exchange(state: &CommonState, body: &[u8]) -> io::Result<Vec<u8>
                 || matches!(&request, Request::Redundant { request, .. } if request.is_start()))
     {
         operation.begin_start(native_start_blocked(state)?)?;
+    } else if matches!(request, Request::UpdateBlockedSplit { .. }) {
+        operation.check_start(native_start_blocked(state)?)?;
     }
     #[cfg(target_os = "macos")]
     let reply = {
@@ -2369,7 +2413,10 @@ mod lifecycle_tests {
                 request: Request,
                 guard: WakeDispatchGuard,
             ) -> Result<Response, ServiceError> {
-                assert!(matches!(request, Request::Start { .. }));
+                assert!(matches!(
+                    request,
+                    Request::Start { .. } | Request::UpdateBlockedSplit { .. }
+                ));
                 assert!(guard.is_current());
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Err(ServiceError::WakeDispatchDeferred)
@@ -2404,6 +2451,18 @@ mod lifecycle_tests {
         assert!(operation.observed_helper_stop);
         assert_eq!(transport.0.load(Ordering::SeqCst), 0);
 
+        for start_blocked in [true, false] {
+            let result = operation
+                .exchange_wake_mutation(
+                    &transport,
+                    Request::update_blocked_split(Default::default()),
+                    WakeDispatchGuard::new(None, || true),
+                    start_blocked,
+                )
+                .await;
+            assert_eq!(result.is_err(), start_blocked);
+            assert!(operation.observed_helper_stop);
+        }
         let deferred = operation
             .exchange_wake_mutation(
                 &transport,
@@ -2415,7 +2474,7 @@ mod lifecycle_tests {
             .unwrap();
         let deferred: Response = serde_json::from_slice(&deferred).unwrap();
         assert_eq!(deferred.error_code.as_deref(), Some(WAKE_DISPATCH_DEFERRED));
-        assert_eq!(transport.0.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.0.load(Ordering::SeqCst), 2);
     }
 
     #[cfg(target_os = "macos")]
