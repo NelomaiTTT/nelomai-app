@@ -767,6 +767,22 @@ class ReleaseWorkflowTest(unittest.TestCase):
                         "actions/setup-node@v7.1.0" if node24 == "true" else "actions/setup-node@v4"]
                     self.assertEqual(selected, expected)
 
+    def test_linux_release_host_isolates_rustup_before_install(self):
+        action = yaml.safe_load((ROOT / ".github/actions/release-native-host/action.yml").read_text())
+        steps = action["runs"]["steps"]
+        install = next(index for index, step in enumerate(steps)
+                       if step.get("uses", "").startswith("dtolnay/rust-toolchain@"))
+        isolation = [step for step in steps[:install] if "RUSTUP_HOME=" in step.get("run", "")]
+        self.assertEqual(len(isolation), 1)
+        self.assertEqual(isolation[0]["if"], "runner.os == 'Linux'")
+        self.assertEqual(isolation[0]["shell"], "bash")
+        with tempfile.TemporaryDirectory() as tmp:
+            runner_temp = Path(tmp) / "runner temp"
+            github_env = Path(tmp) / "environment"
+            subprocess.run(["bash", "-eu", "-c", isolation[0]["run"]], check=True,
+                           env={**os.environ, "RUNNER_TEMP": str(runner_temp), "GITHUB_ENV": str(github_env)})
+            self.assertEqual(github_env.read_text(), f"RUSTUP_HOME={runner_temp}/nelomai-release-rustup\n")
+
     def test_discovery_host_provisions_mandatory_compiled_android_fixtures(self):
         steps = self.workflow()["jobs"]["verify"]["steps"]
         host = next(step for step in steps if step.get("uses") == "./.github/actions/release-native-host")

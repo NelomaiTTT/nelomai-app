@@ -74,6 +74,7 @@ internal class ConnectionIntentErrorPolicy {
             listOf(
                 "connection_no_longer_active",
                 "tunnel_handshake_timeout",
+                "probe_targets_unreachable",
             ).forEach { put(it, ConnectionIntentDecision.RETRY_NEW_OPERATION) }
             listOf(
                 "connection_already_active",

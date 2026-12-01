@@ -1316,11 +1316,10 @@ async fn engine_cleanup_acceptance_and_changed_member_preserve_recovery() {
                 pair.connection.lease_id = "50000000-0000-4000-8000-000000000002".into();
             }
         }
-        // A dead engine has no frozen last-active proof. Its cold cleanup
-        // negotiates background acceptance on Linux/macOS; Windows waits for
-        // a terminal Stop response, even when the session advertises async Stop.
-        let background_cleanup =
-            cfg!(any(target_os = "linux", target_os = "macos")) && !changed_member;
+        // A dead engine has no frozen last-active proof. Desktop recovery
+        // requests cold background cleanup when the session advertises async
+        // Stop, and waits for terminal cleanup otherwise.
+        let background_cleanup = !changed_member;
         f.panel
             .async_stop
             .store(background_cleanup, Ordering::SeqCst);
@@ -1329,9 +1328,9 @@ async fn engine_cleanup_acceptance_and_changed_member_preserve_recovery() {
         {
             let requests = f.panel.requests.lock().unwrap();
             assert!(!requests.is_empty());
-            assert!(requests
-                .iter()
-                .all(|request| request.background_cleanup == background_cleanup));
+            assert!(requests.iter().all(|request| {
+                request.background_cleanup == background_cleanup && !request.retain_active_peer
+            }));
         }
         assert!(f.journal.value.lock().unwrap().desktop_redundancy.is_none());
         let mut state = f.state.lock().await;
