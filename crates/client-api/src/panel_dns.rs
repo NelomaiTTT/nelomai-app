@@ -2,22 +2,16 @@ use futures_util::{
     future::{select, Either},
     pin_mut,
 };
+use nelomai_contracts::PANEL_BACKUP_ADDRESS;
 use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
     Client, ClientBuilder,
 };
-use std::{
-    future::Future,
-    io,
-    net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
 
 const PANEL_HOST: &str = "nelomai.ru";
 const PANEL_BACKUP_HOST: &str = "nelomai.top";
 const PANEL_DNS_TIMEOUT: Duration = Duration::from_secs(1);
-const PANEL_BACKUP: Ipv4Addr = Ipv4Addr::new(45, 144, 221, 68);
 
 #[cfg(test)]
 #[path = "panel_dns_https_tests.rs"]
@@ -59,7 +53,7 @@ impl PanelDnsFallback {
         } else {
             return None;
         };
-        let address = SocketAddr::from((PANEL_BACKUP, 0));
+        let address = SocketAddr::from((PANEL_BACKUP_ADDRESS, 0));
         #[cfg(test)]
         let address = https_tests::backup_address().unwrap_or(address);
         Some(Self {

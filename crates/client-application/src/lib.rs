@@ -595,6 +595,31 @@ where
         self.core.set_split_tunnel_installed_packages(packages);
     }
 
+    pub fn set_killswitch_preference(&self, enabled: bool) {
+        self.core.set_killswitch_preference(enabled);
+    }
+
+    pub async fn killswitch_status(
+        &self,
+    ) -> Result<Option<nelomai_client_tunnel::KillSwitchState>, ApplicationError> {
+        self.core.killswitch_status().await.map_err(Into::into)
+    }
+
+    pub async fn killswitch_path_health(&self) -> Result<Option<bool>, ApplicationError> {
+        self.core.killswitch_path_health().await.map_err(Into::into)
+    }
+
+    pub async fn apply_killswitch_preference(
+        &self,
+        enabled: bool,
+    ) -> Result<Option<nelomai_client_tunnel::KillSwitchState>, ApplicationError> {
+        let _lifecycle = self.lifecycle_gate.lock().await;
+        self.core
+            .apply_killswitch_preference(enabled)
+            .await
+            .map_err(Into::into)
+    }
+
     pub fn set_dns_servers(&self, servers: Vec<std::net::IpAddr>) {
         self.core.set_dns_servers(servers);
     }
@@ -1964,6 +1989,24 @@ where
         #[cfg(not(target_os = "android"))]
         self.core.signal_start_cancellation();
         let _lifecycle_guard = self.lifecycle_gate.lock().await;
+        #[cfg(not(target_os = "android"))]
+        if self.core.killswitch_requested()
+            && !matches!(self.core.killswitch_status().await, Ok(None))
+        {
+            let result = Box::pin(self.core.stop_locally()).await;
+            if self.core.has_pending_stop_cleanup().unwrap_or(false) {
+                self.pending_stop_wake.notify_one();
+            }
+            if matches!(result, Err(CoreError::SavedConnectionUnavailable))
+                && matches!(
+                    self.core.killswitch_status().await,
+                    Ok(Some(nelomai_client_tunnel::KillSwitchState::Off))
+                )
+            {
+                return Ok(None);
+            }
+            return result.map(Some).map_err(Into::into);
+        }
         let state = self.core.state().await;
         let pending = self.core.has_pending_stop_cleanup();
         #[cfg(not(target_os = "android"))]

@@ -192,14 +192,21 @@ fn run_engine(root: &Path) -> std::io::Result<()> {
         .parent()
         .ok_or_else(nelomai_contracts::dispatcher::blocked)?
         .into();
+    let broker_uid = layout
+        .broker
+        .owner
+        .parse::<u32>()
+        .map_err(|_| nelomai_contracts::dispatcher::blocked())?;
     #[cfg(target_os = "linux")]
-    let backend = PlatformBackend::new(directory.join("amneziawg-go"), "/var/run/nelomai");
+    let backend = PlatformBackend::new(directory.join("amneziawg-go"), "/var/run/nelomai")
+        .and_then(|backend| backend.with_killswitch_control(broker_uid));
     #[cfg(target_os = "macos")]
     let backend = PlatformBackend::new(
         directory.join("wireguard-go"),
         directory.join("amneziawg-go"),
         "/var/run/nelomai",
-    );
+    )
+    .and_then(|backend| backend.with_killswitch_control(broker_uid));
     let backend = backend.map_err(|_| nelomai_contracts::dispatcher::blocked())?;
     // Persistent privileged state, never selected by a product request. DNS
     // service changes survive reboot, so their rollback journal must too. Do
@@ -218,6 +225,7 @@ fn run_engine(root: &Path) -> std::io::Result<()> {
         layout.identity.slot,
         &directory,
     )?;
+    let factory = factory.with_killswitch(Path::new("/var/run/nelomai"), broker_uid);
     let backend = nelomai_unix_service::member_network::actor::CompositeBackend::new(
         layout.identity.slot,
         backend,

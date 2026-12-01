@@ -1,9 +1,45 @@
 use crate::DesktopTunnelOptions;
 use ipnet::{IpNet, Ipv4Net};
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 use thiserror::Error;
 
 const MAX_ROUTES: usize = 16_384;
+
+/// Direct destinations that may stay open while two routing policies overlap.
+pub fn intersect_route_prefixes(
+    previous: impl IntoIterator<Item = IpNet>,
+    requested: impl IntoIterator<Item = IpNet>,
+) -> Vec<IpNet> {
+    let previous: BTreeSet<_> = previous.into_iter().collect();
+    let requested: BTreeSet<_> = requested.into_iter().collect();
+    let mut retained = Vec::new();
+    for (from, against) in [(&previous, &requested), (&requested, &previous)] {
+        for &network in from {
+            if std::iter::successors(Some(network), IpNet::supernet)
+                .any(|ancestor| against.contains(&ancestor))
+            {
+                retained.push(network);
+            }
+        }
+    }
+    IpNet::aggregate(&retained)
+}
+
+#[test]
+fn intersection_keeps_only_destinations_direct_in_both_policies() {
+    let old = ["10.0.0.0/8", "192.0.2.0/28", "fd00::/8"].map(|net| net.parse().unwrap());
+    let new = [
+        "10.1.0.0/16",
+        "192.0.2.0/24",
+        "2001:db8::/32",
+        "203.0.113.0/24",
+    ]
+    .map(|net| net.parse().unwrap());
+    assert_eq!(
+        intersect_route_prefixes(old, new),
+        ["10.1.0.0/16", "192.0.2.0/28"].map(|net| net.parse::<IpNet>().unwrap())
+    );
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Ipv4RoutePlan {

@@ -59,6 +59,8 @@ pub use split_tunnel::{
 
 pub const API_PREFIX: &str = "/api/client/v1";
 pub const CONTRACT_VERSION: &str = "1";
+/// Approved numeric recovery address for the panel's TLS origins.
+pub const PANEL_BACKUP_ADDRESS: Ipv4Addr = Ipv4Addr::new(45, 144, 221, 68);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum ApiVersion {

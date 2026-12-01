@@ -217,7 +217,7 @@ fn load(path: &Path) -> io::Result<AppPreferences> {
     }
 }
 
-fn save(path: &Path, preferences: AppPreferences) -> io::Result<()> {
+fn save(path: &Path, preferences: impl Serialize) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent path"))?;
@@ -237,9 +237,97 @@ fn save(path: &Path, preferences: AppPreferences) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(desktop)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct KillSwitchPreference {
+    pub enabled: bool,
+    pub disclosed: bool,
+}
+
+#[cfg(desktop)]
+pub(crate) struct KillSwitchStore {
+    path: PathBuf,
+    value: Mutex<KillSwitchPreference>,
+    pub operation: tokio::sync::Mutex<()>,
+}
+
+#[cfg(desktop)]
+impl KillSwitchStore {
+    pub fn open(path: PathBuf) -> io::Result<Self> {
+        let value = match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() <= 4096 => {
+                serde_json::from_slice(&fs::read(&path)?).map_err(io::Error::other)?
+            }
+            Ok(_) => return Err(io::Error::other("invalid killswitch preferences")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                KillSwitchPreference::default()
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            path,
+            value: Mutex::new(value),
+            operation: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    pub fn get(&self) -> KillSwitchPreference {
+        *self
+            .value
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn set(&self, preference: KillSwitchPreference) -> io::Result<()> {
+        let mut current = self
+            .value
+            .lock()
+            .map_err(|_| io::Error::other("killswitch preferences unavailable"))?;
+        save(&self.path, preference)?;
+        #[cfg(unix)]
+        fs::File::open(
+            self.path
+                .parent()
+                .ok_or_else(|| io::Error::other("missing killswitch preference parent"))?,
+        )?
+        .sync_all()?;
+        *current = preference;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(desktop)]
+    #[test]
+    fn killswitch_preference_and_first_confirmation_survive_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("killswitch.json");
+        let store = KillSwitchStore::open(path.clone()).unwrap();
+        assert!(!store.get().enabled);
+        assert!(!store.get().disclosed);
+        store
+            .set(KillSwitchPreference {
+                enabled: true,
+                disclosed: true,
+            })
+            .unwrap();
+        let reopened = KillSwitchStore::open(path.clone()).unwrap();
+        assert!(reopened.get().enabled);
+        assert!(reopened.get().disclosed);
+        reopened
+            .set(KillSwitchPreference {
+                enabled: false,
+                disclosed: true,
+            })
+            .unwrap();
+        let saved = KillSwitchStore::open(path).unwrap().get();
+        assert!(!saved.enabled);
+        assert!(saved.disclosed);
+    }
 
     #[test]
     fn runtime_preferences_import_legacy_once_and_preserve_existing_destination() {

@@ -1356,6 +1356,8 @@ impl CommandError {
             "endpoint_route_unavailable" => {
                 "Не удалось безопасно проложить маршрут до Stray-сервера. Переподключите устройство к сети и нажмите «Старт» снова"
             }
+            "desktop_killswitch_unsupported" | "desktop_killswitch_unavailable" => "Kill Switch недоступен для этого подключения",
+            "desktop_killswitch_unconfirmed" => "Не удалось подтвердить состояние Kill Switch",
             "endpoint_route_lost" => {
                 "Сеть изменилась, поэтому Stray остановлен для защиты. Нажмите «Старт» снова"
             }
@@ -1460,18 +1462,31 @@ async fn stop_connection(
     }
     #[cfg(not(target_os = "android"))]
     {
-        let runtime_cancelled = cancel_desktop_connection_intent(app).await;
         let pending_cancelled = application.signal_start_cancellation();
+        let runtime_cancelled = cancel_desktop_connection_intent(app).await;
         let intent_cancelled = runtime_cancelled || pending_cancelled;
-        let stopped = match application.stop().await {
-            Err(error) if repairable_stop_error(&error) => {
-                crate::platform::prepare_tunnel_for_stop(app.clone())
-                    .await
-                    .map_err(CommandError::from_tunnel)?;
-                application.stop().await
+        let local_stop = async {
+            match application.stop().await {
+                Err(error) if repairable_stop_error(&error) => {
+                    crate::platform::prepare_tunnel_for_stop(app.clone())
+                        .await
+                        .map_err(|error| ApplicationError::Core(error.into()))?;
+                    application.stop().await
+                }
+                stopped => stopped,
             }
-            stopped => stopped,
         };
+        #[cfg(desktop)]
+        let stopped =
+            match tokio::time::timeout(std::time::Duration::from_secs(12), local_stop).await {
+                Err(_) | Ok(Err(ApplicationError::Core(CoreError::Tunnel(_)))) => {
+                    force_desktop_tunnel_stop(app).await?;
+                    return Ok(None);
+                }
+                Ok(stopped) => stopped,
+            };
+        #[cfg(not(desktop))]
+        let stopped = local_stop.await;
         let result = match stopped {
             Ok(connection) => Ok(Some(connection)),
             Err(ApplicationError::Core(CoreError::Tunnel(code)))
@@ -1484,6 +1499,18 @@ async fn stop_connection(
             {
                 Ok(None)
             }
+            #[cfg(desktop)]
+            Err(ApplicationError::Core(CoreError::SavedConnectionUnavailable))
+                if app
+                    .try_state::<Arc<crate::preferences::KillSwitchStore>>()
+                    .is_some_and(|store| store.get().enabled)
+                    && matches!(
+                        application.killswitch_status().await,
+                        Ok(Some(nelomai_client_tunnel::KillSwitchState::Off))
+                    ) =>
+            {
+                Ok(None)
+            }
             Err(error) => Err(error.into()),
         };
         #[cfg(desktop)]
@@ -1492,6 +1519,26 @@ async fn stop_connection(
         }
         result
     }
+}
+
+#[cfg(desktop)]
+async fn force_desktop_tunnel_stop(app: &AppHandle) -> Result<(), CommandError> {
+    let unconfirmed = || {
+        CommandError::new(
+            "desktop_killswitch_stop_unconfirmed",
+            "Не удалось подтвердить отключение VPN и блокировки",
+        )
+    };
+    let owner = crate::runtime::native().map_err(|_| unconfirmed())?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(50),
+        owner.force_tunnel_stop(),
+    )
+    .await
+    .map_err(|_| unconfirmed())?
+    .map_err(|_| unconfirmed())?;
+    queue_desktop_tunnel_stopped(app).await;
+    Ok(())
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -4148,7 +4195,134 @@ pub async fn app_stop(
     app: AppHandle,
     application: State<'_, Arc<NativeApplication>>,
 ) -> Result<Option<Connection>, CommandError> {
-    stop_connection(&app, &application).await
+    Box::pin(stop_connection(&app, &application)).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KillSwitchResponse {
+    enabled: bool,
+    disclosed: bool,
+    supported: bool,
+    state: &'static str,
+}
+
+#[cfg(desktop)]
+async fn killswitch_response(
+    store: &crate::preferences::KillSwitchStore,
+    application: &NativeApplication,
+) -> KillSwitchResponse {
+    use nelomai_client_tunnel::KillSwitchState;
+    let preference = store.get();
+    let (supported, state) = match application.killswitch_status().await {
+        Ok(None) => (false, "unavailable"),
+        Ok(Some(KillSwitchState::Off)) => (true, "off"),
+        Ok(Some(KillSwitchState::Enforced)) => match application.killswitch_path_health().await {
+            Ok(Some(true)) => (true, "armed"),
+            Ok(Some(false)) => (true, "blocked"),
+            _ => (true, "unknown"),
+        },
+        Err(_) => (false, "unknown"),
+    };
+    KillSwitchResponse {
+        enabled: preference.enabled,
+        disclosed: preference.disclosed,
+        supported,
+        state,
+    }
+}
+
+#[tauri::command]
+pub async fn app_killswitch(
+    app: AppHandle,
+    application: State<'_, Arc<NativeApplication>>,
+) -> Result<KillSwitchResponse, CommandError> {
+    #[cfg(desktop)]
+    if let Some(store) = app.try_state::<Arc<crate::preferences::KillSwitchStore>>() {
+        return Ok(Box::pin(killswitch_response(&store, &application)).await);
+    }
+    let _ = (app, application);
+    Ok(KillSwitchResponse {
+        enabled: false,
+        disclosed: false,
+        supported: false,
+        state: "unavailable",
+    })
+}
+
+#[tauri::command]
+pub async fn app_set_killswitch(
+    app: AppHandle,
+    application: State<'_, Arc<NativeApplication>>,
+    enabled: bool,
+    confirmed: bool,
+) -> Result<KillSwitchResponse, CommandError> {
+    #[cfg(desktop)]
+    if let Some(store) = app.try_state::<Arc<crate::preferences::KillSwitchStore>>() {
+        let _operation = store.operation.lock().await;
+        let mut preference = store.get();
+        let previous = preference;
+        let storage_error = |_| {
+            CommandError::new(
+                "killswitch_preference_failed",
+                "Не удалось сохранить настройку Kill Switch",
+            )
+        };
+        if enabled {
+            if !kill_switch_supported_for_enable(&application).await? {
+                return Err(CommandError::new(
+                    "desktop_killswitch_unsupported",
+                    "Kill Switch недоступен в текущей версии",
+                ));
+            }
+            if !preference.disclosed && !confirmed {
+                return Err(CommandError::new(
+                    "killswitch_confirmation_required",
+                    "Подтвердите включение Kill Switch",
+                ));
+            }
+            preference.enabled = true;
+            preference.disclosed = true;
+            store.set(preference).map_err(storage_error)?;
+            if let Err(error) = application.apply_killswitch_preference(true).await {
+                Box::pin(stop_connection(&app, &application)).await?;
+                return Err(error.into());
+            }
+        } else {
+            match Box::pin(application.apply_killswitch_preference(false)).await {
+                Err(ApplicationError::Core(CoreError::Tunnel(code)))
+                    if code == "desktop_killswitch_requires_stop" =>
+                {
+                    Box::pin(stop_connection(&app, &application)).await?;
+                    Box::pin(application.apply_killswitch_preference(false)).await?;
+                }
+                Err(error) => return Err(error.into()),
+                Ok(_) => (),
+            }
+            preference.enabled = false;
+            if let Err(error) = store.set(preference) {
+                application.set_killswitch_preference(previous.enabled);
+                return Err(storage_error(error));
+            }
+        }
+        return Ok(Box::pin(killswitch_response(&store, &application)).await);
+    }
+    let _ = (app, application, enabled, confirmed);
+    Err(CommandError::new(
+        "desktop_killswitch_unsupported",
+        "Kill Switch недоступен в текущей версии",
+    ))
+}
+
+#[cfg(desktop)]
+async fn kill_switch_supported_for_enable(
+    application: &NativeApplication,
+) -> Result<bool, CommandError> {
+    application
+        .killswitch_status()
+        .await
+        .map(|status| status.is_some())
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -4369,9 +4543,28 @@ pub async fn app_update_check(
 }
 #[tauri::command]
 pub async fn app_update_confirm(
+    app: AppHandle,
     updater: State<'_, Arc<NativeUpdater>>,
+    application: State<'_, Arc<NativeApplication>>,
     offer_id: String,
+    confirmed: Option<bool>,
 ) -> Result<UpdateStatusResponse, CommandError> {
+    #[cfg(desktop)]
+    if confirmed != Some(true)
+        && (matches!(
+            Box::pin(application.state()).await.phase,
+            Phase::Connecting | Phase::Connected | Phase::Stopping
+        ) || match application.killswitch_status().await {
+            Ok(Some(nelomai_client_tunnel::KillSwitchState::Enforced)) => true,
+            Err(_) => app
+                .try_state::<Arc<crate::preferences::KillSwitchStore>>()
+                .is_some_and(|store| store.get().enabled),
+            _ => false,
+        })
+    {
+        return Err(protection_release_confirmation_required());
+    }
+    let _ = (app, application, confirmed);
     updater
         .confirm(offer_id)
         .await
@@ -4463,6 +4656,7 @@ pub async fn runtime_select(
     coordinator: State<'_, Arc<RuntimeControls>>,
     diagnostics: State<'_, Arc<AppDiagnostics>>,
     use_stable: bool,
+    confirmed: Option<bool>,
 ) -> Result<RuntimeSwitchStatusV1, CommandError> {
     let current = coordinator
         .status()
@@ -4475,6 +4669,10 @@ pub async fn runtime_select(
             .await
             .map_err(|_| runtime_switch_error())?;
     } else if desired != current.selected_slot || current.pending_slot.is_some() {
+        #[cfg(desktop)]
+        if confirmed != Some(true) {
+            return Err(protection_release_confirmation_required());
+        }
         coordinator
             .request(desired)
             .await
@@ -4485,7 +4683,16 @@ pub async fn runtime_select(
         .await
         .map_err(|_| runtime_switch_error())?;
     diagnostics.record_runtime_status(&status, RuntimeActionSource::Selection);
+    let _ = confirmed;
     Ok(status)
+}
+
+#[cfg(desktop)]
+fn protection_release_confirmation_required() -> CommandError {
+    CommandError::new(
+        "killswitch_confirmation_required",
+        "Подтвердите временное отключение VPN и Kill Switch",
+    )
 }
 
 #[tauri::command]
@@ -4529,7 +4736,13 @@ pub async fn app_runtime_switch_status(
 pub async fn app_runtime_switch_request(
     coordinator: State<'_, Arc<RuntimeControls>>,
     slot: RuntimeSlot,
+    confirmed: Option<bool>,
 ) -> Result<RuntimeSwitchStatusV1, CommandError> {
+    #[cfg(desktop)]
+    if confirmed != Some(true) {
+        return Err(protection_release_confirmation_required());
+    }
+    let _ = confirmed;
     coordinator
         .request(slot)
         .await

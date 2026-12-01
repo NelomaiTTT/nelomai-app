@@ -75,13 +75,13 @@ function fixture(bootstrap: () => Promise<unknown>) {
     phase: "server_unavailable", pinnedStray: null, selectedLayer: "tic", ticConnectionMode: "personal",
     routeMode: "via_tak", connection: null, connectionIntentStatus: "none", nextRetryAtUnix: null,
     connectionMetrics: null, reserveState: null, runtimeWarning: null, splitTunnelOpen: false,
-    ownedConnectionIntentNotice: null, runtimeStatus: null,
+    ownedConnectionIntentNotice: null, runtimeStatus: null, killSwitch: null,
     desktopActiveSlot: null, desktopTunnelBackend: null, logoutRecoveryRequired: false,
     readDesktopActiveSlot: () => null, splitTunnelRequestId: 0, splitTunnelBusy: false,
     updateUiVisible: true, updateBusy: false, updateTimer: null, lastRecordedUpdateState: null,
     canConfirmUpdate, updatePrompt, updateDiagnosticStage, updateRefreshDiagnosticStage, updateStatusNeedsPolling,
     phaseLabels: { server_unavailable: "Сервер недоступен", error: "Ошибка" },
-    window: { setTimeout, clearTimeout }, commandCode, commandMessage, isCurrentConnectionAction,
+    window: { setTimeout, clearTimeout, confirm: () => true }, commandCode, commandMessage, isCurrentConnectionAction,
     viewForAppState, loadSplitTunnel: async () => {}, refreshProbes: async () => {},
     refreshUpdateOffer: async () => {}, refreshNotifications: () => {}, refreshRuntimeStatus: async () => {},
     scheduleRuntimeStatusRefresh: () => {}, runtimeStatusRefresher: { commit: () => {} },
@@ -393,6 +393,16 @@ describe("bounded bootstrap recovery", () => {
     finish({ phase: "ready" });
     await running;
     expect(f.context.view).toBe("unavailable");
+  });
+
+  it("keeps the active runtime when the user declines temporary release", async () => {
+    const f = fixture(async () => response);
+    f.context.navigator.userAgent = "Macintosh";
+    f.context.window.confirm = vi.fn(() => false);
+    f.context.nativeClient.runtimeSelect = vi.fn();
+    await f.page.selectRuntime(true);
+    expect(f.context.window.confirm).toHaveBeenCalledOnce();
+    expect(f.context.nativeClient.runtimeSelect).not.toHaveBeenCalled();
   });
 
   it("does not rearm or apply a late response after runtime selection", async () => {

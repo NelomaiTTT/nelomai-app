@@ -29,7 +29,10 @@ pub(super) trait Dialer: Send + Sync {
     fn connect(&self, origin: Origin) -> DialFuture;
 }
 
-pub(super) struct SystemDialer;
+#[derive(Default)]
+pub(super) struct SystemDialer {
+    pub(super) killswitch_recovery: Arc<std::sync::atomic::AtomicBool>,
+}
 use relay::Observer;
 
 async fn race_connections(attempts: Vec<DialFuture>) -> io::Result<TcpStream> {
@@ -101,6 +104,9 @@ async fn native_read_in<T: Send + 'static>(
 
 impl Dialer for SystemDialer {
     fn connect(&self, origin: Origin) -> DialFuture {
+        let killswitch_recovery = self
+            .killswitch_recovery
+            .load(std::sync::atomic::Ordering::Acquire);
         Box::pin(async move {
             let before = snapshot().await?;
             let port = origin.port;
@@ -108,10 +114,26 @@ impl Dialer for SystemDialer {
                 before.interface(ip)?;
                 return connect_batch(before, port, vec![ip]).await;
             }
-            let attempts = physical_dials(before, port, &origin.host).await?;
-            futures_util::future::select_ok(attempts)
-                .await
-                .map(|(stream, _)| stream)
+            let fallback = if killswitch_recovery && origin.scheme == "https" && port == 443 {
+                crate::panel_dns::PanelDnsFallback::for_host(&origin.host)
+                    .map(|policy| policy.address.ip())
+                    .filter(|address| before.interface(*address).is_ok())
+                    .map(|address| connect_batch(before.clone(), port, vec![address]))
+            } else {
+                None
+            };
+            let regular: DialFuture = Box::pin(async move {
+                let attempts = physical_dials(before, port, &origin.host).await?;
+                futures_util::future::select_ok(attempts)
+                    .await
+                    .map(|(stream, _)| stream)
+            });
+            match fallback {
+                Some(fallback) => futures_util::future::select_ok([fallback, regular])
+                    .await
+                    .map(|(stream, _)| stream),
+                None => regular.await,
+            }
         })
     }
 }

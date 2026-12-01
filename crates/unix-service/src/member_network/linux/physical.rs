@@ -8,6 +8,7 @@ const MAIN_RULE_PRIORITY: u32 = 32766;
 
 pub struct PhysicalRoutes {
     pub exclusions: Vec<IpNet>,
+    pub split_bypasses: Vec<IpNet>,
     pub existing: Vec<IpNet>,
     pub retained_routes: Vec<RouteValue>,
 }
@@ -37,6 +38,7 @@ impl<C: LinuxNetworkCommands> LinuxNetwork<C> {
             .into_iter()
             .map(IpNet::V4)
             .collect::<Vec<_>>();
+        let split_bypasses = requested.clone();
         requested.extend(endpoints.iter().copied().map(IpNet::from));
         requested.sort();
         requested.dedup();
@@ -53,6 +55,7 @@ impl<C: LinuxNetworkCommands> LinuxNetwork<C> {
         let links = self.physical_links()?;
         let mut result = PhysicalRoutes {
             exclusions: requested.clone(),
+            split_bypasses,
             existing: vec![],
             retained_routes: vec![],
         };
@@ -135,6 +138,7 @@ impl<C: LinuxNetworkCommands> LinuxNetwork<C> {
                         && r.destination.prefix_len() < if ipv6 { 128 } else { 32 }
                 }) {
                     result.exclusions.push(route.destination);
+                    result.split_bypasses.push(route.destination);
                     // fe80:: destinations are scoped by the socket's interface.
                     // Several interfaces legitimately carry the same prefix.
                     if matches!(route.destination.addr(), IpAddr::V6(ip) if ip.is_unicast_link_local())

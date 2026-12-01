@@ -1,3 +1,4 @@
+use super::macos_killswitch::{Guard, PeerPolicy};
 use super::macos_launch::{self, ManagedUtun};
 use super::member_owner::{MemberOwner, MemberTransport, UserspaceIdentity};
 use super::redundancy::ResourceMode;
@@ -14,7 +15,9 @@ use crate::routes::{
 };
 use crate::{ParsedConfiguration, ServiceError, ServiceTunnelBackend, ServiceTunnelState};
 use defguard_wireguard_rs::{Userspace, WGApi, WireguardInterfaceApi};
-use nelomai_client_tunnel::{DesktopTunnelOptions, TunnelMetrics, TunnelTransport};
+use nelomai_client_tunnel::{
+    DesktopTunnelOptions, KillSwitchAction, KillSwitchState, TunnelMetrics, TunnelTransport,
+};
 use nelomai_contracts::dispatcher::TunnelSlot;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -46,6 +49,8 @@ use ordinary_routes::OrdinaryRoutes;
 
 pub struct MacosBackend {
     mode: ResourceMode,
+    killswitch: Option<Guard>,
+    killswitch_policy: Option<PeerPolicy>,
     forward_nat: crate::forward_nat::Owner<
         crate::forward_nat::macos::Adapter<crate::forward_nat::NativeCommands>,
     >,
@@ -89,6 +94,21 @@ impl MacosBackend {
             ResourceMode::Single,
             None,
         )
+    }
+
+    pub fn with_killswitch_control(self, broker_uid: u32) -> Result<Self, ServiceError> {
+        let root = self.runtime_directory.clone();
+        self.with_killswitch_state(&root, broker_uid)
+    }
+
+    pub(crate) fn with_killswitch_state(
+        mut self,
+        root: &Path,
+        broker_uid: u32,
+    ) -> Result<Self, ServiceError> {
+        self.killswitch =
+            Some(Guard::open(root, &boot_identity()?, broker_uid).map_err(killswitch_error)?);
+        Ok(self)
     }
 
     /// The session owns routes/DNS and creates this private slot directory first.
@@ -238,6 +258,8 @@ impl MacosBackend {
         );
         let mut backend = Self {
             mode,
+            killswitch: None,
+            killswitch_policy: None,
             forward_nat,
             nat_refresh_at: None,
             nat_interface: None,
@@ -301,6 +323,22 @@ impl MacosBackend {
         validate_runtime_directory(&self.runtime_directory)?;
 
         let mut native = build_backend_configuration(configuration)?;
+        let mut killswitch_policy = if self.mode.owns_network() && self.killswitch.is_some() {
+            Some(
+                PeerPolicy::from_route_options(options, &native.interface.peers)
+                    .map_err(killswitch_error)?,
+            )
+        } else {
+            None
+        };
+        let retaining_killswitch = killswitch_policy.is_some() && self.guard_has_claim()?;
+        if retaining_killswitch {
+            self.killswitch
+                .as_mut()
+                .expect("claimed guard")
+                .apply(killswitch_policy.as_ref().expect("prepared policy"), &[])
+                .map_err(killswitch_error)?;
+        }
         let split = nelomai_client_tunnel::Ipv4RoutePlan::from_options(options)
             .map_err(|error| backend_error(error.stable_code()))?;
         if !self.mode.owns_network() {
@@ -384,22 +422,52 @@ impl MacosBackend {
                 .iter()
                 .map(SocketAddr::ip)
                 .collect::<Vec<_>>();
-            self.ordinary_routes
+            let bypass = self
+                .ordinary_routes
                 .as_mut()
                 .expect("ordinary route owner")
                 .install(&ifname, &allowed, &endpoints, &split)
                 .map_err(backend_error)?;
+            if let Some(policy) = &mut killswitch_policy {
+                policy.bypass = bypass;
+            }
         }
         if configuration.transport == TunnelTransport::AmneziaWg3 {
             verify_endpoint_routes(&self.endpoints)?;
         }
         self.apply_dns()?;
+        if retaining_killswitch {
+            self.killswitch
+                .as_mut()
+                .expect("claimed guard")
+                .apply(
+                    killswitch_policy.as_ref().expect("prepared policy"),
+                    &[(&ifname, native_index)],
+                )
+                .map_err(killswitch_error)?;
+        }
+        self.killswitch_policy = killswitch_policy;
         self.refresh_forward_nat()?;
         self.rebind_peers = rebind_peers_for_start(configuration, self.mode);
         Ok(())
     }
 
+    fn guard_has_claim(&self) -> Result<bool, ServiceError> {
+        self.killswitch
+            .as_ref()
+            .map(Guard::has_claim)
+            .transpose()
+            .map(Option::unwrap_or_default)
+            .map_err(killswitch_error)
+    }
+
     fn refresh_forward_nat(&mut self) -> Result<(), ServiceError> {
+        if self.guard_has_claim()? {
+            // PF source NAT can create a floating state even with an explicit
+            // no-state pass. Keep the optional VM adapter dormant while the
+            // protected host guard owns the firewall.
+            return self.forward_nat.cleanup().map_err(backend_error);
+        }
         // A reopened ordinary UAPI alone is not fresh ownership of its utun.
         // A new VPN Start captures the interface incarnation before configuring it.
         let Some(binding) = self.nat_interface.as_ref() else {
@@ -441,10 +509,25 @@ impl MacosBackend {
     }
 
     fn stop_inner(&mut self) -> Result<(), ServiceError> {
+        // Remove the owned tunnel permit before the utun unit can be reused.
+        // Local teardown is still possible when PF has changed externally.
+        if let (Some(guard), Some(policy)) = (&mut self.killswitch, &self.killswitch_policy) {
+            let restricted = guard.has_claim().and_then(|claimed| {
+                if claimed {
+                    guard.apply(policy, &[])
+                } else {
+                    Ok(())
+                }
+            });
+            if restricted.is_err() {
+                self.diagnostics.record("killswitch_update", "unconfirmed");
+            }
+        }
         let nat = self.forward_nat.cleanup().map_err(backend_error);
         let native = self.stop_native_inner();
         if native.is_ok() {
             self.nat_interface = None;
+            self.killswitch_policy = None;
         }
         self.nat_refresh_at = None;
         nat.and(native)
@@ -661,6 +744,60 @@ impl MacosBackend {
 }
 
 impl ServiceTunnelBackend for MacosBackend {
+    fn supports_killswitch(&self) -> bool {
+        self.mode.owns_network() && self.killswitch.is_some()
+    }
+
+    fn prepare_killswitch(&mut self) -> Result<(), ServiceError> {
+        self.forward_nat.cleanup().map_err(killswitch_error)
+    }
+
+    fn killswitch(&mut self, action: KillSwitchAction) -> Result<KillSwitchState, ServiceError> {
+        if !self.supports_killswitch() {
+            return Err(killswitch_unavailable());
+        }
+        if action == KillSwitchAction::Arm {
+            if self.state != ServiceTunnelState::Running || self.killswitch_policy.is_none() {
+                return Err(killswitch_unavailable());
+            }
+            let (name, index) = self
+                .nat_interface
+                .clone()
+                .ok_or_else(killswitch_unavailable)?;
+            let identity = self.verified_identity()?;
+            if name != identity.interface || index != identity.index {
+                return Err(killswitch_unavailable());
+            }
+            self.api
+                .as_ref()
+                .ok_or_else(killswitch_unavailable)?
+                .read_interface_data()
+                .map_err(|_| killswitch_unavailable())?;
+            self.prepare_killswitch()?;
+            self.killswitch
+                .as_mut()
+                .ok_or_else(killswitch_unavailable)?
+                .apply(
+                    self.killswitch_policy.as_ref().expect("checked policy"),
+                    &[(name.as_str(), index)],
+                )
+                .map_err(killswitch_error)?;
+            return Ok(KillSwitchState::Enforced);
+        }
+        let guard = self
+            .killswitch
+            .as_mut()
+            .ok_or_else(killswitch_unavailable)?;
+        match action {
+            KillSwitchAction::Status => guard.status().map_err(killswitch_error),
+            KillSwitchAction::Release => {
+                guard.release().map_err(killswitch_error)?;
+                Ok(KillSwitchState::Off)
+            }
+            KillSwitchAction::Arm => unreachable!("arm verified with owned utun"),
+        }
+    }
+
     fn member_recovery_scope(&self) -> Option<nelomai_client_tunnel::redundancy::SessionScope> {
         (!self.mode.owns_network()).then(|| self.transport_owner.scope.clone())
     }
@@ -1335,6 +1472,14 @@ fn remove_regular_file_if_present(path: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+fn killswitch_unavailable() -> ServiceError {
+    ServiceError::Backend("desktop_killswitch_unavailable".into())
+}
+
+fn killswitch_error(_: std::io::Error) -> ServiceError {
+    ServiceError::Backend("desktop_killswitch_unconfirmed".into())
 }
 
 fn backend_error(error: impl std::fmt::Display) -> ServiceError {

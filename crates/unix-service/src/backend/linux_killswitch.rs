@@ -1,23 +1,47 @@
-//! Build the first Linux killswitch transaction. Native application and
+//! Render the Linux killswitch transaction. Native application and
 //! lifecycle ownership are separate from rendering the policy.
 
 use super::forward_nat_reply::owned_name;
 use crate::forward_nat::valid_token;
 use ipnet::IpNet;
-use std::{fmt::Write as _, io};
+use std::{fmt::Write as _, io, net::SocketAddr};
 
 const TABLE: &str = "nelomai_killswitch";
 const MAX_PREFIXES: usize = 16_384;
+const MAX_PEERS: usize = 16;
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct RecoveryTraffic<'a> {
+    pub(super) peers: &'a [SocketAddr],
+    pub(super) panel_uid: Option<u32>,
+}
 
 /// Pass the original protected destinations and the effective, explicitly
 /// authorized split exclusions. An existing physical route is not an
 /// exclusion. Interface names and indexes come from current native ownership
 /// proof; this function validates their representation, not their ownership.
+#[cfg(test)]
 fn create_batch(
     owner: &str,
     protected: &[IpNet],
     bypass: &[IpNet],
     interfaces: &[(&str, u32)],
+) -> io::Result<String> {
+    render_batch(
+        owner,
+        protected,
+        bypass,
+        interfaces,
+        RecoveryTraffic::default(),
+    )
+}
+
+fn render_batch(
+    owner: &str,
+    protected: &[IpNet],
+    bypass: &[IpNet],
+    interfaces: &[(&str, u32)],
+    traffic: RecoveryTraffic<'_>,
 ) -> io::Result<String> {
     if !valid_token(owner)
         || protected.len() > MAX_PREFIXES
@@ -28,6 +52,9 @@ fn create_batch(
             .iter()
             .chain(bypass)
             .any(|net| *net != net.trunc())
+        || traffic.panel_uid == Some(0)
+        || traffic.peers.len() > MAX_PEERS
+        || traffic.peers.iter().any(|peer| !valid_peer(*peer))
         || interfaces.len() > 2
         || interfaces
             .iter()
@@ -77,6 +104,20 @@ fn create_batch(
         "ip6 daddr ff02::1:2 udp sport 546 udp dport 547 accept"
     ));
     rule(format_args!("ip6 daddr {{ fe80::/10, ff02::/16 }} ip6 hoplimit 255 meta l4proto ipv6-icmp icmpv6 type {{ 133, 135, 136 }} accept"));
+    for endpoint in traffic.peers {
+        let address = endpoint.ip();
+        let protocol = if address.is_ipv4() { "ip" } else { "ip6" };
+        let port = endpoint.port();
+        rule(format_args!(
+            "{protocol} daddr {address} udp dport {port} accept"
+        ));
+    }
+    if let Some(uid) = traffic.panel_uid {
+        let panel = nelomai_contracts::PANEL_BACKUP_ADDRESS;
+        rule(format_args!(
+            "meta skuid {uid} ip daddr {panel} tcp dport 443 accept"
+        ));
+    }
     for (networks, verdict) in [(bypass, "accept"), (protected, "drop")] {
         for network in networks {
             let family = match network {
@@ -87,6 +128,20 @@ fn create_batch(
         }
     }
     Ok(batch)
+}
+
+fn valid_peer(peer: SocketAddr) -> bool {
+    let address = peer.ip();
+    peer.port() != 0
+        && !address.is_unspecified()
+        && !address.is_loopback()
+        && !address.is_multicast()
+        && match peer {
+            SocketAddr::V4(peer) => !peer.ip().is_broadcast(),
+            SocketAddr::V6(peer) => {
+                peer.flowinfo() == 0 && peer.scope_id() == 0 && !peer.ip().is_unicast_link_local()
+            }
+        }
 }
 
 #[cfg(test)]
@@ -200,6 +255,45 @@ mod tests {
     }
 
     #[test]
+    fn recovery_allows_only_literal_udp_peers_and_the_panel_tls_tuple_for_the_broker() {
+        let peers = [
+            "198.51.100.10:51820".parse().unwrap(),
+            "[2001:db8::10]:12345".parse().unwrap(),
+        ];
+        let batch = render_batch(
+            OWNER,
+            &full_tunnel(),
+            &[],
+            &[],
+            RecoveryTraffic {
+                peers: &peers,
+                panel_uid: Some(1001),
+            },
+        )
+        .unwrap();
+        let rules = rules(&batch);
+        assert!(rules.contains(&"ip daddr 198.51.100.10 udp dport 51820 accept"));
+        assert!(rules.contains(&"ip6 daddr 2001:db8::10 udp dport 12345 accept"));
+        let panel = format!(
+            "meta skuid 1001 ip daddr {} tcp dport 443 accept",
+            nelomai_contracts::PANEL_BACKUP_ADDRESS
+        );
+        assert!(rules.contains(&panel.as_str()));
+        assert!(!rules.iter().any(|rule| rule.contains("dport 53 ")));
+        assert!(render_batch(
+            OWNER,
+            &full_tunnel(),
+            &[],
+            &[],
+            RecoveryTraffic {
+                peers: &["0.0.0.0:51820".parse().unwrap()],
+                panel_uid: None,
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
     fn rejects_ambiguous_links_and_inputs_that_would_widen_the_policy() {
         let protected = full_tunnel();
         for (protected, bypass, interfaces) in [
@@ -235,3 +329,8 @@ mod tests {
 }
 
 mod owner;
+
+#[cfg(target_os = "linux")]
+mod service;
+#[cfg(target_os = "linux")]
+pub(crate) use service::{Guard, PeerPolicy};

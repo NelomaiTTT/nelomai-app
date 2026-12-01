@@ -32,6 +32,8 @@ pub struct NativePairFactory {
     directory: RuntimeDirectory,
     runtime: RuntimeSlot,
     binaries: PathBuf,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    killswitch: Option<(PathBuf, u32)>,
 }
 impl NativePairFactory {
     pub fn new(root: &Path, runtime: RuntimeSlot, binaries: &Path) -> io::Result<Self> {
@@ -39,20 +41,39 @@ impl NativePairFactory {
             directory: RuntimeDirectory::open(root)?,
             runtime,
             binaries: binaries.into(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            killswitch: None,
         })
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn with_killswitch(mut self, root: &Path, broker_uid: u32) -> Self {
+        self.killswitch = Some((root.to_owned(), broker_uid));
+        self
     }
     fn open_pair(&self, root: &Path, scope: SessionScope) -> io::Result<Pair> {
         #[cfg(target_os = "macos")]
-        let result = super::factory::open_mac_pair(
+        let result = super::factory::open_mac_pair_with_killswitch(
             root,
             scope,
             &self.binaries.join("wireguard-go"),
             &self.binaries.join("amneziawg-go"),
+            self.killswitch
+                .as_ref()
+                .map(|(root, uid)| (root.as_path(), *uid)),
         );
         #[cfg(target_os = "linux")]
         let result =
             super::factory::open_linux_pair(root, scope, &self.binaries.join("amneziawg-go"));
-        result.map_err(|_| failed())
+        let pair = result.map_err(|_: crate::ServiceError| failed())?;
+        if let Some((root, uid)) = &self.killswitch {
+            let boot = crate::backend::platform_boot_identity().map_err(io::Error::other)?;
+            return Ok(
+                pair.with_guard(crate::backend::platform_killswitch::Guard::open(
+                    root, &boot, *uid,
+                )?),
+            );
+        }
+        Ok(pair)
     }
 }
 impl PairFactory for NativePairFactory {
@@ -140,6 +161,8 @@ mod tests {
             directory,
             runtime: RuntimeSlot::Latest,
             binaries: root.path().join("do-not-run"),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            killswitch: None,
         };
         let scope = SessionScope {
             runtime: RuntimeSlot::Stable,

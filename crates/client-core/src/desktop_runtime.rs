@@ -157,6 +157,12 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
         &self,
     ) -> Result<Option<nelomai_client_tunnel::redundancy::protocol::Snapshot>, CoreError> {
         let _writer = self.connection_gate.lock().await;
+        self.desktop_redundancy_status_locked().await
+    }
+
+    pub(super) async fn desktop_redundancy_status_locked(
+        &self,
+    ) -> Result<Option<nelomai_client_tunnel::redundancy::protocol::Snapshot>, CoreError> {
         let stored = self.load_runtime()?;
         let Some(pair) = stored.desktop_redundancy.as_ref() else {
             return Ok(None);

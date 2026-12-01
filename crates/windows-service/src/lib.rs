@@ -1,8 +1,9 @@
 use async_trait::async_trait;
 use nelomai_client_tunnel::redundancy::{protocol as redundant_protocol, session::SessionPhase};
 use nelomai_client_tunnel::{
-    detect_configuration_transport, DesktopTunnelOptions, TunnelCapabilities, TunnelController,
-    TunnelError, TunnelMetrics, TunnelPlatform, TunnelStartRequest, TunnelStatus, TunnelTransport,
+    detect_configuration_transport, DesktopTunnelOptions, KillSwitchAction, KillSwitchState,
+    TunnelCapabilities, TunnelController, TunnelError, TunnelMetrics, TunnelPlatform,
+    TunnelStartRequest, TunnelStatus, TunnelTransport,
 };
 pub use nelomai_contracts::dispatcher;
 #[cfg(any(windows, test))]
@@ -214,6 +215,15 @@ pub fn exchange_selected(
     }) {
         return Err(ServiceError::UnauthorizedClient);
     }
+    if let Request::KillSwitch {
+        action: KillSwitchAction::Status | KillSwitchAction::Release,
+        identity,
+        ..
+    } = &mut request
+    {
+        *identity = Some(expected.unwrap_or(&reported).clone());
+        return private(request);
+    }
     // Carry known cleanup through Common as a product response. Transport
     // failure would look like a broken IPC channel to the runtime.
     if recovery_pending {
@@ -288,6 +298,60 @@ mod selected_transport_tests {
             container_version: "0.3.3".into(),
             manifest_sha256: "a".repeat(64),
         }
+    }
+
+    #[test]
+    fn authenticated_killswitch_release_reaches_the_manager_without_starting_an_engine() {
+        let expected = identity();
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "command": "kill_switch",
+            "protocolVersion": PROTOCOL_VERSION,
+            "action": "release",
+        }))
+        .unwrap();
+        let response = exchange_selected(
+            request,
+            Some(&expected),
+            |command| {
+                assert!(matches!(
+                    command,
+                    dispatcher::DispatcherRequest::Version { .. }
+                ));
+                Ok(dispatcher::DispatcherResponse::success(
+                    expected.clone(),
+                    false,
+                ))
+            },
+            |request| {
+                let wire = serde_json::to_value(request).unwrap();
+                assert_eq!(wire["identity"], serde_json::to_value(&expected).unwrap());
+                serde_json::from_value(serde_json::json!({
+                    "protocolVersion": PROTOCOL_VERSION, "ok": true, "killswitch": "off",
+                }))
+                .map_err(|_| ServiceError::InvalidRequest)
+            },
+        )
+        .unwrap();
+        assert_eq!(serde_json::to_value(response).unwrap()["killswitch"], "off");
+    }
+
+    #[test]
+    fn killswitch_release_cannot_access_another_running_engine_owner() {
+        let expected = identity();
+        let mut running = expected.clone();
+        running.slot = nelomai_contracts::RuntimeSlot::Stable;
+        let result = exchange_selected(
+            Request::killswitch(KillSwitchAction::Release),
+            Some(&expected),
+            |_| {
+                Ok(dispatcher::DispatcherResponse::success(
+                    running.clone(),
+                    true,
+                ))
+            },
+            |_| panic!("different owner must never reach the native release"),
+        );
+        assert_eq!(result, Err(ServiceError::UnauthorizedClient));
     }
 
     #[test]
@@ -798,6 +862,10 @@ pub struct Response {
     pub redundancy: Option<redundant_protocol::Snapshot>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub desktop_redundancy_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desktop_killswitch_v1: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub killswitch: Option<KillSwitchState>,
     pub error_code: Option<String>,
 }
 
@@ -814,6 +882,8 @@ impl Response {
             defender_status: None,
             redundancy: None,
             desktop_redundancy_v1: false,
+            desktop_killswitch_v1: false,
+            killswitch: None,
             error_code: None,
         }
     }
@@ -830,12 +900,19 @@ impl Response {
             defender_status: None,
             redundancy: None,
             desktop_redundancy_v1: false,
+            desktop_killswitch_v1: false,
+            killswitch: None,
             error_code: Some(error_code.into()),
         }
     }
 }
 
 pub enum Request {
+    KillSwitch {
+        protocol_version: u16,
+        action: KillSwitchAction,
+        identity: Option<dispatcher::EngineIdentity>,
+    },
     Redundant {
         protocol_version: u16,
         request: redundant_protocol::Command,
@@ -879,6 +956,7 @@ pub enum Request {
 impl Request {
     pub fn diagnostic_name(&self) -> &'static str {
         match self {
+            Self::KillSwitch { .. } => "kill_switch",
             Self::Redundant { .. } => "redundant",
             Self::Start { .. } => "start",
             Self::Stop { .. } => "stop",
@@ -899,11 +977,22 @@ impl Request {
         }
         matches!(
             self,
-            Self::Start { .. }
+            Self::KillSwitch {
+                action: KillSwitchAction::Arm | KillSwitchAction::Release,
+                ..
+            } | Self::Start { .. }
                 | Self::Stop { .. }
                 | Self::StopIfUnowned { .. }
                 | Self::RebindUdp { .. }
         )
+    }
+
+    pub fn killswitch(action: KillSwitchAction) -> Self {
+        Self::KillSwitch {
+            protocol_version: PROTOCOL_VERSION,
+            action,
+            identity: None,
+        }
     }
 
     pub fn start(configuration: String) -> Self {
@@ -982,6 +1071,9 @@ impl Request {
             Self::Start {
                 protocol_version, ..
             }
+            | Self::KillSwitch {
+                protocol_version, ..
+            }
             | Self::Stop { protocol_version }
             | Self::StopIfUnowned { protocol_version }
             | Self::Status { protocol_version }
@@ -1002,6 +1094,18 @@ impl Request {
 impl PartialEq for Request {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
+            (
+                Self::KillSwitch {
+                    protocol_version: lv,
+                    action: la,
+                    identity: li,
+                },
+                Self::KillSwitch {
+                    protocol_version: rv,
+                    action: ra,
+                    identity: ri,
+                },
+            ) => (lv, la, li) == (rv, ra, ri),
             (
                 Self::Redundant {
                     protocol_version: left_version,
@@ -1303,6 +1407,15 @@ fn redundant_command_eq(
 impl fmt::Debug for Request {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::KillSwitch {
+                protocol_version,
+                action,
+                ..
+            } => formatter
+                .debug_struct("KillSwitch")
+                .field("protocol_version", protocol_version)
+                .field("action", action)
+                .finish(),
             Self::Redundant {
                 protocol_version, ..
             } => formatter
@@ -1369,6 +1482,13 @@ impl fmt::Debug for Request {
 #[derive(Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum RequestRef<'a> {
+    KillSwitch {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+        action: KillSwitchAction,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        identity: Option<&'a dispatcher::EngineIdentity>,
+    },
     Redundant {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
@@ -1427,6 +1547,15 @@ impl Serialize for Request {
         S: serde::Serializer,
     {
         match self {
+            Self::KillSwitch {
+                protocol_version,
+                action,
+                identity,
+            } => RequestRef::KillSwitch {
+                protocol_version: *protocol_version,
+                action: *action,
+                identity: identity.as_ref(),
+            },
             Self::Redundant {
                 protocol_version,
                 request,
@@ -1488,6 +1617,13 @@ impl Serialize for Request {
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum RequestOwned {
+    KillSwitch {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+        action: KillSwitchAction,
+        #[serde(default)]
+        identity: Option<dispatcher::EngineIdentity>,
+    },
     Redundant {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
@@ -1547,6 +1683,15 @@ impl<'de> Deserialize<'de> for Request {
         D: serde::Deserializer<'de>,
     {
         Ok(match RequestOwned::deserialize(deserializer)? {
+            RequestOwned::KillSwitch {
+                protocol_version,
+                action,
+                identity,
+            } => Self::KillSwitch {
+                protocol_version,
+                action,
+                identity,
+            },
             RequestOwned::Redundant {
                 protocol_version,
                 request,
@@ -1670,6 +1815,9 @@ fn stable_route_error_code(code: &str) -> Option<&'static str> {
         "multiple_tunnel_services_detected" => "multiple_tunnel_services_detected",
         "udp_rebind_failed" => "udp_rebind_failed",
         "udp_rebind_unsupported" => "udp_rebind_unsupported",
+        "desktop_killswitch_unconfirmed" => "desktop_killswitch_unconfirmed",
+        "desktop_killswitch_unavailable" => "desktop_killswitch_unavailable",
+        "desktop_killswitch_unsupported" => "desktop_killswitch_unsupported",
         "redundancy_unsupported" => "redundancy_unsupported",
         "member_runtime_factory_failed" => "member_runtime_factory_failed",
         "redundant_actor_failed" => "redundant_actor_failed",
@@ -1680,6 +1828,15 @@ fn stable_route_error_code(code: &str) -> Option<&'static str> {
 }
 
 pub trait ServiceTunnelBackend {
+    fn supports_killswitch(&self) -> bool {
+        false
+    }
+    fn killswitch(&mut self, _: KillSwitchAction) -> Result<KillSwitchState, ServiceError> {
+        Err(ServiceError::Backend(
+            "desktop_killswitch_unsupported".into(),
+        ))
+    }
+
     /// Opt in only once a native composite factory owns the full lifecycle.
     fn supports_redundancy(&self) -> bool {
         false
@@ -1760,6 +1917,11 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
         }
 
         let result = match request {
+            Request::KillSwitch { action, .. } => self.backend.killswitch(action).map(|state| {
+                let mut response = Response::success(None);
+                response.killswitch = Some(state);
+                response
+            }),
             Request::Redundant { request, .. } => self.backend.redundant(request).map(|snapshot| {
                 // Readiness and cleanup come from the scoped owner. This layer
                 // must not infer runtime/layout authority or rewrite the scope.
@@ -1812,6 +1974,7 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
                 let mut response = Response::success(None);
                 response.service_version = Some(self.service_version.clone());
                 response.desktop_redundancy_v1 = self.backend.supports_redundancy();
+                response.desktop_killswitch_v1 = self.backend.supports_killswitch();
                 Ok(response)
             }
             Request::PhysicalNetworkFingerprint { .. } => self
@@ -1917,11 +2080,15 @@ pub trait ServiceTransport: Send + Sync {
 
 pub struct WindowsTunnelController<T> {
     transport: T,
+    killswitch_supported: std::sync::atomic::AtomicBool,
 }
 
 impl<T> WindowsTunnelController<T> {
     pub fn new(transport: T) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            killswitch_supported: Default::default(),
+        }
     }
 
     pub fn transport(&self) -> &T {
@@ -1997,6 +2164,38 @@ impl<T: ServiceTransport> WindowsTunnelController<T> {
 
 #[async_trait]
 impl<T: ServiceTransport> TunnelController for WindowsTunnelController<T> {
+    async fn desktop_killswitch_supported(&self) -> Result<bool, TunnelError> {
+        use std::sync::atomic::Ordering;
+        if self.killswitch_supported.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let response = self
+            .transport
+            .exchange(Request::version())
+            .await
+            .map_err(to_tunnel_error)?;
+        validate_response(&response)?;
+        if response.desktop_killswitch_v1 {
+            self.killswitch_supported.store(true, Ordering::Release);
+        }
+        Ok(response.desktop_killswitch_v1)
+    }
+
+    async fn desktop_killswitch(
+        &self,
+        action: KillSwitchAction,
+    ) -> Result<KillSwitchState, TunnelError> {
+        let response = self
+            .transport
+            .exchange(Request::killswitch(action))
+            .await
+            .map_err(to_tunnel_error)?;
+        validate_response(&response)?;
+        response
+            .killswitch
+            .ok_or_else(|| TunnelError::Backend("missing_killswitch_receipt".into()))
+    }
+
     async fn desktop_redundancy_absent(&self) -> Result<bool, TunnelError> {
         let response = self
             .transport

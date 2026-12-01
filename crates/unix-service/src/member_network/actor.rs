@@ -9,7 +9,7 @@ use nelomai_client_tunnel::{
         protocol::{Command, Snapshot},
         session::SessionPhase,
     },
-    DesktopTunnelOptions, TunnelMetrics,
+    DesktopTunnelOptions, KillSwitchAction, KillSwitchState, TunnelMetrics,
 };
 use nelomai_contracts::RuntimeSlot;
 use std::io;
@@ -218,6 +218,22 @@ impl<B: ServiceTunnelBackend, F: PairFactory> CompositeBackend<B, F> {
 }
 
 impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for CompositeBackend<B, F> {
+    fn supports_killswitch(&self) -> bool {
+        self.single.supports_killswitch()
+    }
+
+    fn killswitch(&mut self, action: KillSwitchAction) -> Result<KillSwitchState, ServiceError> {
+        if action == KillSwitchAction::Arm && self.pair_blocks_single() {
+            self.pair
+                .as_mut()
+                .expect("checked active pair")
+                .arm_killswitch()
+                .map_err(|_| ServiceError::Backend("desktop_killswitch_unconfirmed".into()))?;
+            return Ok(KillSwitchState::Enforced);
+        }
+        self.single.killswitch(action)
+    }
+
     fn supports_redundancy(&self) -> bool {
         true
     }

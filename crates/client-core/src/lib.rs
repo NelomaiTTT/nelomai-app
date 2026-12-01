@@ -10,9 +10,9 @@ use nelomai_client_storage::{
     StoredConnection, StoredConnectionKind, StoredPendingCompensationStop, StoredPendingStart,
 };
 use nelomai_client_tunnel::{
-    QuickConnection, QuickReconnect, RedundantTunnelMemberStart, RedundantTunnelStandbyStart,
-    RedundantTunnelStart, TunnelConfiguration, TunnelController, TunnelError, TunnelOptions,
-    TunnelStartRequest, TunnelStatus, TunnelTransport,
+    KillSwitchAction, KillSwitchState, QuickConnection, QuickReconnect, RedundantTunnelMemberStart,
+    RedundantTunnelStandbyStart, RedundantTunnelStart, TunnelConfiguration, TunnelController,
+    TunnelError, TunnelOptions, TunnelStartRequest, TunnelStatus, TunnelTransport,
 };
 use nelomai_contracts::{
     AccessState, Bootstrap, Connection, ConnectionOperationRequest, ConnectionOperationResponse,
@@ -35,6 +35,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
+
+fn killswitch_unavailable() -> CoreError {
+    CoreError::Tunnel("desktop_killswitch_unavailable".into())
+}
+
+async fn release_killswitch(tunnel: &impl TunnelController) -> Result<(), TunnelError> {
+    if tunnel.desktop_killswitch_supported().await?
+        && tunnel.desktop_killswitch(KillSwitchAction::Release).await? != KillSwitchState::Off
+    {
+        return Err(TunnelError::Backend(
+            "desktop_killswitch_unconfirmed".into(),
+        ));
+    }
+    Ok(())
+}
 
 mod connection_intent;
 #[cfg(not(target_os = "android"))]
@@ -99,6 +114,7 @@ pub struct CoreLocalStop<T> {
     wake: Arc<Notify>,
     writers: Arc<RuntimeWriterGates>,
     stop_gate: Arc<Mutex<()>>,
+    killswitch_requested: Arc<AtomicBool>,
 }
 impl<T: TunnelController> CoreLocalStop<T> {
     pub fn new(tunnel: Arc<T>) -> Arc<Self> {
@@ -110,6 +126,7 @@ impl<T: TunnelController> CoreLocalStop<T> {
             wake: Arc::new(Notify::new()),
             writers: Arc::new(RuntimeWriterGates::default()),
             stop_gate: Arc::new(Mutex::new(())),
+            killswitch_requested: Arc::new(AtomicBool::new(false)),
         })
     }
     pub fn runtime_writer_gates(&self) -> Arc<RuntimeWriterGates> {
@@ -170,6 +187,7 @@ impl<T: TunnelController> CoreLocalStop<T> {
         let tunnel = self.tunnel.clone();
         let state = self.state.clone();
         let current_epoch = self.epoch.clone();
+        let killswitch = self.killswitch_requested.clone();
         tokio::spawn(async move {
             let _gate = gate;
             // An earlier stop may have completed while this caller waited.
@@ -178,11 +196,15 @@ impl<T: TunnelController> CoreLocalStop<T> {
                 phase: Phase::Stopping,
                 connection: None,
             };
-            let result = if peer_eof {
+            let mut result = if peer_eof {
                 tunnel.stop_on_owner_eof().await
             } else {
                 tunnel.stop().await
             };
+            if result.is_ok() && success_phase == Phase::Ready && killswitch.load(Ordering::Acquire)
+            {
+                result = release_killswitch(tunnel.as_ref()).await;
+            }
             let mut state = state.lock().await;
             // A later cancelled waiter may advance the epoch without ever
             // dispatching. Complete its orphaned projection too. The held gate
@@ -985,6 +1007,8 @@ fn start_api_error(error: ClientApiError) -> CoreApiError {
 
 #[async_trait]
 pub trait CoreApi: Send + Sync {
+    fn set_killswitch_recovery(&self, _enabled: bool) {}
+
     fn reset_transport(&self) -> Result<(), CoreApiError> {
         Ok(())
     }
@@ -1152,6 +1176,10 @@ pub trait CoreApi: Send + Sync {
 
 #[async_trait]
 impl CoreApi for ClientApi {
+    fn set_killswitch_recovery(&self, enabled: bool) {
+        ClientApi::set_killswitch_recovery(self, enabled);
+    }
+
     fn reset_transport(&self) -> Result<(), CoreApiError> {
         ClientApi::reset_transport(self).map_err(Into::into)
     }
@@ -1641,6 +1669,7 @@ pub struct ClientCore<A, S, T, L> {
     #[cfg(target_os = "macos")]
     route_restart_epoch: AtomicU64,
     local_stop_gate: Arc<Mutex<()>>,
+    killswitch_requested: Arc<AtomicBool>,
     start_in_progress: AtomicBool,
     pending_start_active: AtomicBool,
     start_retry_wake: Arc<Notify>,
@@ -1720,6 +1749,7 @@ where
             #[cfg(target_os = "macos")]
             route_restart_epoch: AtomicU64::new(0),
             local_stop_gate: local.stop_gate.clone(),
+            killswitch_requested: local.killswitch_requested.clone(),
             start_in_progress: AtomicBool::new(false),
             pending_start_active: AtomicBool::new(pending_start_active),
             start_retry_wake: local.wake.clone(),
@@ -1748,6 +1778,143 @@ where
     }
     pub fn runtime_writer_gates(&self) -> Arc<RuntimeWriterGates> {
         self.runtime_writers.clone()
+    }
+
+    pub fn set_killswitch_preference(&self, enabled: bool) {
+        self.killswitch_requested.store(enabled, Ordering::Release);
+        self.api.set_killswitch_recovery(enabled);
+    }
+
+    pub fn killswitch_requested(&self) -> bool {
+        self.killswitch_requested.load(Ordering::Acquire)
+    }
+
+    pub async fn killswitch_status(&self) -> Result<Option<KillSwitchState>, CoreError> {
+        if !self.tunnel.desktop_killswitch_supported().await? {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.tunnel
+                .desktop_killswitch(KillSwitchAction::Status)
+                .await?,
+        ))
+    }
+
+    pub async fn killswitch_path_health(&self) -> Result<Option<bool>, CoreError> {
+        let _writer = self.connection_gate.lock().await;
+        self.killswitch_path_health_locked().await
+    }
+
+    async fn killswitch_path_health_locked(&self) -> Result<Option<bool>, CoreError> {
+        match self.tunnel.status().await? {
+            TunnelStatus::Stopped | TunnelStatus::Failed => return Ok(Some(false)),
+            TunnelStatus::Running => (),
+            _ => return Ok(None),
+        }
+        #[cfg(not(target_os = "android"))]
+        if let Some(snapshot) = self.desktop_redundancy_status_locked().await? {
+            use nelomai_client_tunnel::redundancy::session::SessionPhase;
+            return Ok(Some(
+                snapshot.session.phase == SessionPhase::Running
+                    && snapshot.primary_ready
+                    && !snapshot.stalled
+                    && !snapshot.cleanup_pending,
+            ));
+        }
+        let metrics = self.tunnel.metrics(false).await?;
+        let handshake = metrics.and_then(|metrics| metrics.latest_handshake_epoch_millis);
+        Ok(handshake.and_then(|timestamp| {
+            let age = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_millis()
+                .checked_sub(u128::from(timestamp))?;
+            (age < Duration::from_secs(180).as_millis()).then_some(true)
+        }))
+    }
+
+    pub async fn apply_killswitch_preference(
+        &self,
+        enabled: bool,
+    ) -> Result<Option<KillSwitchState>, CoreError> {
+        let _split = self.split_tunnel_gate.lock().await;
+        let _connection = self.connection_gate.lock().await;
+        if enabled {
+            self.set_killswitch_preference(true);
+            if !self.tunnel.desktop_killswitch_supported().await? {
+                return Err(killswitch_unavailable());
+            }
+            let state = self.state.lock().await.clone();
+            if let Some(connection) = state.connection.filter(|_| state.phase == Phase::Connected) {
+                if !self.tunnel.owns_redundant_session().await? {
+                    self.ensure_awg3_handshake(
+                        &connection.lease_id,
+                        None,
+                        self.start_cancellation_epoch(),
+                        #[cfg(target_os = "macos")]
+                        None,
+                    )
+                    .await?;
+                }
+                self.arm_killswitch().await?;
+                return Ok(Some(KillSwitchState::Enforced));
+            }
+            self.killswitch_status().await
+        } else {
+            if self.killswitch_requested.load(Ordering::Acquire) {
+                if !matches!(
+                    self.killswitch_status().await,
+                    Ok(None | Some(KillSwitchState::Off))
+                ) && !matches!(self.killswitch_path_health_locked().await, Ok(Some(true)))
+                {
+                    return Err(CoreError::Tunnel("desktop_killswitch_requires_stop".into()));
+                }
+                release_killswitch(self.tunnel.as_ref()).await?;
+            }
+            self.set_killswitch_preference(false);
+            Ok(Some(KillSwitchState::Off))
+        }
+    }
+
+    async fn starting_killswitch(&self) -> Result<Option<KillSwitchState>, CoreError> {
+        if !self.killswitch_requested.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        // A verified legacy runtime advertises no protocol. The saved
+        // preference only takes effect when the selected runtime implements it.
+        self.killswitch_status().await
+    }
+
+    async fn arm_killswitch(&self) -> Result<(), CoreError> {
+        if self
+            .tunnel
+            .desktop_killswitch(KillSwitchAction::Arm)
+            .await?
+            != KillSwitchState::Enforced
+        {
+            return Err(killswitch_unavailable());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "android"))]
+    async fn release_requested_killswitch(&self) -> Result<(), CoreError> {
+        if self.killswitch_requested.load(Ordering::Acquire) {
+            release_killswitch(self.tunnel.as_ref()).await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "android"))]
+    async fn stop_with_requested_killswitch(&self) -> Result<bool, CoreError> {
+        if !self.killswitch_requested() || !self.tunnel.desktop_killswitch_supported().await? {
+            return Ok(false);
+        }
+        if !matches!(self.tunnel.status().await, Ok(TunnelStatus::Stopped)) {
+            self.tunnel.stop().await?;
+        }
+        self.release_requested_killswitch().await?;
+        Ok(true)
     }
 
     pub fn set_dns_servers(&self, servers: Vec<IpAddr>) {
@@ -3103,6 +3270,7 @@ where
             return Err(CoreError::RecoveryDeferred);
         }
         let access_token = self.access_snapshot().await?;
+        let initial_killswitch = self.starting_killswitch().await?;
         let (
             contract,
             operation_id,
@@ -3632,7 +3800,9 @@ where
             },
             elapsed_millis(local_start_started),
         );
-        if transport == TunnelTransport::AmneziaWg3 && !is_redundant {
+        if (transport == TunnelTransport::AmneziaWg3 || initial_killswitch.is_some())
+            && !is_redundant
+        {
             let handshake_result = self
                 .ensure_awg3_handshake(
                     &operation_id,
@@ -3667,9 +3837,40 @@ where
         let applied_physical_network_fingerprint = self
             .initialize_physical_network_detector(&tunnel_options)
             .await;
+        if initial_killswitch.is_some() {
+            if self.ensure_start_not_cancelled(cancel_epoch).is_err() {
+                return Err(self
+                    .compensate_cancelled_start(failed_start, FailedStartStage::Local)
+                    .await);
+            }
+            if let Err(error) = self.arm_killswitch().await {
+                let cleanup = self
+                    .compensate_failed_start_with_killswitch(
+                        failed_start,
+                        FailedStartStage::Local,
+                        &error,
+                        initial_killswitch,
+                    )
+                    .await
+                    .err();
+                return Err(cleanup.unwrap_or(error));
+            }
+        }
         let mut state = self.state.lock().await;
         if self.ensure_start_not_cancelled(cancel_epoch).is_err() {
             drop(state);
+            if initial_killswitch.is_some() {
+                let error = CoreError::StartCancelled;
+                let cleanup = self
+                    .compensate_failed_start_with_killswitch(
+                        failed_start,
+                        FailedStartStage::Local,
+                        &error,
+                        initial_killswitch,
+                    )
+                    .await;
+                return Err(cleanup.err().unwrap_or(error));
+            }
             return Err(self
                 .compensate_cancelled_start(failed_start, FailedStartStage::Local)
                 .await);
@@ -3891,6 +4092,9 @@ where
                 if self.is_newer_panel_connection(pending, current).await? {
                     self.close_previous_session_locally(stored, pending).await?;
                     self.adopt_inferred_release_for_stop(stored, None)?;
+                    if matches!(self.tunnel.status().await, Ok(TunnelStatus::Stopped)) {
+                        self.release_requested_killswitch().await?;
+                    }
                     self.set_phase(Phase::Stopping).await;
                     return Ok(current.clone());
                 }
@@ -3902,7 +4106,9 @@ where
         {
             let mut stored = stored?;
             self.adopt_inferred_release_for_stop(&mut stored, current.as_ref())?;
-            return self.stop_desktop_locally(stored).await;
+            let stopped = self.stop_desktop_locally(stored).await?;
+            self.release_requested_killswitch().await?;
+            return Ok(stopped);
         }
         if let Ok(stored) = &mut stored {
             let epoch = self.start_cancellation_epoch();
@@ -3915,6 +4121,7 @@ where
             if let Some(mut pending) = waiting.or_else(|| deferred.cloned()) {
                 self.mark_deferred_start_for_stop(&mut pending, epoch)
                     .await?;
+                self.stop_with_requested_killswitch().await?;
                 *self.active_recovery_episode.lock().await = None;
                 self.set_start_phase(Phase::Stopping, epoch).await?;
                 return current.ok_or(CoreError::SavedConnectionUnavailable);
@@ -3926,6 +4133,16 @@ where
                 .as_ref()
                 .is_ok_and(|stored| stored.pending_stalled_stop.is_some())
         }) else {
+            if self.stop_with_requested_killswitch().await?
+                && current_state.connection.is_none()
+                && stored.as_ref().is_ok_and(|stored| {
+                    stored.pending_compensation_stop.is_none()
+                        && stored.pending_stalled_stop.is_none()
+                        && stored.pending_start.is_none()
+                })
+            {
+                return Err(CoreError::SavedConnectionUnavailable);
+            }
             drop(connection_guard);
             drop(split_guard);
             drop(intent_guard);
@@ -3972,6 +4189,7 @@ where
                 self.tunnel.stop().await?;
             }
         }
+        self.release_requested_killswitch().await?;
         // Storage failure must not leave the user's local tunnel running.
         // No panel request is sent until a cleanup identity has been persisted.
         journal_result?;
@@ -6500,6 +6718,7 @@ where
         {
             return Err(CoreError::UpdateRequired);
         }
+        let initial_killswitch = self.starting_killswitch().await?;
         let saved = stored
             .saved_connection
             .filter(|connection| {
@@ -6607,7 +6826,7 @@ where
             return Err(error.into());
         }
         self.ensure_offline_start_current(cancel_epoch).await?;
-        if transport == TunnelTransport::AmneziaWg3 {
+        if transport == TunnelTransport::AmneziaWg3 || initial_killswitch.is_some() {
             if let Err(error) = self
                 .ensure_awg3_handshake(
                     &saved.lease_id,
@@ -6699,9 +6918,34 @@ where
             .initialize_physical_network_detector(&tunnel_options)
             .await;
         self.ensure_offline_start_current(cancel_epoch).await?;
+        if initial_killswitch.is_some() {
+            if let Err(error) = self.arm_killswitch().await {
+                self.tunnel.stop_if_unowned().await?;
+                if initial_killswitch == Some(KillSwitchState::Off) {
+                    release_killswitch(self.tunnel.as_ref()).await?;
+                }
+                let mut state = self.state.lock().await;
+                if self.ensure_start_not_cancelled(cancel_epoch).is_ok() {
+                    *state = CoreState {
+                        phase: Phase::Error,
+                        connection: None,
+                    };
+                }
+                return Err(error);
+            }
+        }
         {
             let mut state = self.state.lock().await;
-            self.ensure_start_not_cancelled(cancel_epoch)?;
+            if self.ensure_start_not_cancelled(cancel_epoch).is_err() {
+                drop(state);
+                let result = self.ensure_offline_start_current(cancel_epoch).await;
+                if matches!(result, Err(CoreError::StartCancelled))
+                    && initial_killswitch == Some(KillSwitchState::Off)
+                {
+                    release_killswitch(self.tunnel.as_ref()).await?;
+                }
+                return result.map(|()| saved.lease_id);
+            }
             *state = CoreState {
                 phase: Phase::Connected,
                 connection: Some(connection),
@@ -7971,6 +8215,17 @@ where
         stage: FailedStartStage,
         error: &CoreError,
     ) -> Result<(), CoreError> {
+        self.compensate_failed_start_with_killswitch(context, stage, error, None)
+            .await
+    }
+
+    async fn compensate_failed_start_with_killswitch(
+        &self,
+        context: FailedStartContext<'_>,
+        stage: FailedStartStage,
+        error: &CoreError,
+        initial_killswitch: Option<KillSwitchState>,
+    ) -> Result<(), CoreError> {
         let presentation_epoch = {
             let state = self.state.lock().await;
             // A signal-only manual cancellation still owns Connecting and its
@@ -7981,7 +8236,10 @@ where
                 || state.phase == Phase::Connecting)
                 .then(|| StartCancellationEpoch(self.start_cancel_epoch.load(Ordering::SeqCst)))
         };
-        if stage.local_start_may_be_incomplete() && self.tunnel.owns_redundant_session().await? {
+        if stage.local_start_may_be_incomplete()
+            && initial_killswitch.is_none()
+            && self.tunnel.owns_redundant_session().await?
+        {
             // Native recovery owns its whole session, including a prepared or
             // promoted replacement. An old Start reply is not user Stop and
             // must not create a competing cleanup journal or panel operation.
@@ -8052,7 +8310,7 @@ where
             }
         };
         if stage.local_start_may_be_incomplete() {
-            let local_cleanup: Result<(), CoreError> = async {
+            let native_stop: Result<(), CoreError> = async {
                 #[cfg(not(target_os = "android"))]
                 if redundant_session_id.is_some() {
                     let stored = self.load_runtime()?;
@@ -8076,6 +8334,14 @@ where
                 Ok(())
             }
             .await;
+            let local_cleanup = match native_stop {
+                Ok(()) if initial_killswitch == Some(KillSwitchState::Off) => {
+                    release_killswitch(self.tunnel.as_ref())
+                        .await
+                        .map_err(CoreError::from)
+                }
+                result => result,
+            };
             if let Err(cleanup_error) = local_cleanup {
                 self.set_compensation_state(
                     CoreState {

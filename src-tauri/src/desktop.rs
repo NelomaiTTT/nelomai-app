@@ -459,6 +459,10 @@ pub fn quit_application(app: AppHandle) {
         return;
     }
     tauri::async_runtime::spawn(async move {
+        if !confirm_application_quit(&app).await {
+            EXIT_RUNNING.store(false, Ordering::Release);
+            return;
+        }
         let installed = app
             .state::<Arc<crate::updates::NativeUpdater>>()
             .status()
@@ -512,6 +516,19 @@ pub fn quit_application(app: AppHandle) {
             }
         }
     });
+}
+
+pub(crate) async fn confirm_application_quit(app: &AppHandle) -> bool {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    let (respond, answer) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .message("При выходе VPN и Kill Switch будут отключены. Трафик сможет идти напрямую. Выйти из Nelomai?")
+        .title("Выход из Nelomai")
+        .buttons(MessageDialogButtons::OkCancel)
+        .show(move |confirmed| {
+            let _ = respond.send(confirmed);
+        });
+    answer.await.unwrap_or(false)
 }
 
 #[cfg(test)]

@@ -19,6 +19,8 @@ use std::{collections::HashSet, net::IpAddr};
 pub struct NetworkPolicy {
     /// Destinations left to the OS routing table, including the pinned peer endpoints.
     pub exclusions: Vec<ipnet::IpNet>,
+    /// Effective direct destinations, excluding transport-only routing holes.
+    pub split_bypasses: Vec<ipnet::IpNet>,
     /// Existing OS route prefixes whose original priority must survive CIDR subtraction.
     pub existing: Vec<ipnet::IpNet>,
     /// Physical egress dependencies read from the kernel; never owned or written.
@@ -35,6 +37,10 @@ pub struct SessionNetwork<B, N, S> {
     policy: Option<NetworkPolicy>,
     dns: [Vec<IpAddr>; 2],
     endpoints: [Option<IpAddr>; 2],
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    guard: Option<crate::backend::platform_killswitch::Guard>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    guard_peers: [Option<std::net::SocketAddr>; 2],
     closing: bool,
     closing_incomplete: bool,
     retired_interfaces: [Option<u32>; 2],
@@ -55,6 +61,10 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
             policy: None,
             dns: [Vec::new(), Vec::new()],
             endpoints: [None, None],
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            guard: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            guard_peers: [None, None],
             closing: false,
             closing_incomplete: false,
             retired_interfaces: [None, None],
@@ -102,6 +112,10 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
             policy: None,
             dns: [Vec::new(), Vec::new()],
             endpoints: [None, None],
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            guard: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            guard_peers: [None, None],
             closing: true,
             closing_incomplete: true,
             retired_interfaces: [None, None],
@@ -126,6 +140,92 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
 
     pub fn members(&self) -> &SessionMembers<B> {
         &self.members
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn with_guard(mut self, guard: crate::backend::platform_killswitch::Guard) -> Self {
+        self.guard = Some(guard);
+        self
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn arm_killswitch(&mut self, scope: &SessionScope) -> std::io::Result<()> {
+        self.check(scope).map_err(std::io::Error::other)?;
+        let policy = self.policy.as_ref().ok_or_else(guard_unavailable)?.clone();
+        let active = self.active().ok_or_else(guard_unavailable)?;
+        self.members
+            .check_live(scope, active)
+            .map_err(std::io::Error::other)?;
+        self.members
+            .prepare_killswitch(scope)
+            .map_err(std::io::Error::other)?;
+        self.sync_guard(&policy.split_bypasses, true)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn sync_guard(&mut self, bypass: &[ipnet::IpNet], arm: bool) -> std::io::Result<()> {
+        use crate::backend::platform_killswitch::PeerPolicy;
+        let active = self.active();
+        let Some(guard) = self.guard.as_mut() else {
+            return if arm {
+                Err(guard_unavailable())
+            } else {
+                Ok(())
+            };
+        };
+        if !arm && !guard.has_claim()? {
+            return Ok(());
+        }
+        let links = [Slot::A, Slot::B]
+            .into_iter()
+            .filter_map(|slot| {
+                self.members.check_live(&self.scope, slot).ok()?;
+                let index = self.members.view(slot)?.routes.interface;
+                let mut buffer = [0; libc::IF_NAMESIZE];
+                let name = unsafe { libc::if_indextoname(index, buffer.as_mut_ptr()) };
+                if name.is_null() {
+                    return None;
+                }
+                let name = unsafe { std::ffi::CStr::from_ptr(name) }.to_str().ok()?;
+                self.members.check_live(&self.scope, slot).ok()?;
+                Some((slot, name.to_owned(), index))
+            })
+            .collect::<Vec<_>>();
+        if arm && !links.iter().any(|(slot, _, _)| Some(*slot) == active) {
+            return Err(guard_unavailable());
+        }
+        let links = links
+            .iter()
+            .map(|(_, name, index)| (name.as_str(), *index))
+            .collect::<Vec<_>>();
+        let policy = PeerPolicy::from_endpoints(
+            self.guard_peers.iter().flatten().copied().collect(),
+            bypass.to_vec(),
+        );
+        guard.apply(&policy, &links)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn restrict_guard(&mut self, policy: &NetworkPolicy) -> std::io::Result<()> {
+        let eligible = self
+            .policy
+            .as_ref()
+            .map(|old| {
+                nelomai_client_tunnel::intersect_route_prefixes(
+                    old.split_bypasses.iter().copied(),
+                    policy.split_bypasses.iter().copied(),
+                )
+            })
+            .unwrap_or_default();
+        self.sync_guard(&eligible, false)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn remember_guard_peer(&mut self, slot: Slot, endpoint: IpAddr, config: &ParsedConfiguration) {
+        self.guard_peers[index(slot)] = Some(std::net::SocketAddr::new(
+            endpoint,
+            config.peers[0].endpoint.port(),
+        ));
     }
 
     pub fn start_primary(
@@ -160,6 +260,17 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         self.policy = Some(policy);
         self.dns[index(slot)] = config.dns.clone();
         self.endpoints[index(slot)] = Some(endpoint);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.remember_guard_peer(slot, endpoint, config);
+            let bypass = self
+                .policy
+                .as_ref()
+                .expect("prepared policy")
+                .split_bypasses
+                .clone();
+            self.sync_guard(&bypass, false).map_err(guard_error)?;
+        }
         let view = self.members.start(scope, slot, config, probe)?;
         self.network
             .system_mut()
@@ -193,6 +304,8 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
             &policy.existing,
         )
         .map_err(|e| self.failure.network(Stage::Network, e))?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.restrict_guard(&policy).map_err(guard_error)?;
         self.network
             .select(active, values)
             .map_err(|e| self.failure.network(Stage::Network, e))?;
@@ -208,6 +321,17 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         candidate_egress.map_err(|e| self.failure.network(Stage::Network, e))?;
         self.endpoints[index(slot)] = Some(endpoint);
         self.dns[index(slot)] = config.dns.clone();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.remember_guard_peer(slot, endpoint, config);
+            let bypass = self
+                .policy
+                .as_ref()
+                .expect("prepared policy")
+                .split_bypasses
+                .clone();
+            self.sync_guard(&bypass, false).map_err(guard_error)?;
+        }
         let view = self.members.start(scope, slot, config, probe)?;
         self.network
             .system_mut()
@@ -227,7 +351,11 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
             .select(slot, values)
             .map_err(|e| self.failure.network(Stage::Network, e))?;
         self.verify_committed_endpoints(&policy)
-            .map_err(|e| self.failure.network(Stage::Network, e))
+            .map_err(|e| self.failure.network(Stage::Network, e))?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.sync_guard(&policy.split_bypasses, false)
+            .map_err(guard_error)?;
+        Ok(())
     }
 
     /// A failed reserve does not tear down a working primary. Remove only the
@@ -252,6 +380,17 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         }
         self.dns[i].clear();
         self.endpoints[i] = None;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.guard_peers[i] = None;
+            let bypass = self
+                .policy
+                .as_ref()
+                .ok_or_else(fenced)?
+                .split_bypasses
+                .clone();
+            self.sync_guard(&bypass, false).map_err(guard_error)?;
+        }
         let policy = self.policy.clone().ok_or_else(fenced)?;
         let values = self.values(active, &policy)?;
         self.network
@@ -275,11 +414,16 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         policy: NetworkPolicy,
     ) -> Result<(), ServiceError> {
         let (active, values) = self.plan_policy_routes(scope, &policy)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.restrict_guard(&policy).map_err(guard_error)?;
         self.network
             .select(active, values)
             .map_err(|e| self.failure.network(Stage::Network, e))?;
         self.verify_committed_endpoints(&policy)
             .map_err(|e| self.failure.network(Stage::Network, e))?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.sync_guard(&policy.split_bypasses, false)
+            .map_err(guard_error)?;
         self.policy = Some(policy);
         self.members.rebind(scope)
     }
@@ -309,8 +453,25 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         values: Vec<NetworkValue>,
         policy: NetworkPolicy,
     ) -> Result<(), RouteRefreshError> {
-        self.network.select_with_outcome(active, values)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.restrict_guard(&policy)?;
+        match self.network.select_with_outcome(active, values) {
+            Ok(()) => (),
+            Err(error @ RouteRefreshError::Unchanged(_)) => {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if let Some(previous) = &self.policy {
+                    let bypass = previous.split_bypasses.clone();
+                    // This route transaction proved the old FIB intact.
+                    // Restore the associated exceptions before reporting rollback.
+                    self.sync_guard(&bypass, false)?;
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        }
         self.verify_committed_endpoints(&policy)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.sync_guard(&policy.split_bypasses, false)?;
         self.policy = Some(policy);
         Ok(())
     }
@@ -579,4 +740,14 @@ fn validate_dns(servers: &[IpAddr]) -> Result<(), ServiceError> {
         return Err(ServiceError::InvalidConfiguration);
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn guard_unavailable() -> std::io::Error {
+    std::io::Error::other("desktop_killswitch_unavailable")
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn guard_error(_: std::io::Error) -> ServiceError {
+    ServiceError::Backend("desktop_killswitch_unconfirmed".into())
 }

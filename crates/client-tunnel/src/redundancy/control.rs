@@ -25,6 +25,10 @@ pub enum RetirementProgress {
 }
 
 pub trait PairControl: NativePair {
+    fn arm_killswitch(&mut self, _scope: &SessionScope) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// Retained cold composition only, before initial Session publication.
     /// No member/adapter/traffic effect is allowed here. Providers requiring
     /// original creator/journal roots override this; other platforms are inert.
@@ -700,6 +704,17 @@ impl<N: PairControl, S: SessionStore> SessionControl<N, S> {
             retirement_pending: running && self.retirement.is_some(),
             warm_stop_v1: self.warm_stop_v1,
         }
+    }
+
+    pub fn arm_killswitch(&mut self) -> io::Result<()> {
+        self.driver.require_preparation()?;
+        let snapshot = self.snapshot();
+        if !snapshot.primary_ready || snapshot.stalled || snapshot.cleanup_pending {
+            return Err(io::Error::other("killswitch_requires_ready_tunnel"));
+        }
+        self.driver
+            .native_mut()
+            .arm_killswitch(&snapshot.session.scope)
     }
 
     pub fn warm_slot(&self) -> Option<Slot> {

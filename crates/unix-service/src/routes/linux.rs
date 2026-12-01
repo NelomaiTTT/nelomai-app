@@ -176,7 +176,7 @@ impl LinuxOrdinaryRoutes {
         interface: &str,
         peers: &[Peer],
         options: &DesktopTunnelOptions,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<Vec<IpNet>, ServiceError> {
         let policy = Ipv4RoutePlan::from_options(options)
             .map_err(|error| ServiceError::Backend(error.stable_code().into()))?;
         let endpoints: HashSet<_> = peers
@@ -306,7 +306,21 @@ impl LinuxOrdinaryRoutes {
                 ));
             }
         }
-        Ok(())
+        // These are deliberate LAN bypasses. Foreign routes and peer-IP
+        // routing holes must not become firewall exceptions.
+        Ok(others
+            .into_iter()
+            .filter(|row| {
+                row.connected
+                    && row.net.prefix_len() > 0
+                    && row.net.prefix_len() < if row.net.addr().is_ipv4() { 32 } else { 128 }
+                    && row
+                        .device
+                        .as_ref()
+                        .is_some_and(|name| local_interfaces.contains(name))
+            })
+            .map(|row| row.net)
+            .collect())
     }
 
     #[cfg(target_os = "linux")]

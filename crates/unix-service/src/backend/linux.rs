@@ -1,3 +1,4 @@
+use super::linux_killswitch::{Guard, PeerPolicy};
 use super::linux_owner::{LinuxIdentity, LinuxOwner, MemberTransport, NativeProof};
 use super::redundancy::ResourceMode;
 use super::{
@@ -11,7 +12,9 @@ use crate::routes::{LinuxOrdinaryRoutes, RouteManager, SystemRouteBackend};
 use crate::{ParsedConfiguration, ServiceError, ServiceTunnelBackend, ServiceTunnelState};
 use defguard_wireguard_rs::{host::Host, Kernel, Userspace, WGApi, WireguardInterfaceApi};
 use nelomai_client_tunnel::redundancy::SessionScope;
-use nelomai_client_tunnel::{DesktopTunnelOptions, TunnelMetrics, TunnelTransport};
+use nelomai_client_tunnel::{
+    DesktopTunnelOptions, KillSwitchAction, KillSwitchState, TunnelMetrics, TunnelTransport,
+};
 use nelomai_contracts::dispatcher::TunnelSlot;
 use std::cell::RefCell;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -21,6 +24,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
+#[cfg(test)]
+mod killswitch_tests;
 mod ordinary_link;
 use ordinary_link::OrdinaryLinkStore;
 
@@ -28,6 +33,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub struct LinuxBackend {
     mode: ResourceMode,
+    killswitch: Option<Guard>,
+    killswitch_policy: Option<PeerPolicy>,
     forward_nat: crate::forward_nat::Owner<
         crate::forward_nat::linux::Adapter<crate::forward_nat::NativeCommands>,
     >,
@@ -60,6 +67,15 @@ impl LinuxBackend {
             ResourceMode::Single,
             None,
         )
+    }
+
+    /// The caller has bound the installed broker UID and engine lock.
+    pub fn with_killswitch_control(mut self, broker_uid: u32) -> Result<Self, ServiceError> {
+        self.killswitch = Some(
+            Guard::open(&self.runtime_directory, &boot_identity()?, broker_uid)
+                .map_err(killswitch_error)?,
+        );
+        Ok(self)
     }
 
     /// Called only by the session owner after establishing its private directory
@@ -153,6 +169,8 @@ impl LinuxBackend {
         );
         Ok(Self {
             mode,
+            killswitch: None,
+            killswitch_policy: None,
             forward_nat,
             nat_refresh_at: None,
             nat_unavailable: false,
@@ -192,6 +210,28 @@ impl LinuxBackend {
 
         let mut native = build_backend_configuration(configuration)?;
         let interface_name = self.mode.linux_interface(configuration.transport);
+        let mut killswitch_policy = if self.killswitch.is_some() {
+            Some(
+                PeerPolicy::from_route_options(options, &native.interface.peers)
+                    .map_err(killswitch_error)?,
+            )
+        } else {
+            None
+        };
+        let retaining_killswitch = self
+            .killswitch
+            .as_ref()
+            .map(Guard::has_claim)
+            .transpose()
+            .map_err(killswitch_error)?
+            .unwrap_or(false);
+        if retaining_killswitch {
+            self.killswitch
+                .as_mut()
+                .expect("checked guard")
+                .apply(killswitch_policy.as_ref().expect("prepared policy"), &[])
+                .map_err(killswitch_error)?;
+        }
         native.interface.name = interface_name.to_string();
         if !self.mode.owns_network() {
             native.interface.port = 0;
@@ -293,12 +333,17 @@ impl LinuxBackend {
                 .as_mut()
                 .ok_or(ServiceError::InvalidRequest)?;
             store.verify(configured_interface_index)?;
-            self.ordinary_routes.apply(
+            let local_bypass = self.ordinary_routes.apply(
                 configured_interface_index,
                 interface_name,
                 &native.interface.peers,
                 options,
             )?;
+            if let Some(policy) = &mut killswitch_policy {
+                policy.bypass.extend(local_bypass);
+                policy.bypass.sort_unstable();
+                policy.bypass.dedup();
+            }
             if !configuration.dns.is_empty() {
                 store.verify(configured_interface_index)?;
                 store
@@ -337,6 +382,17 @@ impl LinuxBackend {
             store.owned_mut().ok_or(ServiceError::InvalidRequest)?.ready = true;
             store.persist()?;
         }
+        if retaining_killswitch {
+            self.killswitch
+                .as_mut()
+                .expect("checked guard")
+                .apply(
+                    killswitch_policy.as_ref().expect("prepared policy"),
+                    &[(interface_name, configured_interface_index)],
+                )
+                .map_err(killswitch_error)?;
+        }
+        self.killswitch_policy = killswitch_policy;
         self.rebind_peers = rebind_peers_for_start(configuration, self.mode);
         Ok(())
     }
@@ -385,6 +441,7 @@ impl LinuxBackend {
         let native = self.stop_native_inner();
         if native.is_ok() {
             self.nat_interface = None;
+            self.killswitch_policy = None;
         }
         self.nat_refresh_at = None;
         nat.and(native)
@@ -482,6 +539,14 @@ fn resolvconf_entry(interface: &str) -> String {
         }
     }
     interface.into()
+}
+
+fn killswitch_unavailable() -> ServiceError {
+    ServiceError::Backend("desktop_killswitch_unavailable".into())
+}
+
+fn killswitch_error(_: std::io::Error) -> ServiceError {
+    ServiceError::Backend("desktop_killswitch_unconfirmed".into())
 }
 
 fn kernel_interface_index(interface: &str) -> Result<u32, ServiceError> {
@@ -726,6 +791,50 @@ impl super::redundancy::KernelMemberControl for NativeKernelMember<'_> {
 }
 
 impl ServiceTunnelBackend for LinuxBackend {
+    fn supports_killswitch(&self) -> bool {
+        self.killswitch.is_some()
+    }
+
+    fn killswitch(&mut self, action: KillSwitchAction) -> Result<KillSwitchState, ServiceError> {
+        if action == KillSwitchAction::Arm {
+            let policy = self
+                .killswitch_policy
+                .as_ref()
+                .ok_or_else(killswitch_unavailable)?;
+            let (name, index) = self
+                .nat_interface
+                .as_ref()
+                .ok_or_else(killswitch_unavailable)?;
+            let ordinary = self
+                .ordinary_link
+                .as_ref()
+                .ok_or_else(killswitch_unavailable)?;
+            if self.state != ServiceTunnelState::Running {
+                return Err(killswitch_unavailable());
+            }
+            ordinary.verify(*index)?;
+            self.read_active_interface()?;
+            self.killswitch
+                .as_mut()
+                .ok_or_else(killswitch_unavailable)?
+                .apply(policy, &[(name.as_str(), *index)])
+                .map_err(killswitch_error)?;
+            return Ok(KillSwitchState::Enforced);
+        }
+        let guard = self
+            .killswitch
+            .as_mut()
+            .ok_or_else(killswitch_unavailable)?;
+        match action {
+            KillSwitchAction::Status => guard.status().map_err(killswitch_error),
+            KillSwitchAction::Release => {
+                guard.release().map_err(killswitch_error)?;
+                Ok(KillSwitchState::Off)
+            }
+            KillSwitchAction::Arm => unreachable!("arm handled with link proof above"),
+        }
+    }
+
     fn member_recovery_scope(&self) -> Option<SessionScope> {
         self.member_owner.as_ref().map(|owner| owner.scope.clone())
     }

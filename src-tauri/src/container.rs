@@ -22,9 +22,9 @@ use nelomai_client_tunnel::TunnelController;
 #[cfg(target_os = "macos")]
 use nelomai_client_tunnel::{StallRebindGuard, WakeDispatchGuard, WAKE_DISPATCH_DEFERRED};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use nelomai_unix_service::{Request, ServiceTransport};
+use nelomai_unix_service::{Request, Response as NativeEngineResponse, ServiceTransport};
 #[cfg(windows)]
-use nelomai_windows_service::{Request, ServiceTransport};
+use nelomai_windows_service::{Request, Response as NativeEngineResponse, ServiceTransport};
 use std::{
     collections::VecDeque,
     io,
@@ -187,6 +187,7 @@ struct NativeStop {
     exit_owner: nelomai_client_container::desktop::RuntimeExitOwner,
     tunnel: Arc<NativeController>,
     operation: Arc<tokio::sync::Mutex<NativeOperationState>>,
+    killswitch_preference: Option<PathBuf>,
 }
 impl NativeStop {
     async fn runtime_operation(
@@ -444,10 +445,19 @@ async fn stop_helper_for_exit(
     }
 }
 
+#[derive(Clone, Copy)]
+enum NativeStopMode {
+    Ordinary,
+    Logout,
+    Transition,
+    UserFallback(Option<bool>),
+}
+
 impl NativeStop {
-    async fn stop_native(&self, for_transition: bool) -> Result<(), BrokerError> {
+    async fn stop_native(&self, mode: NativeStopMode) -> Result<(), BrokerError> {
         let mut operation = self.operation.clone().lock_owned().await;
         let tunnel = self.tunnel.clone();
+        let preference = self.killswitch_preference.clone();
         tokio::spawn(async move {
             #[cfg(target_os = "macos")]
             if operation.check_request().is_err() {
@@ -456,12 +466,21 @@ impl NativeStop {
             operation.observed_helper_stop = false;
             #[cfg(target_os = "linux")]
             operation.stable_probe.cancel();
-            let result = if for_transition || cfg!(target_os = "macos") {
-                stop_helper_for_exit(&tunnel).await
-            } else {
-                tunnel.stop().await
+            let protection = match mode {
+                NativeStopMode::Ordinary => Ok(false),
+                NativeStopMode::UserFallback(Some(supported)) => Ok(supported),
+                _ => protection_release_supported(&tunnel, preference.as_deref()).await,
+            };
+            let result = match mode {
+                NativeStopMode::UserFallback(_) => tunnel.retire_engine().await,
+                NativeStopMode::Transition => stop_helper_for_exit(&tunnel).await,
+                _ if cfg!(target_os = "macos") => stop_helper_for_exit(&tunnel).await,
+                _ => tunnel.stop().await,
             };
             result.map_err(|_| BrokerError::RecoveryRequired)?;
+            if protection? {
+                release_native_protection(&tunnel).await?;
+            }
             operation.observed_helper_stop = true;
             Ok(())
         })
@@ -470,14 +489,59 @@ impl NativeStop {
     }
 }
 
+async fn protection_release_supported(
+    tunnel: &NativeController,
+    preference: Option<&Path>,
+) -> Result<bool, BrokerError> {
+    if !killswitch_preference_enabled(preference).map_err(|_| BrokerError::RecoveryRequired)? {
+        return Ok(false);
+    }
+    tunnel
+        .desktop_killswitch_supported()
+        .await
+        .map_err(|_| BrokerError::RecoveryRequired)
+}
+
+fn killswitch_preference_enabled(preference: Option<&Path>) -> io::Result<bool> {
+    preference
+        .map(|path| crate::preferences::KillSwitchStore::open(path.to_owned()))
+        .transpose()
+        .map(|store| store.is_some_and(|store| store.get().enabled))
+}
+
+async fn release_native_protection(tunnel: &NativeController) -> Result<(), BrokerError> {
+    use nelomai_client_tunnel::{KillSwitchAction, KillSwitchState};
+    // The caller already proved the installed engine capability. Send the
+    // release through the bound broker without reopening a retired engine.
+    let request = Request::killswitch(KillSwitchAction::Release);
+    let protocol = request.protocol_version();
+    let response = tunnel
+        .transport()
+        .exchange(request)
+        .await
+        .map_err(|_| BrokerError::RecoveryRequired)?;
+    if response.ok
+        && response.protocol_version == protocol
+        && response.killswitch == Some(KillSwitchState::Off)
+    {
+        Ok(())
+    } else {
+        Err(BrokerError::RecoveryRequired)
+    }
+}
+
 #[async_trait::async_trait]
 impl LocalAuthStop for NativeStop {
     async fn stop_local(&self) -> Result<(), BrokerError> {
-        self.stop_native(false).await
+        self.stop_native(NativeStopMode::Ordinary).await
+    }
+
+    async fn stop_local_for_logout(&self) -> Result<(), BrokerError> {
+        self.stop_native(NativeStopMode::Logout).await
     }
 
     async fn stop_local_for_transition(&self) -> Result<(), BrokerError> {
-        self.stop_native(true).await
+        self.stop_native(NativeStopMode::Transition).await
     }
 }
 #[async_trait::async_trait]
@@ -512,6 +576,8 @@ impl PrivateBackgroundDispatcher for DesktopBackground {
 }
 pub(crate) struct CommonState {
     host: Arc<CommonHost>,
+    api: nelomai_client_api::ClientApi,
+    killswitch_capability: OnceLock<bool>,
     #[cfg(target_os = "linux")]
     stable_probe_directory: Option<PathBuf>,
     #[cfg(target_os = "macos")]
@@ -548,6 +614,15 @@ impl CommonState {
         if operation.exit_requested {
             return;
         }
+        let protection = if matches!(reason, CommonFinish::Quit) {
+            protection_release_supported(
+                &self.stop.tunnel,
+                self.stop.killswitch_preference.as_deref(),
+            )
+            .await
+        } else {
+            Ok(false)
+        };
         let mut stopped_for_replacement = false;
         let stopped = self.runtime_failure_cleanup.get() == Some(&true)
             || nelomai_client_container::desktop::stop_runtime_before_helper(
@@ -566,6 +641,12 @@ impl CommonState {
             )
             .await
             .is_ok();
+        let stopped = stopped
+            && match protection {
+                Ok(true) => release_native_protection(&self.stop.tunnel).await.is_ok(),
+                Ok(false) => true,
+                Err(_) => false,
+            };
         if !stopped {
             if let Ok(mut presentation) = self.presentation.lock() {
                 presentation.disconnect = true;
@@ -581,6 +662,8 @@ impl CommonState {
         }
         if !stopped {
             self.finishing.store(false, Ordering::Release);
+            drop(operation);
+            present_runtime_failure(&app);
             return;
         }
         if matches!(reason, CommonFinish::Restart) {
@@ -655,7 +738,9 @@ pub(crate) fn queue_action(app: &tauri::AppHandle, action: RuntimeAction) -> boo
     {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            state.finish(app, CommonFinish::Quit).await;
+            if crate::desktop::confirm_application_quit(&app).await {
+                state.finish(app, CommonFinish::Quit).await;
+            }
         });
         return true;
     }
@@ -667,13 +752,19 @@ pub(crate) fn queue_action(app: &tauri::AppHandle, action: RuntimeAction) -> boo
     true
 }
 pub(crate) fn tray_snapshot(app: &tauri::AppHandle) -> Option<TraySnapshot> {
-    app.try_state::<Arc<CommonState>>().and_then(|state| {
-        state
-            .presentation
-            .lock()
-            .ok()
-            .map(|snapshot| snapshot.clone())
-    })
+    let state = app.try_state::<Arc<CommonState>>()?;
+    let mut snapshot = state.presentation.lock().ok()?.clone();
+    if matches!(
+        killswitch_preference_enabled(state.stop.killswitch_preference.as_deref()),
+        Ok(true)
+    ) {
+        match state.killswitch_capability.get() {
+            Some(false) => snapshot.traffic = "Kill Switch недоступен в текущем runtime".into(),
+            None => snapshot.traffic = "Поддержка Kill Switch не подтверждена".into(),
+            Some(true) => (),
+        }
+    }
+    Some(snapshot)
 }
 
 pub(crate) fn diagnostic_runtime_identity(
@@ -807,12 +898,6 @@ pub fn run() {
                 let tunnel = Arc::new(platform::windows::common_tunnel_controller(
                     native_binding.clone(),
                 ));
-                let stop = Arc::new(NativeStop {
-                    child: Mutex::new(None),
-                    exit_owner: Default::default(),
-                    tunnel,
-                    operation: Arc::new(tokio::sync::Mutex::new(NativeOperationState::default())),
-                });
                 #[cfg(target_os = "linux")]
                 let fallback = Some(data.join("credentials"));
                 #[cfg(windows)]
@@ -835,6 +920,17 @@ pub fn run() {
                     .map_err(HostError::from)?;
                 #[cfg(target_os = "macos")]
                 let records = prepared.records.clone();
+                let preference = prepared.owner.root().join("killswitch.json");
+                let stop = Arc::new(NativeStop {
+                    child: Mutex::new(None),
+                    exit_owner: Default::default(),
+                    tunnel,
+                    operation: Arc::new(tokio::sync::Mutex::new(NativeOperationState::default())),
+                    killswitch_preference: Some(preference.clone()),
+                });
+                if let Ok(preference) = crate::preferences::KillSwitchStore::open(preference) {
+                    api.set_killswitch_recovery(preference.get().enabled);
+                }
                 app.manage(crate::support_diagnostics::SupportDataRoot(
                     prepared.owner.root().to_owned(),
                 ));
@@ -849,7 +945,7 @@ pub fn run() {
                 .map(|backend| Arc::new(backend) as Arc<dyn nelomai_client_updater::UpdateBackend>);
                 let host = Arc::new(CommonHost::from_prepared(
                     prepared,
-                    api,
+                    api.clone(),
                     RuntimeClientProfile {
                         platform: crate::commands::current_platform(),
                         platform_version: None,
@@ -915,6 +1011,8 @@ pub fn run() {
                     )
                     .then_some(probe_directory),
                     host,
+                    api,
+                    killswitch_capability: OnceLock::new(),
                     #[cfg(target_os = "macos")]
                     records,
                     stop,
@@ -924,6 +1022,16 @@ pub fn run() {
                     runtime_failure_cleanup: OnceLock::new(),
                 });
                 app.manage(state.clone());
+                let protection = state.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Ok(true) = killswitch_preference_enabled(
+                        protection.stop.killswitch_preference.as_deref(),
+                    ) {
+                        if let Ok(request) = serde_json::to_vec(&Request::version()) {
+                            let _ = engine_exchange(&protection, &request).await;
+                        }
+                    }
+                });
                 let scheduler = state.host.clone();
                 tauri::async_runtime::spawn(async move {
                     scheduler.start_update_scheduler();
@@ -1174,6 +1282,16 @@ fn serve_native(app: tauri::AppHandle, state: Arc<CommonState>, mut stream: Nati
                                 .collect();
                             NativeReply::Actions { actions }
                         }
+                        NativeControl::ForceTunnelStop => {
+                            let capability = state.killswitch_capability.get().copied();
+                            tauri::async_runtime::block_on(
+                                state
+                                    .stop
+                                    .stop_native(NativeStopMode::UserFallback(capability)),
+                            )
+                            .map_err(|_| io::Error::other("native Stop not confirmed"))?;
+                            NativeReply::Done
+                        }
                         NativeControl::Exit { reason } => {
                             exit = Some(match reason {
                                 NativeExitReason::Shutdown => CommonFinish::Quit,
@@ -1338,9 +1456,15 @@ async fn admit_native_start(
     request: &Request,
     admission: impl std::future::Future<Output = Result<(), HostError>>,
 ) -> io::Result<()> {
-    if matches!(request, Request::Start { .. })
-        || cfg!(target_os = "macos")
-            && matches!(request, Request::Redundant { request, .. } if request.is_start())
+    if matches!(
+        request,
+        Request::Start { .. }
+            | Request::KillSwitch {
+                action: nelomai_client_tunnel::KillSwitchAction::Arm,
+                ..
+            }
+    ) || cfg!(target_os = "macos")
+        && matches!(request, Request::Redundant { request, .. } if request.is_start())
     {
         admission
             .await
@@ -1351,11 +1475,25 @@ async fn admit_native_start(
 
 async fn engine_exchange(state: &CommonState, body: &[u8]) -> io::Result<Vec<u8>> {
     let request: Request = serde_json::from_slice(body)?;
+    let version = matches!(request, Request::Version { .. });
     admit_native_start(&request, state.host.before_native_tunnel_start()).await?;
     let mut operation = state.stop.runtime_operation().await?;
+    if let Some(path) = &state.stop.killswitch_preference {
+        if let Ok(preference) = crate::preferences::KillSwitchStore::open(path.clone()) {
+            state.api.set_killswitch_recovery(preference.get().enabled);
+        }
+    }
     // A bound capability query can create an engine.
     // It must share the start fence and cannot reuse an earlier stop receipt.
-    if matches!(request, Request::Start { .. } | Request::RebindUdp { .. })
+    let arms_killswitch = matches!(
+        request,
+        Request::KillSwitch {
+            action: nelomai_client_tunnel::KillSwitchAction::Arm,
+            ..
+        }
+    );
+    if arms_killswitch
+        || matches!(request, Request::Start { .. } | Request::RebindUdp { .. })
         || cfg!(any(windows, target_os = "linux", target_os = "macos"))
             && (matches!(request, Request::Version { .. })
                 || matches!(&request, Request::Redundant { request, .. } if request.is_start()))
@@ -1363,13 +1501,13 @@ async fn engine_exchange(state: &CommonState, body: &[u8]) -> io::Result<Vec<u8>
         operation.begin_start(native_start_blocked(state)?)?;
     }
     #[cfg(target_os = "macos")]
-    {
+    let reply = {
         operation
             .exchange_request(state.stop.tunnel.transport(), request)
             .await
-    }
+    }?;
     #[cfg(not(target_os = "macos"))]
-    {
+    let reply = {
         let transport = state.stop.tunnel.transport();
         #[cfg(target_os = "linux")]
         let response = match &state.stable_probe_directory {
@@ -1384,8 +1522,18 @@ async fn engine_exchange(state: &CommonState, body: &[u8]) -> io::Result<Vec<u8>
         #[cfg(not(target_os = "linux"))]
         let response = transport.exchange(request).await;
         let response = response.map_err(|_| io::Error::other("engine unavailable"))?;
-        serde_json::to_vec(&response).map_err(Into::into)
+        serde_json::to_vec(&response)?
+    };
+    if version {
+        if let Ok(response) = serde_json::from_slice::<NativeEngineResponse>(&reply) {
+            if response.ok && response.service_version.is_some() {
+                let _ = state
+                    .killswitch_capability
+                    .set(response.desktop_killswitch_v1);
+            }
+        }
     }
+    Ok(reply)
 }
 fn runtime_is_alive(state: &CommonState) -> bool {
     state
@@ -2129,6 +2277,7 @@ mod lifecycle_tests {
                 ),
             )),
             operation,
+            killswitch_preference: None,
         }
     }
 
@@ -2391,6 +2540,7 @@ mod lifecycle_tests {
                 nelomai_unix_service::UnixSocketTransport::new(root.path().join("replaced.sock")),
             )),
             operation: operation.clone(),
+            killswitch_preference: None,
         });
         let mut installation = operation.lock().await;
         let waiter = tokio::spawn(async move { stop.stop_local().await });
@@ -2555,6 +2705,7 @@ mod lifecycle_tests {
                     observed_helper_stop: true,
                     ..Default::default()
                 })),
+                killswitch_preference: None,
             });
             let result = if fault == "cancel_waiter" {
                 let worker = {

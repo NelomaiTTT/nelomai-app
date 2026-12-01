@@ -13,6 +13,7 @@ struct Kernel {
     lose_create_ack: bool,
     lose_delete_ack: bool,
     refuse_delete: bool,
+    refuse_replace: bool,
     fail_read_after_apply: bool,
     unreadable: bool,
 }
@@ -32,10 +33,15 @@ impl Nft for FakeNft {
     fn apply(&mut self, input: &str) -> io::Result<()> {
         let mut kernel = self.0.borrow_mut();
         kernel.mutations.push(input.to_owned());
-        if input.starts_with("create table ") {
-            let token = input.lines().next().unwrap().split('"').nth(1).unwrap();
+        if let Some(create) = input.lines().find(|line| line.starts_with("create table ")) {
+            let replacing = input.starts_with("delete table inet handle 12\n");
+            if replacing && kernel.refuse_replace {
+                return Err(io::Error::other("test_replace_failed"));
+            }
+            let handle = if replacing { 90 } else { 12 };
+            let token = create.split('"').nth(1).unwrap();
             let mut rows = vec![
-                json!({"table": {"family":"inet","name":"nelomai_killswitch","handle":12,"comment":token}}),
+                json!({"table": {"family":"inet","name":"nelomai_killswitch","handle":handle,"comment":token}}),
                 json!({"chain": {"family":"inet","table":"nelomai_killswitch","name":"output","handle":13,"type":"filter","hook":"output","prio":0,"policy":"accept","comment":token}}),
             ];
             for (position, rule) in input
@@ -54,7 +60,10 @@ impl Nft for FakeNft {
                 return Err(io::Error::other("test_create_lost_ack"));
             }
         } else {
-            assert_eq!(input, "delete table inet handle 12\n");
+            let handle = kernel.table.as_ref().unwrap()["nftables"][0]["table"]["handle"]
+                .as_u64()
+                .unwrap();
+            assert_eq!(input, format!("delete table inet handle {handle}\n"));
             if kernel.refuse_delete {
                 return Err(io::Error::other("test_delete_failed"));
             }
@@ -213,4 +222,67 @@ fn replacing_the_output_chain_in_place_does_not_grant_deletion_authority() {
     drop(kernel);
     assert!(owner.disarm().is_err());
     assert_eq!(native.0.borrow().mutations.len(), 1);
+}
+
+fn replace_links(owner: &mut Owner<FakeNft>) -> io::Result<()> {
+    owner.replace(
+        &["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+        &["192.0.2.0/24".parse().unwrap()],
+        &[("nlm-awgb", 42)],
+    )
+}
+
+#[test]
+fn replacing_active_policy_is_one_batch_and_verifies_new_handle() {
+    let (dir, native) = fixture();
+    let mut owner = open(dir.path(), BOOT, &native);
+    arm(&mut owner).unwrap();
+    replace_links(&mut owner).unwrap();
+    replace_links(&mut owner).unwrap();
+    let kernel = native.0.borrow();
+    assert_eq!(kernel.mutations.len(), 2);
+    assert!(kernel.mutations[1].starts_with("delete table inet handle 12\ncreate table inet "));
+    assert_eq!(
+        kernel.table.as_ref().unwrap()["nftables"][0]["table"]["handle"],
+        90
+    );
+    drop(kernel);
+    owner.disarm().unwrap();
+    assert_eq!(
+        native.0.borrow().mutations[2],
+        "delete table inet handle 90\n"
+    );
+}
+
+#[test]
+fn lost_replacement_ack_keeps_the_only_kernel_policy_and_stop_can_reconcile_it() {
+    let (dir, native) = fixture();
+    let mut owner = open(dir.path(), BOOT, &native);
+    arm(&mut owner).unwrap();
+    native.0.borrow_mut().fail_read_after_apply = true;
+    native.0.borrow_mut().lose_create_ack = true;
+    assert!(replace_links(&mut owner).is_err());
+    assert_eq!(native.0.borrow().mutations.len(), 2);
+    native.0.borrow_mut().unreadable = false;
+    let mut reopened = open(dir.path(), BOOT, &native);
+    reopened.disarm().unwrap();
+    assert_eq!(
+        native.0.borrow().mutations[2],
+        "delete table inet handle 90\n"
+    );
+}
+
+#[test]
+fn rejected_replacement_keeps_the_previous_table_and_can_retry() {
+    let (dir, native) = fixture();
+    let mut owner = open(dir.path(), BOOT, &native);
+    arm(&mut owner).unwrap();
+    let previous = native.0.borrow().table.clone();
+    native.0.borrow_mut().refuse_replace = true;
+    assert!(replace_links(&mut owner).is_err());
+    assert_eq!(native.0.borrow().table, previous);
+    native.0.borrow_mut().refuse_replace = false;
+    let mut reopened = open(dir.path(), BOOT, &native);
+    replace_links(&mut reopened).unwrap();
+    assert_eq!(native.0.borrow().mutations.len(), 3);
 }

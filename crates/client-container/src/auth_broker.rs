@@ -243,11 +243,19 @@ pub(crate) struct LoginFence {
 
 #[async_trait]
 pub trait LocalAuthStop: Send + Sync {
+    /// The desktop owner can finish explicit logout from a verified local Stop.
+    fn completes_logout_locally(&self) -> bool {
+        false
+    }
+
     /// Synchronous cancellation boundary after durable epoch persistence.
     /// Remote adapters enqueue ordered revoke or close the peer on saturation;
     /// they must not await I/O or suppress subsequent physical/remote cleanup.
     fn revoke_runtime(&self) {}
     async fn stop_local(&self) -> Result<(), BrokerError>;
+    async fn stop_local_for_logout(&self) -> Result<(), BrokerError> {
+        self.stop_local().await
+    }
     async fn stop_local_until(&self, deadline: Instant) -> Result<(), BrokerError> {
         timeout_at(deadline, self.stop_local())
             .await
@@ -459,13 +467,121 @@ pub struct AuthBroker {
     api: ClientApi,
     store: Arc<dyn AuthStore>,
     stop: Arc<dyn LocalAuthStop>,
-    state: Mutex<()>,
+    state: Arc<Mutex<()>>,
+    desktop_logout_gate: Arc<Mutex<()>>,
     issuance: Mutex<()>,
     logout_started: tokio::sync::Notify,
     refresh_retry: std::sync::Mutex<Option<RefreshRetry>>,
     refresh_events: std::sync::Mutex<std::collections::VecDeque<RefreshDiagnosticV1>>,
     refresh_diagnostics_directory: Option<std::path::PathBuf>,
     login_diagnostics_gate: Arc<tokio::sync::Semaphore>,
+}
+
+/// A bounded replay owns only the old operation and the shared durable fence.
+struct DesktopLogoutRevocation {
+    api: ClientApi,
+    store: Arc<dyn AuthStore>,
+    stop: Arc<dyn LocalAuthStop>,
+    state: Arc<Mutex<()>>,
+    gate: Arc<Mutex<()>>,
+}
+
+impl DesktopLogoutRevocation {
+    async fn replay(&self, expected_epoch: Option<u64>) -> Result<(), BrokerError> {
+        tokio::time::timeout(REQUEST_TIMEOUT, async {
+            let _gate = self.gate.lock().await;
+            let (epoch, proof) = {
+                let _state = self.state.lock().await;
+                let auth = load_auth_record(self.store.as_ref())?;
+                if let Some(expected) = expected_epoch {
+                    if auth.auth_epoch != expected || auth.logout_state == LogoutState::Active {
+                        return Err(BrokerError::Cancelled);
+                    }
+                } else if auth.logout_state != LogoutState::LoggedOut {
+                    // A fresh Login has no authority to finish a failed Stop.
+                    return Ok(());
+                }
+                let Some(proof) = saved_logout(&auth).cloned() else {
+                    return Ok(());
+                };
+                (auth.auth_epoch, proof)
+            };
+            self.stop.prepare_revocation(epoch).await?;
+            // The local Stop changed the physical path. Drop obsolete pools
+            // before sending the same durable operation over the new path.
+            {
+                let _state = self.state.lock().await;
+                let auth = load_auth_record(self.store.as_ref())?;
+                if auth.auth_epoch != epoch || saved_logout(&auth) != Some(&proof) {
+                    return Err(BrokerError::Cancelled);
+                }
+            }
+            self.api.reset_transport()?;
+            let response = self
+                .api
+                .logout_runtime(&RuntimeLogoutRequest {
+                    operation_id: proof.operation_id.clone(),
+                    refresh_token: proof.refresh_proof.clone(),
+                })
+                .await?;
+            let _state = self.state.lock().await;
+            let mut auth = load_auth_record(self.store.as_ref())?;
+            if auth.auth_epoch != epoch || saved_logout(&auth) != Some(&proof) {
+                return Err(BrokerError::Cancelled);
+            }
+            if auth.logout_state != LogoutState::LoggedOut {
+                // A failed local Stop must be retried before claiming local
+                // completion. The identical server operation can be replayed.
+                return Ok(());
+            }
+            record_logout_response(&mut auth, &proof, response)?;
+            self.store.save(&auth)?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| BrokerError::Timeout)?
+    }
+}
+
+fn saved_logout(auth: &AuthStoreV1) -> Option<&PendingLogoutV1> {
+    auth.broker.as_ref()?.pending_logout.as_ref()
+}
+
+fn load_auth_record(store: &dyn AuthStore) -> Result<AuthStoreV1, BrokerError> {
+    let auth = store.load()?.ok_or(BrokerError::RecoveryRequired)?;
+    auth.validate()?;
+    if auth.broker.is_none() {
+        return Err(BrokerError::RecoveryRequired);
+    }
+    Ok(auth)
+}
+
+fn record_logout_response(
+    auth: &mut AuthStoreV1,
+    proof: &PendingLogoutV1,
+    response: nelomai_client_api::RuntimeLogoutResponse,
+) -> Result<(), BrokerError> {
+    if !matches!(
+        response.code.as_str(),
+        "already_inactive" | "session_revoked_cleanup_accepted"
+    ) {
+        return Err(BrokerError::RecoveryRequired);
+    }
+    auth.access_token = None;
+    auth.refresh_token = None;
+    auth.pending_resume = None;
+    auth.logout_state = LogoutState::LoggedOut;
+    auth.completed_runtime_logout = proof.source.clone().map(|source| CompletedRuntimeLogoutV1 {
+        operation_id: proof.operation_id.clone(),
+        source,
+        code: response.code,
+        cleanup_reconcile_operation_id: response.cleanup_reconcile_operation_id,
+    });
+    let meta = auth.broker.as_mut().ok_or(BrokerError::RecoveryRequired)?;
+    meta.pending_logout = None;
+    meta.completed_resume = None;
+    meta.pending_login_account = None;
+    Ok(())
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -547,7 +663,8 @@ impl AuthBroker {
             api,
             store,
             stop,
-            state: Mutex::new(()),
+            state: Arc::new(Mutex::new(())),
+            desktop_logout_gate: Arc::new(Mutex::new(())),
             issuance: Mutex::new(()),
             logout_started: tokio::sync::Notify::new(),
             refresh_retry: std::sync::Mutex::new(None),
@@ -649,12 +766,7 @@ impl AuthBroker {
     }
 
     fn load(&self) -> Result<AuthStoreV1, BrokerError> {
-        let auth = self.store.load()?.ok_or(BrokerError::RecoveryRequired)?;
-        auth.validate()?;
-        if auth.broker.is_none() {
-            return Err(BrokerError::RecoveryRequired);
-        }
-        Ok(auth)
+        load_auth_record(self.store.as_ref())
     }
 
     fn save_transition_write(&self, auth: &AuthStoreV1) -> Result<(), BrokerError> {
@@ -2383,7 +2495,8 @@ impl AuthBroker {
             // new password request can replace the auth scope. Check it under
             // issuance: a pending logout can gain its receipt while we wait.
             if meta.pending_logout.is_some()
-                || (require_logout_cleanup && auth.completed_runtime_logout.is_some())
+                || ((require_logout_cleanup || self.completes_logout_locally())
+                    && auth.completed_runtime_logout.is_some())
             {
                 return Err(BrokerError::RecoveryRequired);
             }
@@ -2533,7 +2646,7 @@ impl AuthBroker {
             meta.authentication_outcome_unknown = false;
             self.store.save(&auth)?;
             drop(_state);
-            self.logout().await?;
+            self.logout_inner(None, None, None, false, || {}).await?;
             return Err(if cancelled {
                 BrokerError::Cancelled
             } else {
@@ -3248,7 +3361,9 @@ impl AuthBroker {
         if auth.auth_epoch != epoch
             || (auth.logout_state != LogoutState::Pending
                 && !(auth.logout_state == LogoutState::LoggedOut
-                    && meta.pending_push_cleanup_epoch == Some(epoch)))
+                    && (meta.pending_push_cleanup_epoch == Some(epoch)
+                        || (self.stop.completes_logout_locally()
+                            && meta.pending_logout.is_some()))))
         {
             return Err(BrokerError::Cancelled);
         }
@@ -3294,7 +3409,7 @@ impl AuthBroker {
     }
 
     pub async fn logout(&self) -> Result<(), BrokerError> {
-        self.logout_inner(None, None, None, || {}).await
+        self.logout_inner(None, None, None, true, || {}).await
     }
 
     /// The callback is synchronous and runs under the same state lock as the
@@ -3304,7 +3419,8 @@ impl AuthBroker {
         stamp: &ScopeStamp,
         revoke: impl FnOnce() + Send,
     ) -> Result<(), BrokerError> {
-        self.logout_inner(Some(stamp), None, None, revoke).await
+        self.logout_inner(Some(stamp), None, None, true, revoke)
+            .await
     }
 
     /// Owner-resolved per-peer intent only; protected tickets never cross IPC.
@@ -3314,8 +3430,32 @@ impl AuthBroker {
         pending: Option<&BrokerRequestV1>,
         io_deadline: Option<Instant>,
     ) -> Result<(), BrokerError> {
-        self.logout_inner(Some(stamp), pending, io_deadline, || {})
+        self.logout_inner(Some(stamp), pending, io_deadline, true, || {})
             .await
+    }
+
+    pub(crate) fn completes_logout_locally(&self) -> bool {
+        self.stop.completes_logout_locally()
+    }
+
+    fn desktop_logout_revocation(&self) -> DesktopLogoutRevocation {
+        DesktopLogoutRevocation {
+            api: self.api.clone(),
+            store: self.store.clone(),
+            stop: self.stop.clone(),
+            state: self.state.clone(),
+            gate: self.desktop_logout_gate.clone(),
+        }
+    }
+
+    /// Keep the previous runtime fenced until its exact revocation receipt is
+    /// available. The caller follows the existing runtime cleanup before Login.
+    pub(crate) async fn recover_desktop_logout(&self) -> Result<bool, BrokerError> {
+        if !self.completes_logout_locally() {
+            return Ok(false);
+        }
+        self.desktop_logout_revocation().replay(None).await?;
+        Ok(self.completed_runtime_logout().await?.is_some())
     }
 
     async fn logout_inner(
@@ -3323,14 +3463,20 @@ impl AuthBroker {
         stamp: Option<&ScopeStamp>,
         pending_login: Option<&BrokerRequestV1>,
         io_deadline: Option<Instant>,
+        explicit: bool,
         revoke: impl FnOnce() + Send,
     ) -> Result<(), BrokerError> {
+        let local_completion = explicit && io_deadline.is_none() && self.completes_logout_locally();
         // Deliberately never acquire issuance: a hung refresh/resume cannot
         // delay the durable cancellation fence, local stop, or family revocation.
         let io_budget = || io_deadline.unwrap_or_else(|| Instant::now() + REQUEST_TIMEOUT);
         let stop = |deadline| async move {
             if io_deadline.is_some() {
                 self.stop.stop_local_until(deadline).await
+            } else if explicit {
+                timeout_at(deadline, self.stop.stop_local_for_logout())
+                    .await
+                    .map_err(|_| BrokerError::Timeout)?
             } else {
                 timeout_at(deadline, self.stop.stop_local())
                     .await
@@ -3375,8 +3521,17 @@ impl AuthBroker {
                 self.logout_started.notify_waiters();
                 self.stop.revoke_runtime();
                 revoke();
+                let deferred = saved_logout(&auth).is_some() && local_completion;
                 drop(_state);
                 let deadline = io_budget();
+                if deferred {
+                    let result = stop(deadline).await;
+                    let revocation = self.desktop_logout_revocation();
+                    tokio::spawn(async move {
+                        let _ = revocation.replay(Some(epoch)).await;
+                    });
+                    return result;
+                }
                 if retry_push {
                     let (stop, handoff) = tokio::join!(
                         stop(deadline),
@@ -3420,7 +3575,7 @@ impl AuthBroker {
                     return if let Some(deadline) = io_deadline {
                         stop(deadline).await
                     } else {
-                        self.stop.stop_local().await
+                        self.stop.stop_local_for_logout().await
                     };
                 }
                 let meta = auth.broker.as_mut().ok_or(BrokerError::RecoveryRequired)?;
@@ -3485,6 +3640,31 @@ impl AuthBroker {
             )
         };
         let deadline = io_budget();
+        if let Some(proof) = proof.as_ref().filter(|_| local_completion) {
+            let result = async {
+                stop(deadline).await?;
+                let _state = self.state.lock().await;
+                let mut auth = self.load()?;
+                if auth.auth_epoch != epoch || saved_logout(&auth) != Some(proof) {
+                    return Err(BrokerError::Cancelled);
+                }
+                auth.access_token = None;
+                auth.refresh_token = None;
+                auth.pending_resume = None;
+                auth.logout_state = LogoutState::LoggedOut;
+                let meta = auth.broker.as_mut().ok_or(BrokerError::RecoveryRequired)?;
+                meta.completed_resume = None;
+                meta.pending_login_account = None;
+                self.store.save(&auth)?;
+                Ok(())
+            }
+            .await;
+            let revocation = self.desktop_logout_revocation();
+            tokio::spawn(async move {
+                let _ = revocation.replay(Some(epoch)).await;
+            });
+            return result;
+        }
         let Some(proof) = proof else {
             let (stop, handoff) = tokio::join!(
                 stop(deadline),
@@ -3603,21 +3783,7 @@ impl AuthBroker {
         {
             return Err(BrokerError::Cancelled);
         }
-        auth.access_token = None;
-        auth.refresh_token = None;
-        auth.pending_resume = None;
-        auth.logout_state = LogoutState::LoggedOut;
-        auth.completed_runtime_logout =
-            proof.source.clone().map(|source| CompletedRuntimeLogoutV1 {
-                operation_id: proof.operation_id.clone(),
-                source,
-                code: response.code.clone(),
-                cleanup_reconcile_operation_id: response.cleanup_reconcile_operation_id.clone(),
-            });
-        let meta = auth.broker.as_mut().ok_or(BrokerError::RecoveryRequired)?;
-        meta.pending_logout = None;
-        meta.completed_resume = None;
-        meta.pending_login_account = None;
+        record_logout_response(&mut auth, &proof, response)?;
         self.store.save(&auth)?;
         stop
     }
@@ -3669,7 +3835,7 @@ impl AuthBroker {
         if android_budget {
             self.stop.stop_local_until(deadline).await
         } else {
-            timeout_at(deadline, self.stop.stop_local())
+            timeout_at(deadline, self.stop.stop_local_for_logout())
                 .await
                 .map_err(|_| BrokerError::Timeout)?
         }

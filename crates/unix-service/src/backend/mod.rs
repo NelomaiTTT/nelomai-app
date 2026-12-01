@@ -6,14 +6,16 @@ mod kernel_rebind;
 mod linux;
 #[cfg(any(target_os = "linux", test))]
 mod linux_diagnostics;
-#[cfg(test)]
-mod linux_killswitch;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod linux_killswitch;
 #[cfg(any(target_os = "linux", test))]
 mod linux_owner;
 #[cfg(test)]
 mod linux_owner_tests;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_killswitch;
 #[cfg(any(target_os = "macos", test))]
 mod macos_launch;
 #[cfg(any(target_os = "macos", test))]
@@ -47,11 +49,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(target_os = "linux")]
 pub(crate) use linux::boot_identity as linux_boot_identity;
 #[cfg(target_os = "linux")]
+pub(crate) use linux::boot_identity as platform_boot_identity;
+#[cfg(target_os = "linux")]
 pub use linux::LinuxBackend as PlatformBackend;
+#[cfg(target_os = "linux")]
+pub(crate) use linux_killswitch as platform_killswitch;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::boot_identity as macos_boot_identity;
 #[cfg(target_os = "macos")]
+pub(crate) use macos::boot_identity as platform_boot_identity;
+#[cfg(target_os = "macos")]
 pub use macos::MacosBackend as PlatformBackend;
+#[cfg(target_os = "macos")]
+pub(crate) use macos_killswitch as platform_killswitch;
 
 pub(crate) struct BackendConfiguration {
     pub interface: InterfaceConfiguration,

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { isTauri } from "@tauri-apps/api/core";
   import SupportDiagnostics from "$lib/SupportDiagnostics.svelte";
   import { StartupRetry } from "$lib/startup-retry";
@@ -57,6 +57,7 @@
     type BindPeerRequest,
     type DnsProvider,
     type EgressMode,
+    type KillSwitchStatus,
     type Bootstrap,
     type Connection,
     type ConnectionIntentStatus,
@@ -214,6 +215,17 @@
   let notificationsBusy = $state(false);
   let notificationsError = $state<string | null>(null);
   let appPreferences = $state<AppPreferences | null>(null);
+  let preferencesLoaded = $state(false);
+  let killSwitch = $state<KillSwitchStatus | null>(null);
+  let killSwitchBusy = $state(false);
+  let killSwitchRevision = 0;
+  const killSwitchMessages: Record<KillSwitchStatus["state"], string> = {
+    off: "Защита включится после подключения к VPN",
+    armed: "Защита действует",
+    blocked: "Доступ в интернет заблокирован. Нажмите «Отключить VPN», чтобы восстановить доступ.",
+    unknown: "Состояние защиты не подтверждено",
+    unavailable: "Системная защита недоступна",
+  };
   let selectedEgressMode = $derived(
     connectionEgressMode(
       selectedLayer,
@@ -432,8 +444,57 @@
 
   async function loadAppPreferences() {
     appPreferences = await nativeClient.preferences().catch(() => null);
+    preferencesLoaded = true;
     if (appPreferences && bootstrap?.binding && phase === "ready") {
       void refreshProbes();
+    }
+  }
+
+  $effect(() => {
+    if (preferencesLoaded && supportAvailable && (connectionIntentStatus !== "none" ||
+      (phase !== "connecting" && phase !== "stopping"))) {
+      untrack(() => void refreshKillSwitch());
+    }
+  });
+
+  async function refreshKillSwitch() {
+    if (killSwitchBusy) return;
+    const revision = ++killSwitchRevision;
+    try {
+      const observed = await nativeClient.killSwitch();
+      if (revision === killSwitchRevision) killSwitch = observed;
+    } catch {
+      if (revision === killSwitchRevision && killSwitch) {
+        killSwitch = { ...killSwitch, state: "unknown" };
+      }
+    }
+  }
+
+  async function setKillSwitch(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const previous = killSwitch;
+    if (!previous || killSwitchBusy) {
+      input.checked = previous?.enabled ?? false;
+      return;
+    }
+    const enabled = input.checked;
+    const confirmed = enabled && !previous.disclosed && window.confirm(
+      "Kill Switch заблокирует прямой доступ в интернет при потере VPN. Чтобы снять блокировку, нажмите «Отключить VPN». Включить защиту?",
+    );
+    if (enabled && !previous.disclosed && !confirmed) {
+      input.checked = previous.enabled;
+      return;
+    }
+    ++killSwitchRevision;
+    killSwitchBusy = true;
+    try {
+      killSwitch = await nativeClient.setKillSwitch(enabled, confirmed);
+    } catch (reason) {
+      error = commandMessage(reason, "preferences");
+    } finally {
+      killSwitchBusy = false;
+      await refreshKillSwitch();
+      input.checked = killSwitch?.enabled ?? previous.enabled;
     }
   }
 
@@ -559,12 +620,20 @@
 
   async function selectRuntime(useStable: boolean) {
     if (runtimeSelectionBusy) return;
+    const cancelling = runtimeStatus?.activeSlot === (useStable ? "stable" : "latest") &&
+      runtimeStatus.pendingSlot !== null;
+    const needsWarning = !isAndroidRuntime() && !cancelling &&
+      runtimeStatus?.selectedSlot !== (useStable ? "stable" : "latest");
+    const confirmed = Boolean(needsWarning) && window.confirm(
+      "При смене runtime VPN и Kill Switch будут отключены. Если выбранный runtime не поддерживает защиту, трафик сможет идти напрямую. Продолжить?",
+    );
+    if (needsWarning && !confirmed) return;
     startupRetry.cancel();
     runtimeSelectionBusy = true;
     error = null;
     try {
       runtimeStatusRefresher.commit(
-        await nativeClient.runtimeSelect(useStable),
+        await nativeClient.runtimeSelect(useStable, confirmed),
         (status) => { runtimeStatus = status; },
       );
       scheduleRuntimeStatusRefresh();
@@ -946,7 +1015,7 @@
   }
 
   async function toggleConnection(forceStop = false) {
-    if (startupConnection || (runtimeChannelClosed && !forceStop)) return;
+    if (!forceStop && (startupConnection || runtimeChannelClosed)) return;
     if (localStopPendingCleanup && !forceStop) return;
     if (
       !forceStop &&
@@ -1499,12 +1568,21 @@
   async function installUpdate() {
     const id=updateDialogId;
     if (updateBusy || !id) return;
+    const needsWarning = supportAvailable && (
+      phase === "connected" || phase === "connecting" || phase === "stopping" ||
+      killSwitch?.state === "armed" || killSwitch?.state === "blocked" ||
+      (killSwitch?.enabled && killSwitch.state === "unknown")
+    );
+    const confirmed = needsWarning && window.confirm(
+      "Для установки обновления VPN и защита от утечки будут отключены. Во время установки трафик сможет идти напрямую. Продолжить?",
+    );
+    if (needsWarning && !confirmed) return;
     updateBusy = true;
     error = null;
     void nativeClient.recordStartupStage("update_install_requested");
     updateTimer = window.setTimeout(refreshUpdateStatus, 100);
     try {
-      observeUpdateStatus(await nativeClient.confirmUpdate(id));
+      observeUpdateStatus(await nativeClient.confirmUpdate(id, confirmed));
       updateDialogId=null;
     } catch (reason) {
       error = commandMessage(reason, "update");
@@ -1755,6 +1833,20 @@
   </header>
   {#if diagnosticsStatus}
     <p class="diagnostics-status" aria-live="polite">{diagnosticsStatus}</p>
+  {/if}
+  {#if killSwitch?.state === "blocked" || (killSwitch?.enabled && killSwitch.state === "unknown")}
+    <section class="killswitch-banner" aria-live="polite">
+      <div>
+        <strong>Kill Switch</strong>
+        <span>{killSwitchMessages[killSwitch.state]}</span>
+      </div>
+      <button class="secondary-button defender-action" type="button"
+        onclick={() => toggleConnection(true)} disabled={busy || killSwitchBusy}>
+        Отключить VPN
+      </button>
+    </section>
+  {:else if killSwitch?.enabled && killSwitch.state === "unavailable" && view !== "connection"}
+    <p class="diagnostics-status" role="status">Kill Switch недоступен в текущем runtime</p>
   {/if}
   {#if windowsDefender && defenderBannerVisible()}
     <section class="defender-banner" aria-live="polite">
@@ -2219,6 +2311,26 @@
               </small>
             </label>
           {/if}
+          {#if killSwitch && (killSwitch.supported || killSwitch.enabled)}
+            <label class="update-preference">
+              <span>
+                <strong>Kill Switch</strong>
+                <small aria-live="polite">
+                  {killSwitch.enabled || killSwitch.state !== "off"
+                    ? killSwitch.state === "off" && phase === "connected"
+                      ? "Защита не действует"
+                      : killSwitchMessages[killSwitch.state]
+                    : "Блокирует прямой доступ в интернет при потере VPN"}
+                </small>
+              </span>
+              <input
+                type="checkbox"
+                checked={killSwitch.enabled}
+                disabled={killSwitchBusy || busy || phase === "connecting" || phase === "stopping"}
+                onchange={setKillSwitch}
+              />
+            </label>
+          {/if}
           {#if updateStatus?.supported}
             <label class="update-preference">
               <span>
@@ -2543,6 +2655,7 @@
   }
 
   .update-banner,
+  .killswitch-banner,
   .defender-banner {
     width: min(1180px, calc(100% - 40px));
     margin: 14px auto 0;
@@ -2557,6 +2670,7 @@
   }
 
   .update-banner > div,
+  .killswitch-banner > div,
   .defender-banner > div {
     min-width: 0;
     display: grid;
@@ -2570,12 +2684,15 @@
 
   .update-banner strong,
   .update-banner span,
+  .killswitch-banner strong,
+  .killswitch-banner span,
   .defender-banner strong,
   .defender-banner span {
     overflow-wrap: anywhere;
   }
 
   .update-banner span,
+  .killswitch-banner span,
   .defender-banner span {
     color: #b7c7c3;
     font-size: 13px;
@@ -2585,6 +2702,7 @@
     flex: 0 0 auto;
   }
 
+  .killswitch-banner,
   .defender-banner {
     border-color: #8a6434;
     background: #302313;
@@ -3072,6 +3190,7 @@
     header,
     .workspace,
     .update-banner,
+    .killswitch-banner,
     .defender-banner {
       width: min(100% - 28px, 620px);
     }
@@ -3134,6 +3253,7 @@
     }
 
     .update-banner,
+    .killswitch-banner,
     .defender-banner {
       align-items: stretch;
       flex-direction: column;

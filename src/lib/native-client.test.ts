@@ -423,6 +423,19 @@ describe("native client", () => {
     });
   });
 
+  it("reads enforcement and sends the user's Kill Switch confirmation through native commands", async () => {
+    const status = { enabled: true, disclosed: true, supported: true, state: "blocked" };
+    const invoke = vi.fn().mockResolvedValue(status);
+    const client = createNativeClient(invoke);
+    expect(await client.killSwitch()).toEqual(status);
+    expect(await client.setKillSwitch(true, true)).toEqual(status);
+    expect(invoke).toHaveBeenNthCalledWith(1, "app_killswitch");
+    expect(invoke).toHaveBeenNthCalledWith(2, "app_set_killswitch", {
+      enabled: true,
+      confirmed: true,
+    });
+  });
+
   it("keeps update authorization and artifacts inside native commands", async () => {
     const invoke = vi.fn().mockResolvedValue({ phase: "available" });
     const client = createNativeClient(invoke);

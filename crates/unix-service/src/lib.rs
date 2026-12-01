@@ -19,8 +19,8 @@ use nelomai_client_tunnel::redundancy::{
     session::SessionPhase,
 };
 use nelomai_client_tunnel::{
-    DesktopTunnelOptions, TunnelCapabilities, TunnelController, TunnelError, TunnelMetrics,
-    TunnelPlatform, TunnelStartRequest, TunnelStatus,
+    DesktopTunnelOptions, KillSwitchAction, KillSwitchState, TunnelCapabilities, TunnelController,
+    TunnelError, TunnelMetrics, TunnelPlatform, TunnelStartRequest, TunnelStatus,
 };
 #[cfg(target_os = "macos")]
 use nelomai_client_tunnel::{StallRebindGuard, WakeDispatchGuard, WAKE_DISPATCH_DEFERRED};
@@ -142,6 +142,10 @@ pub struct Response {
     pub service_version: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub desktop_redundancy_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desktop_killswitch_v1: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub killswitch: Option<KillSwitchState>,
     #[serde(default)]
     pub physical_network_fingerprint: Option<String>,
     #[serde(default)]
@@ -163,6 +167,8 @@ impl Response {
             state,
             service_version: None,
             desktop_redundancy_v1: false,
+            desktop_killswitch_v1: false,
+            killswitch: None,
             physical_network_fingerprint: None,
             metrics: None,
             macos_probe_path: None,
@@ -179,6 +185,8 @@ impl Response {
             state: None,
             service_version: None,
             desktop_redundancy_v1: false,
+            desktop_killswitch_v1: false,
+            killswitch: None,
             physical_network_fingerprint: None,
             metrics: None,
             macos_probe_path: None,
@@ -204,6 +212,10 @@ pub enum Request {
     },
     StopIfUnowned {
         protocol_version: u16,
+    },
+    KillSwitch {
+        protocol_version: u16,
+        action: KillSwitchAction,
     },
     Status {
         protocol_version: u16,
@@ -273,6 +285,13 @@ impl Request {
         }
     }
 
+    pub fn killswitch(action: KillSwitchAction) -> Self {
+        Self::KillSwitch {
+            protocol_version: PROTOCOL_VERSION,
+            action,
+        }
+    }
+
     pub fn status() -> Self {
         Self::Status {
             protocol_version: PROTOCOL_VERSION,
@@ -320,6 +339,9 @@ impl Request {
             }
             | Self::Stop { protocol_version }
             | Self::StopIfUnowned { protocol_version }
+            | Self::KillSwitch {
+                protocol_version, ..
+            }
             | Self::Status { protocol_version }
             | Self::Version { protocol_version }
             | Self::PhysicalNetworkFingerprint { protocol_version }
@@ -355,6 +377,14 @@ impl fmt::Debug for Request {
             Self::StopIfUnowned { protocol_version } => formatter
                 .debug_struct("StopIfUnowned")
                 .field("protocol_version", protocol_version)
+                .finish(),
+            Self::KillSwitch {
+                protocol_version,
+                action,
+            } => formatter
+                .debug_struct("KillSwitch")
+                .field("protocol_version", protocol_version)
+                .field("action", action)
                 .finish(),
             Self::Stop { protocol_version } => formatter
                 .debug_struct("Stop")
@@ -414,6 +444,11 @@ enum RequestRef<'a> {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
     },
+    KillSwitch {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+        action: KillSwitchAction,
+    },
     Status {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
@@ -465,6 +500,13 @@ impl Serialize for Request {
             },
             Self::StopIfUnowned { protocol_version } => RequestRef::StopIfUnowned {
                 protocol_version: *protocol_version,
+            },
+            Self::KillSwitch {
+                protocol_version,
+                action,
+            } => RequestRef::KillSwitch {
+                protocol_version: *protocol_version,
+                action: *action,
             },
             Self::Stop { protocol_version } => RequestRef::Stop {
                 protocol_version: *protocol_version,
@@ -521,6 +563,11 @@ enum RequestOwned {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
     },
+    KillSwitch {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+        action: KillSwitchAction,
+    },
     Status {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
@@ -571,6 +618,13 @@ impl<'de> Deserialize<'de> for Request {
                 options,
             },
             RequestOwned::Stop { protocol_version } => Self::Stop { protocol_version },
+            RequestOwned::KillSwitch {
+                protocol_version,
+                action,
+            } => Self::KillSwitch {
+                protocol_version,
+                action,
+            },
             RequestOwned::StopIfUnowned { protocol_version } => {
                 Self::StopIfUnowned { protocol_version }
             }
@@ -652,6 +706,9 @@ impl ServiceError {
 
 fn stable_route_error_code(code: &str) -> Option<&'static str> {
     Some(match code {
+        "desktop_killswitch_unsupported" => "desktop_killswitch_unsupported",
+        "desktop_killswitch_unavailable" => "desktop_killswitch_unavailable",
+        "desktop_killswitch_unconfirmed" => "desktop_killswitch_unconfirmed",
         "route_plan_too_large" => "route_plan_too_large",
         "route_conflict" => "route_conflict",
         "network_route_ownership_unconfirmed" => "network_route_ownership_unconfirmed",
@@ -708,6 +765,18 @@ pub fn authorize_peer(
 }
 
 pub trait ServiceTunnelBackend {
+    fn prepare_killswitch(&mut self) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    fn supports_killswitch(&self) -> bool {
+        false
+    }
+    fn killswitch(&mut self, _: KillSwitchAction) -> Result<KillSwitchState, ServiceError> {
+        Err(ServiceError::Backend(
+            "desktop_killswitch_unsupported".into(),
+        ))
+    }
     fn supports_redundancy(&self) -> bool {
         false
     }
@@ -874,6 +943,11 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
                 .backend
                 .stop()
                 .map(|state| Response::success(Some(state))),
+            Request::KillSwitch { action, .. } => self.backend.killswitch(action).map(|state| {
+                let mut response = Response::success(None);
+                response.killswitch = Some(state);
+                response
+            }),
             Request::Status { .. } => self.backend.status().map(|state| {
                 let mut response = Response::success(Some(state));
                 response.redundancy = self.backend.current_redundancy_snapshot();
@@ -883,6 +957,7 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
                 let mut response = Response::success(None);
                 response.service_version = Some(self.service_version.clone());
                 response.desktop_redundancy_v1 = self.backend.supports_redundancy();
+                response.desktop_killswitch_v1 = self.backend.supports_killswitch();
                 Ok(response)
             }
             Request::PhysicalNetworkFingerprint { .. } => self
@@ -1000,6 +1075,7 @@ pub trait ServiceTransport: Send + Sync {
 
 pub struct UnixTunnelController<T> {
     transport: T,
+    killswitch_supported: std::sync::atomic::AtomicBool,
 }
 
 impl<T: ServiceTransport> UnixTunnelController<T> {
@@ -1037,7 +1113,10 @@ impl<T: ServiceTransport> UnixTunnelController<T> {
 
 impl<T> UnixTunnelController<T> {
     pub fn new(transport: T) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            killswitch_supported: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     pub fn transport(&self) -> &T {
@@ -1125,6 +1204,44 @@ impl<T: ServiceTransport> UnixTunnelController<T> {
 
 #[async_trait]
 impl<T: ServiceTransport> TunnelController for UnixTunnelController<T> {
+    async fn desktop_killswitch_supported(&self) -> Result<bool, TunnelError> {
+        use std::sync::atomic::Ordering;
+        if self.killswitch_supported.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let response = self
+            .transport
+            .exchange(Request::version())
+            .await
+            .map_err(to_tunnel_error)?;
+        validate_response(&response)?;
+        if response.desktop_killswitch_v1 {
+            self.killswitch_supported.store(true, Ordering::Release);
+        }
+        Ok(response.desktop_killswitch_v1)
+    }
+
+    async fn desktop_killswitch(
+        &self,
+        action: KillSwitchAction,
+    ) -> Result<KillSwitchState, TunnelError> {
+        // An older helper must never receive an unknown mutation frame.
+        if !self.desktop_killswitch_supported().await? {
+            return Err(TunnelError::Backend(
+                "desktop_killswitch_unsupported".into(),
+            ));
+        }
+        let response = self
+            .transport
+            .exchange(Request::killswitch(action))
+            .await
+            .map_err(to_tunnel_error)?;
+        validate_response(&response)?;
+        response
+            .killswitch
+            .ok_or_else(|| TunnelError::Backend("missing_killswitch_receipt".into()))
+    }
+
     async fn desktop_redundancy_absent(&self) -> Result<bool, TunnelError> {
         let response = self
             .transport

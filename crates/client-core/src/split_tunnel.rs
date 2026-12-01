@@ -4278,9 +4278,15 @@ where
                 .then(|| current_state.connection.clone())
                 .flatten()
         };
-        let Some(connection) = current else {
+        let protected_without_projection = current.is_none()
+            && self.killswitch_requested()
+            && !matches!(
+                self.killswitch_status().await,
+                Ok(None | Some(nelomai_client_tunnel::KillSwitchState::Off))
+            );
+        if current.is_none() && !protected_without_projection {
             return Ok(ConnectedPolicyApplyOutcome::Unchanged);
-        };
+        }
         let stored = self.load_runtime()?;
         #[cfg(not(target_os = "android"))]
         if let Some(resolution) = match stored.desktop_redundancy.as_ref() {
@@ -4318,6 +4324,9 @@ where
             .await;
             return Ok(ConnectedPolicyApplyOutcome::AppliedWithoutReconnect);
         }
+        let Some(connection) = current else {
+            return Ok(ConnectedPolicyApplyOutcome::Deferred);
+        };
         let configuration = stored
             .saved_connection
             .as_ref()

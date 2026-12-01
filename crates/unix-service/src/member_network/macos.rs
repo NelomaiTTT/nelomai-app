@@ -299,11 +299,12 @@ impl<C: MacNetworkCommands> MacNetwork<C> {
         {
             return Err(invalid());
         }
-        let mut requested = plan
+        let split_bypasses = plan
             .excluded_networks
             .into_iter()
             .map(IpNet::V4)
             .collect::<Vec<_>>();
+        let mut requested = split_bypasses.clone();
         requested.extend(endpoints.iter().copied().map(IpNet::from));
         preserve_scoped_defaults(&mut requested);
         requested.sort();
@@ -318,6 +319,7 @@ impl<C: MacNetworkCommands> MacNetwork<C> {
             existing: Vec::new(),
             retained_routes: Vec::new(),
             dns_services: Vec::new(),
+            split_bypasses,
             metric: 0,
         };
         for ipv4 in [true, false] {
@@ -439,6 +441,7 @@ impl<C: MacNetworkCommands> MacNetwork<C> {
                         continue;
                     }
                     policy.exclusions.push(destination);
+                    policy.split_bypasses.push(destination);
                     let route = RouteValue {
                         destination,
                         scope: RouteScope::Global,
@@ -454,6 +457,8 @@ impl<C: MacNetworkCommands> MacNetwork<C> {
         }
         policy.exclusions.sort_unstable();
         policy.exclusions.dedup();
+        policy.split_bypasses.sort_unstable();
+        policy.split_bypasses.dedup();
         let services = self.commands.run(
             "/usr/sbin/networksetup",
             &["-listallnetworkservices".into()],
@@ -1382,6 +1387,10 @@ mod tests {
             assert!(policy.exclusions.contains(&cidr.parse().unwrap()));
         }
         assert!(policy.retained_routes.iter().all(|r| r.interface == 5));
+        assert_eq!(
+            policy.split_bypasses,
+            ["192.168.1.0/24", "203.0.113.0/24"].map(|net| net.parse::<IpNet>().unwrap())
+        );
     }
 
     #[test]

@@ -27,6 +27,16 @@ pub struct SessionMembers<B> {
     pub(crate) failure: FailureSlot,
 }
 impl<B: ServiceTunnelBackend> SessionMembers<B> {
+    pub(super) fn prepare_killswitch(&mut self, scope: &SessionScope) -> Result<(), ServiceError> {
+        self.check(scope)?;
+        for (backend, owns_member) in self.backends.iter_mut().zip(self.needs_cleanup) {
+            if owns_member {
+                backend.prepare_killswitch()?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(scope: SessionScope, backends: [B; 2]) -> Result<Self, ServiceError> {
         if backends
             .iter()

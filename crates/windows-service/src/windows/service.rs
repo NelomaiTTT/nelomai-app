@@ -329,10 +329,69 @@ fn serve_owned_frame(
     let output = (|| {
         let mut dispatcher = owner.lock().map_err(|_| d::blocked())?;
         if private {
+            let request = crate::decode_request(frame).map_err(|_| d::blocked())?;
+            if let crate::Request::KillSwitch {
+                protocol_version,
+                action:
+                    action @ (nelomai_client_tunnel::KillSwitchAction::Status
+                    | nelomai_client_tunnel::KillSwitchAction::Release),
+                identity: Some(ref identity),
+            } = request
+            {
+                use nelomai_client_tunnel::KillSwitchAction;
+                if protocol_version != crate::PROTOCOL_VERSION {
+                    return Err(d::blocked());
+                }
+                let ready = dispatcher.handle(
+                    d::DispatcherRequest::Version {
+                        contract_version: 1,
+                    },
+                    &mut |action, engine| super::install::engine_primitive(action, engine),
+                );
+                if (!ready.ok && !ready.is_recovery_pending())
+                    || (ready.running || ready.is_recovery_pending())
+                        && ready.identity.as_ref() != Some(identity)
+                {
+                    return Err(d::blocked());
+                }
+                // Broker authorization and selected identity both precede
+                // access to the whole-boot policy. Serialize with engine RPCs.
+                let _guard = d::MutationGuard::acquire(&dispatcher.installation.root)?;
+                dispatcher
+                    .installation
+                    .load_slot(identity.slot)?
+                    .authorize(identity)?;
+                let result = if action == KillSwitchAction::Release {
+                    super::killswitch::release()
+                } else {
+                    super::killswitch::status()
+                };
+                let response = match result {
+                    Ok(state) => {
+                        let mut response = crate::Response::success(None);
+                        response.killswitch = Some(state);
+                        response
+                    }
+                    Err(error) => {
+                        crate::Response::failure(super::killswitch::service_error(error).code())
+                    }
+                };
+                return crate::encode_response(&response).map_err(|_| d::blocked());
+            }
+            if matches!(
+                request,
+                crate::Request::KillSwitch {
+                    action: nelomai_client_tunnel::KillSwitchAction::Status
+                        | nelomai_client_tunnel::KillSwitchAction::Release,
+                    ..
+                }
+            ) {
+                return Err(d::blocked());
+            }
             if let crate::Request::DefenderStatus {
                 protocol_version,
                 identity: Some(identity),
-            } = crate::decode_request(frame).map_err(|_| d::blocked())?
+            } = request
             {
                 if protocol_version != crate::PROTOCOL_VERSION {
                     return Err(d::blocked());
@@ -385,6 +444,7 @@ pub fn run_engine_mode(root: &Path) -> Result<(), ServiceError> {
     // factory. EOF/poison during construction cannot leave a fresh false token.
     let (frames, client) =
         engine_channel::spawn_input(std::io::stdin()).map_err(|_| ServiceError::InvalidRequest)?;
+    let images = super::killswitch::Images::from_layout(&layout).ok();
     let factory = super::member_worker_factory::WorkerPairFactory::from_service(
         root,
         layout.identity.clone(),
@@ -392,10 +452,11 @@ pub fn run_engine_mode(root: &Path) -> Result<(), ServiceError> {
         lease,
         client.cancellation(),
     )
-    .map_err(|_| ServiceError::Backend("member_runtime_factory_failed".into()))?;
+    .map_err(|_| ServiceError::Backend("member_runtime_factory_failed".into()))?
+    .with_killswitch_images(images.clone());
     let backend = crate::member_actor::CompositeBackend::new(
         layout.identity.slot,
-        WindowsServiceBackend::new()?,
+        WindowsServiceBackend::new(images)?,
         factory,
     )?;
     let handler = TunnelRequestHandler::new(backend, layout.identity.runtime_version);

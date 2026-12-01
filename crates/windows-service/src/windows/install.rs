@@ -453,6 +453,9 @@ fn uninstall_with_role(
     stop_manager_for_recovery(|| Ok(recovery_dispatcher_payload(&old_layout)), true)?;
     remove_all_owned_tunnel_services()?;
     WindowsRouteManager::new()?.cleanup()?;
+    // Both authenticated installer roles own local teardown. Release the
+    // static policy before removing the protected owner or installing a new one.
+    super::killswitch::release().map_err(super::killswitch::service_error)?;
     let root = state_directory()?;
     // Updating must retain the old authenticated journals/completed records.
     // Only an explicit full uninstall retains the pre-existing state removal.

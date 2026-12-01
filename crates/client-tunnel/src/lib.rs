@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 pub mod redundancy;
 mod routes;
 
-pub use routes::{Ipv4RoutePlan, RoutePlanError};
+pub use routes::{intersect_route_prefixes, Ipv4RoutePlan, RoutePlanError};
 
 const MAX_PACKAGE_IDS: usize = 512;
 const MAX_IPV4_CIDRS: usize = 16_384;
@@ -440,6 +440,23 @@ pub struct TunnelCapabilities {
     pub application_split_tunnel: bool,
 }
 
+/// Additive commands on the authenticated local service channel.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KillSwitchAction {
+    Status,
+    Arm,
+    Release,
+}
+
+/// Native enforcement receipt. Application readiness is tracked separately.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KillSwitchState {
+    Off,
+    Enforced,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TunnelStatus {
     #[default]
@@ -585,6 +602,18 @@ impl StallRebindGuard {
 
 #[async_trait]
 pub trait TunnelController: Send + Sync {
+    /// Capability negotiated with the authenticated, selected native owner.
+    async fn desktop_killswitch_supported(&self) -> Result<bool, TunnelError> {
+        Ok(false)
+    }
+    async fn desktop_killswitch(
+        &self,
+        _: KillSwitchAction,
+    ) -> Result<KillSwitchState, TunnelError> {
+        Err(TunnelError::Backend(
+            "desktop_killswitch_unsupported".into(),
+        ))
+    }
     /// Positive, authenticated proof that desktop cleanup left no pair and the
     /// helper is stopped. Unknown/unsupported is never absence or Stop authority.
     async fn desktop_redundancy_absent(&self) -> Result<bool, TunnelError> {

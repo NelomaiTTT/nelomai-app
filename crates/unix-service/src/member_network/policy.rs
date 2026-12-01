@@ -153,6 +153,7 @@ mod tests {
                 existing: vec![],
                 retained_routes: vec![],
                 dns_services: vec![],
+                split_bypasses: Vec::new(),
                 metric: 10,
             })
         }
@@ -191,6 +192,7 @@ mod tests {
             existing: vec![],
             retained_routes: vec![],
             dns_services: vec![],
+            split_bypasses: Vec::new(),
             metric: 10,
         }
     }

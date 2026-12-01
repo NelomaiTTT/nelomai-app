@@ -5,6 +5,7 @@ use rustls::{
     pki_types::{CertificateDer, PrivatePkcs8KeyDer},
     ServerConfig, ServerConnection, StreamOwned,
 };
+use std::net::Ipv4Addr;
 use std::{
     cell::Cell,
     io::{Read, Write},

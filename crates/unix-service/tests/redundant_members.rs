@@ -533,6 +533,7 @@ fn policy() -> NetworkPolicy {
         existing: vec![],
         retained_routes: vec![],
         dns_services: vec!["Wi-Fi".into()],
+        split_bypasses: Vec::new(),
         metric: 0,
     }
 }

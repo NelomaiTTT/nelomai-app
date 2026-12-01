@@ -113,6 +113,12 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
 impl<B: ServiceTunnelBackend, N: super::policy::PhysicalPolicyProvider, S: NetworkJournalStore>
     nelomai_client_tunnel::redundancy::control::PairControl for SessionNativePair<B, N, S>
 {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn arm_killswitch(&mut self, scope: &SessionScope) -> io::Result<()> {
+        self.check_scope(scope)?;
+        self.network.arm_killswitch(scope)
+    }
+
     fn metrics(&self, slot: Slot) -> io::Result<nelomai_client_tunnel::TunnelMetrics> {
         self.check_scope(&self.scope)?;
         if self.network.active() != Some(slot) {
@@ -654,6 +660,7 @@ mod tests {
                     vec![]
                 },
                 dns_services: vec!["private service".into()],
+                split_bypasses: Vec::new(),
                 metric: 10,
             })
         }
@@ -932,6 +939,7 @@ mod tests {
             existing: vec![],
             retained_routes: vec![],
             dns_services: vec![],
+            split_bypasses: Vec::new(),
             metric: 10,
         }
     }

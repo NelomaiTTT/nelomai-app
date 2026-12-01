@@ -159,7 +159,7 @@ impl<C: MacNetworkCommands> OrdinaryRoutes<C> {
         allowed: &[IpNet],
         endpoints: &[IpAddr],
         split: &nelomai_client_tunnel::Ipv4RoutePlan,
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<IpNet>> {
         if self.has_resources() {
             return Err(io::Error::other("ordinary_route_cleanup_pending"));
         }
@@ -187,14 +187,12 @@ impl<C: MacNetworkCommands> OrdinaryRoutes<C> {
             .iter()
             .map(|ip| physical_endpoint(&mut native.commands, *ip))
             .collect::<io::Result<Vec<_>>>()?;
-        let mut holes: Vec<_> = split
+        let mut bypass: Vec<_> = split
             .excluded_networks
             .iter()
             .copied()
             .map(IpNet::V4)
             .collect();
-        holes.extend(endpoints.iter().copied().map(IpNet::from));
-        crate::member_network::macos::preserve_scoped_defaults(&mut holes);
         let mut existing = Vec::new();
         for (ipv4, family) in [(true, "inet"), (false, "inet6")] {
             if !allowed.iter().any(|net| net.addr().is_ipv4() == ipv4) {
@@ -218,13 +216,18 @@ impl<C: MacNetworkCommands> OrdinaryRoutes<C> {
                                 && net.prefix_len() > 0
                                 && net.prefix_len() < if ipv4 { 32 } else { 128 }
                             {
-                                holes.push(net);
+                                bypass.push(net);
                             }
                         }
                     }
                 }
             }
         }
+        bypass.sort_unstable();
+        bypass.dedup();
+        let mut holes = bypass.clone();
+        holes.extend(endpoints.iter().copied().map(IpNet::from));
+        crate::member_network::macos::preserve_scoped_defaults(&mut holes);
         let destinations =
             nelomai_client_tunnel::redundancy::route_plan::tunnel_destinations_preserving(
                 allowed, &holes, &existing,
@@ -261,7 +264,7 @@ impl<C: MacNetworkCommands> OrdinaryRoutes<C> {
                     return Err(io::Error::other("ordinary_endpoint_route_changed"));
                 }
             }
-            Ok(())
+            Ok(bypass)
         })()
     }
 

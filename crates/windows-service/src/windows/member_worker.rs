@@ -1,5 +1,6 @@
 //! Selected one-TUN worker ownership. IPC DATA never replaces original handles.
 use super::{
+    killswitch::{self, Images, Link},
     member_carrier_payload::native::WorkerSource,
     member_files::{MemberFiles, PrivateFile, SessionFileIo},
     member_session::{NativeSessionFiles, SessionFiles, WindowsSessionStore},
@@ -37,7 +38,7 @@ use sha2::{Digest, Sha256};
 use std::{
     cell::{Cell, RefCell},
     io::{self, BufRead, BufReader, Write},
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
@@ -1528,6 +1529,7 @@ pub(crate) struct Control {
     physical: Rc<RefCell<Vec<crate::member_physical::PhysicalRoute>>>,
     options: Option<DesktopTunnelOptions>,
     dns_policy: Option<super::member_dns::DnsPolicyOwner>,
+    killswitch: Option<Images>,
 }
 pub(crate) struct WorkerIdentity {
     pub(crate) original: Option<Rc<Original>>,
@@ -1953,6 +1955,7 @@ pub(crate) fn prepare(
             physical: Rc::new(RefCell::new(Vec::new())),
             options: None,
             dns_policy: None,
+            killswitch: None,
         },
         Store {
             session,
@@ -1964,6 +1967,60 @@ pub(crate) fn prepare(
 }
 
 impl Control {
+    pub(crate) fn set_killswitch_images(&mut self, images: Option<Images>) {
+        self.killswitch = images;
+    }
+
+    fn update_killswitch(
+        &self,
+        include_link: bool,
+        bypasses: impl IntoIterator<Item = ipnet::IpNet>,
+        additional: Option<&MemberParameters>,
+        arm: bool,
+    ) -> io::Result<()> {
+        let Some(images) = &self.killswitch else {
+            return if arm {
+                Err(io::ErrorKind::Unsupported.into())
+            } else {
+                Ok(())
+            };
+        };
+        if !arm && !killswitch::present()? {
+            return Ok(());
+        }
+        let link = if include_link {
+            let proof = self.original.interface.get().ok_or_else(failed)?;
+            Some(Link {
+                luid: proof.luid,
+                index: proof.index,
+            })
+        } else {
+            None
+        };
+        let mut peers = self
+            .parameters
+            .iter()
+            .flatten()
+            .chain(additional)
+            .map(|params| SocketAddr::new(params.endpoint, params.endpoint_port))
+            .collect::<Vec<_>>();
+        peers.sort_unstable();
+        peers.dedup();
+        let bypasses = ipnet::IpNet::aggregate(&bypasses.into_iter().collect::<Vec<_>>());
+        killswitch::replace(
+            images,
+            link,
+            &bypasses,
+            &peers,
+            Some(checked(self.original.source.path())?),
+            arm,
+        )
+    }
+
+    fn current_bypasses(&self) -> impl Iterator<Item = ipnet::IpNet> + '_ {
+        self.common_routes.iter().map(|route| route.destination)
+    }
+
     fn call(&self, value: Value, budget: Duration) -> io::Result<Value> {
         self.rpc
             .borrow_mut()
@@ -2739,6 +2796,14 @@ fn uapi(configuration: &str, mtu: u32) -> io::Result<Zeroizing<String>> {
 }
 
 impl PairControl for Control {
+    fn arm_killswitch(&mut self, scope: &SessionScope) -> io::Result<()> {
+        if scope != &self.scope || !self.ready || self.fenced || self.stopped {
+            return Err(failed());
+        }
+        self.check_integrity()?;
+        self.update_killswitch(true, self.current_bypasses(), None, true)
+    }
+
     fn metrics(&self, slot: Slot) -> io::Result<TunnelMetrics> {
         let index = slot_index(slot);
         if !self.ready
@@ -2848,6 +2913,20 @@ impl PairControl for Control {
         options.validate().map_err(|_| failed())?;
         let params = MemberParameters::parse(member.configuration.expose())?;
         let _validated = uapi(member.configuration.expose(), params.mtu)?;
+        // An existing policy remains installed across recovery. Keep its split
+        // exclusions while the replacement adapter and route plan are staged.
+        if self.killswitch.is_some() && killswitch::present()? {
+            let mut bypasses = nelomai_client_tunnel::Ipv4RoutePlan::from_options(options)
+                .map_err(|_| failed())?
+                .excluded_networks
+                .into_iter()
+                .map(ipnet::IpNet::V4)
+                .collect::<Vec<_>>();
+            if options.exclude_local_networks {
+                bypasses.extend(super::member_physical::capture(&[])?.lan_prefixes());
+            }
+            self.update_killswitch(false, bypasses, Some(&params), false)?;
+        }
         let session = u64::from_be_bytes(
             self.original.requested[..8]
                 .try_into()
@@ -2988,6 +3067,7 @@ impl PairControl for Control {
             return Err(failed());
         }
         self.check_integrity()?;
+        self.update_killswitch(true, self.current_bypasses(), None, false)?;
         self.ready = true;
         self.fenced = false;
         Ok(())
@@ -3092,6 +3172,7 @@ impl PairControl for Control {
         let mut attach_dispatched = false;
         let prepared = (|| {
             verify_bound_path(&mut self.routes, &path, &owned)?;
+            self.update_killswitch(true, self.current_bypasses(), Some(&params), false)?;
             self.routes
                 .as_mut()
                 .ok_or_else(failed)?
@@ -3114,6 +3195,7 @@ impl PairControl for Control {
                     dns_attempted,
                     &options,
                 )
+                .and_then(|_| self.update_killswitch(true, self.current_bypasses(), None, false))
                 .is_ok()
             {
                 self.fenced = false;
@@ -3189,9 +3271,25 @@ impl PairControl for Control {
             self.fenced = false;
             return Err(RouteRefreshError::Unchanged(error));
         }
-        routes.select(active, values)?;
+        // A removed exclusion must be protected before the route changes.
+        // Newly excluded traffic is authorized after the new route succeeds.
+        let retained_bypasses = nelomai_client_tunnel::intersect_route_prefixes(
+            self.common_routes.iter().map(|route| route.destination),
+            common_routes.iter().map(|route| route.destination),
+        );
+        self.update_killswitch(true, retained_bypasses, None, false)?;
+        self.routes
+            .as_mut()
+            .ok_or_else(failed)?
+            .select(active, values)?;
         self.check_integrity()?;
         self.replace_dns_policy(options, None)?;
+        self.update_killswitch(
+            true,
+            common_routes.iter().map(|route| route.destination),
+            None,
+            false,
+        )?;
         self.common_routes = common_routes;
         self.common_physical = common_physical;
         self.options = Some(options.clone());
@@ -3285,6 +3383,7 @@ impl PairControl for Control {
         self.generations[index] = None;
         self.bindings[index] = None;
         self.replace_dns_policy(&self.options.clone().ok_or_else(failed)?, None)?;
+        self.update_killswitch(true, self.current_bypasses(), None, false)?;
         if !self
             .bindings
             .iter()

@@ -913,6 +913,10 @@ impl HostBridge {
 }
 #[async_trait::async_trait]
 impl LocalAuthStop for HostBridge {
+    fn completes_logout_locally(&self) -> bool {
+        cfg!(not(target_os = "android"))
+    }
+
     fn revoke_runtime(&self) {
         if let Some(updater) = self.updater.get().and_then(std::sync::Weak::upgrade) {
             updater.auth_revoked();
@@ -959,6 +963,16 @@ impl LocalAuthStop for HostBridge {
             Err(_) => Ok(()),
         };
         let native = self.native.stop.stop_local_until(deadline).await;
+        runtime.and(native)
+    }
+    async fn stop_local_for_logout(&self) -> Result<(), BrokerError> {
+        // Keep the existing private runtime frame compatible with older
+        // runtimes. The Common native owner independently releases protection.
+        let runtime = match self.peer() {
+            Ok(peer) => peer.stop_local().await,
+            Err(_) => Ok(()),
+        };
+        let native = self.native.stop.stop_local_for_logout().await;
         runtime.and(native)
     }
 }

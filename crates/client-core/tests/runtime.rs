@@ -17,8 +17,8 @@ use nelomai_client_storage::{
     StoredPendingStart,
 };
 use nelomai_client_tunnel::{
-    QuickConnection, QuickReconnect, TunnelController, TunnelError, TunnelMetrics, TunnelOptions,
-    TunnelStartRequest, TunnelStatus,
+    KillSwitchAction, KillSwitchState, QuickConnection, QuickReconnect, TunnelController,
+    TunnelError, TunnelMetrics, TunnelOptions, TunnelStartRequest, TunnelStatus,
 };
 #[cfg(target_os = "macos")]
 use nelomai_client_tunnel::{StallRebindGuard, WakeDispatchGuard, WAKE_DISPATCH_DEFERRED};
@@ -399,6 +399,9 @@ struct HeldStallStart {
 #[derive(Default)]
 struct MemoryTunnel {
     starts: AtomicUsize,
+    killswitch_supported: AtomicBool,
+    killswitch_enforced: AtomicBool,
+    lose_killswitch_arm_reply: AtomicBool,
     async_stop_supported: AtomicBool,
     stops: AtomicUsize,
     fail_next_starts: AtomicUsize,
@@ -475,6 +478,38 @@ struct MemoryTunnel {
 
 #[async_trait]
 impl TunnelController for MemoryTunnel {
+    async fn desktop_killswitch_supported(&self) -> Result<bool, TunnelError> {
+        Ok(self.killswitch_supported.load(Ordering::SeqCst))
+    }
+
+    async fn desktop_killswitch(
+        &self,
+        action: KillSwitchAction,
+    ) -> Result<KillSwitchState, TunnelError> {
+        assert!(self.killswitch_supported.load(Ordering::SeqCst));
+        match action {
+            KillSwitchAction::Status => (),
+            KillSwitchAction::Arm => {
+                assert_eq!(*self.status.lock().unwrap(), TunnelStatus::Running);
+                self.killswitch_enforced.store(true, Ordering::SeqCst);
+                if self.lose_killswitch_arm_reply.swap(false, Ordering::SeqCst) {
+                    return Err(TunnelError::Backend(
+                        "desktop_killswitch_unconfirmed".into(),
+                    ));
+                }
+            }
+            KillSwitchAction::Release => {
+                assert_eq!(*self.status.lock().unwrap(), TunnelStatus::Stopped);
+                self.killswitch_enforced.store(false, Ordering::SeqCst);
+            }
+        }
+        Ok(if self.killswitch_enforced.load(Ordering::SeqCst) {
+            KillSwitchState::Enforced
+        } else {
+            KillSwitchState::Off
+        })
+    }
+
     #[cfg(target_os = "macos")]
     async fn start_guarded(
         &self,
@@ -5686,6 +5721,81 @@ async fn failed_start_preserves_native_replacement(status: TunnelStatus, failure
     assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
     assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 0);
     assert!(!core.has_pending_stop_cleanup().unwrap());
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn killswitch_survives_failed_native_stop_and_releases_on_retry_without_panel() {
+    let api = Arc::new(MockApi::new(0));
+    let store = Arc::new(MemoryStore::new(auth()));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    tunnel.killswitch_supported.store(true, Ordering::SeqCst);
+    tunnel.metrics_supported.store(true, Ordering::SeqCst);
+    tunnel.handshake_before_rebind.store(true, Ordering::SeqCst);
+    let core = support::core(
+        api.clone(),
+        store,
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    );
+    core.set_killswitch_preference(true);
+    assert_eq!(
+        core.killswitch_status().await.unwrap(),
+        Some(KillSwitchState::Off)
+    );
+    core.start(options(), 1_700_000_000).await.unwrap();
+    assert_eq!(
+        core.killswitch_status().await.unwrap(),
+        Some(KillSwitchState::Enforced)
+    );
+    tunnel.fail_next_stops.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        core.stop_locally().await,
+        Err(CoreError::Tunnel(_))
+    ));
+    assert_eq!(
+        core.killswitch_status().await.unwrap(),
+        Some(KillSwitchState::Enforced)
+    );
+
+    core.stop_locally().await.unwrap();
+    assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        core.killswitch_status().await.unwrap(),
+        Some(KillSwitchState::Off)
+    );
+    assert!(core.killswitch_requested());
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn killswitch_rolls_back_first_arm_when_the_native_receipt_is_lost() {
+    let api = Arc::new(MockApi::new(0));
+    let store = Arc::new(MemoryStore::new(auth()));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    tunnel.killswitch_supported.store(true, Ordering::SeqCst);
+    tunnel
+        .lose_killswitch_arm_reply
+        .store(true, Ordering::SeqCst);
+    tunnel.metrics_supported.store(true, Ordering::SeqCst);
+    tunnel.handshake_before_rebind.store(true, Ordering::SeqCst);
+    let core = support::core(
+        api,
+        store,
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    );
+    core.set_killswitch_preference(true);
+    assert!(matches!(
+        core.start(options(), 1_700_000_000).await,
+        Err(CoreError::Tunnel(code)) if code == "desktop_killswitch_unconfirmed"
+    ));
+    assert_eq!(*tunnel.status.lock().unwrap(), TunnelStatus::Stopped);
+    assert_eq!(
+        core.killswitch_status().await.unwrap(),
+        Some(KillSwitchState::Off)
+    );
+    assert_ne!(core.state().await.phase, Phase::Connected);
 }
 
 #[tokio::test]

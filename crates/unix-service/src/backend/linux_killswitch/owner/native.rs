@@ -16,20 +16,24 @@ const MAX_OUTPUT: usize = 32 * 1024 * 1024;
 const COMMAND_BUDGET: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
-pub(super) struct NativeNft {
+pub(in crate::backend::linux_killswitch) struct NativeNft {
     deadline: Option<Instant>,
 }
 
 impl NativeNft {
-    fn run(&self, args: &[&str], input: Option<&str>, deadline: Instant) -> io::Result<Vec<u8>> {
-        let path = ["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft"]
+    pub(in crate::backend::linux_killswitch) fn executable() -> Option<&'static str> {
+        ["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft"]
             .into_iter()
             .find(|path| {
                 fs::symlink_metadata(path).is_ok_and(|metadata| {
                     trusted_ip_file(metadata.is_file(), metadata.uid(), metadata.mode())
                 })
             })
-            .ok_or_else(|| io::Error::other("killswitch_nft_unavailable"))?;
+    }
+
+    fn run(&self, args: &[&str], input: Option<&str>, deadline: Instant) -> io::Result<Vec<u8>> {
+        let path =
+            Self::executable().ok_or_else(|| io::Error::other("killswitch_nft_unavailable"))?;
         let stdin = match input {
             Some(data) => Stdio::from(transaction_input(data.as_bytes())?),
             None => Stdio::null(),

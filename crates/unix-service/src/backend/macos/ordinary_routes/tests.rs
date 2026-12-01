@@ -180,7 +180,9 @@ fn split(
     }
 }
 fn install(owner: &mut OrdinaryRoutes<Commands>) -> io::Result<()> {
-    owner.install("utun10", &allowed(), &endpoints(), &split(&[], false))
+    owner
+        .install("utun10", &allowed(), &endpoints(), &split(&[], false))
+        .map(|_| ())
 }
 
 fn close_owned_link(commands: &Commands) {

@@ -1216,7 +1216,7 @@ async fn dns_race(
     });
     let stream = tokio::time::timeout(
         Duration::from_millis(budget_ms),
-        SystemDialer.connect(Origin {
+        SystemDialer::default().connect(Origin {
             scheme: "https".into(),
             host: host.into(),
             port: 443,
@@ -1394,7 +1394,7 @@ async fn dns_race_all_four_queries_share_one_deadline_and_static_is_attempted_on
     let _scope = ResolverScope;
     let (started, dropped, attempts) = pending_dns();
     let start = tokio::time::Instant::now();
-    assert!(SystemDialer
+    assert!(SystemDialer::default()
         .connect(Origin {
             scheme: "https".into(),
             host: "nelomai.ru".into(),
@@ -1421,7 +1421,7 @@ async fn dns_race_cancelling_dial_drops_all_live_queries_before_static() {
     let (started, dropped, attempts) = pending_dns();
     assert!(tokio::time::timeout(
         Duration::from_millis(400),
-        SystemDialer.connect(Origin {
+        SystemDialer::default().connect(Origin {
             scheme: "https".into(),
             host: "nelomai.ru".into(),
             port: 443,

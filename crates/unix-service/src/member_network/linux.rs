@@ -52,6 +52,7 @@ impl<C: LinuxNetworkCommands> LinuxNetwork<C> {
         let physical = self.resolve_physical_routes(options, endpoints, owned)?;
         Ok(super::session::NetworkPolicy {
             exclusions: physical.exclusions,
+            split_bypasses: physical.split_bypasses,
             existing: physical.existing,
             retained_routes: physical.retained_routes,
             dns_services: Vec::new(),

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use nelomai_client_tunnel::{
-    TunnelConfiguration, TunnelController, TunnelError, TunnelMetrics, TunnelStartRequest,
-    TunnelStatus, TunnelTransport,
+    KillSwitchAction, KillSwitchState, TunnelConfiguration, TunnelController, TunnelError,
+    TunnelMetrics, TunnelStartRequest, TunnelStatus, TunnelTransport,
 };
 use nelomai_unix_service::{
     authorize_peer, decode_request, decode_response, encode_request, parse_configuration,
@@ -337,10 +337,55 @@ impl ServiceTransport for RecordingTransport {
             Request::Diagnostics { .. } => "diagnostics",
             Request::RebindUdp { .. } => "rebind_udp",
             Request::Redundant { .. } => "redundant",
+            Request::KillSwitch { .. } => "kill_switch",
         };
         self.requests.lock().unwrap().push(command);
         Ok(self.response.clone())
     }
+}
+
+#[tokio::test]
+async fn killswitch_fences_mutations_to_supporting_helpers_and_requires_a_receipt() {
+    let response = Response::success(None);
+    let legacy = UnixTunnelController::new(RecordingTransport {
+        requests: Mutex::new(Vec::new()),
+        response: response.clone(),
+    });
+    assert!(legacy
+        .desktop_killswitch(KillSwitchAction::Arm)
+        .await
+        .is_err());
+    assert_eq!(*legacy.transport().requests.lock().unwrap(), ["version"]);
+
+    let mut response = response;
+    response.desktop_killswitch_v1 = true;
+    let no_receipt = UnixTunnelController::new(RecordingTransport {
+        requests: Mutex::new(Vec::new()),
+        response: response.clone(),
+    });
+    assert!(no_receipt
+        .desktop_killswitch(KillSwitchAction::Release)
+        .await
+        .is_err());
+
+    response.killswitch = Some(KillSwitchState::Off);
+    let supporting = UnixTunnelController::new(RecordingTransport {
+        requests: Mutex::new(Vec::new()),
+        response,
+    });
+    for _ in 0..2 {
+        assert_eq!(
+            supporting
+                .desktop_killswitch(KillSwitchAction::Release)
+                .await
+                .unwrap(),
+            KillSwitchState::Off
+        );
+    }
+    assert_eq!(
+        *supporting.transport().requests.lock().unwrap(),
+        ["version", "kill_switch", "kill_switch"],
+    );
 }
 
 #[tokio::test]

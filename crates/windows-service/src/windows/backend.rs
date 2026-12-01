@@ -2,16 +2,18 @@ use super::install::{
     open_tunnel_service, read_service_diagnostics, record_service_diagnostic,
     record_service_message, tunnel_config_path,
 };
+use super::killswitch::{self, Images, Link};
 use super::routes::WindowsRouteManager;
 use super::service::request_primitive;
 use crate::{DefenderStatus, ServiceError, ServiceTunnelBackend, ServiceTunnelState};
 use nelomai_client_tunnel::{
-    detect_configuration_transport, DesktopTunnelOptions, TunnelMetrics, TunnelTransport,
+    detect_configuration_transport, DesktopTunnelOptions, Ipv4RoutePlan, KillSwitchAction,
+    KillSwitchState, TunnelMetrics, TunnelTransport,
 };
 use nelomai_contracts::dispatcher::EnginePrimitive;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::Path;
 use windows_service::service::ServiceState;
 use windows_sys::Win32::Foundation::NO_ERROR;
@@ -24,10 +26,12 @@ pub(crate) struct WindowsServiceBackend {
     endpoint: Option<IpAddr>,
     transport: Option<TunnelTransport>,
     started_at_epoch_millis: Option<u64>,
+    killswitch: Option<Images>,
+    killswitch_policy: Option<(DesktopTunnelOptions, SocketAddr)>,
 }
 
 impl WindowsServiceBackend {
-    pub(crate) fn new() -> Result<Self, ServiceError> {
+    pub(crate) fn new(killswitch: Option<Images>) -> Result<Self, ServiceError> {
         let mut routes = WindowsRouteManager::new()?;
         let tunnel_active = match open_tunnel_service()? {
             Some(service) => {
@@ -62,7 +66,51 @@ impl WindowsServiceBackend {
             endpoint,
             transport,
             started_at_epoch_millis,
+            killswitch,
+            killswitch_policy: None,
         })
+    }
+
+    fn update_killswitch(&self, arm: bool, connected: bool) -> Result<(), ServiceError> {
+        let images = self
+            .killswitch
+            .as_ref()
+            .ok_or_else(killswitch::unavailable)?;
+        let (options, peer) = self
+            .killswitch_policy
+            .as_ref()
+            .ok_or_else(killswitch::unavailable)?;
+        let transport = self.transport.ok_or_else(killswitch::unavailable)?;
+        let mut bypasses = Ipv4RoutePlan::from_options(options)
+            .map_err(|_| ServiceError::InvalidRequest)?
+            .excluded_networks
+            .into_iter()
+            .map(ipnet::IpNet::V4)
+            .collect::<Vec<_>>();
+        let link = if connected {
+            Some(interface_link(transport)?)
+        } else {
+            None
+        };
+        if options.exclude_local_networks {
+            bypasses.extend(
+                super::member_physical::capture(&[])
+                    .map_err(killswitch::service_error)?
+                    .lan_prefixes(),
+            );
+        }
+        let bypasses = ipnet::IpNet::aggregate(&bypasses);
+        killswitch::replace(
+            images,
+            link,
+            &bypasses,
+            &[*peer],
+            // WireGuardNT creates a kernel UDP socket. The AWG userspace
+            // transport can additionally be fenced to the service image.
+            (transport == TunnelTransport::AmneziaWg3).then_some(images.engine()),
+            arm,
+        )
+        .map_err(killswitch::service_error)
     }
 
     fn protected_endpoint(&self) -> Option<IpAddr> {
@@ -73,6 +121,24 @@ impl WindowsServiceBackend {
 }
 
 impl ServiceTunnelBackend for WindowsServiceBackend {
+    fn supports_killswitch(&self) -> bool {
+        self.killswitch.is_some()
+    }
+
+    fn killswitch(&mut self, action: KillSwitchAction) -> Result<KillSwitchState, ServiceError> {
+        match action {
+            KillSwitchAction::Status => killswitch::status().map_err(killswitch::service_error),
+            KillSwitchAction::Release => killswitch::release().map_err(killswitch::service_error),
+            KillSwitchAction::Arm => {
+                if self.status()? != ServiceTunnelState::Running {
+                    return Err(killswitch::unavailable());
+                }
+                self.update_killswitch(true, true)?;
+                Ok(KillSwitchState::Enforced)
+            }
+        }
+    }
+
     fn start(
         &mut self,
         configuration: &str,
@@ -80,7 +146,8 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
         transport: TunnelTransport,
     ) -> Result<ServiceTunnelState, ServiceError> {
         self.stop()?;
-        let endpoint = resolve_endpoint(configuration);
+        let peer = resolve_socket_endpoint(configuration);
+        let endpoint = peer.map(|peer| peer.ip());
         if transport == TunnelTransport::AmneziaWg3 && !matches!(endpoint, Some(IpAddr::V4(_))) {
             return Err(ServiceError::Backend(
                 "endpoint_route_unavailable".to_string(),
@@ -97,6 +164,12 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
         self.endpoint = endpoint;
         self.transport = Some(transport);
         self.started_at_epoch_millis = None;
+        self.killswitch_policy = peer.map(|peer| (options.clone(), peer));
+        let retain_killswitch = self.killswitch.is_some()
+            && killswitch::present().map_err(killswitch::service_error)?;
+        if retain_killswitch {
+            self.update_killswitch(false, false)?;
+        }
         let configuration = pinned_configuration
             .as_ref()
             .map_or(configuration, |value| value.as_str());
@@ -119,6 +192,9 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
             })?;
             self.routes
                 .verify_protected_endpoint(self.protected_endpoint())?;
+            if retain_killswitch {
+                self.update_killswitch(false, true)?;
+            }
             Ok::<_, ServiceError>(())
         })();
         if let Err(error) = result {
@@ -148,6 +224,7 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
         self.endpoint = None;
         self.transport = None;
         self.started_at_epoch_millis = None;
+        self.killswitch_policy = None;
         let mut first_error = request_primitive(EnginePrimitive::StopServices).err();
         match tunnel_config_path() {
             Ok(path) => {
@@ -265,7 +342,13 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
             request_primitive(EnginePrimitive::RebindService)?;
             self.started_at_epoch_millis = Some(started_at_epoch_millis);
             self.routes
-                .verify_protected_endpoint(self.protected_endpoint())
+                .verify_protected_endpoint(self.protected_endpoint())?;
+            if self.killswitch.is_some()
+                && killswitch::present().map_err(killswitch::service_error)?
+            {
+                self.update_killswitch(false, true)?;
+            }
+            Ok::<_, ServiceError>(())
         })();
         if let Err(error) = result {
             record_service_diagnostic("tunnel UDP rebind failed", &error);
@@ -317,6 +400,10 @@ fn unix_now_epoch_millis() -> u64 {
 }
 
 pub(crate) fn resolve_endpoint(configuration: &str) -> Option<IpAddr> {
+    resolve_socket_endpoint(configuration).map(|endpoint| endpoint.ip())
+}
+
+fn resolve_socket_endpoint(configuration: &str) -> Option<SocketAddr> {
     let value = configuration.lines().find_map(|line| {
         let (key, value) = line.split_once('=')?;
         key.trim()
@@ -324,7 +411,7 @@ pub(crate) fn resolve_endpoint(configuration: &str) -> Option<IpAddr> {
             .then(|| value.trim())
     })?;
     if let Ok(endpoint) = value.parse::<std::net::SocketAddr>() {
-        return Some(endpoint.ip());
+        return Some(endpoint);
     }
     let (host, port) = value.rsplit_once(':')?;
     let port = port.parse::<u16>().ok()?;
@@ -336,7 +423,7 @@ pub(crate) fn resolve_endpoint(configuration: &str) -> Option<IpAddr> {
         .iter()
         .find(|endpoint| endpoint.is_ipv4())
         .or_else(|| endpoints.first())
-        .map(|endpoint| endpoint.ip())
+        .copied()
 }
 
 fn pin_configuration_endpoint(
@@ -390,6 +477,32 @@ fn pin_configuration_endpoint(
         ));
     }
     Ok(output)
+}
+
+fn interface_link(transport: TunnelTransport) -> Result<Link, ServiceError> {
+    let interface_name = match transport {
+        TunnelTransport::WireGuard => TUNNEL_INTERFACE_NAME,
+        TunnelTransport::AmneziaWg3 => crate::AMNEZIAWG_TUNNEL_SERVICE_NAME,
+    };
+    let mut table = std::ptr::null_mut::<MIB_IF_TABLE2>();
+    let result = unsafe { GetIfTable2(&mut table) };
+    if result != NO_ERROR || table.is_null() {
+        return Err(killswitch::unavailable());
+    }
+    let link = unsafe {
+        let entries =
+            std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        let mut rows = entries
+            .iter()
+            .filter(|row| wide_string(&row.Alias).eq_ignore_ascii_case(interface_name));
+        let first = rows.next().map(|row| Link {
+            luid: row.InterfaceLuid.Value,
+            index: row.InterfaceIndex,
+        });
+        first.filter(|_| rows.next().is_none())
+    };
+    unsafe { FreeMibTable(table.cast()) };
+    link.ok_or_else(killswitch::unavailable)
 }
 
 fn interface_counters(transport: TunnelTransport) -> Result<(u64, u64), ServiceError> {
