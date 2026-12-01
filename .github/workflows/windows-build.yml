@@ -1,73 +1,95 @@
 name: Windows checks and diagnostics
-run-name: Exact 2e89903 Windows Stop diagnostics
-on: workflow_dispatch
+
+on:
+  workflow_dispatch:
+    inputs:
+      startup_diagnostics:
+        description: "Диагностический Windows-установщик с журналом запуска, без публикации"
+        type: boolean
+        default: false
+      download_diagnostics_only:
+        description: "Только сравнить загрузку закреплённого архива, без сборки и секретов"
+        type: boolean
+        default: false
+
 permissions:
   contents: read
-  actions: read
+
 jobs:
-  rundown:
-    if: github.repository == 'NelomaiTTT/nelomai-app' && github.ref == 'refs/heads/Future/desktop-main-integration'
-    runs-on: ${{ matrix.image }}
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {image: windows-2022, case: hot-pair-stop}
-          - {image: windows-2025, case: hot-pair-stop}
-          - {image: windows-2025, case: standby}
-          - {image: windows-2025, case: retire-stop}
-          - {image: windows-2025, case: metrics-post-read-error}
+  startup-diagnostic:
+    if: inputs.startup_diagnostics && !inputs.download_diagnostics_only
+    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
     env:
-      SOURCE_SHA: '2e89903874d84f207b226b8d665895d3b31efabe'
-      MANIFEST_SHA256: 'ccab65546f28e324a5bc5c2a5cea62b861c9c8fa7938452dfc5fd5e7da78e000'
-      NATIVE_CASE: ${{ matrix.case }}
+      NELOMAI_RELEASE_MANIFEST_PUBLIC_KEY_B64: ${{ vars.NELOMAI_RELEASE_MANIFEST_PUBLIC_KEY_B64 }}
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v4
         with:
-          ref: '2e89903874d84f207b226b8d665895d3b31efabe'
+          submodules: recursive
           persist-credentials: false
+      - uses: ./.github/actions/release-native-host
+        with:
+          platform: windows
+          target: x86_64-pc-windows-msvc
       - uses: actions/download-artifact@v4
         with:
-          artifact-ids: '15535792521'
-          run-id: '46731680691'
+          artifact-ids: '10073502643'
+          path: signed
+          run-id: 34267783952
+          merge-multiple: true
           github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/exact-factory
-      - name: Verify the original CI build
-        run: |
-          python scripts/windows/carrier-factory-artifact.py verify --directory "$env:RUNNER_TEMP/exact-factory" --source-sha $env:SOURCE_SHA --manifest-sha256 $env:MANIFEST_SHA256
-      - name: Run exact SYSTEM scenario with tracing
-        run: |
-          $traceOutput = Join-Path $env:RUNNER_TEMP 'native-stop-evidence'
-          New-Item -ItemType Directory -Path $traceOutput | Out-Null
-          $harness = Get-Content -Raw -LiteralPath 'scripts/windows/test-carrier-factory-system.ps1'
-          $original = '$Case -ceq ''primary'' -and $env:GITHUB_ACTIONS -eq ''true'''
-          if (!$harness.Contains($original)) { throw 'Expected existing ETW gate' }
-          $harness = $harness.Replace($original, '$env:GITHUB_ACTIONS -eq ''true''')
-          $script = Join-Path $traceOutput 'test-carrier-factory-system.ps1'
-          Set-Content -LiteralPath $script -Value $harness -Encoding utf8
-          & $script -TestExecutable "$env:RUNNER_TEMP/exact-factory/factory-tests.exe" -RuntimeDirectory "$env:RUNNER_TEMP/exact-factory/runtime" -OutputDirectory $traceOutput -Case $env:NATIVE_CASE
-      - name: Read matching Windows device state after the scenario
-        if: always()
-        run: |
-          $out = Join-Path $env:RUNNER_TEMP 'native-stop-evidence/device-state.txt'
-          "Windows build $(Get-ComputerInfo -Property OsBuildNumber | Select-Object -ExpandProperty OsBuildNumber)" | Set-Content $out
-          $name = 'nelomai|wintun|wireguard|amnezia'
-          $adapters = @(Get-NetAdapter -IncludeHidden | Where-Object { $_.Name -match $name -or $_.InterfaceDescription -match $name })
-          $adapters | Select-Object Name, InterfaceDescription, InterfaceGuid, ifIndex, Status, MediaConnectionState | Format-List | Out-File -Append $out
-          $present = @(Get-PnpDevice -Class Net -PresentOnly | Select-Object -ExpandProperty InstanceId)
-          Get-PnpDevice -Class Net | Where-Object { $_.FriendlyName -match $name -or $_.InstanceId -match $name } | ForEach-Object {
-            [pscustomobject]@{InstanceId=$_.InstanceId; FriendlyName=$_.FriendlyName; Status=$_.Status; Present=$present -contains $_.InstanceId}
-          } | Format-List | Out-File -Append $out
-          foreach ($adapter in $adapters) {
-            Get-NetIPInterface -InterfaceIndex $adapter.ifIndex -ErrorAction SilentlyContinue | Select-Object InterfaceIndex,AddressFamily,ConnectionState | Format-List | Out-File -Append $out
-          }
-          Select-String -LiteralPath "$env:windir/inf/setupapi.dev.log" -Pattern 'SWD\\(WINTUN|WIREGUARD)|nelomai' -Context 1,4 | Select-Object -Last 48 | Out-File -Append $out
-          Get-Content $out
+      - name: Проверить диагностический журнал
+        run: python -m unittest scripts/tests/test_startup_diagnostics.py
+      - name: Собрать только диагностический управляющий слой
+        run: python scripts/windows/build-startup-diagnostic.py
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
-          name: windows-stop-${{ matrix.image }}-${{ matrix.case }}
-          path: ${{ runner.temp }}/native-stop-evidence/
-          if-no-files-found: warn
+          name: nelomai-windows-startup-diagnostic
+          path: startup-diagnostic/delivery/
+          if-no-files-found: error
           retention-days: 7
+  download-diagnostics:
+    if: inputs.download_diagnostics_only && !inputs.startup_diagnostics
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Проверить TLS и SHA-256 двумя curl
+        shell: pwsh
+        run: ./scripts/windows/check-toolchain-download.ps1
+  build:
+    if: ${{ !inputs.download_diagnostics_only && !inputs.startup_diagnostics }}
+    name: Windows x86_64 checks
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Update Rustup trust before toolchain downloads
+        shell: bash
+        run: if command -v rustup >/dev/null; then if [[ "$RUNNER_OS" == macOS ]] && brew list --versions rustup >/dev/null 2>&1; then brew update; brew upgrade rustup; echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"; else rustup self update; fi; fi
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.88.0
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.10'
+      - run: npm ci
+      - name: Проверить интерфейс приложения
+        run: npm test
+      - name: Проверить Windows-службу
+        run: |
+          ./scripts/windows/test-member-file-operations.ps1
+          cargo test --target x86_64-pc-windows-msvc -p nelomai-windows-service
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Где собрать установщик
+        shell: pwsh
+        run: Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value 'Установщик Windows собирается через release.yml. Для подписанного кандидата без публикации выберите sign_candidate.'
