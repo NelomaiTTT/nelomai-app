@@ -797,6 +797,54 @@ fn same_native_close_receipt_and_independent_absence_are_both_required() {
     assert!(p.begin(scope(0)).is_err());
 }
 
+#[test]
+fn closed_rundown_uses_the_captured_original_and_still_requires_absence() {
+    struct DeferredRemoval {
+        original: Identity,
+        log: Rc<Log>,
+        wakeups: usize,
+    }
+    unsafe impl NativeAbsence for DeferredRemoval {
+        fn advance_closed_rundown(&mut self, s: &Scope, original: &Identity) -> Result<()> {
+            assert_eq!(s, &scope(0));
+            assert_eq!(original, &self.original);
+            assert_eq!(self.log.closes.get(), 1);
+            assert!(self.log.close_checks.get() > 0);
+            self.wakeups += 1;
+            Ok(())
+        }
+
+        fn inspect_absence(&mut self, s: &Scope) -> Result<AbsenceFacts> {
+            Ok(AbsenceFacts {
+                scope: s.clone(),
+                matches: if self.wakeups < 2 {
+                    vec![self.original.clone()]
+                } else {
+                    vec![]
+                },
+            })
+        }
+    }
+
+    let (mut p, o, log) = live(0);
+    let mut system = DeferredRemoval {
+        original: o.observe(&scope(0)).unwrap().identity,
+        log: log.clone(),
+        wakeups: 0,
+    };
+    let retired = p.retire(&scope(0)).unwrap();
+    let receipt = retired.original().native_close();
+    let ack = retired.acknowledge_closed(receipt).unwrap();
+    assert!(p.complete_close(ack, &mut system).is_err());
+    assert_eq!(o.snapshot(&context()).unwrap()[0], State::Retiring);
+    assert_eq!(system.wakeups, 1);
+    let retry = p.resume_close(&scope(0)).unwrap();
+    let completed = p.complete_close(retry, &mut system).unwrap();
+    assert_eq!(completed.scope(), &scope(0));
+    assert_eq!(o.snapshot(&context()).unwrap()[0], State::Closed);
+    assert_eq!(log.closes.get(), 1);
+}
+
 fn released_live() -> (
     Producer<Native>,
     Observer<Native>,

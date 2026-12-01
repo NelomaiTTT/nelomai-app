@@ -141,6 +141,22 @@ pub(crate) fn collides(want: &Expected, row: &Interface) -> bool {
         || row.identity.index == want.index
         || row.identity.name.eq_ignore_ascii_case(&want.name)
 }
+
+pub(crate) fn exact_retired_mapping_exists(want: &Expected, table: &[Interface]) -> Result<bool> {
+    validate_expected(want)?;
+    let mut matches = table.iter().filter(|row| {
+        row.identity.guid == want.guid || row.identity.name.eq_ignore_ascii_case(&want.name)
+    });
+    let Some(row) = matches.next() else {
+        return Ok(false);
+    };
+    validate_row(want, row)?;
+    if matches.next().is_some() {
+        return Err(Error::Conflict("retired interface collision"));
+    }
+    Ok(true)
+}
+
 pub(crate) fn validate_interfaces(want: &Expected, seen: &Observed) -> Result<()> {
     for row in [&seen.by_luid, &seen.by_index, &seen.by_guid] {
         validate_row(want, row)?;

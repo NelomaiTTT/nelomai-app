@@ -126,9 +126,15 @@ pub(crate) unsafe trait NativeUniverse<N: OriginalNative> {
 /// actual serialized owner and independently validate current Context. Include
 /// ambiguous/foreign/problem matches, propagate errors; do not call this registry
 /// or Carrier.capture to derive absence. Returned scope is independently bound,
-/// not accepted from JSON. No mutations or successful default implementations.
+/// not accepted from JSON. Absence itself never has a successful default.
 pub(crate) unsafe trait NativeAbsence {
     fn inspect_absence(&mut self, scope: &Scope) -> Result<AbsenceFacts>;
+
+    /// Optional OS rundown request after a verified original close receipt.
+    /// The caller still requires an independent absence census afterward.
+    fn advance_closed_rundown(&mut self, _scope: &Scope, _original: &Identity) -> Result<()> {
+        Ok(())
+    }
 }
 
 struct Attempt {
@@ -806,6 +812,16 @@ impl<N: OriginalNative> Producer<N> {
         let (native, receipt) = self.shared.close_parts(i)?;
         native.verify_close_receipt(&ack.attempt.scope, &receipt)?;
         operation.check()?;
+        let captured = self.shared.slots[i]
+            .held
+            .borrow()
+            .as_ref()
+            .and_then(|held| held.original.as_ref())
+            .map(|original| original.identity.clone());
+        if let Some(identity) = captured.as_ref() {
+            query.advance_closed_rundown(&ack.attempt.scope, identity)?;
+            operation.check()?;
+        }
         absent_facts(
             &ack.attempt.scope,
             query.inspect_absence(&ack.attempt.scope)?,

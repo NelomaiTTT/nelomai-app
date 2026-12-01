@@ -326,32 +326,8 @@ impl PairFactory for WorkerPairFactory {
                             // Same authority as removal; never wake for an
                             // unproven mapping or an already absent interface.
                             journal.borrow_mut().verify()?;
-                            use windows_service::service::{ServiceAccess, ServiceState};
-                            use windows_service::service_manager::{
-                                ServiceManager, ServiceManagerAccess,
-                            };
-                            let manager = ServiceManager::local_computer(
-                                None::<&str>,
-                                ServiceManagerAccess::CONNECT,
-                            )
-                            .map_err(io::Error::other)?;
-                            let service = manager
-                                .open_service(
-                                    "NetSetupSvc",
-                                    ServiceAccess::START | ServiceAccess::QUERY_STATUS,
-                                )
-                                .map_err(io::Error::other)?;
-                            match service.query_status().map_err(io::Error::other)?.current_state {
-                                ServiceState::Running | ServiceState::StartPending => {}
-                                ServiceState::Stopped => match service.start::<&str>(&[]) {
-                                    Ok(()) => {}
-                                    Err(windows_service::Error::Winapi(error))
-                                        if error.raw_os_error()
-                                            == Some(windows_sys::Win32::Foundation::ERROR_SERVICE_ALREADY_RUNNING as i32) => {}
-                                    Err(error) => return Err(io::Error::other(error)),
-                                },
-                                _ => return Err(io::Error::other("worker_cold_cleanup_service")),
-                            }
+                            super::service::wake_network_setup()
+                                .map_err(|error| context("worker_cold_cleanup_service", error))?;
                             journal.borrow_mut().verify()?;
                         }
                     }

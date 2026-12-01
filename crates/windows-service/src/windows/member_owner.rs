@@ -606,13 +606,13 @@ impl<F: PrivateConfig> OriginalMemberPartialCleanupIo for NativeMemberIo<F> {
         {
             return Err(OwnerError::Conflict);
         }
-        Ok(
-            if actual.interface.is_none() && actual.retained_interfaces.is_empty() {
-                PartialStopProgress::Complete
-            } else {
-                PartialStopProgress::ExactRundown
-            },
-        )
+        if actual.interface.is_none() && actual.retained_interfaces.is_empty() {
+            return Ok(PartialStopProgress::Complete);
+        }
+        // The original service is deleted and its process is gone. Let Windows
+        // retire the residual mapping before the existing absence checks.
+        super::service::wake_network_setup().map_err(|_| OwnerError::Native)?;
+        Ok(PartialStopProgress::ExactRundown)
     }
     fn stop_partial_original(
         &mut self,
@@ -641,6 +641,7 @@ impl<F: PrivateConfig> OriginalMemberPartialCleanupIo for NativeMemberIo<F> {
             Option<InterfaceProof>,
             Option<InterfaceProof>,
         )> = None;
+        let mut requested_network_setup = false;
         loop {
             if std::time::Instant::now() >= deadline {
                 #[cfg(all(windows, test))]
@@ -735,6 +736,11 @@ impl<F: PrivateConfig> OriginalMemberPartialCleanupIo for NativeMemberIo<F> {
             if actual.interface.is_none() && actual.retained_interfaces.is_empty() {
                 return Ok(()); // Final stable absence/current/CAS checks remain in MemberOwner.
             }
+            if !requested_network_setup {
+                super::service::wake_network_setup().map_err(|_| OwnerError::Native)?;
+                requested_network_setup = true;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             std::thread::sleep(remaining.min(std::time::Duration::from_millis(100)));
         }
     }
