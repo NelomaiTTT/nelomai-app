@@ -140,7 +140,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: "${{ fromJSON(inputs.release_scope == 'android' && '[{\"platform\":\"android\",\"architecture\":\"aarch64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"aarch64-linux-android\"}]' || inputs.release_scope == 'desktop' && '[{\"platform\":\"linux\",\"architecture\":\"x86_64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"x86_64-unknown-linux-gnu\"},{\"platform\":\"windows\",\"architecture\":\"x86_64\",\"runner\":\"windows-latest\",\"rust_target\":\"x86_64-pc-windows-msvc\"},{\"platform\":\"macos\",\"architecture\":\"aarch64\",\"runner\":\"macos-15\",\"rust_target\":\"aarch64-apple-darwin\"}]' || '[{\"platform\":\"linux\",\"architecture\":\"x86_64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"x86_64-unknown-linux-gnu\"},{\"platform\":\"windows\",\"architecture\":\"x86_64\",\"runner\":\"windows-latest\",\"rust_target\":\"x86_64-pc-windows-msvc\"},{\"platform\":\"macos\",\"architecture\":\"aarch64\",\"runner\":\"macos-15\",\"rust_target\":\"aarch64-apple-darwin\"},{\"platform\":\"android\",\"architecture\":\"aarch64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"aarch64-linux-android\"}]') }}"
+        include: "${{ fromJSON(inputs.release_scope == 'android' && '[{\"platform\":\"android\",\"architecture\":\"aarch64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"aarch64-linux-android\"}]' || inputs.release_scope == 'desktop' && '[{\"platform\":\"linux\",\"architecture\":\"x86_64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"x86_64-unknown-linux-gnu\"},{\"platform\":\"windows\",\"architecture\":\"x86_64\",\"runner\":\"windows-latest\",\"rust_target\":\"x86_64-pc-windows-msvc\"},{\"platform\":\"macos\",\"architecture\":\"aarch64\",\"runner\":\"macos-26\",\"rust_target\":\"aarch64-apple-darwin\"}]' || '[{\"platform\":\"linux\",\"architecture\":\"x86_64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"x86_64-unknown-linux-gnu\"},{\"platform\":\"windows\",\"architecture\":\"x86_64\",\"runner\":\"windows-latest\",\"rust_target\":\"x86_64-pc-windows-msvc\"},{\"platform\":\"macos\",\"architecture\":\"aarch64\",\"runner\":\"macos-26\",\"rust_target\":\"aarch64-apple-darwin\"},{\"platform\":\"android\",\"architecture\":\"aarch64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"aarch64-linux-android\"}]') }}"
     runs-on: "${{ matrix.runner }}"
     env:
       PLATFORM: "${{ matrix.platform }}"
@@ -318,7 +318,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: "${{ fromJSON(inputs.release_scope == 'android' && '[{\"platform\":\"android\",\"architecture\":\"aarch64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"aarch64-linux-android\"}]' || inputs.release_scope == 'desktop' && '[{\"platform\":\"linux\",\"architecture\":\"x86_64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"x86_64-unknown-linux-gnu\"},{\"platform\":\"windows\",\"architecture\":\"x86_64\",\"runner\":\"windows-2022\",\"rust_target\":\"x86_64-pc-windows-msvc\"},{\"platform\":\"macos\",\"architecture\":\"aarch64\",\"runner\":\"macos-15\",\"rust_target\":\"aarch64-apple-darwin\"}]' || '[{\"platform\":\"linux\",\"architecture\":\"x86_64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"x86_64-unknown-linux-gnu\"},{\"platform\":\"windows\",\"architecture\":\"x86_64\",\"runner\":\"windows-2022\",\"rust_target\":\"x86_64-pc-windows-msvc\"},{\"platform\":\"macos\",\"architecture\":\"aarch64\",\"runner\":\"macos-15\",\"rust_target\":\"aarch64-apple-darwin\"},{\"platform\":\"android\",\"architecture\":\"aarch64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"aarch64-linux-android\"}]') }}"
+        include: "${{ fromJSON(inputs.release_scope == 'android' && '[{\"platform\":\"android\",\"architecture\":\"aarch64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"aarch64-linux-android\"}]' || inputs.release_scope == 'desktop' && '[{\"platform\":\"linux\",\"architecture\":\"x86_64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"x86_64-unknown-linux-gnu\"},{\"platform\":\"windows\",\"architecture\":\"x86_64\",\"runner\":\"windows-2022\",\"rust_target\":\"x86_64-pc-windows-msvc\"},{\"platform\":\"macos\",\"architecture\":\"aarch64\",\"runner\":\"macos-26\",\"rust_target\":\"aarch64-apple-darwin\"}]' || '[{\"platform\":\"linux\",\"architecture\":\"x86_64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"x86_64-unknown-linux-gnu\"},{\"platform\":\"windows\",\"architecture\":\"x86_64\",\"runner\":\"windows-2022\",\"rust_target\":\"x86_64-pc-windows-msvc\"},{\"platform\":\"macos\",\"architecture\":\"aarch64\",\"runner\":\"macos-26\",\"rust_target\":\"aarch64-apple-darwin\"},{\"platform\":\"android\",\"architecture\":\"aarch64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"aarch64-linux-android\"}]') }}"
     runs-on: "${{ matrix.runner }}"
     env:
       ROOT_SHA256: "${{ needs.sign.outputs.root_sha256 }}"
@@ -417,7 +417,7 @@ jobs:
       - "native_packages"
       - "sign"
     environment: "release-candidate-finalization"
-    runs-on: "macos-15"
+    runs-on: "macos-26"
     env:
       ROOT_SHA256: "${{ needs.sign.outputs.root_sha256 }}"
       NELOMAI_MACOS_SIGNER_SHA1: "${{ vars.NELOMAI_MACOS_SIGNER_SHA1 }}"

@@ -352,7 +352,7 @@ class MacosCandidateWorkflowTest(unittest.TestCase):
                     self.assertEqual(step['if'], "matrix.platform == 'macos'")
                     from scripts.tests.test_release_workflow import ReleaseWorkflowTest
                     from types import SimpleNamespace
-                    for scope, expected in (('android', []), ('desktop', ['macos-15']), ('all', ['macos-15'])):
+                    for scope, expected in (('android', []), ('desktop', ['macos-26']), ('all', ['macos-26'])):
                         matrix = ReleaseWorkflowTest().expression(
                             job['strategy']['matrix']['include'], mode='sign_candidate',
                             context={'inputs': SimpleNamespace(release_scope=scope)})
