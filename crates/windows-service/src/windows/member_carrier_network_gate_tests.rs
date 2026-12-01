@@ -2058,6 +2058,54 @@ fn carrier_route_owner_publishes_the_complete_plan_and_stops_an_interrupted_star
     assert_eq!(routes.rows, target);
     assert_eq!(journal.1.len(), 2);
 
+    let mut running = record.clone();
+    running.phase = pair::Phase::Running;
+    running.active = Some(Slot::A);
+    running.operation = Some(pair::Operation::Attach(Slot::B));
+    let network = running.network.as_mut().unwrap();
+    network.current = network.pending.clone().unwrap();
+    let reserve_route = route("192.0.2.12/32", 20, 10, Some("192.0.2.1"));
+    network
+        .pending
+        .as_mut()
+        .unwrap()
+        .routes
+        .push(reserve_route.clone());
+    let mut paired_target = target.clone();
+    paired_target.push(NetworkValue::Route(reserve_route));
+    let mut owner = NetworkOwner::recover(
+        Routes {
+            rows: target.clone(),
+            ..Routes::default()
+        },
+        Journal(running.clone(), Vec::new()),
+        journal.1[1].clone(),
+    )
+    .unwrap();
+    owner.select(Slot::A, paired_target.clone()).unwrap();
+    let (routes, published) = owner.into_parts();
+    assert_eq!(routes.rows, paired_target);
+    assert_eq!(published.1.len(), 2);
+
+    // Missing acknowledged rows must abort before installing any reserve
+    // route or replacing the complete, previously published journal.
+    let surviving = target[..1].to_vec();
+    let mut owner = NetworkOwner::recover(
+        Routes {
+            rows: surviving.clone(),
+            ..Routes::default()
+        },
+        Journal(running, Vec::new()),
+        journal.1[1].clone(),
+    )
+    .unwrap();
+    assert!(owner.select(Slot::A, paired_target).is_err());
+    assert_eq!(owner.excluded_routes().len(), target.len());
+    let (routes, published) = owner.into_parts();
+    assert_eq!(routes.rows, surviving);
+    assert_eq!(routes.writes, 0);
+    assert!(published.1.is_empty());
+
     // Two writes were attempted and later entries were never dispatched. The
     // rollback still has to publish the complete protected plan to the gate.
     let mut owner = NetworkOwner::fresh(

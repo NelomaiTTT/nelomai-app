@@ -986,6 +986,14 @@ fn validate_absence_table(targets: &[AbsenceTarget], rows: &[Interface]) -> Resu
             .iter()
             .any(|t| row.identity.guid == t.guid || row.identity.name.eq_ignore_ascii_case(&t.name))
         {
+            #[cfg(all(test, windows))]
+            eprintln!(
+                "actual native absence MIB collision index={} guid_match={} name_match={} role_flags={}",
+                row.identity.index,
+                targets.iter().any(|target| target.guid == row.identity.guid),
+                targets.iter().any(|target| row.identity.name.eq_ignore_ascii_case(&target.name)),
+                row.role_flags,
+            );
             return Err(Error::Conflict("name/GUID present in MIB"));
         }
     }

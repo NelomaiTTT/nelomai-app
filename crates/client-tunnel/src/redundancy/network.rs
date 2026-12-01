@@ -995,7 +995,8 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
     ) -> io::Result<(T, bool)> {
         let keys: Vec<_> = expected.iter().map(NetworkValue::key).collect();
         let windows = keys.iter().any(ResourceKey::is_windows_route);
-        let previous = if windows {
+        let whole_windows_plan = windows && self.store.uses_whole_windows_route_plan();
+        let previous = if windows && !whole_windows_plan {
             let mut checkpoint = self.journal.clone();
             let observed: HashSet<_> = keys.iter().filter(|key| key.is_windows_route()).collect();
             if checkpoint
@@ -1051,6 +1052,15 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         };
         if matches.len() != keys.len() {
             return Err(invalid());
+        }
+        if whole_windows_plan {
+            // The native gate checks its own ACKs against the exact plan. A
+            // mismatch aborts without dropping rows from the protected plan.
+            return matches
+                .into_iter()
+                .all(|matched| matched)
+                .then_some((snapshot, true))
+                .ok_or_else(conflict);
         }
         if let Some(previous) = previous {
             self.journal = previous;
