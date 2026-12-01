@@ -755,6 +755,10 @@ pub(crate) mod native {
         expected: Option<Vec<u8>>,
     }
     impl<G: NativeNetworkEffectGate> NetworkJournalStore for RouteJournal<G> {
+        fn uses_whole_windows_route_plan(&self) -> bool {
+            true
+        }
+
         fn save(&mut self, journal: &NetworkJournal) -> io::Result<()> {
             let pins = self.pins.clone();
             pins.inspect(&Effect::PublishNetwork(journal), |_| {

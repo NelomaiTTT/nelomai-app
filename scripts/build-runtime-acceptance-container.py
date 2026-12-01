@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -357,12 +358,22 @@ def package_desktop(staged, output, public_key, platform, architecture, *, root=
         intermediate.mkdir()
         subprocess.run([str(matches[0]), "--appimage-extract"], cwd=intermediate, check=True, stdout=subprocess.DEVNULL)
         restore_linux_signed_payload(intermediate, staged, public_key, architecture)
+        app_dir = intermediate / "squashfs-root"
+        # Extraction can leave the AppDir accessible only to the build user.
+        # Make it traversable without changing modes of the signed payload files.
+        for directory, _, _ in os.walk(app_dir):
+            path = Path(directory)
+            path.chmod(stat.S_IMODE(path.stat().st_mode) | 0o555)
+        for name in ("AppRun", "AppRun.wrapped"):
+            launcher = app_dir / name
+            if not launcher.is_symlink() and launcher.is_file():
+                launcher.chmod(stat.S_IMODE(launcher.stat().st_mode) | 0o555)
         plugin = output / "tools-cache/tauri/linuxdeploy-plugin-appimage.AppImage"
         if not plugin.is_file():
             raise ValueError("Tauri AppImage output plugin is unavailable for immutable payload packing")
         # Invoke only the output plugin: running linuxdeploy again would patch
         # RPATHs again. The installed launcher supplies the trusted library path.
-        subprocess.run([str(plugin), "--appimage-extract-and-run", "--appdir", str(intermediate / "squashfs-root")],
+        subprocess.run([str(plugin), "--appimage-extract-and-run", "--appdir", str(app_dir)],
             env={**environment, "APPIMAGE_EXTRACT_AND_RUN": "1", "ARCH": architecture,
                  "OUTPUT": str(package), "VERSION": manifest['container_version']}, cwd=output, check=True)
         subprocess.run([str(package), "--appimage-extract"], cwd=extracted, check=True, stdout=subprocess.DEVNULL)

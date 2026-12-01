@@ -291,6 +291,13 @@ pub trait NetworkSystem {
     }
 }
 pub trait NetworkJournalStore {
+    /// The native Windows carrier store verifies the complete protected plan
+    /// against its separate, same-owner kernel acknowledgements. Other
+    /// Windows owners persist per-route receipts in this journal.
+    fn uses_whole_windows_route_plan(&self) -> bool {
+        false
+    }
+
     /// A bounded store can check that a Windows route plan leaves room for a
     /// compensating native delete before the owner changes the FIB.
     fn check_windows_cleanup_capacity(&self, _checkpoint: NetworkJournal) -> io::Result<()> {
@@ -1359,16 +1366,19 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         // An initial Windows bypass can outlive the worker. Keep its
         // acknowledged creation recoverable before dispatching another write.
         let target_has_windows_routes = values.iter().any(|value| value.key().is_windows_route());
-        let starting_windows_routes = self.journal.active.is_none() && target_has_windows_routes;
+        let journal_windows_receipts = !self.store.uses_whole_windows_route_plan();
+        let starting_windows_routes =
+            journal_windows_receipts && self.journal.active.is_none() && target_has_windows_routes;
         // Refresh and compensation must checkpoint the release of previously
         // owned Windows rows even if another writer immediately reinserts one.
         let journal_each_write = journal_each_write
             || starting_windows_routes
-            || self
-                .journal
-                .owned
-                .iter()
-                .any(|entry| entry.current.key().is_windows_route());
+            || (journal_windows_receipts
+                && self
+                    .journal
+                    .owned
+                    .iter()
+                    .any(|entry| entry.current.key().is_windows_route()));
         let reconciled = self.reconcile_missing_routes()?;
         let preflight_error = |error| {
             if reconciled {
@@ -1468,7 +1478,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                     .any(|entry| entry.current.key().is_windows_route()),
         });
         check_deadline(deadline)?;
-        if target_has_windows_routes && !self.journal.stopping {
+        if journal_windows_receipts && target_has_windows_routes && !self.journal.stopping {
             let mut checkpoint = pending.clone();
             checkpoint.owned = target.clone();
             self.store
@@ -1847,7 +1857,10 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         live: bool,
     ) -> io::Result<()> {
         let (started, unstarted) = changes.split_at(attempted);
-        if !unstarted.is_empty() {
+        // The native carrier checks the complete plan against its own record.
+        // Keep that plan for compensation and a later Stop, while reversing
+        // only the writes actually attempted below.
+        if !unstarted.is_empty() && !self.store.uses_whole_windows_route_plan() {
             let started_keys: HashSet<_> = started.iter().map(|change| &change.key).collect();
             let pending = self.journal.pending.as_mut().expect("transition pending");
             pending
@@ -2179,7 +2192,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             }
             let before = prior.get(&key).copied();
             let after = planned.get(&key).copied();
-            if key.is_windows_route() {
+            if key.is_windows_route() && !self.store.uses_whole_windows_route_plan() {
                 match (before, after) {
                     (Some(before), None) if guarded_deletes => owned.push(before.clone()),
                     (Some(before), Some(after)) if before == after => owned.push(before.clone()),
