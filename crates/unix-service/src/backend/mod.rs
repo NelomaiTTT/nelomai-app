@@ -6,6 +6,8 @@ mod kernel_rebind;
 mod linux;
 #[cfg(any(target_os = "linux", test))]
 mod linux_diagnostics;
+#[cfg(test)]
+mod linux_killswitch;
 #[cfg(any(target_os = "linux", test))]
 mod linux_owner;
 #[cfg(test)]
