@@ -3176,6 +3176,109 @@ fn worker_factory_repeats_stop_after_initial_interface_checkpoint_failure() {
     assert!(failures.is_empty(), "repeated Stop failed: {failures:?}");
 }
 
+// Run in the SYSTEM factory harness after the legacy A/B/C child exits. The
+// full Stop latency requirement follows the factory shipped by run_engine_mode.
+pub(in crate::windows) fn check_hot_pair_stop_budget() {
+    let fixture = Fixture::new_worker_modules().expect("signed private worker runtime fixture");
+    let mut actor = CompositeBackend::new(
+        RuntimeSlot::Latest,
+        SingleStopped,
+        fixture.worker_factory().unwrap(),
+    )
+    .unwrap();
+    let scope = SessionScope {
+        runtime: RuntimeSlot::Latest,
+        runtime_generation: 2,
+        session_id: format!("7ef40208-0000-4000-8000-{:012x}", std::process::id()),
+        connection_generation: 1,
+    };
+    let primary = Member {
+        slot: Slot::A,
+        lease_id: "22222222-2222-4222-8222-222222222222".into(),
+        configuration: TunnelConfiguration::new("[Interface]\nPrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nAddress = 10.7.0.2/32\n[Peer]\nPublicKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\nAllowedIPs = 198.51.100.0/24\nEndpoint = 192.0.2.1:51820\n".into()),
+        probe: RedundantHealthProbe {
+            kind: HealthProbeKind::DnsA,
+            target_ipv4: "198.51.100.53".parse().unwrap(),
+            query_name: "example.com".into(),
+            timeout_ms: 2000,
+        },
+    };
+    let standby = Member {
+        slot: Slot::B,
+        lease_id: "33333333-3333-4333-8333-333333333333".into(),
+        configuration: TunnelConfiguration::new(
+            primary
+                .configuration
+                .expose()
+                .replace(
+                    "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                    "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=",
+                )
+                .replace(
+                    "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+                    "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=",
+                )
+                .replace("192.0.2.1:51820", "192.0.2.2:51820"),
+        ),
+        probe: primary.probe.clone(),
+    };
+    let started = actor
+        .redundant(Command::Start {
+            scope: scope.clone(),
+            primary,
+            role_generation: 1,
+            membership_generation: 1,
+            warm_stop_v1: true,
+            options: DesktopTunnelOptions::default(),
+        })
+        .expect("actual worker Start A");
+    assert_eq!(started.session.phase, SessionPhase::Running);
+    let attached = actor.redundant(Command::Attach {
+        scope: scope.clone(),
+        member: standby,
+        expected_revision: started.session.local_revision,
+        expected_network_epoch: started.session.network_epoch,
+        expected_membership_generation: started.session.membership_generation,
+        membership_generation: 2,
+    });
+    let (_, worker) = observe_worker(None).expect("original worker process");
+    let state = super::member_carrier_factory_test_os::state().unwrap();
+    let record: super::member_worker::Record = serde_json::from_slice(
+        &std::fs::read(state.join("nelomai-redundant-worker.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record.scope, scope);
+    let interface = record.interface.expect("original worker MIB identity");
+    assert!(!super::member_worker::absent(record.requested_guid, Some(interface)).unwrap());
+
+    let stop = || Command::Stop {
+        scope: scope.clone(),
+    };
+    let stop_at = Instant::now();
+    let stopped = actor.redundant(stop());
+    let elapsed = stop_at.elapsed();
+    eprintln!(
+        "actual worker A+B full Stop elapsed_ms={}",
+        elapsed.as_millis()
+    );
+    let attached = attached.expect("actual worker Attach B");
+    assert_eq!(attached.session.phase, SessionPhase::Running);
+    assert_eq!(attached.session.installed, [true; 2]);
+    let stopped = stopped.expect("actual worker Stop A+B");
+    assert_eq!(stopped.session.phase, SessionPhase::Stopped);
+    assert!(!stopped.cleanup_pending);
+    assert_eq!(
+        unsafe { WaitForSingleObject(worker.as_raw_handle(), 0) },
+        WAIT_OBJECT_0
+    );
+    assert!(super::member_worker::absent(record.requested_guid, Some(interface)).unwrap());
+    assert_eq!(actor.redundant(stop()).unwrap(), stopped);
+    assert!(
+        elapsed <= Duration::from_secs(5),
+        "actual worker A+B full Stop exceeded five seconds: {elapsed:?}"
+    );
+}
+
 #[test]
 #[ignore = "requires elevated Windows and a private signed worker runtime fixture"]
 fn cold_recovery_retires_interrupted_pre_adapter_rejection() {

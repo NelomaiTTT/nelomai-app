@@ -221,6 +221,9 @@ fn carrier_factory_selects_new_path_for_supported_pair() {
         }) {
             println!("{line}");
         }
+        if case == "hot-pair-stop" {
+            super::super::member_worker_factory_native_tests::check_hot_pair_stop_budget();
+        }
         completed += 1;
     }
     let expected = match selected.as_deref() {
@@ -772,6 +775,7 @@ fn carrier_factory_actual_cold_child() {
                 absent, [true; 2],
                 "exact original A+B MIB absence not confirmed"
             );
+            assert!(first_absent.into_iter().all(|elapsed| elapsed.is_some()));
         }
         if metrics_partial {
             // The same retained owner has attempted real Stop. A later C failure
@@ -1537,15 +1541,6 @@ fn carrier_factory_actual_cold_child() {
                     "cold repeat Stop changed its predecessor journal"
                 );
             }
-        }
-        if let Some((first_absent, _)) = hot_pair_removal {
-            // Collect full cleanup and repeat-Start evidence before the red
-            // acceptance gate. This is a test requirement, not a native ACK.
-            assert!(
-                first_absent.into_iter().all(|elapsed| elapsed
-                    .is_some_and(|elapsed| elapsed <= std::time::Duration::from_secs(5))),
-                "exact A+B MIB absence exceeded the 5-second full Stop budget"
-            );
         }
     } else {
         match stopped {
