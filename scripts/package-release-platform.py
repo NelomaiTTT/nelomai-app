@@ -28,7 +28,7 @@ def main():
     parser.add_argument("--mode", choices=("build_only", "sign_candidate"), default="build_only")
     parser.add_argument("--ndk", type=Path)
     parser.add_argument("--include-acceptance", action="store_true", help="Also build explicit diagnostic test inputs")
-    parser.add_argument("--scope", choices=("all", "android"), default="all")
+    parser.add_argument("--scope", choices=("all", "android", "desktop"), default="all")
     args = parser.parse_args()
     if (args.platform, args.architecture) not in builder.gates.release_targets(args.scope):
         raise ValueError("package target outside release scope")

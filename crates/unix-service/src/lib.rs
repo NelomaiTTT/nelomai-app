@@ -1,8 +1,11 @@
 mod backend;
 mod config;
+mod forward_nat;
 mod process;
 mod routes;
 mod socket;
+
+pub mod member_network;
 
 use async_trait::async_trait;
 pub use backend::PlatformBackend;
@@ -10,12 +13,21 @@ pub use config::{
     parse_configuration, Awg3Parameters, ConfigurationError, Endpoint, ParsedConfiguration,
     ParsedPeer, SecretKey,
 };
+use nelomai_client_tunnel::redundancy::{
+    engine_channel,
+    protocol::{Command, Snapshot},
+    session::SessionPhase,
+};
 use nelomai_client_tunnel::{
     DesktopTunnelOptions, TunnelCapabilities, TunnelController, TunnelError, TunnelMetrics,
     TunnelPlatform, TunnelStartRequest, TunnelStatus,
 };
+#[cfg(target_os = "macos")]
+use nelomai_client_tunnel::{StallRebindGuard, WakeDispatchGuard, WAKE_DISPATCH_DEFERRED};
 pub use nelomai_contracts::dispatcher;
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
+pub use socket::serve_dispatcher_lifecycle_one;
 pub use socket::{
     bind_listener, dispatcher_exchange, peer_identity, peer_uid, prepare_runtime_directory,
     recover_dispatcher, serve_dispatcher_one, serve_one, UnixSocketTransport,
@@ -29,8 +41,9 @@ pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
 pub const DEFAULT_SOCKET_PATH: &str = "/var/run/nelomai/tunnel.sock";
 pub const DISPATCHER_SOCKET_PATH: &str = "/var/run/nelomai/dispatcher.sock";
 
-/// The engine owns product behavior; the dispatcher owns sockets and process
-/// lifecycle. EOF is a cleanup request, not permission to leave a tunnel alive.
+/// Compatibility loop for borrowed readers. Production uses
+/// `run_timed_engine_channel` so idle control input cannot suspend health ticks.
+/// EOF is a cleanup request, not permission to leave a tunnel alive.
 pub fn run_engine_channel<B: ServiceTunnelBackend>(
     reader: &mut impl std::io::Read,
     writer: &mut impl std::io::Write,
@@ -41,9 +54,9 @@ pub fn run_engine_channel<B: ServiceTunnelBackend>(
         let frame = match d::read_frame(reader, MAX_FRAME_SIZE) {
             Ok(frame) => frame,
             Err(error) => {
-                let _ = handler.handle(Request::stop());
+                let cleanup = handler.shutdown().map_err(std::io::Error::other);
                 return if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                    Ok(())
+                    cleanup
                 } else {
                     Err(error)
                 };
@@ -58,10 +71,10 @@ pub fn run_engine_channel<B: ServiceTunnelBackend>(
         {
             Some("ready") => d::encode_frame(&serde_json::json!({"engine_ready":true}))?,
             Some("stop") => {
-                let response = handler.handle(Request::stop());
-                d::encode_frame(
-                    &serde_json::json!({"engine_stopped": response.ok && response.state == Some(ServiceTunnelState::Stopped)}),
-                )?
+                // Dispatcher process teardown has explicit force-shutdown
+                // authority; an ordinary product Stop does not.
+                let stopped = handler.shutdown().is_ok();
+                d::encode_frame(&serde_json::json!({"engine_stopped": stopped}))?
             }
             _ => {
                 let response = decode_request(&frame)
@@ -75,6 +88,18 @@ pub fn run_engine_channel<B: ServiceTunnelBackend>(
     }
 }
 
+/// Run the existing engine process with a single owned control-input reader.
+/// The caller must exit the process after return: the shared channel's detached
+/// reader may still be blocked on its process-owned pipe. This is Unix-only
+/// integration; Windows primitive replies require separate single-reader routing.
+pub fn run_timed_engine_channel<B: ServiceTunnelBackend, R: std::io::Read + Send + 'static>(
+    reader: R,
+    writer: &mut impl std::io::Write,
+    handler: &mut TunnelRequestHandler<B>,
+) -> std::io::Result<()> {
+    engine_channel::run_engine_channel(reader, writer, handler)
+}
+
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServiceTunnelState {
@@ -86,6 +111,28 @@ pub enum ServiceTunnelState {
     Failed,
 }
 
+/// Read-only evidence for a probe on an ordinary macOS tunnel. The socket
+/// identity distinguishes a restarted worker even when macOS reuses utunN.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MacosProbePath {
+    pub interface: String,
+    pub index: u32,
+    pub socket_device: u64,
+    pub socket_inode: u64,
+    pub sent_ip_packets: u64,
+    pub received_ip_packets: u64,
+}
+
+impl MacosProbePath {
+    pub fn same_tunnel(&self, other: &Self) -> bool {
+        self.interface == other.interface
+            && self.index == other.index
+            && self.socket_device == other.socket_device
+            && self.socket_inode == other.socket_inode
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Response {
@@ -93,12 +140,18 @@ pub struct Response {
     pub ok: bool,
     pub state: Option<ServiceTunnelState>,
     pub service_version: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desktop_redundancy_v1: bool,
     #[serde(default)]
     pub physical_network_fingerprint: Option<String>,
     #[serde(default)]
     pub metrics: Option<TunnelMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_probe_path: Option<MacosProbePath>,
     #[serde(default)]
     pub diagnostics: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redundancy: Option<Snapshot>,
     pub error_code: Option<String>,
 }
 
@@ -109,9 +162,12 @@ impl Response {
             ok: true,
             state,
             service_version: None,
+            desktop_redundancy_v1: false,
             physical_network_fingerprint: None,
             metrics: None,
+            macos_probe_path: None,
             diagnostics: None,
+            redundancy: None,
             error_code: None,
         }
     }
@@ -122,21 +178,31 @@ impl Response {
             ok: false,
             state: None,
             service_version: None,
+            desktop_redundancy_v1: false,
             physical_network_fingerprint: None,
             metrics: None,
+            macos_probe_path: None,
             diagnostics: None,
+            redundancy: None,
             error_code: Some(error_code.into()),
         }
     }
 }
 
 pub enum Request {
+    Redundant {
+        protocol_version: u16,
+        request: Command,
+    },
     Start {
         protocol_version: u16,
         configuration: Zeroizing<String>,
         options: DesktopTunnelOptions,
     },
     Stop {
+        protocol_version: u16,
+    },
+    StopIfUnowned {
         protocol_version: u16,
     },
     Status {
@@ -161,6 +227,28 @@ pub enum Request {
 }
 
 impl Request {
+    #[cfg(target_os = "macos")]
+    pub fn allows_wake_dispatch(&self) -> bool {
+        matches!(
+            self,
+            Self::Start { .. }
+                | Self::StopIfUnowned { .. }
+                | Self::Redundant {
+                    request: Command::Start { .. }
+                        | Command::Attach { .. }
+                        | Command::StageCandidate { .. }
+                        | Command::RetireInactive { .. }
+                        | Command::RemoveStandby { .. }
+                        | Command::CommitCandidate { .. }
+                        | Command::ConfirmRole { .. }
+                        | Command::RefreshSplitTunnel { .. }
+                        | Command::PrepareStop { .. }
+                        | Command::PrepareRecoveryStop { .. },
+                    ..
+                }
+        )
+    }
+
     pub fn start(configuration: String) -> Self {
         Self::start_with_options(configuration, DesktopTunnelOptions::default())
     }
@@ -175,6 +263,12 @@ impl Request {
 
     pub fn stop() -> Self {
         Self::Stop {
+            protocol_version: PROTOCOL_VERSION,
+        }
+    }
+
+    pub fn stop_if_unowned() -> Self {
+        Self::StopIfUnowned {
             protocol_version: PROTOCOL_VERSION,
         }
     }
@@ -218,10 +312,14 @@ impl Request {
 
     pub fn protocol_version(&self) -> u16 {
         match self {
+            Self::Redundant {
+                protocol_version, ..
+            } => *protocol_version,
             Self::Start {
                 protocol_version, ..
             }
             | Self::Stop { protocol_version }
+            | Self::StopIfUnowned { protocol_version }
             | Self::Status { protocol_version }
             | Self::Version { protocol_version }
             | Self::PhysicalNetworkFingerprint { protocol_version }
@@ -237,6 +335,13 @@ impl Request {
 impl fmt::Debug for Request {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Redundant {
+                protocol_version, ..
+            } => formatter
+                .debug_struct("Redundant")
+                .field("protocol_version", protocol_version)
+                .field("request", &"<redacted>")
+                .finish(),
             Self::Start {
                 protocol_version,
                 options,
@@ -246,6 +351,10 @@ impl fmt::Debug for Request {
                 .field("protocol_version", protocol_version)
                 .field("configuration", &"<redacted>")
                 .field("options", options)
+                .finish(),
+            Self::StopIfUnowned { protocol_version } => formatter
+                .debug_struct("StopIfUnowned")
+                .field("protocol_version", protocol_version)
                 .finish(),
             Self::Stop { protocol_version } => formatter
                 .debug_struct("Stop")
@@ -286,6 +395,11 @@ impl fmt::Debug for Request {
 #[derive(Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum RequestRef<'a> {
+    Redundant {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+        request: &'a Command,
+    },
     Start {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
@@ -293,6 +407,10 @@ enum RequestRef<'a> {
         options: &'a DesktopTunnelOptions,
     },
     Stop {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+    },
+    StopIfUnowned {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
     },
@@ -329,6 +447,13 @@ impl Serialize for Request {
         S: serde::Serializer,
     {
         match self {
+            Self::Redundant {
+                protocol_version,
+                request,
+            } => RequestRef::Redundant {
+                protocol_version: *protocol_version,
+                request,
+            },
             Self::Start {
                 protocol_version,
                 configuration,
@@ -337,6 +462,9 @@ impl Serialize for Request {
                 protocol_version: *protocol_version,
                 configuration,
                 options,
+            },
+            Self::StopIfUnowned { protocol_version } => RequestRef::StopIfUnowned {
+                protocol_version: *protocol_version,
             },
             Self::Stop { protocol_version } => RequestRef::Stop {
                 protocol_version: *protocol_version,
@@ -373,6 +501,11 @@ impl Serialize for Request {
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum RequestOwned {
+    Redundant {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+        request: Command,
+    },
     Start {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
@@ -381,6 +514,10 @@ enum RequestOwned {
         options: DesktopTunnelOptions,
     },
     Stop {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+    },
+    StopIfUnowned {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
     },
@@ -417,6 +554,13 @@ impl<'de> Deserialize<'de> for Request {
         D: serde::Deserializer<'de>,
     {
         Ok(match RequestOwned::deserialize(deserializer)? {
+            RequestOwned::Redundant {
+                protocol_version,
+                request,
+            } => Self::Redundant {
+                protocol_version,
+                request,
+            },
             RequestOwned::Start {
                 protocol_version,
                 configuration,
@@ -427,6 +571,9 @@ impl<'de> Deserialize<'de> for Request {
                 options,
             },
             RequestOwned::Stop { protocol_version } => Self::Stop { protocol_version },
+            RequestOwned::StopIfUnowned { protocol_version } => {
+                Self::StopIfUnowned { protocol_version }
+            }
             RequestOwned::Status { protocol_version } => Self::Status { protocol_version },
             RequestOwned::Version { protocol_version } => Self::Version { protocol_version },
             RequestOwned::PhysicalNetworkFingerprint { protocol_version } => {
@@ -469,10 +616,19 @@ pub enum ServiceError {
     InvalidRequest,
     #[error("IPC client is not authorized")]
     UnauthorizedClient,
+    #[error("IPC client is not authorized")]
+    BrokerRejected(nelomai_contracts::dispatcher::BrokerDenial),
+    #[error("dispatcher exchange timed out")]
+    DispatcherTimeout,
+    #[error("dispatcher is busy")]
+    DispatcherBusy,
     #[error("service protocol version is unsupported")]
     UnsupportedProtocol,
     #[error("WireGuard configuration is invalid")]
     InvalidConfiguration,
+    #[cfg(target_os = "macos")]
+    #[error("macOS recovery command was deferred before helper dispatch")]
+    WakeDispatchDeferred,
     #[error("tunnel helper is unavailable: {0}")]
     Backend(String),
 }
@@ -483,9 +639,12 @@ impl ServiceError {
             Self::FrameTooLarge => "frame_too_large",
             Self::TruncatedFrame => "truncated_frame",
             Self::InvalidRequest => "invalid_request",
-            Self::UnauthorizedClient => "unauthorized_client",
+            Self::UnauthorizedClient | Self::BrokerRejected(_) => "unauthorized_client",
+            Self::DispatcherTimeout | Self::DispatcherBusy => "service_unavailable",
             Self::UnsupportedProtocol => "unsupported_protocol",
             Self::InvalidConfiguration => "invalid_configuration",
+            #[cfg(target_os = "macos")]
+            Self::WakeDispatchDeferred => WAKE_DISPATCH_DEFERRED,
             Self::Backend(code) => stable_route_error_code(code).unwrap_or("service_unavailable"),
         }
     }
@@ -495,6 +654,7 @@ fn stable_route_error_code(code: &str) -> Option<&'static str> {
     Some(match code {
         "route_plan_too_large" => "route_plan_too_large",
         "route_conflict" => "route_conflict",
+        "network_route_ownership_unconfirmed" => "network_route_ownership_unconfirmed",
         "route_state_too_large" => "route_state_too_large",
         "route_state_invalid" => "route_state_invalid",
         "route_state_read_failed" => "route_state_read_failed",
@@ -548,6 +708,54 @@ pub fn authorize_peer(
 }
 
 pub trait ServiceTunnelBackend {
+    fn supports_redundancy(&self) -> bool {
+        false
+    }
+    fn current_redundancy_snapshot(&self) -> Option<Snapshot> {
+        None
+    }
+    /// Additive protocol support does not enable native redundancy by default.
+    /// Implementations must check the command against their actual runtime and
+    /// current session ownership before any mutation.
+    fn redundant(&mut self, _request: Command) -> Result<Snapshot, ServiceError> {
+        Err(ServiceError::Backend("redundancy_unsupported".into()))
+    }
+    fn tick(&mut self, _now_ms: u64) -> Result<(), ServiceError> {
+        Ok(())
+    }
+    /// Dispatcher process teardown only. Ordinary unscoped Stop continues to
+    /// use stop(), allowing a composite backend to fence it independently.
+    fn shutdown(&mut self) -> Result<(), ServiceError> {
+        if self.stop()? == ServiceTunnelState::Stopped {
+            Ok(())
+        } else {
+            Err(ServiceError::Backend("shutdown_incomplete".into()))
+        }
+    }
+    /// Present only when a native adapter has verified durable session ownership.
+    fn member_recovery_scope(&self) -> Option<nelomai_client_tunnel::redundancy::SessionScope> {
+        None
+    }
+    fn member_cleanup_pending(&self) -> bool {
+        false
+    }
+    fn member_slot(&self) -> Option<dispatcher::TunnelSlot> {
+        None
+    }
+    /// Only member-mode backends expose a verified native index. Ordinary
+    /// backends and older/fake implementations do not gain this capability.
+    fn member_interface_index(&self) -> Result<u32, ServiceError> {
+        Err(ServiceError::Backend("member_interface_unavailable".into()))
+    }
+    fn member_data_counters(&self) -> Result<member_network::counters::DataCounters, ServiceError> {
+        let index = self.member_interface_index()?;
+        member_network::counters::read_owned(
+            index,
+            || self.member_interface_index().map_err(std::io::Error::other),
+            member_network::counters::native,
+        )
+        .map_err(|_| ServiceError::Backend("member_counters_unavailable".into()))
+    }
     fn start(
         &mut self,
         configuration: &ParsedConfiguration,
@@ -563,6 +771,10 @@ pub trait ServiceTunnelBackend {
     fn metrics(&self, _probe: bool) -> Result<TunnelMetrics, ServiceError> {
         Err(ServiceError::Backend("metrics_unavailable".to_string()))
     }
+    #[cfg(target_os = "macos")]
+    fn macos_probe_path(&self) -> Option<MacosProbePath> {
+        None
+    }
     fn diagnostics(&self) -> Result<String, ServiceError> {
         Err(ServiceError::Backend("diagnostics_unavailable".to_string()))
     }
@@ -574,6 +786,8 @@ pub trait ServiceTunnelBackend {
 pub struct TunnelRequestHandler<B> {
     backend: B,
     service_version: String,
+    shutdown_requested: bool,
+    shutdown_complete: bool,
 }
 
 impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
@@ -581,6 +795,8 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
         Self {
             backend,
             service_version: service_version.into(),
+            shutdown_requested: false,
+            shutdown_complete: false,
         }
     }
 
@@ -588,12 +804,59 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
         &self.backend
     }
 
+    pub fn tick(&mut self, now_ms: u64) -> Result<(), ServiceError> {
+        if self.shutdown_requested {
+            return Ok(());
+        }
+        self.backend.tick(now_ms)
+    }
+
+    pub fn shutdown(&mut self) -> Result<(), ServiceError> {
+        self.shutdown_requested = true;
+        if self.shutdown_complete {
+            return Ok(());
+        }
+        self.backend.shutdown()?;
+        self.shutdown_complete = true;
+        Ok(())
+    }
+
     pub fn handle(&mut self, request: Request) -> Response {
+        if self.shutdown_requested {
+            return Response::failure("engine_stopping");
+        }
         if request.protocol_version() != PROTOCOL_VERSION {
             return Response::failure(ServiceError::UnsupportedProtocol.code());
         }
 
         let result = match request {
+            Request::Redundant { request, .. } => {
+                // Validate the wire structure using its declared runtime. This
+                // is not runtime authorization: only the native owner knows
+                // the installed runtime and can compare it with this scope.
+                request
+                    .validate(request.scope().runtime)
+                    .map_err(|_| ServiceError::InvalidRequest)
+                    .and_then(|_| self.backend.redundant(request))
+                    .map(|snapshot| {
+                        let state = if snapshot.cleanup_pending {
+                            ServiceTunnelState::Stopping
+                        } else {
+                            match snapshot.session.phase {
+                                SessionPhase::Starting => ServiceTunnelState::Starting,
+                                SessionPhase::Running if snapshot.primary_ready => {
+                                    ServiceTunnelState::Running
+                                }
+                                SessionPhase::Running => ServiceTunnelState::Starting,
+                                SessionPhase::Stopping => ServiceTunnelState::Stopping,
+                                SessionPhase::Stopped => ServiceTunnelState::Stopped,
+                            }
+                        };
+                        let mut response = Response::success(Some(state));
+                        response.redundancy = Some(snapshot);
+                        response
+                    })
+            }
             Request::Start {
                 configuration,
                 options,
@@ -607,17 +870,19 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
                 })
                 .and_then(|configuration| self.backend.start(&configuration, &options))
                 .map(|state| Response::success(Some(state))),
-            Request::Stop { .. } => self
+            Request::Stop { .. } | Request::StopIfUnowned { .. } => self
                 .backend
                 .stop()
                 .map(|state| Response::success(Some(state))),
-            Request::Status { .. } => self
-                .backend
-                .status()
-                .map(|state| Response::success(Some(state))),
+            Request::Status { .. } => self.backend.status().map(|state| {
+                let mut response = Response::success(Some(state));
+                response.redundancy = self.backend.current_redundancy_snapshot();
+                response
+            }),
             Request::Version { .. } => {
                 let mut response = Response::success(None);
                 response.service_version = Some(self.service_version.clone());
+                response.desktop_redundancy_v1 = self.backend.supports_redundancy();
                 Ok(response)
             }
             Request::PhysicalNetworkFingerprint { .. } => self
@@ -631,6 +896,10 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
             Request::Metrics { probe, .. } => self.backend.metrics(probe).map(|metrics| {
                 let mut response = Response::success(None);
                 response.metrics = Some(metrics);
+                #[cfg(target_os = "macos")]
+                if probe {
+                    response.macos_probe_path = self.backend.macos_probe_path();
+                }
                 response
             }),
             Request::Diagnostics { .. } => self.backend.diagnostics().map(|diagnostics| {
@@ -648,13 +917,122 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
     }
 }
 
+impl<B: ServiceTunnelBackend> engine_channel::Handler for TunnelRequestHandler<B> {
+    fn handle(&mut self, frame: &[u8]) -> std::io::Result<Vec<u8>> {
+        let body = dispatcher::frame_body(frame, MAX_FRAME_SIZE)?;
+        let control = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|value| value.get("dispatcher_control")?.as_str().map(str::to_owned));
+
+        // The dispatcher expects this explicit acknowledgement before removing
+        // its ownership marker/closing the child. Failed cleanup may be retried;
+        // neither outcome authorizes another Start in this process.
+        if control.as_deref() == Some("stop") {
+            let stopped = self.shutdown().is_ok();
+            return dispatcher::encode_frame(&serde_json::json!({"engine_stopped": stopped}));
+        }
+        if self.shutdown_requested {
+            return encode_response(&Response::failure("engine_stopping"))
+                .map_err(engine_service_error);
+        }
+        if control.as_deref() == Some("ready") {
+            return dispatcher::encode_frame(&serde_json::json!({"engine_ready": true}));
+        }
+
+        let response = match decode_request(frame) {
+            Ok(request) => self.handle(request),
+            Err(error) => {
+                // Preserve the private protocol's bounded failure response, but
+                // retire native ownership before sending it. Never surface a
+                // serde error (which may contain configuration/input details).
+                if self.shutdown().is_err() {
+                    return Err(engine_service_error(error));
+                }
+                Response::failure(error.code())
+            }
+        };
+        encode_response(&response).map_err(engine_service_error)
+    }
+
+    fn tick(&mut self, now_ms: u64) -> std::io::Result<()> {
+        TunnelRequestHandler::tick(self, now_ms).map_err(engine_service_error)
+    }
+
+    fn shutdown(&mut self) -> std::io::Result<()> {
+        TunnelRequestHandler::shutdown(self).map_err(engine_service_error)
+    }
+}
+
+fn engine_service_error(error: ServiceError) -> std::io::Error {
+    std::io::Error::other(error.code().to_owned())
+}
+
 #[async_trait]
 pub trait ServiceTransport: Send + Sync {
     async fn exchange(&self, request: Request) -> Result<Response, ServiceError>;
+
+    #[cfg(target_os = "macos")]
+    async fn exchange_wake_mutation(
+        &self,
+        request: Request,
+        guard: WakeDispatchGuard,
+    ) -> Result<Response, ServiceError> {
+        if !request.allows_wake_dispatch() {
+            return Err(ServiceError::InvalidRequest);
+        }
+        if !guard.is_current() {
+            return Err(ServiceError::WakeDispatchDeferred);
+        }
+        self.exchange(request).await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn exchange_stall_rebind(
+        &self,
+        guard: StallRebindGuard,
+    ) -> Result<Response, ServiceError> {
+        if !guard.is_current() {
+            return Err(ServiceError::Backend("udp_rebind_cancelled".into()));
+        }
+        self.exchange(Request::rebind_udp()).await
+    }
 }
 
 pub struct UnixTunnelController<T> {
     transport: T,
+}
+
+impl<T: ServiceTransport> UnixTunnelController<T> {
+    async fn exchange_pair_command(
+        &self,
+        command: Command,
+        #[cfg(target_os = "macos")] guard: Option<WakeDispatchGuard>,
+    ) -> Result<Snapshot, TunnelError> {
+        command
+            .validate(command.scope().runtime)
+            .map_err(|_| TunnelError::Backend("invalid_redundant_command".into()))?;
+        let scope = command.scope().clone();
+        let request = Request::Redundant {
+            protocol_version: PROTOCOL_VERSION,
+            request: command,
+        };
+        #[cfg(target_os = "macos")]
+        let response = match guard {
+            Some(guard) => self.transport.exchange_wake_mutation(request, guard).await,
+            None => self.transport.exchange(request).await,
+        };
+        #[cfg(not(target_os = "macos"))]
+        let response = self.transport.exchange(request).await;
+        let response = response.map_err(to_tunnel_error)?;
+        validate_response(&response)?;
+        let snapshot = response
+            .redundancy
+            .ok_or_else(|| TunnelError::Backend("missing_redundancy_snapshot".into()))?;
+        if snapshot.session.scope != scope {
+            return Err(TunnelError::Backend("redundancy_scope_mismatch".into()));
+        }
+        Ok(snapshot)
+    }
 }
 
 impl<T> UnixTunnelController<T> {
@@ -668,6 +1046,42 @@ impl<T> UnixTunnelController<T> {
 }
 
 impl<T: ServiceTransport> UnixTunnelController<T> {
+    /// Common-only lifecycle receipt, under its native operation gate. Ordinary
+    /// Core cleanup must use stop_if_unowned, which preserves the engine guard.
+    pub async fn retire_engine(&self) -> Result<(), TunnelError> {
+        let response = self
+            .transport
+            .exchange(Request::stop())
+            .await
+            .map_err(to_tunnel_error)?;
+        require_state(response, ServiceTunnelState::Stopped)
+    }
+
+    /// Always ask the authenticated helper at command time. A GUI-cached scope
+    /// is not authority to stop/rebind a possibly replaced native session.
+    async fn current_redundancy_snapshot(&self) -> Result<Option<Snapshot>, TunnelError> {
+        let response = self
+            .transport
+            .exchange(Request::status())
+            .await
+            .map_err(to_tunnel_error)?;
+        validate_response(&response)?;
+        if response.state.is_none() {
+            return Err(TunnelError::Backend("missing_tunnel_service_state".into()));
+        }
+        Ok(response.redundancy)
+    }
+
+    async fn rebind_single_udp(&self) -> Result<bool, TunnelError> {
+        let response = self
+            .transport
+            .exchange(Request::rebind_udp())
+            .await
+            .map_err(to_tunnel_error)?;
+        require_state(response, ServiceTunnelState::Running)?;
+        Ok(true)
+    }
+
     pub async fn service_version(&self) -> Result<String, TunnelError> {
         let response = self
             .transport
@@ -678,6 +1092,22 @@ impl<T: ServiceTransport> UnixTunnelController<T> {
         response
             .service_version
             .ok_or_else(|| TunnelError::Backend("missing_service_version".to_string()))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn macos_probe_metrics(
+        &self,
+    ) -> Result<(TunnelMetrics, Option<MacosProbePath>), TunnelError> {
+        let response = self
+            .transport
+            .exchange(Request::metrics(true))
+            .await
+            .map_err(to_tunnel_error)?;
+        validate_response(&response)?;
+        let metrics = response
+            .metrics
+            .ok_or_else(|| TunnelError::Backend("missing_tunnel_metrics".into()))?;
+        Ok((metrics, response.macos_probe_path))
     }
 
     pub async fn diagnostics(&self) -> Result<String, TunnelError> {
@@ -695,32 +1125,107 @@ impl<T: ServiceTransport> UnixTunnelController<T> {
 
 #[async_trait]
 impl<T: ServiceTransport> TunnelController for UnixTunnelController<T> {
-    async fn start(&self, mut request: TunnelStartRequest) -> Result<(), TunnelError> {
-        request
-            .options
-            .validate()
-            .map_err(|error| TunnelError::InvalidOptions {
-                code: error.stable_code(),
-            })?;
-        request
-            .configuration
-            .override_dns(&request.options.dns_servers)
-            .map_err(|error| TunnelError::Backend(error.to_string()))?;
+    async fn desktop_redundancy_absent(&self) -> Result<bool, TunnelError> {
         let response = self
             .transport
-            .exchange(Request::start_with_options(
-                request.configuration.expose().to_string(),
-                DesktopTunnelOptions::from_tunnel_options(&request.options),
-            ))
+            .exchange(Request::status())
+            .await
+            .map_err(to_tunnel_error)?;
+        validate_response(&response)?;
+        let state = response
+            .state
+            .ok_or_else(|| TunnelError::Backend("missing_tunnel_service_state".into()))?;
+        Ok(state == ServiceTunnelState::Stopped && response.redundancy.is_none())
+    }
+
+    async fn desktop_redundancy_supported(&self) -> Result<bool, TunnelError> {
+        let response = self
+            .transport
+            .exchange(Request::version())
+            .await
+            .map_err(to_tunnel_error)?;
+        validate_response(&response)?;
+        Ok(response.desktop_redundancy_v1)
+    }
+
+    async fn desktop_redundancy_command(&self, command: Command) -> Result<Snapshot, TunnelError> {
+        self.exchange_pair_command(
+            command,
+            #[cfg(target_os = "macos")]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn desktop_redundancy_command_guarded(
+        &self,
+        command: Command,
+        guard: WakeDispatchGuard,
+    ) -> Result<Snapshot, TunnelError> {
+        self.exchange_pair_command(command, Some(guard)).await
+    }
+
+    async fn start(&self, request: TunnelStartRequest) -> Result<(), TunnelError> {
+        let response = self
+            .transport
+            .exchange(prepare_start_request(request)?)
+            .await
+            .map_err(to_tunnel_error)?;
+        require_state(response, ServiceTunnelState::Running)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn start_guarded(
+        &self,
+        request: TunnelStartRequest,
+        guard: WakeDispatchGuard,
+    ) -> Result<(), TunnelError> {
+        let response = self
+            .transport
+            .exchange_wake_mutation(prepare_start_request(request)?, guard)
             .await
             .map_err(to_tunnel_error)?;
         require_state(response, ServiceTunnelState::Running)
     }
 
     async fn stop(&self) -> Result<(), TunnelError> {
+        if let Some(snapshot) = self.current_redundancy_snapshot().await? {
+            let stopped = self
+                .desktop_redundancy_command(Command::Stop {
+                    scope: snapshot.session.scope,
+                })
+                .await?;
+            return if stopped.session.phase == SessionPhase::Stopped && !stopped.cleanup_pending {
+                Ok(())
+            } else {
+                Err(TunnelError::Backend("redundancy_cleanup_pending".into()))
+            };
+        }
         let response = self
             .transport
             .exchange(Request::stop())
+            .await
+            .map_err(to_tunnel_error)?;
+        require_state(response, ServiceTunnelState::Stopped)
+    }
+
+    async fn stop_if_unowned(&self) -> Result<(), TunnelError> {
+        // Unlike an explicit user/auth Stop, stale single-session cleanup must
+        // not acquire the currently running pair's scope from a fresh Status.
+        let response = self
+            .transport
+            .exchange(Request::stop_if_unowned())
+            .await
+            .map_err(to_tunnel_error)?;
+        require_state(response, ServiceTunnelState::Stopped)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn stop_if_unowned_guarded(&self, guard: WakeDispatchGuard) -> Result<(), TunnelError> {
+        let response = self
+            .transport
+            .exchange_wake_mutation(Request::stop_if_unowned(), guard)
             .await
             .map_err(to_tunnel_error)?;
         require_state(response, ServiceTunnelState::Stopped)
@@ -778,9 +1283,27 @@ impl<T: ServiceTransport> TunnelController for UnixTunnelController<T> {
     }
 
     async fn rebind_udp(&self) -> Result<bool, TunnelError> {
+        if let Some(snapshot) = self.current_redundancy_snapshot().await? {
+            let rebound = self
+                .desktop_redundancy_command(Command::NetworkChanged {
+                    scope: snapshot.session.scope,
+                })
+                .await?;
+            return if rebound.session.phase == SessionPhase::Running && !rebound.cleanup_pending {
+                Ok(true)
+            } else {
+                Err(TunnelError::Backend("redundancy_rebind_incomplete".into()))
+            };
+        }
+        self.rebind_single_udp().await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn rebind_udp_for_stall(&self, guard: StallRebindGuard) -> Result<bool, TunnelError> {
+        // The helper rejects ordinary rebind while the native pair owns routes.
         let response = self
             .transport
-            .exchange(Request::rebind_udp())
+            .exchange_stall_rebind(guard)
             .await
             .map_err(to_tunnel_error)?;
         require_state(response, ServiceTunnelState::Running)?;
@@ -799,6 +1322,23 @@ impl<T: ServiceTransport> TunnelController for UnixTunnelController<T> {
             application_split_tunnel: false,
         })
     }
+}
+
+fn prepare_start_request(mut request: TunnelStartRequest) -> Result<Request, TunnelError> {
+    request
+        .options
+        .validate()
+        .map_err(|error| TunnelError::InvalidOptions {
+            code: error.stable_code(),
+        })?;
+    request
+        .configuration
+        .override_dns(&request.options.dns_servers)
+        .map_err(|error| TunnelError::Backend(error.to_string()))?;
+    Ok(Request::start_with_options(
+        request.configuration.expose().to_string(),
+        DesktopTunnelOptions::from_tunnel_options(&request.options),
+    ))
 }
 
 fn require_state(response: Response, expected: ServiceTunnelState) -> Result<(), TunnelError> {

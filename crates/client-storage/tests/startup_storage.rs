@@ -19,13 +19,17 @@ struct Records {
     legacy: Legacy,
 }
 #[derive(Clone, Default)]
-struct Legacy(Arc<Mutex<Option<StoredAuth>>>);
+struct Legacy {
+    value: Arc<Mutex<Option<StoredAuth>>>,
+    reads: Arc<AtomicUsize>,
+}
 impl SecretStore for Legacy {
     fn load(&self) -> Result<Option<StoredAuth>, StorageError> {
-        Ok(self.0.lock().unwrap().clone())
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self.value.lock().unwrap().clone())
     }
     fn save(&self, value: &StoredAuth) -> Result<(), StorageError> {
-        *self.0.lock().unwrap() = Some(value.clone());
+        *self.value.lock().unwrap() = Some(value.clone());
         Ok(())
     }
     fn delete(&self) -> Result<(), StorageError> {
@@ -311,9 +315,14 @@ fn completed_legacy_anchor_is_retained_when_a_later_runtime_namespace_is_created
             MigrationOutcome::Complete
         );
 
+        let tombstone = records.legacy.value.lock().unwrap().clone().unwrap();
+        assert_eq!(tombstone.install_secret, legacy.install_secret);
+        let legacy_reads = records.legacy.reads.load(Ordering::SeqCst);
         let updated =
             prepare_runtime_storage(&lock, &manifest_for(version), RuntimeSlot::Latest, &records)
                 .unwrap();
+        assert_eq!(records.legacy.reads.load(Ordering::SeqCst), legacy_reads);
+        assert_eq!(*records.legacy.value.lock().unwrap(), Some(tombstone));
         assert_eq!(updated.auth.load().unwrap(), Some(auth));
         assert_eq!(updated.retained.len(), 1);
         assert_eq!(updated.retained[0].load().unwrap(), Some(runtime));
@@ -499,7 +508,7 @@ fn committed_fresh_staging_never_rewinds_same_epoch_auth_metadata() {
 
 #[test]
 fn committed_fresh_inventory_missing_either_owner_is_recovery_not_new_install() {
-    for missing_auth in [false, true] {
+    for (missing_auth, missing_runtime) in [(false, true), (true, false), (true, true)] {
         let root = tempfile::tempdir().unwrap();
         let lock = ContainerOwnerLock::try_acquire(root.path()).unwrap();
         let records = Records::default();
@@ -513,14 +522,20 @@ fn committed_fresh_inventory_missing_either_owner_is_recovery_not_new_install() 
             &manifest.latest().runtime_version,
         )
         .unwrap();
-        records.values.lock().unwrap().remove(if missing_auth {
-            "auth-v1"
-        } else {
-            path.namespace()
-        });
+        if missing_auth {
+            records.values.lock().unwrap().remove("auth-v1");
+        }
+        if missing_runtime {
+            records.values.lock().unwrap().remove(path.namespace());
+        }
+        let inventory = root.path().join("common/runtime-inventory-v1.json");
+        let original_inventory = std::fs::read(&inventory).unwrap();
+        let remaining_records = records.values.lock().unwrap().clone();
         let writes = records.writes.load(Ordering::SeqCst);
         assert!(prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records).is_err());
         assert_eq!(records.writes.load(Ordering::SeqCst), writes);
+        assert_eq!(std::fs::read(&inventory).unwrap(), original_inventory);
+        assert_eq!(*records.values.lock().unwrap(), remaining_records);
         if !missing_auth {
             assert_eq!(ready.auth.load().unwrap(), auth);
         }

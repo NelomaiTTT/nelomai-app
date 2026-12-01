@@ -304,13 +304,21 @@ impl<B: UpdateBackend + 'static> UpdateCoordinator<B> {
         }
     }
     pub fn take_notification(&self) -> Option<UpdateOffer> {
+        self.take_notification_with_presentation(false)
+    }
+
+    pub fn take_desktop_notification(&self) -> Option<UpdateOffer> {
+        self.take_notification_with_presentation(true)
+    }
+
+    fn take_notification_with_presentation(&self, allow_presented: bool) -> Option<UpdateOffer> {
         let mut state = self.state.lock().expect("update state poisoned");
         if Self::terminal(&state.phase) {
             return None;
         }
         let offer = state.offer.as_ref()?.offer.clone();
         if state.consent
-            || state.presented.contains(&offer.version)
+            || (!allow_presented && state.presented.contains(&offer.version))
             || state.deferred.as_ref() == Some(&offer.version)
         {
             return None;
@@ -350,6 +358,15 @@ impl<B: UpdateBackend + 'static> UpdateCoordinator<B> {
     fn wanted(&self, offer: &BoundOffer) -> bool {
         let state = self.state.lock().expect("update state poisoned");
         state.offer.as_ref().is_some_and(|o| o.id == offer.id) && (state.automatic || state.consent)
+    }
+    fn cancel_download(&self, offer: &BoundOffer) -> UpdatePhase {
+        let mut state = self.state.lock().expect("update state poisoned");
+        if state.offer.as_ref().is_some_and(|o| o.id == offer.id)
+            && matches!(state.phase, UpdatePhase::Downloading { .. })
+        {
+            state.phase = UpdatePhase::Available(offer.offer.clone());
+        }
+        state.phase.clone()
     }
     fn fail(&self, offer: &BoundOffer, code: &str) {
         let mut state = self.state.lock().expect("update state poisoned");
@@ -396,7 +413,18 @@ impl<B: UpdateBackend + 'static> UpdateCoordinator<B> {
         let Some(offer) = offer else {
             return Ok(self.phase());
         };
-        let result = self.drive_offer(&offer, access).await;
+        let mut result = self.drive_offer(&offer, access).await;
+        if matches!(&result, Err(UpdateError::Backend(error)) if error.is_artifact_access_rejected())
+            && self.wanted(&offer)
+        {
+            // Keep the original offer and consent through one authenticated GET retry.
+            match self.barrier.refresh_download_access(access).await {
+                _ if !self.wanted(&offer) => result = Ok(self.cancel_download(&offer)),
+                Ok(Some(refreshed)) => result = self.drive_offer(&offer, &refreshed).await,
+                Ok(None) => {}
+                Err(error) => result = Err(error.into()),
+            }
+        }
         if let Err(error) = &result {
             let code = match error {
                 UpdateError::Backend(e) => e.code(),
@@ -412,7 +440,7 @@ impl<B: UpdateBackend + 'static> UpdateCoordinator<B> {
         access: &AccessSnapshot,
     ) -> Result<UpdatePhase, UpdateError> {
         if !self.wanted(offer) {
-            return Ok(self.phase());
+            return Ok(self.cancel_download(offer));
         }
         self.authority(offer, access).await?;
         let cached = self
@@ -422,7 +450,10 @@ impl<B: UpdateBackend + 'static> UpdateCoordinator<B> {
             .prepared
             .clone();
         let prepared = if let Some(prepared) = cached {
-            prepared.revalidate_async().await?;
+            prepared
+                .revalidate_async()
+                .await
+                .map_err(|error| error.at_stage("verification"))?;
             prepared
         } else {
             {
@@ -453,9 +484,7 @@ impl<B: UpdateBackend + 'static> UpdateCoordinator<B> {
                     result = &mut download => break result?,
                     _ = self.changed.notified() => {
                         if !self.wanted(offer) {
-                            let mut state = self.state.lock().expect("update state poisoned");
-                            if state.offer.as_ref().is_some_and(|o| o.id == offer.id) { state.phase = UpdatePhase::Available(offer.offer.clone()); }
-                            return Ok(state.phase.clone());
+                            return Ok(self.cancel_download(offer));
                         }
                     }
                 }
@@ -464,7 +493,10 @@ impl<B: UpdateBackend + 'static> UpdateCoordinator<B> {
                 return Err(UpdateBackendError::new("update_offer_changed").into());
             }
             self.authority(offer, access).await?;
-            prepared.revalidate_async().await?;
+            prepared
+                .revalidate_async()
+                .await
+                .map_err(|error| error.at_stage("verification"))?;
             let mut state = self.state.lock().expect("update state poisoned");
             state.prepared = Some(prepared.clone());
             prepared
@@ -482,7 +514,11 @@ impl<B: UpdateBackend + 'static> UpdateCoordinator<B> {
         }
         // The package named by Yes must still be offered by the authenticated
         // server. Cached bytes or matching version alone are not fresh authority.
-        let fresh = self.backend.resolve(access, &offer.offer.version).await?;
+        let fresh = self
+            .backend
+            .resolve(access, &offer.offer.version)
+            .await
+            .map_err(|error| error.at_stage("manifest"))?;
         if fresh.as_ref() != Some(&offer.resolved) {
             return Err(UpdateBackendError::new("update_offer_changed").into());
         }
@@ -490,7 +526,10 @@ impl<B: UpdateBackend + 'static> UpdateCoordinator<B> {
         // The owned operation retains the gate and journal through their result.
         let installation = self.installation_gate.clone().lock_owned().await;
         self.authority(offer, access).await?;
-        prepared.revalidate_async().await?;
+        prepared
+            .revalidate_async()
+            .await
+            .map_err(|error| error.at_stage("verification"))?;
         let foreground = self.ui_foreground();
         {
             let mut state = self.state.lock().expect("update state poisoned");
@@ -519,7 +558,10 @@ impl<B: UpdateBackend + 'static> UpdateCoordinator<B> {
             let result: Result<UpdatePhase, UpdateError> = async {
                 let stopped = barrier.prepare(&offer.offer.version).await?;
                 let result = async {
-                    prepared.revalidate_async().await?;
+                    prepared
+                        .revalidate_async()
+                        .await
+                        .map_err(|error| error.at_stage("verification"))?;
                     barrier.validate_authority(&access).await?;
                     let (current, foreground) = {
                         let state = state.lock().expect("update state poisoned");
@@ -538,6 +580,7 @@ impl<B: UpdateBackend + 'static> UpdateCoordinator<B> {
                     backend
                         .install_prepared(&prepared, stopped)
                         .await
+                        .map_err(|error| error.at_stage("installer"))
                         .map_err(UpdateError::from)
                 }
                 .await;

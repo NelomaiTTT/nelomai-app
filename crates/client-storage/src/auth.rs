@@ -95,6 +95,7 @@ pub enum TransitionDispatchStateV1 {
     DispatchIntent,
     OutcomeUnknown,
     InvalidAccessRejected,
+    RefreshRejected,
     ResponseKnown,
 }
 

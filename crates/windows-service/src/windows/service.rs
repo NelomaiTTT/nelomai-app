@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use windows_service::define_windows_service;
 use windows_service::service::{
-    ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
+    ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_dispatcher;
@@ -24,27 +24,35 @@ use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
 };
 
+#[path = "../engine_channel.rs"]
+mod engine_channel;
+
 define_windows_service!(manager_service_main, manager_service_entry);
 
 const REQUEST_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(40);
 
-struct RequestWatchdog {
+pub(crate) struct RequestWatchdog {
     completed: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl RequestWatchdog {
-    fn arm() -> Result<Self, ServiceError> {
+    pub(crate) fn arm() -> Result<Self, ServiceError> {
+        Self::arm_with_wakeup(None)
+    }
+    fn arm_stop() -> Result<Self, ServiceError> {
+        Self::arm_with_wakeup(Some(wake_server))
+    }
+    fn arm_with_wakeup(wake: Option<fn()>) -> Result<Self, ServiceError> {
         let completed = Arc::new((Mutex::new(false), Condvar::new()));
         let completed_for_thread = Arc::clone(&completed);
         std::thread::Builder::new()
             .name("nelomai-service-watchdog".to_string())
             .spawn(move || {
-                let (lock, condition) = &*completed_for_thread;
-                let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                let (guard, timeout) = condition
-                    .wait_timeout_while(guard, REQUEST_WATCHDOG_TIMEOUT, |completed| !*completed)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if timeout.timed_out() && !*guard {
+                if !crate::service_lifecycle::wait_for_completion(
+                    &completed_for_thread,
+                    REQUEST_WATCHDOG_TIMEOUT,
+                    wake,
+                ) {
                     record_service_diagnostic(
                         "manager request watchdog",
                         &ServiceError::Backend("service_timeout".to_string()),
@@ -58,11 +66,78 @@ impl RequestWatchdog {
         Ok(Self { completed })
     }
 
-    fn complete(self) {
+    pub(crate) fn complete(&self) {
         let (lock, condition) = &*self.completed;
         let mut completed = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         *completed = true;
         condition.notify_one();
+    }
+}
+
+/// One broker wakeup loop for the existing manager, sharing the same serialized
+/// dispatcher owner as GUI exchanges. No engine launch or server/API scheduling.
+struct IdleBroker {
+    stopping: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl IdleBroker {
+    fn start(
+        owner: Arc<Mutex<nelomai_contracts::dispatcher::ProcessDispatcher>>,
+        stopping: Arc<AtomicBool>,
+    ) -> Result<Self, ServiceError> {
+        let thread_stopping = Arc::clone(&stopping);
+        let thread = std::thread::Builder::new()
+            .name("nelomai-idle-engine-broker".into())
+            .spawn(move || {
+                let mut failure_reported = false;
+                while !thread_stopping.load(Ordering::Acquire) {
+                    std::thread::park_timeout(Duration::from_secs(1));
+                    if thread_stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // An active GUI exchange already services primitives. Never
+                    // queue a competing exchange behind it or spawn a child.
+                    let Ok(mut dispatcher) = owner.try_lock() else {
+                        continue;
+                    };
+                    if thread_stopping.load(Ordering::Acquire) || !dispatcher.supports_idle_tick() {
+                        continue;
+                    }
+                    let Ok(watchdog) = RequestWatchdog::arm() else {
+                        continue;
+                    };
+                    let result = dispatcher.idle_tick(&mut |action, engine| {
+                        super::install::engine_primitive(action, engine)
+                    });
+                    watchdog.complete();
+                    if result.is_err() && !failure_reported {
+                        // A failed exchange fences the channel. A transient
+                        // ownership-lock failure is logged once until recovery.
+                        record_service_diagnostic(
+                            "idle engine broker",
+                            &ServiceError::Backend("engine_idle_tick_failed".into()),
+                        );
+                    }
+                    failure_reported = result.is_err();
+                }
+            })
+            .map_err(|error| platform_error("start idle engine broker", error))?;
+        Ok(Self {
+            stopping,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for IdleBroker {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
+            // A live exchange is covered by the existing 40s process watchdog.
+            let _ = thread.join();
+        }
     }
 }
 
@@ -72,6 +147,7 @@ pub fn run_manager_service() -> Result<(), ServiceError> {
 }
 
 fn manager_service_entry(_arguments: Vec<OsString>) {
+    crate::broker_diagnostics::start();
     record_service_message(
         "manager lifecycle",
         &format!(
@@ -89,24 +165,36 @@ fn manager_service_entry(_arguments: Vec<OsString>) {
 
 fn manager_service_loop() -> Result<(), ServiceError> {
     let stopping = Arc::new(AtomicBool::new(false));
-    let stopping_for_handler = Arc::clone(&stopping);
-    let status_handle =
-        service_control_handler::register(MANAGER_SERVICE_NAME, move |event| match event {
-            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-            ServiceControl::Stop => {
-                stopping_for_handler.store(true, Ordering::Release);
-                wake_server();
-                ServiceControlHandlerResult::NoError
-            }
-            _ => ServiceControlHandlerResult::NotImplemented,
-        })
-        .map_err(|error| platform_error("register manager service control handler", error))?;
-    set_status(
-        &status_handle,
-        ServiceState::StartPending,
-        ServiceControlAccept::empty(),
-    )?;
+    let stop = Arc::new(crate::service_lifecycle::StopRequest::new(Arc::clone(
+        &stopping,
+    )));
+    let stop_for_handler = Arc::clone(&stop);
+    let status_handle = service_control_handler::register(MANAGER_SERVICE_NAME, move |event| {
+        // Start one overall deadline before waking the service loop: a
+        // current GUI/idle exchange cannot add another full cleanup budget.
+        if stop_for_handler.handle(
+            event.raw_service_control_type(),
+            RequestWatchdog::arm_stop,
+            wake_server,
+        ) {
+            ServiceControlHandlerResult::NoError
+        } else {
+            ServiceControlHandlerResult::NotImplemented
+        }
+    })
+    .map_err(|error| platform_error("register manager service control handler", error))?;
+    let result = crate::service_lifecycle::run(
+        |status| set_status(&status_handle, status),
+        |report| serve_manager(stopping, report).and(stop.arm_result()),
+    );
+    // Keep the deadline armed through the final SCM status publication.
+    result.and(stop.finish(RequestWatchdog::complete))
+}
 
+fn serve_manager(
+    stopping: Arc<AtomicBool>,
+    report: &mut dyn FnMut(crate::service_lifecycle::Status) -> Result<(), ServiceError>,
+) -> Result<(), ServiceError> {
     use nelomai_contracts::dispatcher as d;
     let installation = d::Installation::production(&super::install::installation_directory()?)
         .map_err(|_| ServiceError::UnauthorizedClient)?;
@@ -149,6 +237,7 @@ fn manager_service_loop() -> Result<(), ServiceError> {
             return Err(ServiceError::Backend("dispatcher_recovery_pending".into()));
         }
     }
+    let idle_broker = IdleBroker::start(Arc::clone(&owner), Arc::clone(&stopping))?;
     let private_owner = Arc::clone(&owner);
     std::thread::spawn(move || {
         let mut failures = 0_u64;
@@ -170,11 +259,7 @@ fn manager_service_loop() -> Result<(), ServiceError> {
             }
         }
     });
-    set_status(
-        &status_handle,
-        ServiceState::Running,
-        ServiceControlAccept::STOP,
-    )?;
+    report(crate::service_lifecycle::Status::Running)?;
     record_service_message("manager lifecycle", "running");
     let mut accept_failures = 0_u64;
     while !stopping.load(Ordering::Acquire) {
@@ -205,25 +290,30 @@ fn manager_service_loop() -> Result<(), ServiceError> {
             }
         }
     }
-    record_service_message("manager lifecycle", "SCM stop requested");
-    if let Ok(mut dispatcher) = owner.lock() {
-        let identity = dispatcher.layout.identity.clone();
-        let response = dispatcher.handle(
-            d::DispatcherRequest::Stop {
-                contract_version: 1,
-                identity,
-            },
-            &mut |action, engine| super::install::engine_primitive(action, engine),
-        );
-        if !response.ok {
-            record_service_message("dispatcher stop", "cleanup remains pending");
+    crate::service_lifecycle::stop(report, || {
+        // STOP_PENDING is visible before joining an in-flight idle exchange or
+        // taking the shared dispatcher lock. The first control's watchdog bounds
+        // all of these operations and the existing identity-checked Stop.
+        drop(idle_broker);
+        record_service_message("manager lifecycle", "SCM stop requested");
+        if let Ok(mut dispatcher) = owner.lock() {
+            let identity = dispatcher.layout.identity.clone();
+            let response = dispatcher.handle(
+                d::DispatcherRequest::Stop {
+                    contract_version: 1,
+                    identity,
+                },
+                &mut |action, engine| super::install::engine_primitive(action, engine),
+            );
+            if !response.ok {
+                record_service_message("dispatcher stop", "cleanup remains pending");
+                return Err(ServiceError::Backend("dispatcher_recovery_pending".into()));
+            }
+        } else {
+            return Err(ServiceError::Backend("dispatcher_recovery_pending".into()));
         }
-    }
-    set_status(
-        &status_handle,
-        ServiceState::Stopped,
-        ServiceControlAccept::empty(),
-    )
+        Ok(())
+    })
 }
 
 fn serve_owned_frame(
@@ -237,8 +327,31 @@ fn serve_owned_frame(
         return failure();
     };
     let output = (|| {
-        let mut dispatcher = owner.try_lock().map_err(|_| d::blocked())?;
+        let mut dispatcher = owner.lock().map_err(|_| d::blocked())?;
         if private {
+            if let crate::Request::DefenderStatus {
+                protocol_version,
+                identity: Some(identity),
+            } = crate::decode_request(frame).map_err(|_| d::blocked())?
+            {
+                if protocol_version != crate::PROTOCOL_VERSION {
+                    return Err(d::blocked());
+                }
+                let ready = dispatcher.handle(
+                    d::DispatcherRequest::Version {
+                        contract_version: 1,
+                    },
+                    &mut |_, _| Err(d::blocked()),
+                );
+                if !ready.ok || ready.running && ready.identity.as_ref() != Some(&identity) {
+                    return Err(d::blocked());
+                }
+                let selected = dispatcher.installation.load_slot(identity.slot)?;
+                selected.authorize(&identity)?;
+                let mut response = crate::Response::success(None);
+                response.defender_status = Some(super::defender::exclusion_status(Some(&selected)));
+                return crate::encode_response(&response).map_err(|_| d::blocked());
+            }
             dispatcher.relay(frame, &mut |action, engine| {
                 super::install::engine_primitive(action, engine)
             })
@@ -256,7 +369,6 @@ fn serve_owned_frame(
 
 pub fn run_engine_mode(root: &Path) -> Result<(), ServiceError> {
     use nelomai_contracts::dispatcher as d;
-    use std::io::Write;
     let installation =
         d::Installation::production(root).map_err(|_| ServiceError::UnauthorizedClient)?;
     let layout = installation
@@ -265,79 +377,172 @@ pub fn run_engine_mode(root: &Path) -> Result<(), ServiceError> {
                 .map_err(|_| ServiceError::UnsafePath)?,
         )
         .map_err(|_| ServiceError::UnauthorizedClient)?;
-    let _lease = d::MutationGuard::at(&root.join("engine-owner.lock"))
-        .map_err(|_| ServiceError::UnauthorizedClient)?;
-    let mut handler = TunnelRequestHandler::new(
-        WindowsServiceBackend::new()?,
-        layout.identity.runtime_version,
+    let lease = std::sync::Arc::new(
+        d::MutationGuard::at(&root.join("engine-owner.lock"))
+            .map_err(|_| ServiceError::UnauthorizedClient)?,
     );
-    loop {
-        let frame = match d::read_frame(&mut std::io::stdin(), MAX_FRAME_SIZE) {
-            Ok(frame) => frame,
-            Err(_) => {
-                let _ = handler.handle(crate::Request::stop());
-                return Ok(());
-            }
-        };
-        let control: serde_json::Value = serde_json::from_slice(
-            d::frame_body(&frame, MAX_FRAME_SIZE).map_err(|_| ServiceError::InvalidRequest)?,
+    // One actual reader/owner cancellation origin, created before the native
+    // factory. EOF/poison during construction cannot leave a fresh false token.
+    let (frames, client) =
+        engine_channel::spawn_input(std::io::stdin()).map_err(|_| ServiceError::InvalidRequest)?;
+    let factory = super::member_worker_factory::WorkerPairFactory::from_service(
+        root,
+        layout.identity.clone(),
+        &layout.engine_path(),
+        lease,
+        client.cancellation(),
+    )
+    .map_err(|_| ServiceError::Backend("member_runtime_factory_failed".into()))?;
+    let backend = crate::member_actor::CompositeBackend::new(
+        layout.identity.slot,
+        WindowsServiceBackend::new()?,
+        factory,
+    )?;
+    let handler = TunnelRequestHandler::new(backend, layout.identity.runtime_version);
+    let mut owner = EngineHandler {
+        handler,
+        shutting_down: false,
+        stopped: false,
+    };
+    // This function returns directly to engine main, which must exit: the sole
+    // detached reader may remain blocked in the process-owned input pipe.
+    engine_channel::with_owner(client, || {
+        nelomai_client_tunnel::redundancy::engine_channel::run_receiver(
+            frames,
+            &mut std::io::stdout(),
+            &mut owner,
         )
-        .unwrap_or(serde_json::Value::Null);
-        let output = match control.get("dispatcher_control").and_then(|value| value.as_str()) {
-            Some("ready") => d::encode_frame(&serde_json::json!({"engine_ready":true})),
-            Some("stop") => { let response = handler.handle(crate::Request::stop()); d::encode_frame(&serde_json::json!({"engine_stopped":response.ok && response.state == Some(crate::ServiceTunnelState::Stopped)})) }
-            _ => { let response = crate::decode_request(&frame).map(|request| handler.handle(request)).unwrap_or_else(|error| crate::Response::failure(error.code())); d::encode_frame(&response) }
-        }.map_err(|_| ServiceError::InvalidRequest)?;
-        std::io::stdout()
-            .write_all(&output)
-            .map_err(|_| ServiceError::InvalidRequest)?;
-        std::io::stdout()
-            .flush()
-            .map_err(|_| ServiceError::InvalidRequest)?;
+    })
+    .map_err(|_| ServiceError::InvalidRequest)?
+    .map_err(|_| ServiceError::Backend("engine_channel_failed".into()))
+}
+
+struct EngineHandler<B> {
+    handler: TunnelRequestHandler<B>,
+    shutting_down: bool,
+    stopped: bool,
+}
+
+impl<B: crate::ServiceTunnelBackend> nelomai_client_tunnel::redundancy::engine_channel::Handler
+    for EngineHandler<B>
+{
+    fn handle(&mut self, frame: &[u8]) -> std::io::Result<Vec<u8>> {
+        use nelomai_contracts::dispatcher as d;
+        engine_channel::ensure_healthy()?;
+        let value: serde_json::Value =
+            serde_json::from_slice(d::frame_body(frame, MAX_FRAME_SIZE)?)
+                .map_err(|_| d::blocked())?;
+        match value
+            .get("dispatcher_control")
+            .and_then(|value| value.as_str())
+        {
+            Some("stop") => {
+                let stopped = self.shutdown().is_ok();
+                d::encode_frame(&serde_json::json!({"engine_stopped":stopped}))
+            }
+            _ if self.shutting_down => {
+                d::encode_frame(&crate::Response::failure("engine_stopping"))
+            }
+            Some("ready") => {
+                d::encode_frame(&serde_json::json!({"engine_ready":true,"supports_idle_tick":true}))
+            }
+            Some("tick") => d::encode_frame(&serde_json::json!({"engine_tick":true})),
+            _ => {
+                let response = match crate::decode_request(frame) {
+                    Ok(request) => self.handler.handle(request),
+                    Err(error) => {
+                        let _ = self.shutdown();
+                        crate::Response::failure(error.code())
+                    }
+                };
+                d::encode_frame(&response)
+            }
+        }
+    }
+
+    fn tick(&mut self, now: u64) -> std::io::Result<()> {
+        engine_channel::ensure_healthy()?;
+        if self.shutting_down {
+            return Ok(());
+        }
+        self.handler
+            .tick(now)
+            .map_err(|error| std::io::Error::other(error.code().to_owned()))
+    }
+
+    fn shutdown(&mut self) -> std::io::Result<()> {
+        self.shutting_down = true;
+        if self.stopped {
+            return Ok(());
+        }
+        let state = self
+            .handler
+            .shutdown()
+            .map_err(|error| std::io::Error::other(error.code().to_owned()))?;
+        if state != crate::ServiceTunnelState::Stopped {
+            return Err(std::io::Error::other("engine_cleanup_pending"));
+        }
+        self.stopped = true;
+        Ok(())
     }
 }
 
 pub(crate) fn request_primitive(
     action: nelomai_contracts::dispatcher::EnginePrimitive,
 ) -> Result<(), ServiceError> {
-    use nelomai_contracts::dispatcher as d;
-    use std::io::Write;
-    let request = d::encode_frame(&d::PrimitiveRequest {
-        engine_primitive: action,
-    })
-    .map_err(|_| ServiceError::InvalidRequest)?;
-    std::io::stdout()
-        .write_all(&request)
-        .map_err(|_| ServiceError::InvalidRequest)?;
-    std::io::stdout()
-        .flush()
-        .map_err(|_| ServiceError::InvalidRequest)?;
-    let frame = d::read_frame(&mut std::io::stdin(), d::MAX_DISPATCHER_FRAME)
-        .map_err(|_| ServiceError::InvalidRequest)?;
-    let value: serde_json::Value = serde_json::from_slice(
-        d::frame_body(&frame, d::MAX_DISPATCHER_FRAME).map_err(|_| ServiceError::InvalidRequest)?,
-    )
-    .map_err(|_| ServiceError::InvalidRequest)?;
-    if value.get("primitive_ok") == Some(&serde_json::Value::Bool(true)) {
-        Ok(())
-    } else {
-        Err(ServiceError::Backend("dispatcher_primitive_failed".into()))
-    }
+    engine_channel::request_primitive(action, &mut std::io::stdout())
+        .map_err(|_| ServiceError::Backend("dispatcher_primitive_failed".into()))
 }
 
 fn set_status(
     handle: &service_control_handler::ServiceStatusHandle,
-    state: ServiceState,
-    accepted: ServiceControlAccept,
+    status: crate::service_lifecycle::Status,
 ) -> Result<(), ServiceError> {
+    use crate::service_lifecycle::Status;
+    let (state, accepted, exit_code, checkpoint, wait_hint) = match status {
+        Status::StartPending => (
+            ServiceState::StartPending,
+            ServiceControlAccept::empty(),
+            ServiceExitCode::Win32(0),
+            1,
+            REQUEST_WATCHDOG_TIMEOUT,
+        ),
+        Status::Running => (
+            ServiceState::Running,
+            // Preshutdown precedes normal service shutdown, preserving the
+            // native cleanup window configured for this service at install.
+            ServiceControlAccept::STOP | ServiceControlAccept::PRESHUTDOWN,
+            ServiceExitCode::Win32(0),
+            0,
+            Duration::ZERO,
+        ),
+        Status::StopPending => (
+            ServiceState::StopPending,
+            ServiceControlAccept::empty(),
+            ServiceExitCode::Win32(0),
+            1,
+            REQUEST_WATCHDOG_TIMEOUT,
+        ),
+        Status::Stopped { failed } => (
+            ServiceState::Stopped,
+            ServiceControlAccept::empty(),
+            if failed {
+                ServiceExitCode::ServiceSpecific(1)
+            } else {
+                ServiceExitCode::Win32(0)
+            },
+            0,
+            Duration::ZERO,
+        ),
+    };
     handle
         .set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
             current_state: state,
             controls_accepted: accepted,
-            exit_code: ServiceExitCode::Win32(0),
-            checkpoint: 0,
-            wait_hint: Duration::default(),
+            exit_code,
+            checkpoint,
+            wait_hint,
             process_id: None,
         })
         .map_err(|error| platform_error("update manager service status", error))
@@ -401,6 +606,29 @@ pub fn run_wireguard_service(configuration: &Path) -> Result<(), ServiceError> {
 }
 
 pub fn run_amneziawg_service(configuration: &Path) -> Result<(), ServiceError> {
+    run_named_amneziawg_service(configuration, AMNEZIAWG_TUNNEL_SERVICE_NAME)
+}
+
+pub fn run_amneziawg_slot_service(
+    configuration: &Path,
+    slot: nelomai_contracts::dispatcher::TunnelSlot,
+) -> Result<(), ServiceError> {
+    if configuration != super::install::slot_config_path(slot)? {
+        return Err(ServiceError::UnsafePath);
+    }
+    run_named_amneziawg_service(
+        configuration,
+        crate::redundancy::slot_service_name(
+            slot,
+            nelomai_client_tunnel::TunnelTransport::AmneziaWg3,
+        ),
+    )
+}
+
+fn run_named_amneziawg_service(
+    configuration: &Path,
+    service_name: &str,
+) -> Result<(), ServiceError> {
     record_service_message(
         "AmneziaWG tunnel lifecycle",
         &format!("started pid={}", std::process::id()),
@@ -417,7 +645,9 @@ pub fn run_amneziawg_service(configuration: &Path) -> Result<(), ServiceError> {
     let endpoint = resolve_endpoint(configuration_text.as_str())
         .filter(std::net::IpAddr::is_ipv4)
         .ok_or_else(|| ServiceError::Backend("endpoint_route_unavailable".to_string()))?;
-    start_amneziawg_endpoint_route_watchdog(endpoint)?;
+    crate::redundancy::prepare_awg_route_supervision(service_name, || {
+        start_amneziawg_endpoint_route_watchdog(endpoint)
+    })?;
     let tunnel_dll = std::env::current_exe()
         .map_err(|error| platform_error("resolve tunnel service executable", error))?
         .with_file_name("amneziawg-tunnel.dll");
@@ -450,7 +680,7 @@ pub fn run_amneziawg_service(configuration: &Path) -> Result<(), ServiceError> {
         unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, _>(procedure) };
     let configuration_text =
         zeroize::Zeroizing::new(wide(std::ffi::OsStr::new(configuration_text.as_str())));
-    let service_name = wide(std::ffi::OsStr::new(AMNEZIAWG_TUNNEL_SERVICE_NAME));
+    let service_name = wide(std::ffi::OsStr::new(service_name));
     let succeeded = unsafe { service(configuration_text.as_ptr(), service_name.as_ptr()) };
     unsafe {
         FreeLibrary(module);
@@ -486,4 +716,55 @@ fn start_amneziawg_endpoint_route_watchdog(endpoint: std::net::IpAddr) -> Result
         })
         .map(|_| ())
         .map_err(|error| platform_error("start AmneziaWG endpoint route watchdog", error))
+}
+
+#[cfg(test)]
+mod dispatcher_owner_tests {
+    use super::*;
+    use nelomai_contracts::dispatcher as d;
+    use std::sync::mpsc;
+
+    #[test]
+    #[ignore = "requires elevated Windows for the existing signed private fixture"]
+    fn foreground_request_waits_for_idle_owner_and_keeps_dispatcher_identity() {
+        let fixture = super::super::member_carrier_factory_test_os::Fixture::new().unwrap();
+        let installation =
+            super::super::member_carrier_factory_test_os::installation(fixture.original_root())
+                .unwrap();
+        let owner = Arc::new(Mutex::new(d::ProcessDispatcher::new(installation).unwrap()));
+        // Hold the same owner that IdleBroker keeps throughout its exchange.
+        let idle = owner.lock().unwrap();
+        let identity = idle.layout.identity.clone();
+        let foreground_owner = Arc::clone(&owner);
+        let (entered, ready) = mpsc::channel();
+        let (completed, response) = mpsc::channel();
+        let foreground = std::thread::spawn(move || {
+            let frame = d::encode_frame(&d::DispatcherRequest::Version {
+                contract_version: 1,
+            })
+            .unwrap();
+            entered.send(()).unwrap();
+            completed
+                .send(serve_owned_frame(&foreground_owner, &frame, false))
+                .unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let early = response.recv_timeout(Duration::from_secs(1));
+        drop(idle);
+        let queued = early.is_err();
+        let frame =
+            early.unwrap_or_else(|_| response.recv_timeout(Duration::from_secs(5)).unwrap());
+        foreground.join().unwrap();
+        let response: d::DispatcherResponse =
+            serde_json::from_slice(d::frame_body(&frame, d::MAX_DISPATCHER_FRAME).unwrap())
+                .unwrap();
+        assert!(queued, "foreground request rejected an occupied idle owner");
+        assert!(
+            response.ok,
+            "foreground request failed after the idle exchange"
+        );
+        assert_eq!(response.identity, Some(identity));
+        assert!(!response.running, "Version launched a synthetic engine");
+        assert!(!fixture.original_root().join(d::ACTIVE_ENGINE_NAME).exists());
+    }
 }

@@ -1,6 +1,8 @@
 param(
     [string]$OutputDirectory = "",
-    [string]$ServiceExecutable = ""
+    [string]$ServiceExecutable = "",
+    [string]$GoExecutable = "go",
+    [string]$PeerTestExecutable = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -71,11 +73,21 @@ $amneziaBuildText = Get-Content -LiteralPath $amneziaBuild -Raw
 $amneziaBuildOriginal = $amneziaBuildText
 $amneziaBuildText = $amneziaBuildText.Replace(
     "go1.24.4.windows-amd64.zip b751a1136cb9d8a2e7ebb22c538c4f02c09b98138c7c8bfb78a54a4566c013b1",
-    "go1.25.0.windows-amd64.zip 89efb4f9b30812eee083cc1770fdd2913c14d301064f6454851428f9707d190b"
+    "go1.26.10.windows-amd64.zip 7ecd2d7260e82c59bcbd7f1077a07cee2dea607295b858df67195a1e4e09629b"
 )
 if ($amneziaBuildText -eq $amneziaBuildOriginal) {
     throw "Pinned AmneziaWG build script no longer contains the expected Go toolchain"
 }
+# The pinned callers download ZIPs without optional tar extraction arguments.
+# Python handles the Go archive's UTF-8 paths independently of the system locale.
+$amneziaArchiveExtractor = 'tar -xf %1 %~4 || exit /b 1'
+if ([regex]::Matches($amneziaBuildText, [regex]::Escape($amneziaArchiveExtractor)).Count -ne 1) {
+    throw "Pinned AmneziaWG build script no longer contains the expected ZIP extractor"
+}
+$amneziaBuildText = $amneziaBuildText.Replace(
+    $amneziaArchiveExtractor,
+    'python -m zipfile -e %1 . || exit /b 1'
+)
 Set-Content -LiteralPath $amneziaBuild -Value $amneziaBuildText -Encoding ASCII
 $amneziaPathSource = Join-Path $amneziaSource "conf/path_windows.go"
 $amneziaPathText = Get-Content -LiteralPath $amneziaPathSource -Raw
@@ -144,6 +156,25 @@ Copy-Item $wintunDll (Join-Path $OutputDirectory "wintun.dll") -Force
 Copy-Item $wintunLicense (Join-Path $OutputDirectory "WINTUN-LICENSE.txt") -Force
 Copy-Item $amneziaGoLicense (Join-Path $OutputDirectory "AMNEZIAWG-GO-LICENSE.txt") -Force
 
+# Build only from this checkout's exact gitlinks and patches in a fresh temp
+# tree. Peer test bytes are CI-only and must never enter the installed payload.
+$workerBuild = Join-Path $work "windows-worker"
+$workerArguments = @((Join-Path $root "workers/windows-go/build.py"), "--output", $workerBuild, "--go", $GoExecutable, "--download")
+if ($PeerTestExecutable) {
+    $PeerTestExecutable = [System.IO.Path]::GetFullPath($PeerTestExecutable)
+    if ($PeerTestExecutable.Equals($OutputDirectory, [StringComparison]::OrdinalIgnoreCase) -or
+        $PeerTestExecutable.StartsWith($OutputDirectory + [System.IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Peer test executable must be outside the runtime payload"
+    }
+    $workerArguments += "--test"
+}
+& python @workerArguments
+if ($LASTEXITCODE -ne 0) { throw "Pinned Windows worker build failed with exit code $LASTEXITCODE" }
+Copy-Item -LiteralPath (Join-Path $workerBuild "nelomai-windows-worker.exe") -Destination (Join-Path $OutputDirectory "nelomai-windows-worker.exe") -Force
+if ($PeerTestExecutable) {
+    Copy-Item -LiteralPath (Join-Path $workerBuild "windows-worker.test.exe") -Destination $PeerTestExecutable
+}
+
 $metadata = [ordered]@{
     wireguard_windows_commit = $WireGuardWindowsCommit
     wireguard_nt_version = $WireGuardNtVersion
@@ -154,6 +185,9 @@ $metadata = [ordered]@{
     amneziawg_tunnel_dll_sha256 = (Get-FileHash -Algorithm SHA256 (Join-Path $OutputDirectory "amneziawg-tunnel.dll")).Hash.ToLowerInvariant()
     wintun_version = "0.14.1"
     wintun_dll_sha256 = (Get-FileHash -Algorithm SHA256 (Join-Path $OutputDirectory "wintun.dll")).Hash.ToLowerInvariant()
+    worker_exe_sha256 = (Get-FileHash -Algorithm SHA256 (Join-Path $OutputDirectory "nelomai-windows-worker.exe")).Hash.ToLowerInvariant()
+    worker_amneziawg_go_commit = (& git -C $root rev-parse HEAD:vendor/amneziawg-go)
+    worker_amneziawg_android_commit = (& git -C $root rev-parse HEAD:vendor/amneziawg-android)
 }
 $metadata | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $OutputDirectory "windows-runtime.json")
 

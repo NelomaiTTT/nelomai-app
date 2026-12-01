@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { isTauri } from "@tauri-apps/api/core";
+  import SupportDiagnostics from "$lib/SupportDiagnostics.svelte";
   import { StartupRetry } from "$lib/startup-retry";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import UpdatePrompt from "$lib/UpdatePrompt.svelte";
@@ -9,6 +11,7 @@
   import NotificationsPanel from "$lib/NotificationsPanel.svelte";
   import RuntimeSelector from "$lib/RuntimeSelector.svelte";
   import SupportDiagnosticsButton from "$lib/SupportDiagnosticsButton.svelte";
+  import LogoutRecovery from "$lib/LogoutRecovery.svelte";
   import { ReleaseHistory } from "$lib/release-history";
   import { appendNotificationPage, mergeRefreshedNotifications } from "$lib/notifications";
   import {
@@ -84,6 +87,8 @@
     type InstalledApplication,
     type SplitTunnelSettingsUpdate,
     type SplitTunnelAddressRule,
+    type SplitTunnelAddressRuleChange,
+    type SavedSplitTunnelAddressRules,
     type SplitTunnelState,
   } from "$lib/split-tunnel";
   import { UpdateOfferRefresher } from "$lib/update-offer-refresher";
@@ -95,6 +100,11 @@
   } from "$lib/update-diagnostics";
 
   let vpnNotificationSettings = $state<{ open(): void } | null>(null);
+  let supportAvailable = $state(false);
+  let supportOpen = $state(false);
+  let supportDialog: { show(): void } | undefined = $state();
+  const openSupportDiagnostics = () => supportDialog?.show();
+
   let view = $state<AppView>("loading");
   let phase = $state<Phase>("signed_out");
   let runtimeStateUnavailable = false;
@@ -126,10 +136,25 @@
   );
   let connectionRecoveryCopy = $derived(recoveryCopy(visibleConnectionIntent));
   let connectionMetrics = $state<ConnectionMetrics | null>(null);
-  let reserveState = $state<ReserveState | null>(null);
-  let connectionPresentation = $derived(connectionView({ reserveState }));
+  let reserveState = $state<ReserveState | "degraded" | null>(null);
+  let desktopActiveSlot = $state<"A" | "B" | null>(null);
+  let desktopTunnelBackend = $state<"worker" | "legacy" | null>(null);
+  let connectionPresentation = $derived(connectionView({
+    reserveState: reserveState === "degraded" ? "unavailable" : reserveState,
+  }));
+  function readDesktopActiveSlot(value: unknown): "A" | "B" | null {
+    if (!value || typeof value !== "object" || !("desktopActiveSlot" in value)) return null;
+    return value.desktopActiveSlot === "A" || value.desktopActiveSlot === "B"
+      ? value.desktopActiveSlot : null;
+  }
+  function readDesktopTunnelBackend(value: unknown): "worker" | "legacy" | null {
+    if (!value || typeof value !== "object" || !("desktopTunnelBackend" in value)) return null;
+    return value.desktopTunnelBackend === "worker" || value.desktopTunnelBackend === "legacy"
+      ? value.desktopTunnelBackend : null;
+  }
   let pinnedStray = $state<Connection | null>(null);
   let error = $state<string | null>(null);
+  let logoutRecoveryRequired = $state(false);
   let diagnosticsBusy = $state(false);
   let diagnosticsStatus = $state<string | null>(null);
   let updateStatus = $state<UpdateStatus | null>(null);
@@ -167,6 +192,7 @@
   let splitTunnelApplications = $state<InstalledApplication[]>([]);
   let splitTunnelOpen = $state(false);
   let splitTunnelBusy = $state(false);
+  let splitTunnelRequestId = 0;
   let splitTunnelLoaded = $state(false);
   let runtimeWarning = $state<string | null>(null);
   let notifications = $state<AppNotification[]>([]);
@@ -199,6 +225,7 @@
   let windowsDefender = $state<WindowsDefenderStatus | null>(null);
   let defenderRepairBusy = $state(false);
   let defenderRepairMessage = $state<string | null>(null);
+  let defenderStatusRevision = 0;
   let antivirusStartFailure = $state(false);
   let activeThirdPartyAntivirus = $derived(
     windowsDefender?.antivirusProducts.find(
@@ -213,10 +240,23 @@
       null,
   );
   let reportedThirdPartyBlocker = $derived(
-    antivirusStartFailure && windowsDefender?.state !== "missing"
-      ? activeThirdPartyAntivirus
-      : null,
+    antivirusStartFailure ? activeThirdPartyAntivirus : null,
   );
+  function usesLegacyAwgDll(): boolean {
+    if (runtimeChannelClosed) return false;
+    const plannedLegacy = selectedLayer === "stray" && !appPreferences?.useReserveConnection;
+    if (["connecting", "connected", "stopping", "error"].includes(phase)) {
+      // A missing/error status is unknown, never proof of the DLL transport.
+      if (desktopTunnelBackend !== "legacy") return false;
+      return connection ? connection.layer === "stray" : plannedLegacy;
+    }
+    return plannedLegacy;
+  }
+  function defenderBannerVisible(): boolean {
+    return Boolean(windowsDefender && (reportedThirdPartyBlocker ||
+      (usesLegacyAwgDll() &&
+        (windowsDefender.state === "missing" || !windowsDefender.dllPresent))));
+  }
   let nativeStateUnlisten: UnlistenFn | null = null;
   let connectionIntentNotificationUnlisten: UnlistenFn | null = null;
   let ownedConnectionIntentNotice: string | null = null;
@@ -250,6 +290,7 @@
       NelomaiVpnNotificationSettings?: { open(): void };
     }).NelomaiVpnNotificationSettings;
     if (typeof bridge?.open === "function") vpnNotificationSettings = bridge;
+    supportAvailable = isTauri() && !/Android/i.test(navigator.userAgent);
     updateUiVisible=document.visibilityState === "visible";
     let disposed = false;
     void nativeClient.recordStartupStage("frontend_mounted");
@@ -396,24 +437,46 @@
     }
   }
 
+  function defenderRepairStatusMessage(status: WindowsDefenderStatus): string | null {
+    return status.state === "excluded"
+      ? status.dllPresent
+        ? null
+        : "Исключение подтверждено. Теперь переустановите последнюю версию Nelomai, чтобы восстановить удалённый компонент."
+      : status.state === "inactive"
+        ? "Microsoft Defender сейчас неактивен."
+        : "Defender не подтвердил действующее исключение. Проверьте настройки защиты Windows и повторите попытку.";
+  }
+
   async function refreshWindowsDefender() {
+    const revision = ++defenderStatusRevision;
+    const previous = windowsDefender;
     const status = await nativeClient.windowsDefenderStatus().catch(() => null);
-    if (status?.supported) windowsDefender = status;
+    if (!status?.supported || revision !== defenderStatusRevision) return;
+    windowsDefender = status;
+    if (defenderRepairMessage &&
+        (previous?.state !== status.state || previous?.dllPresent !== status.dllPresent)) {
+      defenderRepairMessage = defenderRepairStatusMessage(status);
+    }
   }
 
   async function repairWindowsDefender() {
     if (defenderRepairBusy) return;
+    defenderStatusRevision++;
     defenderRepairBusy = true;
     defenderRepairMessage = null;
     try {
       windowsDefender = await nativeClient.repairWindowsDefender();
-      defenderRepairMessage = windowsDefender.dllPresent
-        ? "Исключение добавлено. Stray снова готов к запуску."
-        : "Исключение добавлено. Теперь переустановите последнюю версию Nelomai, чтобы восстановить удалённый компонент.";
+      defenderRepairMessage = defenderRepairStatusMessage(windowsDefender);
     } catch (reason) {
-      defenderRepairMessage = commandMessage(reason, "start");
+      // Repair may change the exclusion before failing; confirm it again.
+      if (windowsDefender?.state === "excluded") {
+        windowsDefender = { ...windowsDefender, state: "unavailable" };
+      }
       await refreshWindowsDefender();
+      defenderRepairMessage = commandMessage(reason, "start");
     } finally {
+      // Retire status reads started while this repair was pending.
+      defenderStatusRevision++;
       defenderRepairBusy = false;
     }
   }
@@ -462,7 +525,7 @@
 
   async function setUseReserveConnection(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
-    const previous = appPreferences?.useReserveConnection ?? true;
+    const previous = appPreferences?.useReserveConnection ?? (bootstrap?.device?.platform === "android");
     try {
       appPreferences = await nativeClient.setUseReserveConnection(input.checked);
       void synchronizeRuntimeState();
@@ -532,6 +595,8 @@
     // Owner EOF is not logout, remote cleanup success, or a network timeout.
     // Keep the account/cleanup barrier; only retire unverified presentation.
     runtimeChannelClosed = true;
+    desktopActiveSlot = null;
+    desktopTunnelBackend = null;
     startupRetry.cancel();
     splitTunnelOpen = false;
     phase = "error";
@@ -570,7 +635,8 @@
     if (
       runtimeChannelClosed || (busy && !connectionActionState.cancelBusy) ||
       !bootstrap?.binding ||
-      (!observingUnavailable && !["ready", "connecting", "connected", "stopping"].includes(phase))
+      (!observingUnavailable && !["ready", "connecting", "connected", "stopping"].includes(phase) &&
+        !(phase === "error" && connectionIntentStatus === "recovering"))
     ) {
       return;
     }
@@ -615,6 +681,8 @@
       runtimeWarning = current.warning;
       connectionMetrics = current.metrics;
       reserveState = current.reserveState;
+      desktopActiveSlot = readDesktopActiveSlot(current);
+      desktopTunnelBackend = readDesktopTunnelBackend(current);
       connectionIntentStatus = current.connectionIntentStatus;
       nextRetryAtUnix = current.nextRetryAtUnix;
       if (
@@ -652,7 +720,7 @@
   }
 
   function isAndroidRuntime() {
-    return bootstrap?.device.platform === "android" ||
+    return bootstrap?.device?.platform === "android" ||
       (!bootstrap && typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent));
   }
 
@@ -712,12 +780,17 @@
       });
       if (code === "signed_out" && restoringLogout) {
         finishLogout();
-      } else if (code === "signed_out" ||
-        (code === "authentication_outcome_unknown" && isAndroidRuntime())) {
+      } else if (code === "signed_out" || (isAndroidRuntime()
+        ? code === "authentication_outcome_unknown"
+        : code === "auth_recovery_required" || code === "authentication_outcome_unknown")) {
         if (code === "authentication_outcome_unknown") error = commandMessage(reason, "startup");
         reserveState = null;
+        desktopActiveSlot = null;
+        desktopTunnelBackend = null;
         phase = "signed_out";
         view = "sign_in";
+        logoutRecoveryRequired = code === "auth_recovery_required";
+        if (code !== "signed_out") error = commandMessage(reason, "login");
         void nativeClient.recordStartupStage("sign_in_bootstrap_signed_out");
       } else if (code === "access_expired") {
         phase = "access_expired";
@@ -730,6 +803,8 @@
         view = "unavailable";
         error = commandMessage(reason, "startup");
       }
+      // An installed update can itself keep the old runtime unadmitted.
+      if (code === "runtime_startup_pending") void refreshUpdateStatus(true);
     } finally {
       const ownsStartup = startupTimer === timer;
       window.clearTimeout(timer);
@@ -781,6 +856,7 @@
     const state = await nativeClient.state();
     if (!isStartupCurrent() || runtimeChannelClosed || bootstrap !== observedBootstrap ||
       !isCurrentConnectionAction(connectionActionState, actionEpoch)) return;
+    if (runtimeChannelClosed) return;
     bootstrapPending = false;
     phase = state.phase;
     localStopPendingCleanup = state.localStopPendingCleanup === true;
@@ -789,6 +865,8 @@
     nextRetryAtUnix = state.nextRetryAtUnix;
     connectionMetrics = state.metrics;
     reserveState = state.reserveState;
+    desktopActiveSlot = readDesktopActiveSlot(state);
+    desktopTunnelBackend = readDesktopTunnelBackend(state);
     runtimeWarning = state.warning;
     updateViewFromRuntimeState(state);
     if (view === "sign_in") {
@@ -817,11 +895,13 @@
       const response = await nativeClient.login(request);
       restoringLogout = false;
       password = "";
+      logoutRecoveryRequired = false;
       await applyBootstrap(response);
     } catch (reason) {
       if (applyRuntimeChannelClosure(reason) || runtimeChannelClosed) return;
       phase = "signed_out";
       view = "sign_in";
+      if (commandCode(reason) === "auth_recovery_required") logoutRecoveryRequired = true;
       void nativeClient.recordStartupStage("sign_in_login_failed");
       error = commandMessage(reason, "login");
     } finally {
@@ -901,11 +981,14 @@
         if (runtimeChannelClosed) return;
         connectionMetrics = null;
         reserveState = null;
+        desktopActiveSlot = null;
+        desktopTunnelBackend = null;
         connectionIntentStatus = "none";
         nextRetryAtUnix = null;
       } else {
         if (!startDeviceId) return;
         phase = "connecting";
+        desktopTunnelBackend = null;
         connectionMetrics = null;
         if (!await prepareConnectionStartForPlatform(
           startPlatform ?? "unknown",
@@ -948,6 +1031,8 @@
       connectionMetrics = current.metrics;
       reserveState = current.reserveState;
       if (stopping && isAndroidRuntime()) updateViewFromRuntimeState(current, true);
+      desktopActiveSlot = readDesktopActiveSlot(current);
+      desktopTunnelBackend = readDesktopTunnelBackend(current);
     } catch (reason) {
       if (runtimeChannelClosed || !isCurrentConnectionAction(connectionActionState, action.token)) return;
       if (applyRuntimeChannelClosure(reason)) return;
@@ -979,6 +1064,8 @@
       nextRetryAtUnix = current?.nextRetryAtUnix ?? nextRetryAtUnix;
       connectionMetrics = current?.metrics ?? connectionMetrics;
       reserveState = current?.reserveState ?? reserveState;
+      desktopActiveSlot = current ? readDesktopActiveSlot(current) : null;
+      desktopTunnelBackend = readDesktopTunnelBackend(current);
       runtimeWarning = current?.warning ?? runtimeWarning;
       if (current && stopping && isAndroidRuntime()) updateViewFromRuntimeState(current, true);
       if (failureCode !== "connection_intent_cancelled") {
@@ -1078,6 +1165,8 @@
       if (runtimeChannelClosed) return;
       connection = null;
       reserveState = null;
+      desktopActiveSlot = null;
+      desktopTunnelBackend = null;
       pinnedStray = null;
       bootstrap = bootstrap
         ? { ...bootstrap, binding: null, connection: null, pinned_stray: null }
@@ -1138,6 +1227,9 @@
   }
 
   function finishLogout() {
+    logoutRecoveryRequired = false;
+    splitTunnelRequestId++;
+    splitTunnelBusy = false;
     restoringLogout = false;
     error = null;
     startupPending = false;
@@ -1186,6 +1278,7 @@
       await nativeClient.logout();
       finishLogout();
     } catch (reason) {
+      logoutRecoveryRequired = true;
       error = commandMessage(reason, "logout");
       // Bootstrap waits for the owner to confirm any pending Logout. This
       // also reconciles the account screen when no peer is bound to poll.
@@ -1302,12 +1395,13 @@
     }
   }
 
-  async function refreshUpdateStatus() {
+  async function refreshUpdateStatus(restartOnly = false) {
     const sequence = ++updateRequestSequence;
     // Only reads started after this Manual's acknowledgement can finish it.
     const manualCheck = manualUpdatePending?.acknowledged ? manualUpdatePending : null;
     clearUpdateTimer();
     const status = await nativeClient.updateStatus().catch(() => null);
+    if (restartOnly && status?.phase !== "ready_to_restart") return;
     const applied = observeUpdateStatus(status, sequence, manualCheck);
     // An unrelated reply can supersede this read without finishing Manual.
     // In that case, a new read keeps Manual tied to its own acknowledgement.
@@ -1457,27 +1551,33 @@
       return;
     }
     if (splitTunnelBusy) return;
+    const requestId = ++splitTunnelRequestId;
+    const observedBootstrap = bootstrap;
+    const isCurrent = () => requestId === splitTunnelRequestId && bootstrap === observedBootstrap;
     splitTunnelBusy = true;
     try {
       const applications =
         await nativeClient.splitTunnelInstalledApplications();
-      if (runtimeChannelClosed) return;
+      if (!isCurrent() || runtimeChannelClosed) return;
       const state = force
         ? await nativeClient.refreshSplitTunnel()
         : await nativeClient.splitTunnelState();
-      if (runtimeChannelClosed) return;
+      if (!isCurrent() || runtimeChannelClosed) return;
       splitTunnelApplications = applications;
       splitTunnelState = state;
       runtimeWarning = state.warning;
     } catch (reason) {
+      if (!isCurrent()) return;
       if (applyRuntimeChannelClosure(reason) || runtimeChannelClosed) {
         if (force) throw reason;
         return;
       }
       if (force) throw new Error("split_tunnel_refresh_failed");
     } finally {
-      splitTunnelLoaded = true;
-      splitTunnelBusy = false;
+      if (requestId === splitTunnelRequestId) {
+        splitTunnelLoaded = isCurrent();
+        splitTunnelBusy = false;
+      }
     }
   }
 
@@ -1523,6 +1623,7 @@
         phase = current.phase;
         localStopPendingCleanup = current.localStopPendingCleanup === true;
         connection = current.connection;
+        desktopTunnelBackend = readDesktopTunnelBackend(current);
         connectionIntentStatus = current.connectionIntentStatus;
         nextRetryAtUnix = current.nextRetryAtUnix;
         connectionMetrics = current.metrics;
@@ -1533,26 +1634,46 @@
     }
   }
 
-  async function addSplitTunnelAddressRule(
+  function addSplitTunnelAddressRule(
     value: string,
     scope: SplitTunnelAddressRule["scope"],
-  ): Promise<void> {
-    requireRuntimeChannelOpen();
-    const state = await nativeClient.addSplitTunnelAddressRule(value, scope);
-    requireRuntimeChannelOpen();
-    splitTunnelState = state;
-    runtimeWarning = state.warning;
+  ): Promise<SplitTunnelAddressRuleChange | null> {
+    return changeSplitTunnelAddressRule(() => nativeClient.addSplitTunnelAddressRule(value, scope));
   }
 
-  async function removeSplitTunnelAddressRule(
+  function removeSplitTunnelAddressRule(
     ruleId: number,
     scope: SplitTunnelAddressRule["scope"],
-  ): Promise<void> {
+  ): Promise<SplitTunnelAddressRuleChange | null> {
+    return changeSplitTunnelAddressRule(() => nativeClient.removeSplitTunnelAddressRule(ruleId, scope));
+  }
+
+  async function changeSplitTunnelAddressRule(
+    change: () => Promise<SavedSplitTunnelAddressRules>,
+  ): Promise<SplitTunnelAddressRuleChange | null> {
     requireRuntimeChannelOpen();
-    const state = await nativeClient.removeSplitTunnelAddressRule(ruleId, scope);
-    requireRuntimeChannelOpen();
-    splitTunnelState = state;
-    runtimeWarning = state.warning;
+    if (splitTunnelBusy || !splitTunnelState) return null;
+    const requestId = ++splitTunnelRequestId;
+    const observedBootstrap = bootstrap;
+    const actionEpoch = connectionActionState.epoch;
+    const isCurrent = () => requestId === splitTunnelRequestId && !runtimeChannelClosed && bootstrap === observedBootstrap &&
+      isCurrentConnectionAction(connectionActionState, actionEpoch);
+    splitTunnelBusy = true;
+    try {
+      const saved = await change();
+      if (!isCurrent() || !splitTunnelState) return null;
+      splitTunnelState = saved.state;
+      runtimeWarning = saved.state.warning;
+      return {
+        pendingMessage: saved.applyIssue ? `Изменение сохранено. ${saved.applyIssue.message}` : null,
+      };
+    } catch (reason) {
+      if (!isCurrent()) return null;
+      applyRuntimeChannelClosure(reason);
+      throw reason;
+    } finally {
+      if (requestId === splitTunnelRequestId) splitTunnelBusy = false;
+    }
   }
 
   function updateProgress(status: UpdateStatus): string {
@@ -1589,7 +1710,7 @@
     <div class="header-actions">
       <span class="status" data-phase={startupConnection || (!runtimeChannelClosed && (startupPending || (bootstrapPending && view === "unavailable"))) ? "preparing" : phase}>
         <span aria-hidden="true"></span>
-        {startupConnection ? "Проверяем сессию"
+        {runtimeChannelClosed ? "Статус защиты неизвестен" : startupConnection ? "Проверяем сессию"
           : !runtimeChannelClosed && (startupPending || (bootstrapPending && view === "unavailable"))
           ? (refreshPending ? "Восстановление соединения" : "Подготовка приложения")
           : localStopPendingCleanup ? "Туннель выключен" : phase === "connected" ? connectionPresentation.statusText : phaseLabels[phase]}
@@ -1597,6 +1718,11 @@
       {#if bootstrap}
         <button class="quiet-button" type="button" onclick={openChangelog}>
           Что нового
+        </button>
+      {/if}
+      {#if supportAvailable}
+        <button class="quiet-button" type="button" onclick={openSupportDiagnostics}>
+          Диагностика
         </button>
       {/if}
       {#if view !== "loading" && view !== "sign_in"}
@@ -1630,10 +1756,7 @@
   {#if diagnosticsStatus}
     <p class="diagnostics-status" aria-live="polite">{diagnosticsStatus}</p>
   {/if}
-  {#if windowsDefender &&
-  (windowsDefender.state === "missing" ||
-    !windowsDefender.dllPresent ||
-    reportedThirdPartyBlocker)}
+  {#if windowsDefender && defenderBannerVisible()}
     <section class="defender-banner" aria-live="polite">
       <div>
         <p class="eyebrow">
@@ -1670,6 +1793,13 @@
         </button>
       {/if}
     </section>
+  {:else if defenderRepairMessage && !(windowsDefender?.state === "excluded" && windowsDefender?.dllPresent)}
+    <p class="diagnostics-status" role="status">{defenderRepairMessage}</p>
+  {/if}
+  {#if updateDialogId && updateStatus && updateDialogId===updateStatus.offerId}
+    <UpdatePrompt status={updateStatus} visible={updateUiVisible} busy={updateBusy} onconfirm={installUpdate} onlater={deferUpdate} onpresented={markUpdatePresented}
+      diagnosticsOpen={supportOpen} ondiagnostics={supportAvailable ? openSupportDiagnostics : undefined}
+    />
   {/if}
   {#if updateDialogId && updateStatus && updateDialogId===updateStatus.offerId}
     <UpdatePrompt status={updateStatus} visible={updateUiVisible} busy={updateBusy} onconfirm={installUpdate} onlater={deferUpdate} onpresented={markUpdatePresented}/>
@@ -1724,6 +1854,7 @@
           <input bind:value={deviceName} maxlength={DEVICE_NAME_MAX_LENGTH} required />
         </label>
         {#if error}<p class="error-message">{error}</p>{/if}
+        <LogoutRecovery required={logoutRecoveryRequired} {busy} onretry={logout} />
         <button class="primary-button" type="submit" disabled={busy}>
           {busy ? "Входим…" : "Войти"}
         </button>
@@ -1808,7 +1939,7 @@
             </h1>
           </div>
 
-          {#if !startupConnection && bootstrap?.device.platform === "android" && dns46DotHostname(bootstrap.capabilities)}
+          {#if !startupConnection && bootstrap?.device?.platform === "android" && dns46DotHostname(bootstrap.capabilities)}
             <p class="hint">Private DNS Nelomai: <strong>{dns46DotHostname(bootstrap.capabilities)}</strong>.
               В настройках Android откройте «Частный DNS», выберите имя хоста и укажите этот адрес.</p>
           {/if}
@@ -1895,6 +2026,9 @@
           {#if !startupConnection && phase === "connected" && reserveState !== null}
             <p class="reserve-status" aria-live="polite">
               {connectionPresentation.statusText}
+              {#if desktopActiveSlot !== null}
+                · Активный канал {desktopActiveSlot}
+              {/if}
             </p>
           {/if}
 
@@ -2049,11 +2183,12 @@
             </strong>
           </div>
           {#if appPreferences}
-            {#if bootstrap?.device.platform === "android"}
               <label class="update-preference">
                 <span>
                   <strong>Использовать резервное подключение</strong>
-                  <small>Выключение освободит резерв; включение применится после переподключения</small>
+                  <small>{bootstrap?.device?.platform === "android"
+                    ? "Выключение освободит резерв; включение применится после переподключения"
+                    : "Изменение настройки применится при следующем подключении"}</small>
                 </span>
                 <input
                   type="checkbox"
@@ -2061,7 +2196,6 @@
                   onchange={setUseReserveConnection}
                 />
               </label>
-            {/if}
             <label class="select-field">
               <span>DNS</span>
               <select
@@ -2089,7 +2223,7 @@
             <label class="update-preference">
               <span>
                 <strong>Проверять и скачивать обновления</strong>
-                <small>{bootstrap?.device.platform === "android" ? "Проверять при открытии приложения. Установка — с вашего согласия." : "Проверять каждые 30 минут. Установка — с вашего согласия."}</small>
+                <small>{bootstrap?.device?.platform === "android" ? "Проверять при открытии приложения. Установка — с вашего согласия." : "Проверять каждые 30 минут. Установка — с вашего согласия."}</small>
               </span>
               <input
                 type="checkbox"
@@ -2097,6 +2231,8 @@
                 onchange={setAutomaticUpdates}
               />
             </label>
+            <button class="secondary-button" type="button" onclick={()=>refreshUpdateOffer("manual")} disabled={updateStatus.phase==="checking"}>Проверить обновления</button>
+            {#if manualUpdateResult}<p aria-live="polite">{manualUpdateResult}</p>{/if}
           {/if}
           {#if updateStatus?.supported || (updateStatus === null && manualUpdateResult !== null)}
             <button class="secondary-button" type="button" onclick={()=>refreshUpdateOffer("manual")} disabled={updateStatus?.phase==="checking"}>Проверить обновления</button>
@@ -2241,6 +2377,7 @@
     state={splitTunnelState}
     applications={splitTunnelApplications}
     busy={splitTunnelBusy}
+    ondiagnostics={supportAvailable ? openSupportDiagnostics : undefined}
     onclose={() => closeOverlay("split_tunnel")}
     onsave={saveSplitTunnel}
     onrefresh={() => loadSplitTunnel(true)}
@@ -2256,6 +2393,7 @@
     nextCursor={notificationNextCursor}
     busy={notificationsBusy}
     error={notificationsError}
+    ondiagnostics={supportAvailable ? openSupportDiagnostics : undefined}
     onclose={() => closeOverlay("notifications")}
     onread={markNotificationRead}
     onreadall={markAllNotificationsRead}
@@ -2266,8 +2404,15 @@
 {#if changelogOpen}
   <ChangelogPanel
     history={getReleaseHistory()}
+    ondiagnostics={supportAvailable ? openSupportDiagnostics : undefined}
+    diagnosticsOpen={supportOpen}
     onclose={() => closeOverlay("changelog")}
   />
+{/if}
+
+
+{#if supportAvailable}
+  <SupportDiagnostics bind:this={supportDialog} bind:open={supportOpen} />
 {/if}
 
 <style>

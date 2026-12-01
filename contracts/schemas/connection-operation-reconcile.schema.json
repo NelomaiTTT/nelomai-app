@@ -28,6 +28,17 @@
       ]
     },
     "cancel_requested": { "type": "boolean" },
+    "invalidated_lease_ids": {
+      "type": "array",
+      "items": { "$ref": "common.schema.json#/$defs/uuid" },
+      "uniqueItems": true,
+      "description": "Leases whose cached configurations are invalidated by this reconciled redundant Start. The set includes all members and any recorded previous warm releases."
+    },
+    "previous_warm_releases_unknown": {
+      "type": "boolean",
+      "default": false,
+      "description": "The server journal predates recording previous warm releases. Member lease identities in invalidated_lease_ids are still complete."
+    },
     "lease_id": {
       "anyOf": [
         { "$ref": "common.schema.json#/$defs/uuid" },

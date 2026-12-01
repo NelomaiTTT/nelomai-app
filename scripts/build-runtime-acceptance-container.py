@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
@@ -212,7 +213,25 @@ def verify_packaged_tree(extracted, staged, public_key, platform, architecture):
     installed_dispatcher = runtime.parent / (service if platform == "windows" else "dispatcher/1/" + service)
     if verifier.digest(installed_dispatcher) != verifier.digest(staged / "dispatcher/1" / service):
         raise ValueError("packaged dispatcher identity changed")
+    if platform == "windows":
+        verify_windows_update_helper(extracted, staged)
     return runtime
+
+
+def verify_windows_update_helper(extracted, staged):
+    """The preinstall helper must be the same authenticated new dispatcher."""
+    helpers = list(extracted.rglob("nelomai-update-helper.exe"))
+    expected = staged / "dispatcher/1/nelomai-windows-service.exe"
+    if (len(helpers) != 1 or helpers[0].is_symlink() or not helpers[0].is_file()
+            or verifier.digest(helpers[0]) != verifier.digest(expected)):
+        raise ValueError("packaged Windows update helper differs from signed dispatcher")
+    for embedded, source in [("nelomai-update-manifest-v1.json", "container-manifest-v1.json"),
+                             ("nelomai-update-manifest-v1.sig", "container-manifest-v1.sig")]:
+        matches = list(extracted.rglob(embedded))
+        if (len(matches) != 1 or matches[0].parent != helpers[0].parent
+                or matches[0].is_symlink() or not matches[0].is_file()
+                or matches[0].read_bytes() != (staged / "runtime" / source).read_bytes()):
+            raise ValueError("packaged Windows update metadata differs from signed inputs")
 
 
 def restore_linux_signed_payload(extracted, staged, public_key, architecture):
@@ -264,7 +283,9 @@ def package_desktop(staged, output, public_key, platform, architecture, *, root=
         raise ValueError("staged runtime UI is missing")
     # Reuse the UI already compiled and authenticated with this runtime. Tauri
     # would otherwise run the repository's beforeBuildCommand a second time.
-    configuration["build"] = {"beforeBuildCommand": "", "frontendDist": str(webview.resolve())}
+    # Resolve from tauri.conf.json; absolute Windows drive paths parse as URLs.
+    configuration["build"] = {"beforeBuildCommand": "", "frontendDist":
+        "./" + Path(os.path.relpath(webview.resolve(), (root / "src-tauri").resolve())).as_posix()}
     resources = configuration["bundle"]["resources"]
     configuration["bundle"]["resources"] = {
         str(staged / source.removeprefix("platform-runtime/desktop-bundle/"))
@@ -279,6 +300,33 @@ def package_desktop(staged, output, public_key, platform, architecture, *, root=
     environment = (environment or os.environ).copy()
     # Build-only/test trust and release trust must use separate output/cache roots.
     environment["CARGO_TARGET_DIR"] = str(output / "target")
+    if platform == "windows":
+        # Before extraction NSIS uses the new dispatcher and the exact DLL paths
+        # from the staged container, never inherited build environment values.
+        slots = manifest["slots"]
+        if [slot["slot"] for slot in slots] not in (["latest"], ["latest", "stable"]):
+            raise ValueError("invalid Windows container slots")
+        versions = {"stable": "none"}
+        for slot in slots:
+            name = slot["slot"]
+            version = slot["manifest"]["runtime_version"]
+            if not isinstance(version, str) or len(version) > 64 or not re.fullmatch(
+                r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?", version
+            ):
+                raise ValueError(f"invalid Windows Defender DLL version for {name}")
+            versions[name] = version
+        for name, version in versions.items():
+            environment[f"NELOMAI_WINDOWS_AWG_{name.upper()}_VERSION"] = version
+        environment["NELOMAI_WINDOWS_AWG_MANIFEST_VERSIONS"] = "1"
+
+        for variable, path in (
+            ("NELOMAI_WINDOWS_UPDATE_HELPER", staged / "dispatcher/1/nelomai-windows-service.exe"),
+            ("NELOMAI_WINDOWS_UPDATE_MANIFEST", staged / "runtime/container-manifest-v1.json"),
+            ("NELOMAI_WINDOWS_UPDATE_SIGNATURE", staged / "runtime/container-manifest-v1.sig"),
+        ):
+            if path.is_symlink() or not path.is_file():
+                raise ValueError(f"NSIS requires a staged signed Windows container: missing or linked {path}")
+            environment[variable] = str(path.resolve())
     if platform == "linux":
         # Keep the exact output plugin used by Tauri in a known private cache.
         environment["XDG_CACHE_HOME"] = str(output / "tools-cache")

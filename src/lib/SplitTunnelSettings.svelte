@@ -8,6 +8,7 @@
     type SplitTunnelSettingsUpdate,
     type SplitTunnelState,
     type SplitTunnelAddressRule,
+    type SplitTunnelAddressRuleChange,
   } from "./split-tunnel";
   import { commandMessage } from "./native-client";
 
@@ -16,6 +17,7 @@
     applications,
     busy,
     onclose,
+    ondiagnostics,
     onsave,
     onrefresh,
     onaddaddressrule = undefined,
@@ -25,16 +27,17 @@
     applications: InstalledApplication[];
     busy: boolean;
     onclose: () => void;
+    ondiagnostics?: () => void;
     onsave: (request: SplitTunnelSettingsUpdate) => Promise<boolean>;
     onrefresh: () => Promise<void>;
     onaddaddressrule?: (
       value: string,
       scope: SplitTunnelAddressRule["scope"],
-    ) => Promise<void>;
+    ) => Promise<SplitTunnelAddressRuleChange | null>;
     onremoveaddressrule?: (
       ruleId: number,
       scope: SplitTunnelAddressRule["scope"],
-    ) => Promise<void>;
+    ) => Promise<SplitTunnelAddressRuleChange | null>;
   } = $props();
 
   let mode = $state<SplitTunnelMode>(initialMode());
@@ -43,7 +46,7 @@
   let search = $state("");
   let showSystem = $state(false);
   let localBusy = $state(false);
-  let localError = $state<string | null>(null);
+  let localFeedback = $state<{ kind: "error" | "notice"; message: string } | null>(null);
   let addressValue = $state("");
 
   let rows = $derived(
@@ -108,7 +111,7 @@
   async function save() {
     if (localBusy || busy) return;
     localBusy = true;
-    localError = null;
+    localFeedback = null;
     try {
       const saved = await onsave(
         settingsUpdate(
@@ -121,7 +124,7 @@
       );
       if (saved) onclose();
     } catch (reason) {
-      localError = commandMessage(reason, "split_tunnel");
+      localFeedback = { kind: "error", message: commandMessage(reason, "split_tunnel") };
     } finally {
       localBusy = false;
     }
@@ -130,11 +133,11 @@
   async function refresh() {
     if (localBusy || busy) return;
     localBusy = true;
-    localError = null;
+    localFeedback = null;
     try {
       await onrefresh();
     } catch {
-      localError = "Не удалось обновить настройки";
+      localFeedback = { kind: "error", message: "Не удалось обновить настройки" };
     } finally {
       localBusy = false;
     }
@@ -144,12 +147,17 @@
     const value = addressValue.trim();
     if (!value || !onaddaddressrule || localBusy || busy) return;
     localBusy = true;
-    localError = null;
+    localFeedback = null;
     try {
-      await onaddaddressrule(value, scope);
-      addressValue = "";
+      const result = await onaddaddressrule(value, scope);
+      if (result) {
+        addressValue = "";
+        if (result.pendingMessage) {
+          localFeedback = { kind: "notice", message: result.pendingMessage };
+        }
+      }
     } catch (reason) {
-      localError = commandMessage(reason, "split_tunnel");
+      localFeedback = { kind: "error", message: commandMessage(reason, "split_tunnel") };
     } finally {
       localBusy = false;
     }
@@ -158,11 +166,14 @@
   async function removeAddressRule(rule: SplitTunnelAddressRule) {
     if (!onremoveaddressrule || localBusy || busy) return;
     localBusy = true;
-    localError = null;
+    localFeedback = null;
     try {
-      await onremoveaddressrule(rule.id, rule.scope);
+      const result = await onremoveaddressrule(rule.id, rule.scope);
+      if (result?.pendingMessage) {
+        localFeedback = { kind: "notice", message: result.pendingMessage };
+      }
     } catch (reason) {
-      localError = commandMessage(reason, "split_tunnel");
+      localFeedback = { kind: "error", message: commandMessage(reason, "split_tunnel") };
     } finally {
       localBusy = false;
     }
@@ -181,7 +192,11 @@
         <p class="eyebrow">Подключение</p>
         <h2 id="split-tunnel-title">Split-tunnel</h2>
       </div>
-      <button
+      <div class="header-buttons">
+        {#if ondiagnostics}
+          <button class="diagnostics-button" type="button" onclick={ondiagnostics}>Диагностика</button>
+        {/if}
+        <button
         class="icon-button"
         type="button"
         aria-label="Закрыть"
@@ -190,6 +205,7 @@
       >
         ×
       </button>
+      </div>
     </header>
 
     {#if androidLegacy}
@@ -357,8 +373,8 @@
       </div>
     {/if}
 
-    {#if localError}
-      <p class="error" aria-live="polite">{localError}</p>
+    {#if localFeedback}
+      <p class={localFeedback.kind} aria-live="polite">{localFeedback.message}</p>
     {/if}
 
     <footer>
@@ -383,6 +399,17 @@
 </div>
 
 <style>
+  .header-buttons { display: flex; align-items: center; gap: 8px; }
+  .diagnostics-button {
+    border: 1px solid #61747877;
+    border-radius: 8px;
+    background: transparent;
+    padding: 7px 9px;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+
   .settings-overlay {
     position: fixed;
     z-index: 30;

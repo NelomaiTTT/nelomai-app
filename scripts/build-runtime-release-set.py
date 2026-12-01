@@ -25,7 +25,7 @@ def canonical(value):
 
 
 def collect(input_dir, version, source, public_key, *, scope="all"):
-    targets = verifier.load_script("release-candidate-gates.py").release_targets(scope)
+    targets = verifier.load_script("release-candidate-gates.py").release_targets(scope, version)
     manifests = sorted(input_dir.rglob("nelomai-runtime-*.manifest.json"))
     manifests = [path for path in manifests if not path.name.endswith("-release-set.manifest.json")]
     if len(manifests) != len(targets):
@@ -86,7 +86,7 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     for name in ("version", "source-commit"):
         parser.add_argument("--" + name, required=True)
-    parser.add_argument("--scope", choices=("all", "android"), default="all")
+    parser.add_argument("--scope", choices=("all", "android", "desktop"), default="all")
     args = parser.parse_args()
     digest = build(args.input_dir, args.output, args.version, args.source_commit, args.signing_key, args.public_key, scope=args.scope)
     print(json.dumps({"stable_manifest_sha256": digest}))

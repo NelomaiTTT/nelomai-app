@@ -2,7 +2,7 @@
 //! never Bearer tokens, artifact URLs, installer paths or signing authority.
 use crate::ipc::PrivateError;
 use crate::{AuthBroker, SwitchCoordinator, UpdateBarrier, UpdatePrepare};
-use nelomai_client_api::{AccessSnapshot, ClientApi};
+use nelomai_client_api::{AccessSnapshot, ClientApi, UpdateBootstrapFailure};
 use nelomai_client_updater::{
     DownloadProgress, FileUpdatePreferenceStore, InstallResult, PreparedUpdate, ResolvedUpdate,
     UpdateBackend, UpdateBackendError, UpdateBarrierError, UpdateBarrierPhase, UpdateCoordinator,
@@ -13,6 +13,11 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
+
+enum RefreshOutcome {
+    Complete,
+    TemporarilyUnavailable,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -117,6 +122,20 @@ impl UpdateInstallBarrier for Barrier {
             .await
             .map_err(|_| UpdateBarrierError::new("update_auth_changed"))
     }
+    #[cfg(not(target_os = "android"))]
+    async fn refresh_download_access(
+        &self,
+        access: &AccessSnapshot,
+    ) -> Result<Option<AccessSnapshot>, UpdateBackendError> {
+        self.broker
+            .access_token_fenced(&crate::ScopeStamp::from_access(access), Some(access))
+            .await
+            .map(Some)
+            .map_err(|_| {
+                UpdateBackendError::new("update_download_access_refresh_failed")
+                    .at_stage("download")
+            })
+    }
     async fn prepare(&self, target: &str) -> Result<UpdateBarrierPhase, UpdateBarrierError> {
         match self
             .barrier
@@ -169,6 +188,7 @@ pub(crate) struct HostUpdater {
     operation: Mutex<UpdateOperation>,
     install_recovery_gate: Arc<tokio::sync::Mutex<()>>,
     refresh_error: Mutex<Option<RefreshFailure>>,
+    update_diagnostics_directory: std::path::PathBuf,
     prompt_path: std::path::PathBuf,
     prompt_session: Mutex<PromptSession>,
     startup_checked: std::sync::atomic::AtomicBool,
@@ -275,6 +295,7 @@ impl HostUpdater {
             operation: Mutex::new(UpdateOperation::Idle),
             install_recovery_gate: gate,
             refresh_error: Mutex::new(None),
+            update_diagnostics_directory: root.join("common"),
             prompt_path,
             prompt_session: Mutex::new(prompt_session),
             startup_checked: std::sync::atomic::AtomicBool::new(false),
@@ -295,6 +316,15 @@ impl HostUpdater {
             .install_recovery_gate
             .try_lock()
             .map_err(|_| PrivateError::RecoveryRequired)?;
+        // A successful replacement can leave this old common alive if relaunch
+        // failed. RuntimeReady must preserve its exact installed stop proof;
+        // only a fresh process may reconcile the durable update journal.
+        #[cfg(not(target_os = "android"))]
+        if self.coordinator.as_ref().is_some_and(|coordinator| {
+            matches!(coordinator.phase(), UpdatePhase::ReadyToRestart { .. })
+        }) {
+            return Err(PrivateError::RecoveryRequired);
+        }
         self.barrier
             .recover_before(&self.version, deadline)
             .await
@@ -404,8 +434,9 @@ impl HostUpdater {
             total,
             error_code,
         };
-        let update_available =
-            offer.is_some() && !matches!(v2_phase, "ready_to_restart" | "awaiting_installation");
+        let update_available = offer.is_some()
+            && (!self.android_policy
+                || !matches!(v2_phase, "ready_to_restart" | "awaiting_installation"));
         Ok(UpdateStatusV2 {
             status,
             phase: if checking { "checking" } else { v2_phase }.into(),
@@ -431,7 +462,32 @@ impl HostUpdater {
         self.timer_reset.notify_one();
         self.status()
     }
-    async fn refresh(&self) -> Result<(), PrivateError> {
+    async fn retain_offer_after_temporary_failure(
+        &self,
+        access: &AccessSnapshot,
+        expected_version: Option<&str>,
+    ) -> Result<RefreshOutcome, PrivateError> {
+        self.broker
+            .with_current_access_scope(access, || {
+                if let Some(coordinator) = &self.coordinator {
+                    let (_, offer, _) = coordinator.presentation();
+                    if expected_version.is_some_and(|version| {
+                        offer
+                            .as_ref()
+                            .is_none_or(|(_, offer)| offer.version != version)
+                    }) {
+                        coordinator.invalidate();
+                    } else {
+                        coordinator.retain_scope(access);
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| PrivateError::Cancelled)?;
+        Ok(RefreshOutcome::TemporarilyUnavailable)
+    }
+    async fn refresh(&self) -> Result<RefreshOutcome, PrivateError> {
         let access = self
             .broker
             .access_token(None)
@@ -442,16 +498,35 @@ impl HostUpdater {
             .clone()
             .with_access_snapshot(&access)
             .map_err(|_| PrivateError::RecoveryRequired)?
-            .bootstrap(access.access_token())
-            .await
-            .map_err(|_| PrivateError::Service)?;
+            .bootstrap_for_update(access.access_token())
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                if self.android_policy || error != UpdateBootstrapFailure::Temporary {
+                    return Err(PrivateError::Service);
+                }
+                return self
+                    .retain_offer_after_temporary_failure(&access, None)
+                    .await;
+            }
+        };
         let mut offer =
             UpdateOffer::from_state(&response.update).map_err(|_| PrivateError::Protocol)?;
         let resolved = if let (Some(offer), Some(backend)) = (&offer, &self.backend) {
-            backend
-                .resolve(&access, &offer.version)
-                .await
-                .map_err(|_| PrivateError::Service)?
+            match backend.resolve(&access, &offer.version).await {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    let temporary = error.is_manifest_temporarily_unavailable();
+                    self.record_update_failure(&error.at_stage("manifest").into());
+                    if !self.android_policy && temporary {
+                        return self
+                            .retain_offer_after_temporary_failure(&access, Some(&offer.version))
+                            .await;
+                    }
+                    return Err(PrivateError::Service);
+                }
+            }
         } else {
             None
         };
@@ -471,7 +546,8 @@ impl HostUpdater {
                 Ok(())
             })
             .await
-            .map_err(|_| PrivateError::Cancelled)
+            .map_err(|_| PrivateError::Cancelled)?;
+        Ok(RefreshOutcome::Complete)
     }
     pub fn start_refresh(self: &Arc<Self>) -> Result<HostUpdateStatusV1, PrivateError> {
         self.check(UpdateCheckReason::Manual)?;
@@ -594,7 +670,7 @@ impl HostUpdater {
         let owner = self.clone();
         tokio::spawn(async move {
             match owner.refresh().await {
-                Ok(()) => {
+                Ok(RefreshOutcome::Complete) => {
                     owner
                         .startup_checked
                         .store(true, std::sync::atomic::Ordering::Release);
@@ -613,6 +689,9 @@ impl HostUpdater {
                             owner.record_refresh_error(error, true);
                         }
                     }
+                }
+                Ok(RefreshOutcome::TemporarilyUnavailable) => {
+                    owner.fail_pending_refresh(PrivateError::Service);
                 }
                 Err(error) => {
                     owner.fail_pending_refresh(error);
@@ -658,7 +737,9 @@ impl HostUpdater {
                 (&owner.coordinator, owner.broker.access_token(None).await)
             {
                 let automatic = owner.current.lock().map(|p| p.automatic).unwrap_or(false);
-                let _ = coordinator.drive(&access, automatic).await;
+                if let Err(error) = coordinator.drive(&access, automatic).await {
+                    owner.record_update_failure(&error);
+                }
             } else if let Some(coordinator) = &owner.coordinator {
                 coordinator.invalidate();
             }
@@ -712,6 +793,11 @@ impl HostUpdater {
             .await
             .ok()
             .and_then(|observation| observation.access);
+        let access = if self.android_policy {
+            access
+        } else {
+            self.broker.observe_update_scope().await.ok()
+        };
         if let Some(coordinator) = &self.coordinator {
             if let Some(access) = &access {
                 coordinator.retain_scope(access);
@@ -839,6 +925,7 @@ impl HostUpdater {
             .map_err(|_| PrivateError::RecoveryRequired)?;
         Ok(())
     }
+    #[cfg(any(not(target_os = "android"), test))]
     pub(crate) fn start_desktop_scheduler(self: &Arc<Self>) {
         if self.android_policy {
             return;
@@ -865,10 +952,11 @@ impl HostUpdater {
         });
         *timer = Some(task.abort_handle());
     }
+    #[cfg(any(not(target_os = "android"), test))]
     pub(crate) fn take_notification(&self) -> Option<UpdateOffer> {
         if self.android_policy
             || !self.current.lock().ok()?.automatic
-            || *self.desktop_ui_visible.lock().ok()? != Some(false)
+            || self.desktop_ui_visible.lock().ok()?.is_none()
             || *self.manual_pending.lock().ok()?
         {
             return None;
@@ -877,7 +965,7 @@ impl HostUpdater {
         if !coordinator.ui_connected() {
             return None;
         }
-        coordinator.take_notification()
+        coordinator.take_desktop_notification()
     }
     pub fn set_ui_connection_probe(&self, probe: Arc<dyn Fn() -> bool + Send + Sync>) {
         if let Some(c) = &self.coordinator {
@@ -932,6 +1020,40 @@ impl HostUpdater {
                 manual,
             });
         }
+    }
+    fn record_update_failure(&self, error: &nelomai_client_updater::UpdateError) {
+        use nelomai_client_updater::UpdateError;
+        if self.android_policy {
+            return;
+        }
+        let (stage, code, progress) = match error {
+            UpdateError::Backend(error) => (
+                error.stage().unwrap_or("transition"),
+                error.code(),
+                error.progress(),
+            ),
+            UpdateError::Barrier(error) => ("transition", error.code(), None),
+        };
+        let code = if nelomai_client_updater::is_diagnostic_error_code(code) {
+            code
+        } else {
+            "update_operation_failed"
+        };
+        let timestamp_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let _ = crate::refresh_diagnostics::append_update_failure(
+            &self.update_diagnostics_directory,
+            &crate::refresh_diagnostics::UpdateFailure {
+                timestamp_unix,
+                kind: "update.operation.failed",
+                stage,
+                code,
+                downloaded_bytes: progress.map(|progress| progress.downloaded),
+                expected_bytes: progress.and_then(|progress| progress.total),
+            },
+        );
     }
     fn resume_pending_check(self: &Arc<Self>) -> bool {
         if self
@@ -1009,6 +1131,7 @@ mod tests {
     };
     use serde_json::json;
     use std::{
+        collections::VecDeque,
         sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc, Mutex,
@@ -1064,6 +1187,8 @@ mod tests {
         versions: Mutex<Vec<String>>,
         files: Mutex<Vec<tempfile::NamedTempFile>>,
         panel: Option<Arc<Panel>>,
+        download_failures: Mutex<VecDeque<&'static str>>,
+        download_tokens: Mutex<Vec<String>>,
     }
     fn test_descriptor(version: &str) -> ResolvedUpdate {
         ResolvedUpdate {
@@ -1097,6 +1222,9 @@ mod tests {
             version: &str,
         ) -> Result<Option<ResolvedUpdate>, UpdateBackendError> {
             if let Some(panel) = &self.panel {
+                if let Some(code) = *panel.manifest_failure.lock().unwrap() {
+                    return Err(UpdateBackendError::new(code));
+                }
                 if panel.fail.load(Ordering::SeqCst) {
                     return Err(UpdateBackendError::new("manifest_unavailable"));
                 }
@@ -1108,10 +1236,17 @@ mod tests {
         }
         async fn prepare(
             &self,
-            _: &AccessSnapshot,
+            access: &AccessSnapshot,
             resolved: &ResolvedUpdate,
             _: Arc<dyn Fn(DownloadProgress) + Send + Sync>,
         ) -> Result<PreparedUpdate, UpdateBackendError> {
+            self.download_tokens
+                .lock()
+                .unwrap()
+                .push(access.access_token().to_owned());
+            if let Some(code) = self.download_failures.lock().unwrap().pop_front() {
+                return Err(UpdateBackendError::new(code).at_stage("download"));
+            }
             Ok(test_prepared(resolved, &self.files))
         }
         async fn install_prepared(
@@ -1174,13 +1309,36 @@ mod tests {
 
     struct Panel {
         calls: AtomicUsize,
+        refreshes: AtomicUsize,
+        hold_refresh: AtomicBool,
+        release_refresh: Notify,
         fail: AtomicBool,
+        malformed_bootstrap: AtomicBool,
+        manifest_failure: Mutex<Option<&'static str>>,
         version: Mutex<String>,
         release: Notify,
         reconciles: AtomicUsize,
         resumes: AtomicUsize,
         fail_resume: AtomicBool,
         retry_reconcile: AtomicUsize,
+    }
+
+    async fn refresh_access(State(panel): State<Arc<Panel>>) -> Json<serde_json::Value> {
+        panel.refreshes.fetch_add(1, Ordering::SeqCst);
+        if panel.hold_refresh.load(Ordering::SeqCst) {
+            panel.release_refresh.notified().await;
+        }
+        Json(json!({
+            "api_version": "1", "request_id": "synthetic", "token_type": "Bearer",
+            "access_token": "refreshed-access", "access_expires_in": 900,
+            "refresh_token": "refreshed-refresh", "refresh_expires_in": 3600,
+            "access": {"state": "active", "can_login": true, "can_connect": true, "expires_at": null},
+            "device": {
+                "id": "device-a", "name": "Mac", "platform": "macos", "container_version": "0.2.20",
+                "runtime_version": "0.2.20", "runtime_contract_version": 1,
+                "runtime_slot": "latest", "session_generation": 1
+            }
+        }))
     }
 
     async fn reconcile(
@@ -1226,6 +1384,9 @@ mod tests {
         panel.release.notified().await;
         if panel.fail.swap(false, Ordering::SeqCst) {
             return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        }
+        if panel.malformed_bootstrap.load(Ordering::SeqCst) {
+            return Ok(Json(json!({"unexpected": "bootstrap response"})));
         }
         let version = panel.version.lock().unwrap().clone();
         Ok(Json(json!({
@@ -1278,7 +1439,12 @@ mod tests {
     ) {
         let panel = Arc::new(Panel {
             calls: AtomicUsize::new(0),
+            refreshes: AtomicUsize::new(0),
+            hold_refresh: AtomicBool::new(false),
+            release_refresh: Notify::new(),
             fail: AtomicBool::new(fail_first),
+            malformed_bootstrap: AtomicBool::new(false),
+            manifest_failure: Mutex::new(None),
             version: Mutex::new("0.2.21".into()),
             release: Notify::new(),
             reconciles: AtomicUsize::new(0),
@@ -1293,6 +1459,10 @@ mod tests {
             .unwrap();
         let router = Router::new()
             .route("/api/client/v1/bootstrap", get(bootstrap))
+            .route(
+                "/api/client/v1/auth/refresh-recoverable",
+                post(refresh_access),
+            )
             .route(
                 "/api/client/v1/connections/runtime-switch/reconcile",
                 post(reconcile),
@@ -1373,7 +1543,7 @@ mod tests {
         });
         let updater = Arc::new(
             HostUpdater::new(
-                root.path(),
+                &root.path().canonicalize().unwrap(),
                 api,
                 broker,
                 coordinator,
@@ -1384,6 +1554,52 @@ mod tests {
         );
         updater.set_automatic(false).unwrap();
         (updater, panel, backend, tunnel, server, root)
+    }
+
+    #[tokio::test]
+    async fn update_failure_journal_records_stage_and_byte_counts_without_error_details() {
+        let (updater, _, _, _, server, root) = updater(false).await;
+        let error = UpdateBackendError::new("update_download_interrupted")
+            .at_stage("download")
+            .with_progress(DownloadProgress {
+                downloaded: 512,
+                total: Some(1024),
+            });
+        updater.record_update_failure(&error.into());
+        updater.record_update_failure(
+            &UpdateBackendError::new("Bearer secret")
+                .at_stage("installer")
+                .into(),
+        );
+        let known_failures = [
+            ("installer", "common_installer_untrusted"),
+            ("manifest", "unsupported_update_package"),
+            ("installer", "helper_owner_is_root"),
+            ("transition", "installed_update_version_mismatch"),
+        ];
+        for (stage, code) in known_failures {
+            updater.record_update_failure(&UpdateBackendError::new(code).at_stage(stage).into());
+        }
+        let log =
+            std::fs::read_to_string(root.path().join("common/update-diagnostics.jsonl")).unwrap();
+        let events: Vec<serde_json::Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 2 + known_failures.len());
+        assert_eq!(events[0]["kind"], "update.operation.failed");
+        assert_eq!(events[0]["stage"], "download");
+        assert_eq!(events[0]["code"], "update_download_interrupted");
+        assert_eq!(events[0]["downloaded_bytes"], 512);
+        assert_eq!(events[0]["expected_bytes"], 1024);
+        assert_eq!(events[1]["stage"], "installer");
+        assert_eq!(events[1]["code"], "update_operation_failed");
+        for (event, (stage, code)) in events[2..].iter().zip(known_failures) {
+            assert_eq!(event["stage"], stage);
+            assert_eq!(event["code"], code);
+        }
+        assert!(!log.contains("Bearer secret"));
+        server.abort();
     }
 
     #[tokio::test]
@@ -1591,6 +1807,61 @@ mod tests {
         confirm(&updater).await;
         wait_for_idle(&updater).await;
         assert_eq!(backend.versions.lock().unwrap().as_slice(), ["0.2.21"]);
+        server.abort();
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn installed_update_survives_old_runtime_ready_recovery_until_restart() {
+        let (updater, panel, backend, _, server, root) = updater(false).await;
+        discover(&updater, &panel).await;
+        confirm(&updater).await;
+        wait_for_idle(&updater).await;
+        assert_eq!(backend.versions.lock().unwrap().as_slice(), ["0.2.21"]);
+        assert_eq!(updater.status().unwrap().phase, "ready_to_restart");
+        assert!(updater.status_v2().unwrap().update_available);
+        let path = root.path().join("common/update-journal-v1.json");
+        let before = std::fs::read(&path).unwrap();
+        let proof = updater
+            .stop_proof("0.2.21", crate::UpdateJournalPhase::InstallerOpened)
+            .unwrap();
+        let reconciles = panel.reconciles.load(Ordering::SeqCst);
+        let resumes = panel.resumes.load(Ordering::SeqCst);
+        // Relaunch was not armed, so the same old common/UI remains. This is
+        // the actual recovery entry called by every repeated RuntimeReady.
+        for _ in 0..2 {
+            let result = updater.recover(None).await;
+            assert_eq!(
+                std::fs::read(&path).ok(),
+                Some(before.clone()),
+                "old RuntimeReady must not cancel an already installed update"
+            );
+            assert!(matches!(result, Err(PrivateError::RecoveryRequired)));
+            assert_eq!(
+                updater
+                    .stop_proof("0.2.21", crate::UpdateJournalPhase::InstallerOpened)
+                    .unwrap(),
+                proof
+            );
+            assert!(updater.native_start_blocked().unwrap());
+        }
+        assert_eq!(panel.reconciles.load(Ordering::SeqCst), reconciles);
+        assert_eq!(panel.resumes.load(Ordering::SeqCst), resumes);
+        // A new coordinator has no in-process Installed result. Source-version
+        // recovery must still run normally instead of inheriting the exemption.
+        let fresh = HostUpdater::new_with_policy(
+            root.path(),
+            updater.api.clone(),
+            updater.broker.clone(),
+            updater.barrier.clone(),
+            updater.version.clone(),
+            updater.backend.clone(),
+            false,
+        )
+        .unwrap();
+        fresh.recover(None).await.unwrap();
+        assert!(!path.exists());
+        assert!(!fresh.native_start_blocked().unwrap());
         server.abort();
     }
 
@@ -1858,14 +2129,6 @@ mod tests {
             "cancel_requested"
         );
         let old_offer = updater.status_v2().unwrap().offer_id;
-        updater.check(UpdateCheckReason::Manual).unwrap();
-        wait_for_idle(&updater).await;
-        assert_eq!(panel.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            updater.status_v2().unwrap().status.error_code.as_deref(),
-            Some("update_refresh_recovery_required"),
-            "the manual check failed before discovery and must report that failure"
-        );
         panel.fail_resume.store(false, Ordering::SeqCst);
         updater.check(UpdateCheckReason::Foreground).unwrap();
         wait_for_idle(&updater).await;
@@ -1972,6 +2235,108 @@ mod tests {
         panel.release.notify_one();
         wait_for_refresh(&updater).await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn desktop_timer_retries_unauthorized_download_without_a_window() {
+        const UNAUTHORIZED: &str = "update_download_http_unauthorized";
+        const FORBIDDEN: &str = "update_download_http_forbidden";
+        for (failures, expected_tokens, expected_phase) in [
+            (
+                &[UNAUTHORIZED][..],
+                &["access", "refreshed-access"][..],
+                UpdatePhase::ReadyToInstall {
+                    version: "0.2.21".into(),
+                },
+            ),
+            (
+                &[UNAUTHORIZED, UNAUTHORIZED],
+                &["access", "refreshed-access"],
+                UpdatePhase::Failed {
+                    version: "0.2.21".into(),
+                    code: UNAUTHORIZED.into(),
+                },
+            ),
+            (
+                &[FORBIDDEN],
+                &["access"],
+                UpdatePhase::Failed {
+                    version: "0.2.21".into(),
+                    code: FORBIDDEN.into(),
+                },
+            ),
+        ] {
+            let (updater, panel, backend, tunnel, server, _root) = updater(false).await;
+            backend.download_failures.lock().unwrap().extend(failures);
+            updater.set_automatic(true).unwrap();
+            tokio::time::pause();
+            updater.start_desktop_scheduler();
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(30 * 60)).await;
+            tokio::time::resume();
+            wait_for_calls(&panel, 1).await;
+            panel.release.notify_one();
+            wait_for_idle(&updater).await;
+            server.abort();
+
+            let coordinator = updater.coordinator.as_ref().unwrap();
+            assert!(!coordinator.ui_connected());
+            assert!(!coordinator.ui_foreground());
+            assert_eq!(coordinator.phase(), expected_phase);
+            assert_eq!(*backend.download_tokens.lock().unwrap(), expected_tokens);
+            assert_eq!(
+                panel.refreshes.load(Ordering::SeqCst),
+                expected_tokens.len() - 1
+            );
+            assert!(backend.versions.lock().unwrap().is_empty());
+            assert_eq!(tunnel.stops.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn status_during_refresh_keeps_the_offer_and_disabling_cancels_the_retry() {
+        for (disable, expected_state, expected_tokens) in [
+            (
+                false,
+                "ready_to_install",
+                &["access", "refreshed-access"][..],
+            ),
+            (true, "available", &["access"][..]),
+        ] {
+            let (updater, panel, backend, _, server, _root) = updater(false).await;
+            backend
+                .download_failures
+                .lock()
+                .unwrap()
+                .push_back("update_download_http_unauthorized");
+            panel.hold_refresh.store(true, Ordering::SeqCst);
+            updater.set_automatic(true).unwrap();
+            updater.check(UpdateCheckReason::Timer).unwrap();
+            wait_for_calls(&panel, 1).await;
+            panel.release.notify_one();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while panel.refreshes.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let offer = updater.status_v2().unwrap().offer_id.unwrap();
+            let observed = updater
+                .request_v2(UpdateRequestV2::Status {})
+                .await
+                .unwrap();
+            assert_eq!(observed.offer_id.as_deref(), Some(offer.as_str()));
+            assert_eq!(observed.phase, "downloading");
+            if disable {
+                updater.set_automatic(false).unwrap();
+            }
+            panel.release_refresh.notify_one();
+            wait_for_idle(&updater).await;
+            server.abort();
+            assert_eq!(updater.status_v2().unwrap().phase, expected_state);
+            assert_eq!(*backend.download_tokens.lock().unwrap(), expected_tokens);
+        }
     }
 
     #[tokio::test]
@@ -2264,7 +2629,92 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn desktop_notification_requires_hidden_admitted_ui_and_automatic() {
+    async fn desktop_offer_remains_actionable_after_temporary_panel_failure() {
+        let (owner, panel, backend, _, server, _root) = updater(false).await;
+        owner.set_automatic(true).unwrap();
+        discover(&owner, &panel).await;
+        let before = owner.status_v2().unwrap();
+        assert!(before.update_available);
+        assert!(before.offer_id.is_some());
+
+        panel.fail.store(true, Ordering::SeqCst);
+        owner.check(UpdateCheckReason::Timer).unwrap();
+        wait_for_calls(&panel, 2).await;
+        panel.release.notify_one();
+        wait_for_idle(&owner).await;
+
+        let after = owner.status_v2().unwrap();
+        assert!(
+            after.update_available,
+            "a temporary failure must not clear the tray badge"
+        );
+        assert_eq!(
+            after.offer_id, before.offer_id,
+            "the user can still open the offer"
+        );
+        assert!(
+            after.status.error_code.is_some(),
+            "the failed check is still reported"
+        );
+        assert!(backend.versions.lock().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn desktop_offer_survives_503_but_clears_on_invalid_bootstrap() {
+        let (owner, panel, backend, tunnel, server, _root) = updater(false).await;
+        discover(&owner, &panel).await;
+        let offer = owner.status_v2().unwrap().offer_id.unwrap();
+
+        panel.fail.store(true, Ordering::SeqCst);
+        discover(&owner, &panel).await;
+        assert_eq!(
+            owner.status_v2().unwrap().offer_id.as_deref(),
+            Some(offer.as_str())
+        );
+
+        panel.malformed_bootstrap.store(true, Ordering::SeqCst);
+        discover(&owner, &panel).await;
+        assert!(owner.status_v2().unwrap().offer_id.is_none());
+        assert!(owner
+            .request_v2(UpdateRequestV2::Confirm { offer_id: offer })
+            .await
+            .is_err());
+        assert_eq!(tunnel.stops.load(Ordering::SeqCst), 0);
+        assert!(backend.versions.lock().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn desktop_offer_survives_temporary_manifest_failure_and_clears_on_definite_failure() {
+        let (owner, panel, backend, _, server, _root) = updater(false).await;
+        owner.set_automatic(true).unwrap();
+        discover(&owner, &panel).await;
+        let before = owner.status_v2().unwrap();
+        assert!(before.update_available);
+
+        *panel.manifest_failure.lock().unwrap() = Some("update_manifest_temporarily_unavailable");
+        owner.check(UpdateCheckReason::Timer).unwrap();
+        wait_for_calls(&panel, 2).await;
+        panel.release.notify_one();
+        wait_for_idle(&owner).await;
+        let after = owner.status_v2().unwrap();
+        assert!(after.update_available);
+        assert_eq!(after.offer_id, before.offer_id);
+        assert!(after.status.error_code.is_some());
+
+        *panel.manifest_failure.lock().unwrap() = Some("untrusted_update_artifact");
+        owner.check(UpdateCheckReason::Timer).unwrap();
+        wait_for_calls(&panel, 3).await;
+        panel.release.notify_one();
+        wait_for_idle(&owner).await;
+        assert!(owner.status_v2().unwrap().offer_id.is_none());
+        assert!(backend.versions.lock().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn desktop_notification_allows_visible_admitted_ui_and_requires_automatic() {
         let (owner, _, _, _, server, _root) = updater(false).await;
         let connected = Arc::new(AtomicBool::new(true));
         let probe = connected.clone();
@@ -2297,46 +2747,34 @@ mod tests {
             .request_v2_for(Some(generation), visible(true))
             .await
             .unwrap();
-        assert!(
-            owner.take_notification().is_none(),
-            "visible UI already presents the offer"
-        );
+        let offer_id = owner.status_v2().unwrap().offer_id.unwrap();
         owner
-            .request_v2_for(Some(generation), visible(false))
+            .request_v2_for(Some(generation), UpdateRequestV2::Presented { offer_id })
             .await
             .unwrap();
         connected.store(false, Ordering::SeqCst);
         assert!(
             owner.take_notification().is_none(),
-            "native disconnect before lifecycle delivery"
+            "native peer disconnected"
         );
         connected.store(true, Ordering::SeqCst);
-        owner.ui_disconnected();
-        assert!(
-            owner.take_notification().is_none(),
-            "disconnected peer cannot provide visibility"
-        );
-        let current = owner.attach_ui();
-        assert!(owner
-            .request_v2_for(Some(generation), visible(false))
-            .await
-            .is_err());
-        assert!(
-            owner.take_notification().is_none(),
-            "stale peer cannot restore visibility"
-        );
-        owner
-            .request_v2_for(Some(current), visible(false))
-            .await
-            .unwrap();
         owner.set_automatic(false).unwrap();
         assert!(owner.take_notification().is_none());
         owner.set_automatic(true).unwrap();
-        assert!(owner.take_notification().is_some());
+        assert_eq!(owner.take_notification().unwrap().version, "0.2.21");
+        owner
+            .request_v2_for(Some(generation), visible(false))
+            .await
+            .unwrap();
         assert!(
             owner.take_notification().is_none(),
             "one banner per version"
         );
+        let current = owner.attach_ui();
+        assert!(owner
+            .request_v2_for(Some(generation), visible(true))
+            .await
+            .is_err());
         assert!(
             owner
                 .request_v2_for(

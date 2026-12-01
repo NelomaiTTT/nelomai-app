@@ -27,8 +27,15 @@
         "membership_generation": { "$ref": "common.schema.json#/$defs/generation" },
         "virtual_address_v4": { "type": "string", "minLength": 1, "maxLength": 64 },
         "standby_desired": { "type": "boolean" },
+        "async_stop_v1": { "type": "boolean", "default": false },
         "warm_stop_v1": { "type": "boolean", "default": false },
         "async_stop_v1": { "type": "boolean", "default": false },
+        "invalidated_lease_ids": {
+          "type": "array",
+          "items": { "$ref": "common.schema.json#/$defs/uuid" },
+          "uniqueItems": true,
+          "description": "Previous warm leases invalidated while preparing this Start. An empty list confirms none were invalidated. Omission indicates no complete list is available."
+        },
         "reason": {
           "anyOf": [
             { "type": "string", "minLength": 1, "maxLength": 120 },

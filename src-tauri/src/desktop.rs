@@ -21,7 +21,10 @@ use tauri::{
 
 const SHOW_ID: &str = "tray-show";
 const TOGGLE_ID: &str = "tray-toggle";
+const DIAGNOSTICS_ID: &str = "tray-diagnostics";
 const QUIT_ID: &str = "tray-quit";
+#[cfg(target_os = "macos")]
+pub(crate) const MACOS_QUIT_ID: &str = "app-quit";
 const TRAY_ID: &str = "nelomai-main-tray";
 const TRAY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 #[cfg(target_os = "macos")]
@@ -41,6 +44,9 @@ struct TrayMenuState {
     toggle: MenuItem<tauri::Wry>,
     traffic: MenuItem<tauri::Wry>,
     last_presentation: Mutex<Option<TrayPresentation>>,
+    last_icon: Mutex<Option<crate::tray_update::IconState>>,
+    #[cfg(windows)]
+    theme: Mutex<crate::tray_update::ThemeWatcher>,
 }
 
 #[derive(Clone, Serialize)]
@@ -48,6 +54,30 @@ struct TrayMenuState {
 struct NativeConnectionChangedEvent {
     error: Option<commands::CommandError>,
     action: &'static str,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_runtime_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let menu = Menu::default(app)?;
+    let items = menu.items()?;
+    let app_menu = items
+        .first()
+        .and_then(|item| item.as_submenu())
+        .ok_or_else(|| std::io::Error::other("missing macOS application menu"))?;
+    // The predefined Quit dispatches terminate: directly, bypassing Common.
+    let quit = tauri::menu::PredefinedMenuItem::quit(app, None)?;
+    let entries = app_menu.items()?;
+    let original = entries
+        .last()
+        .and_then(|item| item.as_predefined_menuitem())
+        .ok_or_else(|| std::io::Error::other("missing macOS Quit menu item"))?;
+    if original.text()? != quit.text()? {
+        return Err(std::io::Error::other("unexpected macOS Quit menu item").into());
+    }
+    let quit = MenuItem::with_id(app, MACOS_QUIT_ID, "Завершить Nelomai", true, Some("Cmd+Q"))?;
+    app_menu.remove(original)?;
+    app_menu.append(&quit)?;
+    Ok(menu)
 }
 
 pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
@@ -60,21 +90,19 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
         false,
         None::<&str>,
     )?;
+    let diagnostics = MenuItem::with_id(app, DIAGNOSTICS_ID, "Диагностика", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, QUIT_ID, "Выйти", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &toggle, &traffic, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &toggle, &traffic, &diagnostics, &quit])?;
     let menu_state = Arc::new(TrayMenuState {
         toggle: toggle.clone(),
         traffic: traffic.clone(),
         last_presentation: Mutex::new(None),
+        last_icon: Mutex::new(None),
+        #[cfg(windows)]
+        theme: Mutex::new(crate::tray_update::ThemeWatcher::new()),
     });
     app.manage(menu_state);
 
-    #[cfg(windows)]
-    let icon = app
-        .default_window_icon()
-        .map(|icon| Image::new_owned(icon.rgba().to_vec(), icon.width(), icon.height()))
-        .unwrap_or_else(tray_icon);
-    #[cfg(not(windows))]
     let icon = tray_icon();
 
     TrayIconBuilder::with_id(TRAY_ID)
@@ -86,6 +114,7 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             SHOW_ID => show_window(app),
             TOGGLE_ID => toggle_connection(app.clone()),
+            DIAGNOSTICS_ID => crate::container::show_support_diagnostics(app.clone()),
             QUIT_ID => quit_application(app.clone()),
             _ => {}
         })
@@ -107,7 +136,11 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
 }
 
 fn tray_icon() -> Image<'static> {
-    Image::new(include_bytes!("../icons/tray-icon.rgba"), 64, 64)
+    crate::tray_update::IconState {
+        dark: false,
+        update: false,
+    }
+    .image()
 }
 
 fn start_tray_refresh(app: AppHandle) {
@@ -131,6 +164,22 @@ fn tray_disconnect_action(
 }
 
 pub(crate) async fn runtime_presentation(app: &AppHandle) -> crate::runtime::TraySnapshot {
+    // Report native visibility through the admitted V2 channel.
+    let visible = app
+        .get_webview_window("main")
+        .and_then(|window| {
+            window
+                .is_visible()
+                .ok()
+                .zip(window.is_minimized().ok())
+                .map(|(visible, minimized)| visible && !minimized)
+        })
+        .unwrap_or(true);
+    let updater = app
+        .state::<Arc<crate::updates::NativeUpdater>>()
+        .inner()
+        .clone();
+    let _ = updater.report_desktop_visibility(visible).await;
     let application = app.state::<Arc<NativeApplication>>().inner().clone();
     let metrics = app.state::<Arc<ConnectionMetricsTracker>>().inner().clone();
     let state = application.state().await;
@@ -177,6 +226,69 @@ pub(crate) async fn runtime_presentation(app: &AppHandle) -> crate::runtime::Tra
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn notify_update(app: &AppHandle, version: String) {
+    use tauri_plugin_notification::NotificationExt;
+
+    let _ = app
+        .notification()
+        .builder()
+        .title("Доступно обновление Nelomai")
+        .body(format!(
+            "Найдена версия {version}. Откройте приложение для установки."
+        ))
+        .show();
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn notify_update(app: &AppHandle, version: String) {
+    use block2::RcBlock;
+    use objc2::runtime::Bool;
+    use objc2_foundation::{NSBundle, NSError, NSString};
+    use objc2_user_notifications::{
+        UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest,
+        UNUserNotificationCenter,
+    };
+
+    let scheduled = app.run_on_main_thread(move || {
+        if NSBundle::mainBundle().bundleIdentifier().is_none() {
+            eprintln!("Nelomai update notification: application bundle unavailable");
+            return;
+        }
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        let authorized = RcBlock::new(move |granted: Bool, error: *mut NSError| {
+            if !granted.as_bool() || !error.is_null() {
+                eprintln!("Nelomai update notification: macOS did not grant alert authorization");
+                return;
+            }
+            let content = UNMutableNotificationContent::new();
+            content.setTitle(&NSString::from_str("Доступно обновление Nelomai"));
+            content.setBody(&NSString::from_str(&format!(
+                "Найдена версия {version}. Откройте приложение для установки."
+            )));
+            let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+                &NSString::from_str(&format!("nelomai-update-{version}")),
+                &content,
+                None,
+            );
+            let submitted = RcBlock::new(|error: *mut NSError| {
+                if !error.is_null() {
+                    eprintln!("Nelomai update notification: macOS rejected the request");
+                }
+            });
+            UNUserNotificationCenter::currentNotificationCenter()
+                .addNotificationRequest_withCompletionHandler(&request, Some(&submitted));
+        });
+        center.requestAuthorizationWithOptions_completionHandler(
+            UNAuthorizationOptions::Alert,
+            &authorized,
+        );
+    });
+    if scheduled.is_err() {
+        eprintln!("Nelomai update notification: main thread unavailable");
+    }
+}
+
 async fn refresh_tray(app: &AppHandle) {
     let snapshot = crate::container::tray_snapshot(app).unwrap_or_default();
     let presentation = TrayPresentation {
@@ -189,6 +301,29 @@ async fn refresh_tray(app: &AppHandle) {
     };
 
     let tray = app.state::<Arc<TrayMenuState>>().inner().clone();
+    let update = crate::container::update_presentation(app);
+    #[cfg(windows)]
+    let dark = tray
+        .theme
+        .lock()
+        .map(|mut theme| theme.dark())
+        .unwrap_or(true);
+    #[cfg(not(windows))]
+    let dark = crate::tray_update::system_dark();
+    let icon_state = crate::tray_update::IconState { dark, update };
+    if let Ok(mut last) = tray.last_icon.lock() {
+        if *last != Some(icon_state) {
+            if let Some(icon) = app.tray_by_id(TRAY_ID) {
+                if icon
+                    .set_icon_with_as_template(Some(icon_state.image()), icon_state.template())
+                    .is_ok()
+                {
+                    *last = Some(icon_state);
+                }
+            }
+        }
+    }
+
     let changed = tray
         .last_presentation
         .lock()

@@ -22,6 +22,15 @@ def download(output, public_key):
     if output.exists() or output.is_symlink():
         raise ValueError("immutable confirmed stable output exists")
     output.parent.mkdir(parents=True, exist_ok=True)
+    if gates.STABLE_VERSION == "0.3.11":
+        with tempfile.TemporaryDirectory(prefix=".confirmed-stable-", dir=output.parent) as temporary:
+            staged = Path(temporary) / "release"
+            subprocess.run(["gh", "release", "download", "v" + gates.STABLE_VERSION,
+                "--repo", "NelomaiTTT/nelomai-app", "--pattern", "nelomai-runtime-*", "--dir", str(staged)], check=True)
+            gates.verify_runtime_release(staged, gates.STABLE_VERSION, gates.STABLE_SOURCE,
+                                         gates.STABLE_ROOT_SHA256, public_key)
+            staged.rename(output)
+        return
     repository = "NelomaiTTT/nelomai-app"
     run = json.loads(subprocess.run(
         ["gh", "api", f"repos/{repository}/actions/runs/{STABLE_ARCHIVE_RUN_ID}"],

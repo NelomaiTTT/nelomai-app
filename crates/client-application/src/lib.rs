@@ -1,14 +1,15 @@
 use async_trait::async_trait;
 use futures_util::{stream, StreamExt};
 use nelomai_client_api::{
-    AccessSnapshot, BackgroundTokenResponse, ClientApi, DiagnosticUploadRequest,
+    AccessSnapshot, BackgroundTokenResponse, ClientApi, ClientApiError, DiagnosticUploadRequest,
     DiagnosticUploadResponse, RuntimeLogin,
 };
 use nelomai_client_core::{
     AllowRuntimeStart, ClientCore, ConnectOptions, ConnectionMetricsContext, CoreApi, CoreApiError,
     CoreError, CoreLocalStop, CoreLogger, CoreState, Phase, PhysicalNetworkPollOutcome,
-    RuntimeAuthProvider, RuntimeStartPreflight, SplitTunnelSyncOutcome, StalledDataPlaneRecovery,
-    StalledDataPlaneRecoveryOutcome, StartCancellationEpoch,
+    RuntimeAuthProvider, RuntimeStartPreflight, SavedSplitTunnelAddressRules,
+    SplitTunnelSyncOutcome, StalledDataPlaneRecovery, StalledDataPlaneRecoveryOutcome,
+    StartCancellationEpoch,
 };
 use nelomai_client_storage::{MemorySplitTunnelStore, RuntimeStateStore, SplitTunnelStore};
 use nelomai_client_tunnel::TunnelController;
@@ -27,6 +28,47 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 const PROBE_REFRESH_SECONDS: i64 = 300;
 const MAX_CONCURRENT_PROBES: usize = 4;
+
+// Diagnostic uploads retry every failure through their own persistent queue.
+// Preserve a bounded reason here before the general CoreApiError conversion
+// collapses transport failures and HTTP 5xx into Retryable. Never copy URLs,
+// server messages, response bodies or arbitrary server codes into the journal.
+fn diagnostic_upload_error(error: ClientApiError) -> CoreApiError {
+    if matches!(&error, ClientApiError::Api { status, code, .. }
+        if status.as_u16() == 401 || code == "access_expired")
+    {
+        let mut error = CoreApiError::from(error);
+        if let CoreApiError::Rejected { message, .. } = &mut error {
+            *message = "Не удалось отправить диагностику.".into();
+        }
+        return error;
+    }
+    let code = match &error {
+        ClientApiError::Transport(error) if error.is_timeout() => "diagnostics_timeout".into(),
+        ClientApiError::Transport(error) if error.is_connect() => {
+            "diagnostics_connect_failed".into()
+        }
+        ClientApiError::Transport(error) if error.is_decode() => {
+            "diagnostics_response_decode_failed".into()
+        }
+        ClientApiError::Transport(error) if error.is_body() => "diagnostics_body_failed".into(),
+        ClientApiError::Transport(_) => "diagnostics_transport_failed".into(),
+        ClientApiError::ControlTransportUnavailable => "diagnostics_connect_failed".into(),
+        ClientApiError::Api { status, .. }
+        | ClientApiError::InvalidErrorResponse { status, .. } => {
+            format!("diagnostics_http_{}", status.as_u16())
+        }
+        ClientApiError::InvalidBaseUrl(_)
+        | ClientApiError::InvalidAppVersion(_)
+        | ClientApiError::InvalidPayload { .. }
+        | ClientApiError::PayloadTooLarge { .. } => "diagnostics_invalid_request".into(),
+    };
+    CoreApiError::Rejected {
+        code,
+        message: "Не удалось отправить диагностику.".into(),
+        retry_after_seconds: error.retry_after_seconds(),
+    }
+}
 
 pub type LoginParameters = RuntimeLogin;
 
@@ -266,7 +308,7 @@ impl ApplicationApi for ClientApi {
             request,
         )
         .await
-        .map_err(Into::into)
+        .map_err(diagnostic_upload_error)
     }
 
     async fn notifications(
@@ -351,7 +393,16 @@ pub enum ApplicationError {
     #[error(transparent)]
     Api(#[from] CoreApiError),
     #[error(transparent)]
-    Core(#[from] CoreError),
+    Core(CoreError),
+}
+
+impl From<CoreError> for ApplicationError {
+    fn from(error: CoreError) -> Self {
+        match error {
+            CoreError::RecoveryDeferred => Self::RecoveryDeferred,
+            other => Self::Core(other),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -377,13 +428,24 @@ impl ProbeCache {
         }
     }
 
-    fn set(&mut self, layer: Layer, egress_mode: EgressMode, value: CachedProbes) {
+    fn set(&mut self, layer: Layer, egress_mode: EgressMode, value: Option<CachedProbes>) {
         match (layer, egress_mode) {
-            (Layer::Tic, EgressMode::Ipv4) => self.tic_ipv4 = Some(value),
-            (Layer::Tic, EgressMode::PreferIpv6) => self.tic_ipv6 = Some(value),
-            (Layer::Stray, _) => self.stray = Some(value),
+            (Layer::Tic, EgressMode::Ipv4) => self.tic_ipv4 = value,
+            (Layer::Tic, EgressMode::PreferIpv6) => self.tic_ipv6 = value,
+            (Layer::Stray, _) => self.stray = value,
         }
     }
+}
+
+/// Result of the existing cleanup worker, before any automatic restart.
+/// The source and cancellation epoch are captured under the lifecycle gate.
+#[derive(Debug)]
+pub struct PendingStopCompletion {
+    pub cleaned_pair: Option<nelomai_client_tunnel::redundancy::SessionScope>,
+    #[cfg(not(target_os = "android"))]
+    pub cleaned_singleton: bool,
+    pub connection: Connection,
+    pub cancel_epoch: StartCancellationEpoch,
 }
 
 pub struct ClientApplication<A, S, T, L> {
@@ -395,6 +457,13 @@ pub struct ClientApplication<A, S, T, L> {
     probe_gate: AsyncMutex<()>,
     pending_stop_wake: Notify,
     probe_cache: StdMutex<ProbeCache>,
+}
+
+#[cfg(target_os = "macos")]
+impl<S, T, L> ClientApplication<ClientApi, S, T, L> {
+    pub async fn probe_wake_control_network(&self) -> bool {
+        self.api.probe_wake_control_network().await
+    }
 }
 
 impl<A, S, T, L> ClientApplication<A, S, T, L>
@@ -501,8 +570,11 @@ where
         Ok(options)
     }
 
-    pub async fn probe_connection_latency_ms(&self, probe_url: &str) -> Option<f64> {
-        self.api.probe_latency_ms(probe_url).await
+    pub async fn probe_connection_latency_ms(
+        &self,
+        probe_url: &str,
+    ) -> Result<f64, ProbeFailureCode> {
+        self.api.probe_candidate_latency_ms(probe_url).await
     }
 
     pub async fn probe_fresh_connection_latency_ms(&self, probe_url: &str) -> Option<f64> {
@@ -537,6 +609,48 @@ where
             .map_err(Into::into)
     }
 
+    #[cfg(target_os = "macos")]
+    pub async fn synchronize_split_tunnel_guarded(
+        &self,
+        now_unix: i64,
+        retry_revision: bool,
+        allowed: &(impl Fn() -> bool + Sync),
+    ) -> Result<SplitTunnelSyncOutcome, ApplicationError> {
+        if retry_revision {
+            return Box::pin(
+                self.core
+                    .retry_split_tunnel_revision_guarded(now_unix, allowed),
+            )
+            .await
+            .map_err(Into::into);
+        }
+        Box::pin(
+            self.core
+                .synchronize_split_tunnel_guarded(now_unix, false, allowed),
+        )
+        .await
+        .map_err(Into::into)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn synchronize_split_tunnel_for_wake(
+        &self,
+        now_unix: i64,
+        retry_revision: bool,
+        wake_stamp: Option<i64>,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<SplitTunnelSyncOutcome, ApplicationError> {
+        let preflight = self.start_preflight.clone();
+        Box::pin(self.core.synchronize_split_tunnel_for_wake(
+            now_unix,
+            retry_revision,
+            wake_stamp,
+            move || allowed() && preflight.check_start_barrier().is_ok(),
+        ))
+        .await
+        .map_err(Into::into)
+    }
+
     pub async fn save_split_tunnel_settings(
         &self,
         request: &SplitTunnelSettingsUpdate,
@@ -551,7 +665,7 @@ where
         &self,
         request: &SplitTunnelAddressRuleUpdate,
         now_unix: i64,
-    ) -> Result<SplitTunnelPolicy, ApplicationError> {
+    ) -> Result<SavedSplitTunnelAddressRules, ApplicationError> {
         Box::pin(self.core.add_split_tunnel_address_rule(request, now_unix))
             .await
             .map_err(Into::into)
@@ -562,7 +676,7 @@ where
         rule_id: i64,
         scope: SplitTunnelAddressRuleScope,
         now_unix: i64,
-    ) -> Result<SplitTunnelPolicy, ApplicationError> {
+    ) -> Result<SavedSplitTunnelAddressRules, ApplicationError> {
         Box::pin(
             self.core
                 .remove_split_tunnel_address_rule(rule_id, scope, now_unix),
@@ -588,10 +702,26 @@ where
     pub async fn poll_physical_network_guarded(
         &self,
         now_unix: i64,
-        allowed: impl Fn() -> bool + Send,
+        allowed: impl Fn() -> bool + Send + Sync,
     ) -> Result<PhysicalNetworkPollOutcome, ApplicationError> {
         self.core
             .poll_physical_network_guarded(now_unix, allowed)
+            .await
+            .map_err(Into::into)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn poll_physical_network_for_wake(
+        &self,
+        now_unix: i64,
+        wake_stamp: Option<i64>,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<PhysicalNetworkPollOutcome, ApplicationError> {
+        let preflight = self.start_preflight.clone();
+        self.core
+            .poll_physical_network_for_wake(now_unix, wake_stamp, move || {
+                allowed() && preflight.check_start_barrier().is_ok()
+            })
             .await
             .map_err(Into::into)
     }
@@ -600,6 +730,15 @@ where
         &self,
     ) -> Result<Option<SplitTunnelPolicy>, ApplicationError> {
         self.core.cached_split_tunnel_policy().map_err(Into::into)
+    }
+
+    pub async fn saved_split_tunnel_policy(
+        &self,
+    ) -> Result<Option<SplitTunnelPolicy>, ApplicationError> {
+        self.core
+            .saved_split_tunnel_policy()
+            .await
+            .map_err(Into::into)
     }
 
     pub async fn split_tunnel_capabilities(
@@ -637,14 +776,32 @@ where
         &self,
         request: BindPeerRequest,
     ) -> Result<PeerBindingResponse, ApplicationError> {
+        self.bind_peer_guarded(request, &|| true).await
+    }
+
+    pub async fn bind_peer_guarded(
+        &self,
+        request: BindPeerRequest,
+        admission: &dyn nelomai_client_core::StartAdmission,
+    ) -> Result<PeerBindingResponse, ApplicationError> {
+        let allowed = || admission.allows_start();
         let _lifecycle_guard = self.lifecycle_gate.lock().await;
-        self.core.prepare_binding_change().await?;
+        if !allowed() {
+            return Err(ApplicationError::RecoveryDeferred);
+        }
+        self.core.prepare_binding_change_guarded(admission).await?;
         let access_token = self.access_token().await?;
         let _probe_guard = self.probe_gate.lock().await;
+        if !allowed() {
+            return Err(ApplicationError::RecoveryDeferred);
+        }
         let response = match self.api.bind_peer(&access_token, &request).await {
             Ok(response) => response,
-            Err(CoreApiError::Unauthorized) => {
+            Err(CoreApiError::Unauthorized) if allowed() => {
                 let access_token = self.core.refresh_access_token(&access_token).await?;
+                if !allowed() {
+                    return Err(ApplicationError::RecoveryDeferred);
+                }
                 self.api.bind_peer(&access_token, &request).await?
             }
             Err(error) => return Err(error.into()),
@@ -665,6 +822,10 @@ where
             }
             Err(error) => return Err(error.into()),
         };
+        // Invalidate the old peer before releasing lifecycle ownership, even
+        // if the local half has to be retried after the panel accepts unbind.
+        #[cfg(not(target_os = "android"))]
+        self.core.signal_start_cancellation();
         self.core.complete_unbind().await?;
         self.clear_probe_cache()?;
         Ok(response)
@@ -808,7 +969,17 @@ where
     }
 
     pub async fn state(&self) -> CoreState {
-        self.core.state().await
+        #[cfg(target_os = "linux")]
+        let was_connected =
+            self.core.begin_foreground_observation().await.phase() == Phase::Connected;
+        let state = self.core.state().await;
+        #[cfg(target_os = "linux")]
+        if was_connected && state.phase == Phase::Stopping {
+            // Advisory only: the existing worker revalidates auth, the exact
+            // protected owner and native cleanup before contacting the panel.
+            self.pending_stop_wake.notify_one();
+        }
+        state
     }
 
     pub fn runtime_channel_closed(&self) -> bool {
@@ -852,6 +1023,114 @@ where
         self.core.connection_metrics_context().await
     }
 
+    #[cfg(not(target_os = "android"))]
+    pub async fn desktop_redundancy_status(
+        &self,
+    ) -> Result<Option<nelomai_client_tunnel::redundancy::protocol::Snapshot>, ApplicationError>
+    {
+        self.core
+            .desktop_redundancy_status()
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Freeze an exact stalled helper owner and journal a cold stop. Panel cleanup
+    /// remains on the existing worker. An unjournaled freeze failure belongs to
+    /// the exact intent retry, not the worker's ordinary Stop path.
+    #[cfg(not(target_os = "android"))]
+    pub async fn prepare_desktop_recovery(
+        &self,
+        snapshot: &nelomai_client_tunnel::redundancy::protocol::Snapshot,
+    ) -> Result<bool, ApplicationError> {
+        self.prepare_desktop_recovery_guarded(snapshot, None, || true)
+            .await
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn prepare_desktop_recovery_guarded(
+        &self,
+        snapshot: &nelomai_client_tunnel::redundancy::protocol::Snapshot,
+        wake_stamp: Option<i64>,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<bool, ApplicationError> {
+        let _lifecycle_guard = self.lifecycle_gate.lock().await;
+        let result = self
+            .core
+            .prepare_desktop_recovery_guarded(snapshot, wake_stamp, allowed)
+            .await;
+        if matches!(result, Ok(Some(true))) || self.core.has_pending_stop_cleanup().unwrap_or(false)
+        {
+            self.pending_stop_wake.notify_one();
+        }
+        result?.ok_or(ApplicationError::RecoveryDeferred)
+    }
+
+    /// One coordination step, not a native health loop. Refresh the scoped cache
+    /// only when the exact Core/helper owner needs a reserve acquisition.
+    #[cfg(not(target_os = "android"))]
+    pub async fn desktop_redundancy_tick(
+        &self,
+        now_unix: i64,
+    ) -> Result<Option<nelomai_client_tunnel::redundancy::protocol::Snapshot>, ApplicationError>
+    {
+        self.desktop_redundancy_tick_guarded(now_unix, None, || true)
+            .await
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn desktop_redundancy_tick_guarded(
+        &self,
+        now_unix: i64,
+        wake_stamp: Option<i64>,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Option<nelomai_client_tunnel::redundancy::protocol::Snapshot>, ApplicationError>
+    {
+        if !allowed() {
+            return Ok(None);
+        }
+        let probe_context = self.core.desktop_redundancy_probe_context().await;
+        if !allowed() {
+            return Ok(None);
+        }
+        let used = match probe_context? {
+            Some((layer, egress_mode)) => {
+                let probes = self
+                    .refresh_probes_guarded(layer, egress_mode, now_unix, &allowed, None)
+                    .await;
+                if !allowed() {
+                    return Ok(None);
+                }
+                Some(probes?)
+            }
+            None => None,
+        };
+        let result = self
+            .core
+            .desktop_redundancy_tick_guarded(
+                used.as_ref()
+                    .map(|used| used.probes.clone())
+                    .unwrap_or_default(),
+                wake_stamp,
+                allowed,
+            )
+            .await;
+        if matches!(&result, Err(CoreError::Api(CoreApiError::Rejected { code, .. })) if code == "standby_unavailable")
+        {
+            if let Some(used) = used {
+                // A delayed rejection must not discard a concurrent refresh.
+                if let Ok(mut cache) = self.probe_cache.lock() {
+                    if cache
+                        .get(used.layer, used.egress_mode)
+                        .is_some_and(|cached| cached.results == used)
+                    {
+                        cache.set(used.layer, used.egress_mode, None);
+                    }
+                }
+            }
+        }
+        result.map_err(Into::into)
+    }
+
     pub fn record_tunnel_unavailable(&self, kind: &'static str, code: String) {
         self.core.record_tunnel_unavailable(kind, code);
     }
@@ -861,8 +1140,68 @@ where
         lease_id: &str,
         recovery: StalledDataPlaneRecovery,
     ) -> Result<StalledDataPlaneRecoveryOutcome, ApplicationError> {
+        self.recover_stalled_data_plane_guarded(lease_id, recovery, &|| true)
+            .await
+    }
+
+    pub async fn recover_stalled_data_plane_guarded(
+        &self,
+        lease_id: &str,
+        recovery: StalledDataPlaneRecovery,
+        allowed: &(impl Fn() -> bool + Sync),
+    ) -> Result<StalledDataPlaneRecoveryOutcome, ApplicationError> {
         self.core
-            .recover_stalled_data_plane(lease_id, recovery)
+            .recover_stalled_data_plane_guarded(lease_id, recovery, allowed)
+            .await
+            .map_err(Into::into)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn recover_stalled_data_plane_guarded_for_wake(
+        &self,
+        lease_id: &str,
+        recovery: StalledDataPlaneRecovery,
+        wake_stamp: Option<i64>,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<StalledDataPlaneRecoveryOutcome, ApplicationError> {
+        let preflight = self.start_preflight.clone();
+        self.core
+            .recover_stalled_data_plane_guarded_for_wake(
+                lease_id,
+                recovery,
+                wake_stamp,
+                move || allowed() && preflight.check_start_barrier().is_ok(),
+            )
+            .await
+            .map_err(Into::into)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn resume_stalled_data_plane_restart_guarded(
+        &self,
+        lease_id: &str,
+        allowed: &(impl Fn() -> bool + Sync),
+    ) -> Result<Option<nelomai_client_core::StalledDataPlaneRestartOutcome>, ApplicationError> {
+        self.core
+            .resume_stalled_data_plane_restart_guarded(lease_id, &|| {
+                allowed() && self.start_preflight.check_start_barrier().is_ok()
+            })
+            .await
+            .map_err(Into::into)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn resume_stalled_data_plane_restart_guarded_for_wake(
+        &self,
+        lease_id: &str,
+        wake_stamp: Option<i64>,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Option<nelomai_client_core::StalledDataPlaneRestartOutcome>, ApplicationError> {
+        let preflight = self.start_preflight.clone();
+        self.core
+            .resume_stalled_data_plane_restart_guarded_for_wake(lease_id, wake_stamp, move || {
+                allowed() && preflight.check_start_barrier().is_ok()
+            })
             .await
             .map_err(Into::into)
     }
@@ -873,17 +1212,34 @@ where
 
     #[cfg(not(target_os = "android"))]
     pub async fn reconcile_pending_operation_for_retry(&self) -> Result<(), ApplicationError> {
+        self.reconcile_pending_operation_for_retry_guarded(&|| true)
+            .await
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn reconcile_pending_operation_for_retry_guarded(
+        &self,
+        allowed: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), ApplicationError> {
         let _lifecycle_guard = self.lifecycle_gate.lock().await;
         self.core
-            .reconcile_pending_operation_for_retry()
+            .reconcile_pending_operation_for_retry_guarded(allowed)
             .await
             .map_err(Into::into)
     }
 
     // Keep large Core futures off callers' inline state (notably Tauri JNI IPC).
     pub async fn bootstrap(&self, now_unix: i64) -> Result<Bootstrap, ApplicationError> {
+        self.bootstrap_guarded(now_unix, &|| true).await
+    }
+
+    pub async fn bootstrap_guarded(
+        &self,
+        now_unix: i64,
+        allowed: &(impl Fn() -> bool + Sync),
+    ) -> Result<Bootstrap, ApplicationError> {
         let _lifecycle_guard = self.lifecycle_gate.lock().await;
-        Box::pin(self.core.bootstrap(now_unix))
+        Box::pin(self.core.bootstrap_guarded(now_unix, allowed))
             .await
             .map_err(Into::into)
     }
@@ -921,6 +1277,32 @@ where
         result
     }
 
+    pub fn start_cancellation_epoch(&self) -> StartCancellationEpoch {
+        self.core.start_cancellation_epoch()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn macos_stall_epoch(&self) -> Option<nelomai_client_core::MacosStallEpoch> {
+        self.core.macos_stall_epoch()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn macos_stall_epoch_is_current(
+        &self,
+        epoch: nelomai_client_core::MacosStallEpoch,
+    ) -> bool {
+        self.core.macos_stall_epoch_is_current(epoch)
+    }
+
+    pub fn check_start_cancellation(
+        &self,
+        epoch: StartCancellationEpoch,
+    ) -> Result<(), ApplicationError> {
+        self.core
+            .check_start_cancellation(epoch)
+            .map_err(Into::into)
+    }
+
     pub fn begin_start_attempt(&self) -> StartCancellationEpoch {
         self.core.begin_start_attempt()
     }
@@ -935,7 +1317,7 @@ where
         now_unix: i64,
         cancel_epoch: StartCancellationEpoch,
     ) -> Result<Connection, ApplicationError> {
-        self.start_with_contract(options, now_unix, cancel_epoch, None)
+        self.start_with_contract(options, now_unix, cancel_epoch, None, &|| true)
             .await
     }
 
@@ -947,7 +1329,13 @@ where
     ) -> Result<Connection, ApplicationError> {
         let cancel_epoch = self.core.begin_start_attempt();
         let result = self
-            .start_with_contract(options, now_unix, cancel_epoch, Some(reserve_enabled))
+            .start_with_contract(
+                options,
+                now_unix,
+                cancel_epoch,
+                Some(reserve_enabled),
+                &|| true,
+            )
             .await;
         self.core.finish_start_attempt();
         result
@@ -959,13 +1347,18 @@ where
         now_unix: i64,
         cancel_epoch: StartCancellationEpoch,
         reserve_enabled: Option<bool>,
+        admission: &dyn nelomai_client_core::StartAdmission,
     ) -> Result<Connection, ApplicationError> {
+        let allowed = || admission.allows_start();
         self.start_preflight.before_tunnel_start().await?;
         let _lifecycle_guard = self.lifecycle_gate.lock().await;
         self.start_preflight.check_start_barrier()?;
+        if !allowed() {
+            return Err(ApplicationError::RecoveryDeferred);
+        }
         options = options.normalized_for_layer();
         self.core
-            .prepare_explicit_start(&options, cancel_epoch)
+            .prepare_explicit_start_guarded(&options, cancel_epoch, &allowed)
             .await?;
         options.probes = if options.layer == Layer::Tic
             && options.tic_connection_mode == TicConnectionMode::Personal
@@ -973,7 +1366,13 @@ where
             Vec::new()
         } else {
             match self
-                .refresh_probes(options.layer, options.egress_mode, now_unix)
+                .refresh_probes_guarded(
+                    options.layer,
+                    options.egress_mode,
+                    now_unix,
+                    &allowed,
+                    None,
+                )
                 .await
             {
                 Ok(results) => results.probes,
@@ -996,11 +1395,46 @@ where
             }
             None => {
                 self.core
-                    .start_with_cancellation_epoch(options, now_unix, cancel_epoch)
+                    .start_with_cancellation_epoch_guarded(
+                        options,
+                        now_unix,
+                        cancel_epoch,
+                        admission,
+                    )
                     .await
             }
         }
         .map_err(Into::into)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn start_legacy_intent_guarded(
+        &self,
+        mut options: ConnectOptions,
+        now_unix: i64,
+        cancel_epoch: StartCancellationEpoch,
+        skip_probe_refresh: bool,
+        admission: &dyn nelomai_client_core::StartAdmission,
+    ) -> Result<Connection, ApplicationError> {
+        self.core.begin_start_attempt();
+        let result = async {
+            if !skip_probe_refresh {
+                return self
+                    .start_with_contract(options, now_unix, cancel_epoch, None, admission)
+                    .await;
+            }
+            self.start_preflight.before_tunnel_start().await?;
+            let _lifecycle_guard = self.lifecycle_gate.lock().await;
+            self.start_preflight.check_start_barrier()?;
+            options.probes.clear();
+            self.core
+                .start_with_cancellation_epoch_guarded(options, now_unix, cancel_epoch, admission)
+                .await
+                .map_err(Into::into)
+        }
+        .await;
+        self.core.finish_start_attempt();
+        result
     }
 
     pub async fn start_without_probe_refresh(
@@ -1035,25 +1469,95 @@ where
     #[cfg(not(target_os = "android"))]
     pub async fn connection_intent_attempt_guarded(
         &self,
-        mut options: ConnectOptions,
+        options: ConnectOptions,
         now_unix: i64,
         allowed: impl Fn() -> bool + Send + Sync,
     ) -> Result<Connection, ApplicationError> {
+        self.desktop_connection_intent_attempt_guarded(options, now_unix, false, allowed)
+            .await
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn desktop_connection_intent_attempt_guarded(
+        &self,
+        options: ConnectOptions,
+        now_unix: i64,
+        reserve: bool,
+        allowed: impl Fn() -> bool + Send + Sync,
+    ) -> Result<Connection, ApplicationError> {
+        let cancel_epoch = self.core.start_cancellation_epoch();
+        self.desktop_connection_intent_attempt_at_epoch(
+            options,
+            now_unix,
+            reserve,
+            cancel_epoch,
+            &allowed,
+        )
+        .await
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn desktop_connection_intent_attempt_at_epoch(
+        &self,
+        options: ConnectOptions,
+        now_unix: i64,
+        reserve: bool,
+        cancel_epoch: StartCancellationEpoch,
+        admission: &dyn nelomai_client_core::StartAdmission,
+    ) -> Result<Connection, ApplicationError> {
+        self.desktop_connection_intent_attempt_at_epoch_with_compensation(
+            options,
+            now_unix,
+            reserve,
+            cancel_epoch,
+            admission,
+        )
+        .await
+        .map(|attempt| attempt.connection)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn desktop_connection_intent_attempt_at_epoch_with_compensation(
+        &self,
+        mut options: ConnectOptions,
+        now_unix: i64,
+        reserve: bool,
+        cancel_epoch: StartCancellationEpoch,
+        admission: &dyn nelomai_client_core::StartAdmission,
+    ) -> Result<nelomai_client_core::ConnectionIntentAttemptResult, ApplicationError> {
+        let allowed = || admission.allows_start();
+        self.core.check_start_cancellation(cancel_epoch)?;
         self.start_preflight.before_tunnel_start().await?;
+        self.core.check_start_cancellation(cancel_epoch)?;
         let _lifecycle_guard = self.lifecycle_gate.lock().await;
+        self.core.check_start_cancellation(cancel_epoch)?;
         self.start_preflight.check_start_barrier()?;
-        let cancel_epoch = self.core.begin_start_attempt();
+        if !allowed() {
+            return Err(ApplicationError::RecoveryDeferred);
+        }
+        self.core.begin_start_attempt();
         options = options.normalized_for_layer();
+        let refresh_pending_probes = self.core.pending_start_requires_probe_refresh(&options);
         options.probes = if options.layer == Layer::Tic
             && options.tic_connection_mode == TicConnectionMode::Personal
         {
             Vec::new()
         } else {
             match self
-                .refresh_probes(options.layer, options.egress_mode, now_unix)
+                .refresh_probes_guarded(
+                    options.layer,
+                    options.egress_mode,
+                    now_unix,
+                    &allowed,
+                    refresh_pending_probes.then_some(cancel_epoch),
+                )
                 .await
             {
                 Ok(results) => results.probes,
+                Err(error) if refresh_pending_probes => {
+                    self.core.finish_start_attempt();
+                    return Err(error);
+                }
                 Err(_) => self
                     .cached_probes(options.layer, options.egress_mode, now_unix)
                     .map(|results| results.probes)
@@ -1062,7 +1566,13 @@ where
         };
         let result = if allowed() {
             self.core
-                .connection_intent_attempt_with_cancellation_epoch(options, now_unix, cancel_epoch)
+                .desktop_connection_intent_attempt_guarded_with_compensation(
+                    options.clone(),
+                    now_unix,
+                    reserve && options.tic_connection_mode == TicConnectionMode::Dynamic,
+                    cancel_epoch,
+                    admission,
+                )
                 .await
                 .map_err(Into::into)
         } else {
@@ -1073,10 +1583,13 @@ where
     }
 
     #[cfg(not(target_os = "android"))]
-    pub async fn compensate_stale_connection_intent_result(&self) -> Result<(), ApplicationError> {
+    pub async fn compensate_stale_connection_intent_result(
+        &self,
+        scope: &mut nelomai_client_core::StaleStartCompensation,
+    ) -> Result<(), ApplicationError> {
         let _lifecycle_guard = self.lifecycle_gate.lock().await;
         self.core
-            .compensate_stale_connection_intent_result()
+            .compensate_stale_connection_intent_result(scope)
             .await
             .map_err(Into::into)
     }
@@ -1094,14 +1607,51 @@ where
     #[cfg(not(target_os = "android"))]
     pub async fn replace_stalled_connection_guarded(
         &self,
-        mut options: ConnectOptions,
+        options: ConnectOptions,
         now_unix: i64,
         allowed: impl Fn() -> bool + Send + Sync,
     ) -> Result<Connection, ApplicationError> {
+        let epoch = self.core.start_cancellation_epoch();
+        self.replace_stalled_connection_at_epoch(options, now_unix, epoch, &allowed)
+            .await
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn replace_stalled_connection_at_epoch(
+        &self,
+        options: ConnectOptions,
+        now_unix: i64,
+        cancel_epoch: StartCancellationEpoch,
+        admission: &dyn nelomai_client_core::StartAdmission,
+    ) -> Result<Connection, ApplicationError> {
+        self.replace_stalled_connection_at_epoch_with_compensation(
+            options,
+            now_unix,
+            cancel_epoch,
+            admission,
+        )
+        .await
+        .map(|attempt| attempt.connection)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn replace_stalled_connection_at_epoch_with_compensation(
+        &self,
+        mut options: ConnectOptions,
+        now_unix: i64,
+        cancel_epoch: StartCancellationEpoch,
+        admission: &dyn nelomai_client_core::StartAdmission,
+    ) -> Result<nelomai_client_core::ConnectionIntentAttemptResult, ApplicationError> {
+        let allowed = || admission.allows_start();
+        self.core.check_start_cancellation(cancel_epoch)?;
         self.start_preflight.before_tunnel_start().await?;
         let _lifecycle_guard = self.lifecycle_gate.lock().await;
+        self.core.check_start_cancellation(cancel_epoch)?;
         self.start_preflight.check_start_barrier()?;
-        let cancel_epoch = self.core.begin_start_attempt();
+        if !allowed() {
+            return Err(ApplicationError::RecoveryDeferred);
+        }
+        self.core.begin_start_attempt();
         let result = async {
             options = options.normalized_for_layer();
             options.probes = if options.layer == Layer::Tic
@@ -1110,7 +1660,13 @@ where
                 Vec::new()
             } else {
                 let probes = self
-                    .refresh_probes(options.layer, options.egress_mode, now_unix)
+                    .refresh_probes_guarded(
+                        options.layer,
+                        options.egress_mode,
+                        now_unix,
+                        &allowed,
+                        None,
+                    )
                     .await;
                 if !allowed() {
                     return Err(ApplicationError::RecoveryDeferred);
@@ -1121,7 +1677,12 @@ where
                 return Err(ApplicationError::RecoveryDeferred);
             }
             self.core
-                .replace_stalled_connection_with_cancellation_epoch(options, now_unix, cancel_epoch)
+                .replace_stalled_connection_guarded_with_compensation(
+                    options,
+                    now_unix,
+                    cancel_epoch,
+                    admission,
+                )
                 .await
                 .map_err(Into::into)
         }
@@ -1149,16 +1710,46 @@ where
         egress_mode: EgressMode,
         now_unix: i64,
     ) -> Result<ProbeResults, ApplicationError> {
-        if let Some(results) = self.fresh_probes(layer, egress_mode, now_unix) {
-            return Ok(results);
+        self.refresh_probes_guarded(layer, egress_mode, now_unix, &|| true, None)
+            .await
+    }
+
+    async fn refresh_probes_guarded(
+        &self,
+        layer: Layer,
+        egress_mode: EgressMode,
+        now_unix: i64,
+        allowed: &(impl Fn() -> bool + Sync),
+        force_refresh_for: Option<StartCancellationEpoch>,
+    ) -> Result<ProbeResults, ApplicationError> {
+        if !allowed() {
+            return Err(ApplicationError::RecoveryDeferred);
+        }
+        if force_refresh_for.is_none() {
+            if let Some(results) = self.fresh_probes(layer, egress_mode, now_unix) {
+                return Ok(results);
+            }
         }
 
-        let _guard = self.probe_gate.lock().await;
-        if let Some(results) = self.fresh_probes(layer, egress_mode, now_unix) {
-            return Ok(results);
+        let _guard = self
+            .core
+            .await_with_start_cancellation(force_refresh_for, self.probe_gate.lock())
+            .await?;
+        if !allowed() {
+            return Err(ApplicationError::RecoveryDeferred);
+        }
+        if force_refresh_for.is_none() {
+            if let Some(results) = self.fresh_probes(layer, egress_mode, now_unix) {
+                return Ok(results);
+            }
         }
 
-        let candidates = self.load_server_candidates(layer, egress_mode).await?;
+        let candidates = self
+            .load_server_candidates(layer, egress_mode, allowed, force_refresh_for)
+            .await?;
+        if !allowed() {
+            return Err(ApplicationError::RecoveryDeferred);
+        }
         let measured_at = timestamp(now_unix)?;
         let candidates = candidates
             .candidates
@@ -1176,10 +1767,13 @@ where
                 Some((candidate, expires_at))
             })
             .collect::<Vec<_>>();
-        let measured = stream::iter(candidates.into_iter().map(|(candidate, expires_at)| {
+        let measurements = stream::iter(candidates.into_iter().map(|(candidate, expires_at)| {
             let api = self.api.clone();
             let measured_at = measured_at.clone();
             async move {
+                if !allowed() {
+                    return None;
+                }
                 let outcome = api.probe_candidate_latency_ms(&candidate.probe_url).await;
                 let (latency_ms, failure_code) = match outcome {
                     Ok(latency_ms)
@@ -1190,7 +1784,7 @@ where
                     Ok(_) => (None, Some(ProbeFailureCode::Unknown)),
                     Err(code) => (None, Some(code)),
                 };
-                (
+                Some((
                     ProbeResult {
                         candidate_id: candidate.candidate_id,
                         latency_ms,
@@ -1198,12 +1792,19 @@ where
                         measured_at,
                     },
                     expires_at,
-                )
+                ))
             }
         }))
         .buffer_unordered(MAX_CONCURRENT_PROBES)
-        .collect::<Vec<_>>()
-        .await;
+        .filter_map(std::future::ready)
+        .collect::<Vec<_>>();
+        let measured = self
+            .core
+            .await_with_start_cancellation(force_refresh_for, measurements)
+            .await?;
+        if !allowed() {
+            return Err(ApplicationError::RecoveryDeferred);
+        }
         let valid_until_unix = measured
             .iter()
             .map(|(_, expires_at)| *expires_at)
@@ -1224,11 +1825,11 @@ where
             .set(
                 layer,
                 egress_mode,
-                CachedProbes {
+                Some(CachedProbes {
                     measured_at_unix: now_unix,
                     valid_until_unix,
                     results: results.clone(),
-                },
+                }),
             );
         Ok(results)
     }
@@ -1239,7 +1840,7 @@ where
         #[cfg(not(target_os = "android"))]
         {
             let result = Box::pin(self.core.stop_locally()).await;
-            if result.is_ok() {
+            if result.is_ok() || self.core.has_pending_stop_cleanup().unwrap_or(false) {
                 // Retain one permit if the scheduler is busy or has not started yet.
                 self.pending_stop_wake.notify_one();
             }
@@ -1265,33 +1866,147 @@ where
         self.pending_stop_wake.notified().await;
     }
 
-    pub async fn retry_pending_stop(&self) -> Result<Option<Connection>, ApplicationError> {
+    pub async fn retry_pending_stop(
+        &self,
+    ) -> Result<Option<PendingStopCompletion>, ApplicationError> {
         let _lifecycle_guard = self.lifecycle_gate.lock().await;
-        let pending = self.core.has_pending_stop_cleanup()?;
-        // Keep the session identity after Android detaches its native owner:
-        // a stale projection must not create another whole-session Stop.
-        // Legacy connections still need core cleanup after an unexpected stop.
-        if !pending_stop_requires_core_stop(
-            pending,
-            &self.core.state().await,
-            cfg!(target_os = "android"),
-        ) {
+        self.retry_pending_stop_locked(true, None, || true).await
+    }
+
+    /// Take the desktop intent snapshot under the same gate as native cleanup.
+    /// An unpublished Start only defers inferred cleanup, not a journaled Stop.
+    #[cfg(not(target_os = "android"))]
+    pub async fn retry_pending_stop_observed<Context>(
+        &self,
+        observe: impl std::future::Future<Output = Option<Context>>,
+    ) -> Result<Option<(Context, PendingStopCompletion)>, ApplicationError> {
+        self.retry_pending_stop_observed_guarded(observe, None, || true)
+            .await
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub async fn retry_pending_stop_observed_guarded<Context>(
+        &self,
+        observe: impl std::future::Future<Output = Option<Context>>,
+        wake_stamp: Option<i64>,
+        inferred_stop_allowed: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Option<(Context, PendingStopCompletion)>, ApplicationError> {
+        let _lifecycle_guard = self.lifecycle_gate.lock().await;
+        let context = observe.await;
+        let completion = self
+            .retry_pending_stop_locked(context.is_some(), wake_stamp, inferred_stop_allowed)
+            .await?;
+        Ok(context.zip(completion))
+    }
+
+    async fn retry_pending_stop_locked(
+        &self,
+        infer_stop: bool,
+        wake_stamp: Option<i64>,
+        inferred_stop_allowed: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Option<PendingStopCompletion>, ApplicationError> {
+        let cancel_epoch = self.core.start_cancellation_epoch();
+        let pending_cleanup = self.core.has_pending_stop_cleanup()?;
+        if !pending_cleanup && !infer_stop {
             return Ok(None);
         }
-        self.core.stop().await.map(Some).map_err(Into::into)
+        let previous = if pending_cleanup && cfg!(target_os = "android") {
+            None
+        } else {
+            Some(self.core.state().await)
+        };
+        if !pending_cleanup
+            && previous.as_ref().is_none_or(|state| {
+                !pending_stop_requires_core_stop(false, state, cfg!(target_os = "android"))
+            })
+        {
+            return Ok(None);
+        }
+        let pair = self.core.desktop_cleanup_scope();
+        let Some(connection) = self
+            .core
+            .retry_pending_stop_cleanup_guarded(wake_stamp, inferred_stop_allowed)
+            .await?
+        else {
+            return Ok(None);
+        };
+        // Both a terminal Stop and an explicit accepted background-cleanup
+        // receipt can release local ownership. Core validates the native ACK
+        // and panel response before removing this exact protected pair.
+        let cleanup_confirmed = cfg!(not(target_os = "android"))
+            && self.core.check_start_cancellation(cancel_epoch).is_ok()
+            && matches!(self.core.desktop_cleanup_scope(), Ok(None))
+            && matches!(self.core.has_pending_stop_cleanup(), Ok(false));
+        // Single tunnels receive no pair receipt. Require the exact lease and
+        // the completed cleanup phase before resuming that desktop intent.
+        #[cfg(not(target_os = "android"))]
+        let cleaned_singleton = cleanup_confirmed
+            && matches!(&pair, Ok(None))
+            && connection.session_id.is_none()
+            && previous
+                .and_then(|state| state.connection)
+                .is_some_and(|active| {
+                    active.session_id.is_none() && active.lease_id == connection.lease_id
+                })
+            && self.core.state().await.phase == Phase::Ready;
+        Ok(Some(PendingStopCompletion {
+            cleaned_pair: pair.ok().flatten().filter(|_| cleanup_confirmed),
+            #[cfg(not(target_os = "android"))]
+            cleaned_singleton,
+            connection,
+            cancel_epoch,
+        }))
     }
 
     pub async fn stop_for_shutdown(&self) -> Result<Option<Connection>, ApplicationError> {
+        #[cfg(target_os = "android")]
         let cancelled_pending_start = self.core.signal_start_cancellation();
+        #[cfg(not(target_os = "android"))]
+        self.core.signal_start_cancellation();
         let _lifecycle_guard = self.lifecycle_gate.lock().await;
         let state = self.core.state().await;
-        if shutdown_requires_core_stop(state.phase, cancelled_pending_start)
-            || self.core.has_pending_stop_cleanup()?
+        let pending = self.core.has_pending_stop_cleanup();
+        #[cfg(not(target_os = "android"))]
+        if matches!(pending, Err(CoreError::AuthRecoveryRequired))
+            && state.connection.is_none()
+            && !shutdown_requires_core_stop(state.phase, false)
+            && self.core.has_empty_startup_fence()?
         {
-            return Box::pin(self.core.stop())
+            return Ok(None);
+        }
+        #[cfg(not(target_os = "android"))]
+        if state.connection.is_none() && matches!(pending, Ok(true)) {
+            // Canonical cleanup of an already retired lease has no connection to return.
+            return Box::pin(self.core.retry_pending_stop_cleanup())
                 .await
-                .map(Some)
                 .map_err(Into::into);
+        }
+        #[cfg(target_os = "android")]
+        let needs_stop =
+            shutdown_requires_core_stop(state.phase, cancelled_pending_start) || pending?;
+        // Another operation can settle cleanup while shutdown waits for the
+        // lifecycle writer. Recheck the durable Start before stopping a quiet
+        // projection, even when the early signal observed pending work.
+        #[cfg(not(target_os = "android"))]
+        let (needs_stop, cancelling_without_connection) =
+            if shutdown_requires_core_stop(state.phase, false) || pending? {
+                (true, false)
+            } else {
+                let pending_start = self.core.has_pending_start()?;
+                (pending_start, pending_start && state.connection.is_none())
+            };
+        if needs_stop {
+            let result = Box::pin(self.core.stop()).await;
+            #[cfg(not(target_os = "android"))]
+            if cancelling_without_connection
+                && matches!(result, Err(CoreError::SavedConnectionUnavailable))
+                && !self.core.has_pending_start()?
+                && !self.core.has_pending_stop_cleanup()?
+            {
+                // Reconciliation retired the original Start without a lease.
+                return Ok(None);
+            }
+            return result.map(Some).map_err(Into::into);
         }
         Ok(None)
     }
@@ -1342,19 +2057,33 @@ where
         &self,
         layer: Layer,
         egress_mode: EgressMode,
+        allowed: &(impl Fn() -> bool + Sync),
+        cancel_epoch: Option<StartCancellationEpoch>,
     ) -> Result<ServerCandidatesResponse, ApplicationError> {
         let access_token = self.access_token().await?;
-        match self
+        if !allowed() {
+            return Err(ApplicationError::RecoveryDeferred);
+        }
+        let request = self
             .api
-            .server_candidates(&access_token, layer, egress_mode)
-            .await
+            .server_candidates(&access_token, layer, egress_mode);
+        match self
+            .core
+            .await_with_start_cancellation(cancel_epoch, request)
+            .await?
         {
             Ok(response) => Ok(response),
-            Err(CoreApiError::Unauthorized) => {
+            Err(CoreApiError::Unauthorized) if allowed() => {
                 let access_token = self.core.refresh_access_token(&access_token).await?;
-                self.api
-                    .server_candidates(&access_token, layer, egress_mode)
-                    .await
+                if !allowed() {
+                    return Err(ApplicationError::RecoveryDeferred);
+                }
+                let request = self
+                    .api
+                    .server_candidates(&access_token, layer, egress_mode);
+                self.core
+                    .await_with_start_cancellation(cancel_epoch, request)
+                    .await?
                     .map_err(Into::into)
             }
             Err(error) => Err(error.into()),
@@ -1501,13 +2230,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn foreground_wrapper_does_not_wait_for_bootstrap_lifecycle_gate() {
+    async fn desktop_state_bypasses_lifecycle_and_wakes_linux_cleanup_once_per_crash() {
         use super::*;
         use nelomai_client_api::RuntimeAuthState;
         use nelomai_client_storage::{RuntimePaths, RuntimeStateV1, StorageError};
         use nelomai_client_tunnel::{TunnelError, TunnelStartRequest, TunnelStatus};
         use nelomai_contracts::RuntimeSlot;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicU8, Ordering};
 
         struct RuntimeStore(RuntimePaths);
         impl RuntimeStateStore for RuntimeStore {
@@ -1540,25 +2269,25 @@ mod tests {
                 panic!("no logout")
             }
         }
-        struct NativeTunnel(AtomicBool);
+        struct NativeTunnel(AtomicU8);
         #[async_trait]
         impl TunnelController for NativeTunnel {
             async fn start(&self, _: TunnelStartRequest) -> Result<(), TunnelError> {
                 panic!("no start")
             }
             async fn stop(&self) -> Result<(), TunnelError> {
-                self.0.store(false, Ordering::SeqCst);
+                self.0.store(0, Ordering::SeqCst);
                 Ok(())
             }
             async fn status(&self) -> Result<TunnelStatus, TunnelError> {
-                Ok(if self.0.load(Ordering::SeqCst) {
-                    TunnelStatus::Running
-                } else {
-                    TunnelStatus::Stopped
+                Ok(match self.0.load(Ordering::SeqCst) {
+                    1 => TunnelStatus::Running,
+                    2 => TunnelStatus::Failed,
+                    _ => TunnelStatus::Stopped,
                 })
             }
         }
-        let tunnel = Arc::new(NativeTunnel(AtomicBool::new(false)));
+        let tunnel = Arc::new(NativeTunnel(AtomicU8::new(0)));
         let local = CoreLocalStop::new(tunnel.clone());
         local.stop_local_for_transition().await.unwrap();
         let application = ClientApplication::new(
@@ -1576,7 +2305,7 @@ mod tests {
             Arc::new(nelomai_client_core::NoopLogger),
         );
         let _stalled_bootstrap = application.lifecycle_gate.lock().await;
-        tunnel.0.store(true, Ordering::SeqCst);
+        tunnel.0.store(1, Ordering::SeqCst);
         let observation = application.begin_foreground_observation().await;
         let state = tokio::time::timeout(
             std::time::Duration::from_millis(100),
@@ -1593,5 +2322,75 @@ mod tests {
         .expect("foreground must bypass stalled bootstrap");
         assert_eq!(state.phase, Phase::Connected);
         assert!(state.connection.is_none());
+        for status in [0, 2] {
+            tunnel.0.store(1, Ordering::SeqCst);
+            let observation = application.begin_foreground_observation().await;
+            assert_eq!(
+                application
+                    .foreground_state_guarded(observation, None, || true)
+                    .await
+                    .phase,
+                Phase::Connected
+            );
+            tunnel.0.store(status, Ordering::SeqCst);
+            let stale = application.begin_foreground_observation().await;
+            let current = application.begin_foreground_observation().await;
+            assert_eq!(
+                application
+                    .foreground_state_guarded(stale, None, || true)
+                    .await
+                    .phase,
+                Phase::Connected
+            );
+            assert!(tokio::time::timeout(
+                std::time::Duration::from_millis(10),
+                application.wait_for_pending_stop()
+            )
+            .await
+            .is_err());
+            let state =
+                tokio::time::timeout(std::time::Duration::from_millis(100), application.state())
+                    .await
+                    .expect("desktop state must bypass stalled bootstrap");
+            assert_eq!(state.phase, Phase::Stopping);
+            let wake = tokio::time::timeout(
+                std::time::Duration::from_millis(10),
+                application.wait_for_pending_stop(),
+            )
+            .await;
+            assert_eq!(
+                wake.is_ok(),
+                cfg!(target_os = "linux"),
+                "desktop state observing stopped/failed native must wake Linux cleanup once"
+            );
+            // This captured Connected observation is now stale. The guarded
+            // wrapper must not send a second cleanup hint for its late reply.
+            assert_eq!(
+                application
+                    .foreground_state_guarded(current, None, || true)
+                    .await
+                    .phase,
+                Phase::Stopping
+            );
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(10),
+                    application.wait_for_pending_stop()
+                )
+                .await
+                .is_err(),
+                "late guarded observations must not duplicate the desktop state wake"
+            );
+            assert_eq!(application.state().await.phase, Phase::Stopping);
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(10),
+                    application.wait_for_pending_stop()
+                )
+                .await
+                .is_err(),
+                "Stopping polls must not wake cleanup again"
+            );
+        }
     }
 }

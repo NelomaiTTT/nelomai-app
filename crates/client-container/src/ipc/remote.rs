@@ -1,4 +1,5 @@
 use super::{transport::*, *};
+use crate::host::{LegacyLogoutChild, LegacyRuntimeRecords};
 use crate::{AuthBroker, BrokerAuthState, BrokerError, LocalAuthStop, RuntimeClientProfile};
 use async_trait::async_trait;
 use nelomai_client_api::{LoginRequest, RuntimeTarget};
@@ -150,7 +151,7 @@ impl Drop for RemoteOwner {
     }
 }
 
-fn owns_completion(request: &AuthRequestV1) -> bool {
+fn can_start_after_eof(request: &AuthRequestV1) -> bool {
     matches!(
         request,
         AuthRequestV1::Logout { .. }
@@ -158,6 +159,19 @@ fn owns_completion(request: &AuthRequestV1) -> bool {
                 request: crate::host::HostRequestV1::RuntimeRestart
             }
     )
+}
+
+fn owns_completion(request: &AuthRequestV1, platform: Platform) -> bool {
+    can_start_after_eof(request)
+        || (matches!(platform, Platform::Windows | Platform::Linux)
+            && matches!(
+                request,
+                AuthRequestV1::Owner {
+                    request: crate::host::HostRequestV1::RuntimeSelect { .. }
+                        | crate::host::HostRequestV1::RuntimeReady
+                        | crate::host::HostRequestV1::RuntimeCancel
+                }
+            ))
 }
 
 impl RemoteOwner {
@@ -243,7 +257,10 @@ impl RemoteOwner {
         let mut cancel = self.outbox.cancellation();
         let result = tokio::select! { biased;
             _ = closed(&mut cancel) => Err(PrivateError::Closed),
-            result = timeout_at(deadline, receiver) => result.map_err(|_| PrivateError::Timeout)?.map_err(|_| PrivateError::Closed),
+            result = timeout_at(deadline, receiver) => result.map_err(|_| {
+                self.outbox.close_with_reason("request_timeout");
+                PrivateError::Timeout
+            })?.map_err(|_| PrivateError::Closed),
         }?;
         if matches!(&result, ControlAckV1::Prepared { lease } if lease.request != id || lease.incarnation != self.binding.incarnation)
         {
@@ -280,9 +297,8 @@ impl RemoteOwner {
         tokio::spawn(async move {
             let slots = Arc::new(Semaphore::new(MAX_PENDING));
             let mut operations = tokio::task::JoinSet::new();
-            // Logout and runtime restart already accepted by this pump own their
-            // bounded completion; peer EOF cannot abort common-owned cleanup or
-            // the owner reload release caused by intentionally stopping runtime.
+            // Accepted owner operations that can intentionally stop runtime
+            // must retain bounded cleanup after the resulting peer EOF.
             let mut continuations = tokio::task::JoinSet::new();
             loop {
                 let (frame, deadline) = tokio::select! { biased;
@@ -304,13 +320,25 @@ impl RemoteOwner {
                         let Ok(permit) = slots.clone().try_acquire_owned() else {
                             break;
                         };
-                        let owns_completion = owns_completion(&request);
+                        let owns_completion = owns_completion(&request, owner.profile.platform);
                         let owner = owner.clone();
                         let broker = broker.clone();
                         let task = async move {
                             let _permit = permit;
+                            // Logout has durable pending proof and is safe to retry.
+                            // Return its timeout while the IPC reply can still be
+                            // delivered; sharing the wire deadline would close the
+                            // entire auth channel before the user can retry. Keep
+                            // fail-closed cancellation for dropped requests/I/O.
+                            let work_deadline = if matches!(request, AuthRequestV1::Logout { .. }) {
+                                deadline
+                                    - Duration::from_secs(1)
+                                        .min(deadline.saturating_duration_since(Instant::now()) / 4)
+                            } else {
+                                deadline
+                            };
                             let result = timeout_at(
-                                deadline,
+                                work_deadline,
                                 owner.request(&broker, frame.id, request, deadline),
                             )
                             .await;
@@ -430,9 +458,10 @@ impl RemoteOwner {
             .map_err(broker_error)
     }
 
-    pub async fn runtime_cleanup_handoff(
+    pub(crate) async fn runtime_cleanup_handoff(
         &self,
         source: &crate::TransitionSourceSnapshot,
+        legacy: Option<&dyn LegacyRuntimeRecords>,
     ) -> Result<crate::RuntimeCleanupHandoff, PrivateError> {
         let deadline = Instant::now() + REQUEST_BUDGET;
         let lease = self.prepare(deadline).await?;
@@ -445,18 +474,40 @@ impl RemoteOwner {
             family: source.family().into(),
             identity: identity.clone(),
         });
-        let snapshot = match self
-            .control(
-                ControlV1::CleanupSourceSnapshot {
-                    lease,
-                    scope: source_scope,
-                },
-                deadline,
-            )
-            .await?
+        if source_scope.is_none()
+            && Self::legacy_cleanup_target(self.profile.platform, &self.binding.target)
         {
-            ControlAckV1::CleanupSnapshot { snapshot } => snapshot,
-            _ => return Err(PrivateError::Protocol),
+            legacy
+                .ok_or(PrivateError::RecoveryRequired)?
+                .check_unscoped_source(None)
+                .map_err(broker_error)?;
+        }
+        let snapshot = if let Some(scope) = source_scope.as_ref().filter(|scope| {
+            Self::legacy_cleanup_target(self.profile.platform, &self.binding.target)
+                && (scope.identity.slot != self.binding.target.runtime_slot
+                    || scope.identity.runtime_version != self.binding.target.runtime_version)
+        }) {
+            // The selected legacy child holds writer quiescence but cannot
+            // decode the retained latest record. Common only reads it here.
+            self.live(deadline)?;
+            legacy
+                .ok_or(PrivateError::RecoveryRequired)?
+                .snapshot(scope)
+                .map_err(broker_error)?
+        } else {
+            match self
+                .control(
+                    ControlV1::CleanupSourceSnapshot {
+                        lease,
+                        scope: source_scope,
+                    },
+                    deadline,
+                )
+                .await?
+            {
+                ControlAckV1::CleanupSnapshot { snapshot } => snapshot,
+                _ => return Err(PrivateError::Protocol),
+            }
         };
         if !source.matches_runtime_scope(snapshot.auth_scope.as_ref())
             || source.identity().is_some_and(|identity| {
@@ -469,11 +520,18 @@ impl RemoteOwner {
         Ok(crate::RuntimeCleanupHandoff::remote(snapshot, held))
     }
 
-    pub async fn complete_runtime_cleanup(
+    pub(crate) fn legacy_cleanup_target(platform: Platform, target: &RuntimeTarget) -> bool {
+        platform != Platform::Android
+            && target.runtime_slot == nelomai_contracts::RuntimeSlot::Stable
+            && target.runtime_version == "0.3.11"
+    }
+
+    pub(crate) async fn complete_runtime_cleanup(
         &self,
         broker: &AuthBroker,
         snapshot: &nelomai_client_storage::RuntimeCleanupSnapshotV1,
         access: &AccessSnapshot,
+        legacy: Option<&dyn LegacyRuntimeRecords>,
     ) -> Result<(), PrivateError> {
         self.check_target(access)?;
         let deadline = Instant::now() + REQUEST_BUDGET;
@@ -483,12 +541,39 @@ impl RemoteOwner {
             lease: lease.clone(),
             granted: false,
         };
+        let scope = scope(access);
+        let legacy_target =
+            Self::legacy_cleanup_target(self.profile.platform, &self.binding.target);
+        let retained = legacy_target
+            && (snapshot.slot != self.binding.target.runtime_slot
+                || snapshot.runtime_version != self.binding.target.runtime_version);
+        if legacy_target && snapshot.auth_scope.is_none() {
+            legacy
+                .ok_or(PrivateError::RecoveryRequired)?
+                .check_unscoped_source(retained.then_some(snapshot))
+                .map_err(broker_error)?;
+        }
+        let legacy = if retained {
+            Some(legacy.ok_or(PrivateError::RecoveryRequired)?)
+        } else {
+            None
+        };
+        let wire_snapshot = if let Some(legacy) = legacy {
+            // Stable only knows its own namespace. Bind its exact empty
+            // record under the child lease before Common completes the
+            // previously stopped retained source. No admission is granted yet.
+            legacy
+                .prepare_retained_cleanup(snapshot, &scope)
+                .map_err(broker_error)?
+        } else {
+            snapshot.clone()
+        };
         match self
             .control(
                 ControlV1::CompleteCleanup {
                     lease: lease.clone(),
-                    snapshot: snapshot.clone(),
-                    scope: scope(access),
+                    snapshot: wire_snapshot,
+                    scope,
                 },
                 deadline,
             )
@@ -496,6 +581,15 @@ impl RemoteOwner {
         {
             ControlAckV1::Committed => {}
             _ => return Err(PrivateError::Protocol),
+        }
+        if let Some(legacy) = legacy {
+            broker
+                .with_current_access(access, || {
+                    self.live(deadline).map_err(|_| BrokerError::Cancelled)?;
+                    legacy.complete_cleanup(snapshot)
+                })
+                .await
+                .map_err(broker_error)?;
         }
         self.grant_committed(broker, access.clone(), lease, None, deadline)
             .await?;
@@ -575,16 +669,20 @@ impl RemoteOwner {
         &self,
         broker: &AuthBroker,
         coordinator: &crate::SwitchCoordinator,
+        legacy: Option<&dyn LegacyRuntimeRecords>,
         deadline: Instant,
     ) -> Result<(), PrivateError> {
         let io_deadline = self.android_logout_io_deadline(deadline);
         let control_deadline = io_deadline.unwrap_or(deadline);
-        let _execution = timeout_at(control_deadline, coordinator.lock_logout_cleanup())
+        // Only observation/lock acquisition is cancellable here. Once native
+        // cleanup is dispatched, retain the original deadline for its proof.
+        let recovery_deadline = deadline - AUTH_REPLY_MARGIN;
+        let _execution = timeout_at(recovery_deadline, coordinator.lock_logout_cleanup())
             .await
-            .map_err(|_| PrivateError::Timeout)?;
-        let Some(receipt) = broker
-            .completed_runtime_logout()
+            .map_err(|_| PrivateError::RecoveryRequired)?;
+        let Some(receipt) = timeout_at(recovery_deadline, broker.completed_runtime_logout())
             .await
+            .map_err(|_| PrivateError::RecoveryRequired)?
             .map_err(broker_error)?
         else {
             return Ok(());
@@ -599,19 +697,22 @@ impl RemoteOwner {
             .stop_runtime_logout_cleanup(&receipt, io_deadline)
             .await
             .map_err(broker_error)?;
-        match self
-            .control(
-                ControlV1::CompleteLogout {
-                    lease,
-                    receipt: receipt.clone(),
-                },
-                control_deadline,
-            )
-            .await?
-        {
-            ControlAckV1::Done => {}
-            _ => return Err(PrivateError::RecoveryRequired),
-        }
+        let interrupted = timeout_at(
+            recovery_deadline,
+            coordinator.check_logout_covers_pending_switch(&receipt),
+        )
+        .await
+        .map_err(|_| PrivateError::RecoveryRequired)?
+        .map_err(|_| PrivateError::RecoveryRequired)?;
+        self.complete_logout_under_lease(
+            broker,
+            lease,
+            &receipt,
+            interrupted.as_ref(),
+            legacy,
+            control_deadline,
+        )
+        .await?;
         coordinator
             .retire_logout_journal(&receipt)
             .await
@@ -627,6 +728,75 @@ impl RemoteOwner {
             .then(|| deadline - AUTH_REPLY_MARGIN)
     }
 
+    pub(super) async fn complete_logout_under_lease(
+        &self,
+        broker: &AuthBroker,
+        lease: PreparedLease,
+        receipt: &nelomai_client_storage::CompletedRuntimeLogoutV1,
+        interrupted: Option<&nelomai_client_storage::RuntimeCleanupSnapshotV1>,
+        legacy: Option<&dyn LegacyRuntimeRecords>,
+        deadline: Instant,
+    ) -> Result<(), PrivateError> {
+        let legacy = if Self::legacy_cleanup_target(self.profile.platform, &self.binding.target) {
+            Some(legacy.ok_or(PrivateError::RecoveryRequired)?)
+        } else {
+            None
+        };
+        let (child, retained) = if let Some(legacy) = legacy {
+            let plan = broker
+                .with_completed_runtime_logout(receipt, || {
+                    self.live(deadline - AUTH_REPLY_MARGIN)
+                        .map_err(|_| BrokerError::Cancelled)?;
+                    legacy.prepare_logout(receipt, interrupted)
+                })
+                .await
+                .map_err(broker_error)?;
+            (plan.child, plan.retained)
+        } else {
+            (LegacyLogoutChild::Complete(receipt.clone()), Vec::new())
+        };
+        match child {
+            LegacyLogoutChild::Complete(receipt) => {
+                if !matches!(
+                    self.control(ControlV1::CompleteLogout { lease, receipt }, deadline)
+                        .await?,
+                    ControlAckV1::Done
+                ) {
+                    return Err(PrivateError::RecoveryRequired);
+                }
+            }
+            LegacyLogoutChild::Verify(expected) => {
+                if !matches!(
+                    self.control(
+                        ControlV1::CleanupSourceSnapshot {
+                            lease,
+                            scope: expected.auth_scope.clone(),
+                        },
+                        deadline,
+                    )
+                    .await?,
+                    ControlAckV1::CleanupSnapshot { snapshot } if snapshot == expected
+                ) {
+                    return Err(PrivateError::RecoveryRequired);
+                }
+            }
+        }
+        if let Some(legacy) = legacy {
+            broker
+                .with_completed_runtime_logout(receipt, || {
+                    self.live(deadline - AUTH_REPLY_MARGIN)
+                        .map_err(|_| BrokerError::Cancelled)?;
+                    for snapshot in &retained {
+                        legacy.complete_cleanup(snapshot)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(broker_error)?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn request(
         &self,
         broker: &AuthBroker,
@@ -634,9 +804,9 @@ impl RemoteOwner {
         request: AuthRequestV1,
         deadline: Instant,
     ) -> Result<(), PrivateError> {
-        // Accepted cleanup/restart continuations may outlive EOF. Other requests
-        // never issue after their peer is closed.
-        if !owns_completion(&request) {
+        // A switch may keep running after it closes its own peer, but must
+        // enter the owner while that peer is still live.
+        if !can_start_after_eof(&request) {
             self.live(deadline)?;
         }
         let response = match request {
@@ -706,6 +876,9 @@ impl RemoteOwner {
                     granted: false,
                 };
                 self.live(deadline)?;
+                if let Some(commands) = &self.commands {
+                    commands.check_fenced_login()?;
+                }
                 let request = LoginRequest {
                     login: request.login,
                     password: request.password,
@@ -725,6 +898,7 @@ impl RemoteOwner {
                         &request,
                         &self.binding.target,
                         &fence,
+                        self.commands.is_some(),
                         || self.live(deadline).map_err(|_| BrokerError::Cancelled),
                         |ticket| {
                             // Lock order is broker state -> peer map. Logout clones
@@ -1725,8 +1899,11 @@ impl RuntimeAuthProvider for PrivateRuntimeAuthClient {
                 deadline,
             )
             .await
-            .map_err(core_error)?
-        {
+            .map_err(|error| match error {
+                #[cfg(not(target_os = "android"))]
+                PrivateError::RefreshPending => CoreError::AuthRefreshPending,
+                _ => core_error(error),
+            })? {
             AuthResponseV1::State {
                 state: RuntimeAuthState::LoggedOut,
                 ..

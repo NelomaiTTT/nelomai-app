@@ -31,6 +31,18 @@ describe("native client", () => {
     expect(commandMessage(error, "stop")).toContain("Нажмите «Повторить»");
   });
 
+  it("does not attribute an unclassified login failure to the panel", () => {
+    const message = commandMessage(commandError("temporarily_unavailable"), "login");
+    expect(message).toContain("Не удалось войти");
+    expect(message).not.toContain("Панель Nelomai не отвечает");
+  });
+
+  it("does not name a missing button when logout needs retry", () => {
+    const message = commandMessage(commandError("temporarily_unavailable"), "logout");
+    expect(message).not.toContain("нажмите «Выйти»");
+    expect(message).toContain("повторите выход");
+  });
+
   it("explains personal server failures without masking local VPN errors", () => {
     const options = { personalPeer: true };
 
@@ -364,6 +376,21 @@ describe("native client", () => {
 
     expect(invoke).toHaveBeenCalledWith("app_send_diagnostics");
     expect(response.report_id).toBe("report-1");
+  });
+
+  it("uses the frozen report ID for both desktop support actions", async () => {
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    const client = createNativeClient(invoke);
+
+    await client.collectSupportDiagnostics();
+    await client.saveSupportDiagnostics("opaque-id");
+    await client.sendSupportDiagnostics("opaque-id", null);
+
+    expect(invoke.mock.calls).toEqual([
+      ["app_collect_support_diagnostics"],
+      ["app_save_support_diagnostics", { reportId: "opaque-id" }],
+      ["app_send_support_diagnostics", { reportId: "opaque-id", supportCode: null }],
+    ]);
   });
 
   it("records only a named startup stage through the native layer", async () => {

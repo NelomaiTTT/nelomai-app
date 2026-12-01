@@ -465,6 +465,7 @@ pub struct AuthBroker {
     refresh_retry: std::sync::Mutex<Option<RefreshRetry>>,
     refresh_events: std::sync::Mutex<std::collections::VecDeque<RefreshDiagnosticV1>>,
     refresh_diagnostics_directory: Option<std::path::PathBuf>,
+    login_diagnostics_gate: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -481,6 +482,23 @@ struct RefreshRetry {
     until: tokio::time::Instant,
     delay: u64,
     terminal: bool,
+}
+
+struct RefreshHttpAttempt<'a> {
+    broker: &'a AuthBroker,
+    ticket: &'a BrokerRequestV1,
+    completed: bool,
+}
+
+impl Drop for RefreshHttpAttempt<'_> {
+    fn drop(&mut self) {
+        // A caller can enforce a shorter deadline than the HTTP request's
+        // own timer. No result branch runs when it drops the exchange.
+        if !self.completed {
+            self.broker
+                .record_refresh("auth.refresh.pending", self.ticket, "http_interrupted");
+        }
+    }
 }
 #[cfg(test)]
 pub(crate) async fn hold_test_issuance(broker: &AuthBroker) -> tokio::sync::MutexGuard<'_, ()> {
@@ -535,6 +553,7 @@ impl AuthBroker {
             refresh_retry: std::sync::Mutex::new(None),
             refresh_events: std::sync::Mutex::new(std::collections::VecDeque::new()),
             refresh_diagnostics_directory: None,
+            login_diagnostics_gate: Arc::new(tokio::sync::Semaphore::new(1)),
         })
     }
 
@@ -563,6 +582,62 @@ impl AuthBroker {
                 let _ = crate::refresh_diagnostics::append(directory, &event);
             }
             events.push_back(event);
+        }
+    }
+
+    fn record_login_failure(
+        &self,
+        ticket: &BrokerRequestV1,
+        error: &BrokerError,
+        local_not_issued: bool,
+    ) {
+        let Some(directory) = self.refresh_diagnostics_directory.clone() else {
+            return;
+        };
+        let Ok(permit) = self.login_diagnostics_gate.clone().try_acquire_owned() else {
+            return;
+        };
+        let code = if local_not_issued {
+            "local_preflight_failed"
+        } else {
+            match error {
+                BrokerError::Timeout => "owner_timeout",
+                BrokerError::Api(ClientApiError::Transport(error)) if error.is_timeout() => {
+                    "network_timeout"
+                }
+                BrokerError::Api(ClientApiError::Transport(error)) if error.is_connect() => {
+                    "connect_failed"
+                }
+                BrokerError::Api(ClientApiError::Transport(_)) => "transport_failed",
+                BrokerError::Api(ClientApiError::Api { status, .. })
+                    if status.is_server_error() =>
+                {
+                    "http_server_error"
+                }
+                BrokerError::Api(ClientApiError::Api { .. }) => "http_rejected",
+                BrokerError::Api(ClientApiError::InvalidErrorResponse { .. }) => {
+                    "invalid_http_response"
+                }
+                BrokerError::Api(_) => "invalid_response",
+                _ => "local_error",
+            }
+        };
+        let event = RefreshDiagnosticV1 {
+            timestamp_unix: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            kind: "auth.login.failed".into(),
+            operation_id: ticket.operation_id.clone(),
+            code: code.into(),
+        };
+        // One outstanding blocking task at most; logging cannot hold auth locks
+        // or delay a login. A missing runtime, saturated task or IO error drops it.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(move || {
+                let _permit = permit;
+                let _ = crate::refresh_diagnostics::append_login(&directory, &event);
+            });
         }
     }
 
@@ -757,7 +832,10 @@ impl AuthBroker {
             (ticket, refresh)
         };
         self.recheck_ticket(&ticket).await?;
-        let response = self.api.legacy_refresh(refresh).await?;
+        let response = self.api.legacy_refresh(refresh).await;
+        let response = self
+            .transition_refresh_response(&ticket, allowed_transition, response)
+            .await?;
         let _state = self.state.lock().await;
         let mut auth = self.fenced(&ticket)?;
         let expected = auth
@@ -865,9 +943,13 @@ impl AuthBroker {
             };
             (ticket.clone(), request)
         };
+        self.recheck_ticket(&ticket).await?;
         let response = self
             .api
             .recover_legacy_refresh_for_reconcile(&request, &authority.reconcile_operation_id)
+            .await;
+        let response = self
+            .transition_refresh_response(&ticket, Some(&authority.reconcile_operation_id), response)
             .await?;
         let _state = self.state.lock().await;
         let mut auth = self.fenced(&ticket)?;
@@ -898,6 +980,38 @@ impl AuthBroker {
         let authority = stored.clone();
         self.save_transition_write(&auth)?;
         Ok(authority)
+    }
+
+    async fn transition_refresh_response(
+        &self,
+        ticket: &BrokerRequestV1,
+        transition: Option<&str>,
+        response: Result<TokenResponse, ClientApiError>,
+    ) -> Result<TokenResponse, BrokerError> {
+        let credential_rejected = matches!(
+            &response,
+            Err(ClientApiError::Api { status, code, .. }) if status.as_u16() == 401
+                && matches!(code.as_str(), "invalid_refresh_token" | "refresh_token_reused")
+        );
+        let Some(operation_id) = transition.filter(|_| credential_rejected) else {
+            return Ok(response?);
+        };
+        let _state = self.state.lock().await;
+        let mut auth = self.fenced(ticket)?;
+        let meta = auth.broker.as_mut().ok_or(BrokerError::RecoveryRequired)?;
+        let authority = meta
+            .transition_authorities
+            .iter_mut()
+            .find(|entry| entry.reconcile_operation_id == operation_id)
+            .filter(|entry| {
+                entry.dispatch_state == TransitionDispatchStateV1::InvalidAccessRejected
+            })
+            .ok_or(BrokerError::RecoveryRequired)?;
+        // Keep the exact source authority for the normal, scoped logout path.
+        authority.dispatch_state = TransitionDispatchStateV1::RefreshRejected;
+        meta.pending_request = None;
+        self.save_transition_write(&auth)?;
+        Err(BrokerError::RefreshRejected)
     }
 
     pub async fn reconcile_transition(
@@ -961,6 +1075,9 @@ impl AuthBroker {
                     Self::match_transition_authority(authority, &frozen)?;
                     authority.dispatch_state
                 };
+                if state == TransitionDispatchStateV1::RefreshRejected {
+                    return Err(BrokerError::RefreshRejected);
+                }
                 if state == TransitionDispatchStateV1::InvalidAccessRejected {
                     let authority = &auth
                         .broker
@@ -1142,6 +1259,36 @@ impl AuthBroker {
                         .ok_or(BrokerError::RecoveryRequired)?;
                     entry.dispatch_state = TransitionDispatchStateV1::InvalidAccessRejected;
                     self.save_transition_write(&auth)?;
+                }
+                Err(ClientApiError::Api { status, code, .. })
+                    if use_refresh_proof
+                        && status.as_u16() == 401
+                        && matches!(
+                            code.as_str(),
+                            "invalid_refresh_token" | "refresh_token_reused"
+                        ) =>
+                {
+                    let _state = self.state.lock().await;
+                    let mut auth = self.load()?;
+                    Self::match_current_transition_source(&auth, &authority)?;
+                    let entry = auth
+                        .broker
+                        .as_mut()
+                        .and_then(|meta| {
+                            meta.transition_authorities.iter_mut().find(|entry| {
+                                entry.reconcile_operation_id == frozen.request.operation_id
+                            })
+                        })
+                        .ok_or(BrokerError::RecoveryRequired)?;
+                    if *entry != authority {
+                        return Err(BrokerError::Cancelled);
+                    }
+                    // This is a definitive rejection of the current proof,
+                    // following a known access rejection. An uncertain
+                    // dispatch still follows the separate unknown path below.
+                    entry.dispatch_state = TransitionDispatchStateV1::RefreshRejected;
+                    self.save_transition_write(&auth)?;
+                    return Err(BrokerError::RefreshRejected);
                 }
                 Err(ClientApiError::Api { status, code, .. })
                     if status.as_u16() == 401 && code == "invalid_access_token" =>
@@ -1999,8 +2146,24 @@ impl AuthBroker {
     pub(crate) async fn pending_refresh_access(&self) -> Result<AccessSnapshot, BrokerError> {
         let _state = self.state.lock().await;
         let auth = self.load()?;
-        Self::active(&auth)?;
-        Self::ensure_transition_issuance_allowed(&auth, None)?;
+        Self::pending_refresh_snapshot(&auth)
+    }
+
+    /// Compare updater offer scopes while a recoverable refresh is pending.
+    /// The snapshot is not used to issue requests or authorize installation.
+    pub(crate) async fn observe_update_scope(&self) -> Result<AccessSnapshot, BrokerError> {
+        let _state = self.state.lock().await;
+        let auth = self.load()?;
+        match Self::observed_state(&auth)? {
+            BrokerAuthState::Active => Self::snapshot(&auth),
+            BrokerAuthState::RecoveryRequired => Self::pending_refresh_snapshot(&auth),
+            _ => Err(BrokerError::Cancelled),
+        }
+    }
+
+    fn pending_refresh_snapshot(auth: &AuthStoreV1) -> Result<AccessSnapshot, BrokerError> {
+        Self::active(auth)?;
+        Self::ensure_transition_issuance_allowed(auth, None)?;
         let meta = auth.broker.as_ref().ok_or(BrokerError::RecoveryRequired)?;
         let ticket = meta
             .pending_request
@@ -2008,13 +2171,13 @@ impl AuthBroker {
             .ok_or(BrokerError::RecoveryRequired)?;
         if cfg!(target_os = "android")
             || ticket.kind != BrokerRequestKind::Refresh
-            || !Self::owns_ticket(&auth, ticket)
+            || !Self::owns_ticket(auth, ticket)
             || meta.pending_recovery.is_some()
             || meta.pending_logout.is_some()
         {
             return Err(BrokerError::RecoveryRequired);
         }
-        Self::snapshot(&auth)
+        Self::snapshot(auth)
     }
 
     fn observed_state(auth: &AuthStoreV1) -> Result<BrokerAuthState, BrokerError> {
@@ -2036,6 +2199,16 @@ impl AuthBroker {
             {
                 BrokerAuthState::AuthenticationOutcomeUnknown
             }
+            // The retained bearer belongs to the rejected source. The target
+            // child must be able to observe its stamp for scoped logout.
+            LogoutState::Active
+                if meta.transition_authorities.iter().any(|authority| {
+                    authority.dispatch_state == TransitionDispatchStateV1::RefreshRejected
+                        && Self::match_current_transition_scope(auth, authority).is_ok()
+                }) =>
+            {
+                BrokerAuthState::RecoveryRequired
+            }
             LogoutState::Active
                 if meta.pending_request.is_some()
                     || meta.pending_recovery.is_some()
@@ -2045,6 +2218,65 @@ impl AuthBroker {
                 BrokerAuthState::RecoveryRequired
             }
             LogoutState::Active => BrokerAuthState::Active,
+        })
+    }
+
+    fn is_pristine_auth(auth: &AuthStoreV1, meta: &BrokerMetadataV1) -> bool {
+        auth.auth_epoch == 0
+            && auth.access_token.is_none()
+            && auth.refresh_token.is_none()
+            && auth.session_generation.is_none()
+            && auth.confirmed_identity.is_none()
+            && auth.pending_resume.is_none()
+            && auth.completed_runtime_logout.is_none()
+            && auth.pending_runtime_supersede.is_none()
+            && meta.next_attempt == 0
+            && meta.pending_request.is_none()
+            && meta.completed_resume.is_none()
+            && meta.pending_logout.is_none()
+            && meta.pending_recovery.is_none()
+            && meta.cancelled_login.is_none()
+            && !meta.authentication_outcome_unknown
+            && meta.pending_login_account.is_none()
+            && meta.confirmed_device_id.is_none()
+            && meta.pending_push_cleanup_epoch.is_none()
+            && meta.transition_authorities.is_empty()
+    }
+
+    /// Only used before the common owner admits any child or broker requests.
+    pub(crate) fn can_prepare_empty_runtime_at_startup(&self) -> Result<bool, BrokerError> {
+        let auth = self.load()?;
+        let meta = auth.broker.as_ref().ok_or(BrokerError::RecoveryRequired)?;
+        if auth.access_token.is_some()
+            || auth.refresh_token.is_some()
+            || auth.pending_resume.is_some()
+            || auth.completed_runtime_logout.is_some()
+            || auth.pending_runtime_supersede.is_some()
+            || meta.completed_resume.is_some()
+            || meta.pending_logout.is_some()
+            || meta.pending_recovery.is_some()
+            || meta.cancelled_login.is_some()
+        {
+            return Ok(false);
+        }
+        Ok(match auth.logout_state {
+            LogoutState::LoggedOut => {
+                meta.pending_request.is_none()
+                    && !meta.authentication_outcome_unknown
+                    && meta.pending_login_account.is_none()
+            }
+            // A persisted password ticket has not bound a runtime. Keep it
+            // intact so only the broker's same-account retry can resolve it.
+            LogoutState::Active => {
+                Self::is_pristine_auth(&auth, meta)
+                    || (meta.authentication_outcome_unknown
+                        && meta.pending_login_account.is_some()
+                        && meta
+                            .pending_request
+                            .as_ref()
+                            .is_some_and(|request| request.kind == BrokerRequestKind::Login))
+            }
+            LogoutState::Pending => false,
         })
     }
 
@@ -2124,7 +2356,7 @@ impl AuthBroker {
         target: &RuntimeTarget,
         fence: &LoginFence,
     ) -> Result<AccessSnapshot, BrokerError> {
-        self.login_fenced_with_ticket(request, target, fence, || Ok(()), |_| {})
+        self.login_fenced_with_ticket(request, target, fence, false, || Ok(()), |_| {})
             .await
     }
 
@@ -2133,6 +2365,7 @@ impl AuthBroker {
         request: &LoginRequest,
         target: &RuntimeTarget,
         fence: &LoginFence,
+        require_logout_cleanup: bool,
         check_request: impl Fn() -> Result<(), BrokerError> + Send,
         on_ticket: impl FnOnce(&BrokerRequestV1) + Send,
     ) -> Result<AccessSnapshot, BrokerError> {
@@ -2146,7 +2379,12 @@ impl AuthBroker {
             if auth.auth_epoch != fence.epoch || meta.family != fence.family {
                 return Err(BrokerError::Cancelled);
             }
-            if meta.pending_logout.is_some() {
+            // A hosted runtime must finish durable logout cleanup before a
+            // new password request can replace the auth scope. Check it under
+            // issuance: a pending logout can gain its receipt while we wait.
+            if meta.pending_logout.is_some()
+                || (require_logout_cleanup && auth.completed_runtime_logout.is_some())
+            {
                 return Err(BrokerError::RecoveryRequired);
             }
             // Acquiring issuance above proves no previous in-process password
@@ -2206,6 +2444,7 @@ impl AuthBroker {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
+                self.record_login_failure(&ticket, &error, local_not_issued);
                 let _state = self.state.lock().await;
                 let mut auth = self.load()?;
                 if Self::owns_ticket(&auth, &ticket) {
@@ -2464,10 +2703,27 @@ impl AuthBroker {
             let (ticket, request) = {
                 let _state = self.state.lock().await;
                 let mut auth = self.load()?;
-                let Some(mut ticket) = auth.broker.as_ref().and_then(|m| m.pending_request.clone())
-                else {
+                let Some(meta) = auth.broker.as_ref() else {
                     return Ok(());
                 };
+                let Some(mut ticket) = meta.pending_request.clone() else {
+                    return Ok(());
+                };
+                // Older builds retain a non-idempotent refresh ticket when the
+                // transition cannot finish. Keep that evidence for scoped logout.
+                if matches!(
+                    ticket.kind,
+                    BrokerRequestKind::Refresh | BrokerRequestKind::LegacyRefresh
+                ) && ticket.refresh.is_none()
+                    && Self::owns_ticket(&auth, &ticket)
+                    && meta.transition_authorities.iter().any(|authority| {
+                        authority.dispatch_state == TransitionDispatchStateV1::InvalidAccessRejected
+                            && authority.superseded_by.is_none()
+                            && Self::match_current_transition_scope(&auth, authority).is_ok()
+                    })
+                {
+                    return Err(BrokerError::AuthenticationOutcomeUnknown);
+                }
                 if ticket.kind != BrokerRequestKind::Refresh {
                     return Ok(());
                 }
@@ -2543,8 +2799,15 @@ impl AuthBroker {
                 &ticket,
                 ticket.refresh.as_ref().unwrap().mode.as_str(),
             );
+            let mut http = RefreshHttpAttempt {
+                broker: self,
+                ticket: &ticket,
+                completed: false,
+            };
             let result =
                 tokio::time::timeout(REQUEST_TIMEOUT, self.api.refresh_recoverable(&request)).await;
+            http.completed = true;
+            drop(http);
             let response = match result {
                 Ok(Ok(response)) => response,
                 failure => {
@@ -2561,7 +2824,7 @@ impl AuthBroker {
                             );
                         state.terminal = match error {
                             ClientApiError::Api { status, .. }
-                            | ClientApiError::InvalidErrorResponse { status } => {
+                            | ClientApiError::InvalidErrorResponse { status, .. } => {
                                 status.is_client_error()
                                     && status.as_u16() != 429
                                     && status.as_u16() != 408
@@ -2580,6 +2843,8 @@ impl AuthBroker {
                         &ticket,
                         if state.terminal {
                             "rejected"
+                        } else if failure.is_err() {
+                            "http_deadline_exceeded"
                         } else {
                             "retryable"
                         },
@@ -3235,10 +3500,83 @@ impl AuthBroker {
         };
         // Initiate both immediately; physical stop failure must not suppress
         // revocation, and a slow remote server must not delay the stop attempt.
+        let (stopped_tx, mut stopped_rx) = tokio::sync::watch::channel(None);
         let (stop, response) = tokio::join!(
-            stop(deadline),
+            async {
+                let result = stop(deadline).await;
+                stopped_tx.send_replace(Some(result.is_ok()));
+                result
+            },
             timeout_at(deadline, async {
                 self.stop.prepare_revocation(epoch).await?;
+                if io_deadline.is_some() {
+                    // The Android owner replays the saved operation after a
+                    // bounded failure. Only desktop needs the route-change
+                    // replay after its local stop changes control transport.
+                    return self
+                        .api
+                        .logout_runtime(&request)
+                        .await
+                        .map_err(BrokerError::from);
+                }
+                let already_stopped = *stopped_rx.borrow_and_update();
+                if already_stopped == Some(true) {
+                    self.api.reset_transport()?;
+                }
+                // A socket opened before route removal can hang until its
+                // connect timeout. A confirmed local stop invalidates that
+                // path immediately, even when no transport error has arrived.
+                let first = {
+                    let response = self.api.logout_runtime(&request);
+                    tokio::pin!(response);
+                    if already_stopped.is_some() {
+                        Some(response.await)
+                    } else {
+                        tokio::select! { biased;
+                            result = &mut response => Some(result),
+                            _ = stopped_rx.changed() => {
+                                if *stopped_rx.borrow() == Some(true) {
+                                    // Accept a reply already on its way; otherwise
+                                    // replace the path without spending the 8 s
+                                    // connect timeout. The outer deadline still wins.
+                                    tokio::time::timeout(Duration::from_millis(100), &mut response).await.ok()
+                                } else {
+                                    Some(response.await)
+                                }
+                            }
+                        }
+                    }
+                }; // Drop the obsolete HTTP future before resetting transport.
+                match first {
+                    Some(Ok(response)) => return Ok(response),
+                    Some(Err(
+                        error @ (ClientApiError::Transport(_)
+                        | ClientApiError::ControlTransportUnavailable),
+                    )) => {
+                        if stopped_rx.borrow().is_none() {
+                            let _ = stopped_rx.changed().await;
+                        }
+                        if *stopped_rx.borrow() != Some(true) {
+                            return Err(BrokerError::Api(error));
+                        }
+                    }
+                    Some(Err(error)) => return Err(error.into()),
+                    None => {}
+                }
+                // Replay the exact durable operation once, after local cleanup,
+                // and keep both attempts inside the original owner deadline.
+                {
+                    let _state = self.state.lock().await;
+                    let auth = self.load()?;
+                    if auth.auth_epoch != epoch
+                        || auth.logout_state != LogoutState::Pending
+                        || auth.broker.as_ref().and_then(|m| m.pending_logout.as_ref())
+                            != Some(&proof)
+                    {
+                        return Err(BrokerError::Cancelled);
+                    }
+                }
+                self.api.reset_transport()?;
                 self.api
                     .logout_runtime(&request)
                     .await
@@ -3289,6 +3627,21 @@ impl AuthBroker {
     ) -> Result<Option<CompletedRuntimeLogoutV1>, BrokerError> {
         let _state = self.state.lock().await;
         Ok(self.load()?.completed_runtime_logout)
+    }
+
+    pub(crate) async fn with_completed_runtime_logout<T>(
+        &self,
+        receipt: &CompletedRuntimeLogoutV1,
+        finish: impl FnOnce() -> Result<T, BrokerError>,
+    ) -> Result<T, BrokerError> {
+        let _state = self.state.lock().await;
+        let auth = self.load()?;
+        if auth.completed_runtime_logout.as_ref() != Some(receipt)
+            || auth.logout_state != LogoutState::LoggedOut
+        {
+            return Err(BrokerError::Cancelled);
+        }
+        finish()
     }
 
     pub(crate) async fn stop_runtime_logout_cleanup(

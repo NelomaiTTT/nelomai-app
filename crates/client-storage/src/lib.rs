@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 mod auth;
+#[cfg(target_os = "macos")]
+pub mod macos_vault;
 mod migration;
 mod owner_lock;
 pub use owner_lock::ContainerOwnerLock;
@@ -85,6 +87,10 @@ fn default_allow_alternate() -> bool {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredPendingStart {
     pub operation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_lease_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_start_attempted: Option<bool>,
     pub layer: StoredLayer,
     pub tic_connection_mode: StoredTicConnectionMode,
     pub route_mode: StoredRouteMode,
@@ -94,6 +100,8 @@ pub struct StoredPendingStart {
     pub allow_alternate: bool,
     #[serde(default)]
     pub probes: Vec<ProbeResult>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh_probes_on_retry: bool,
     #[serde(default)]
     pub recovery_contract_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,6 +124,14 @@ pub struct StoredPendingStalledStop {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredPendingCompensationStop {
+    /// Frozen request mode for compensation without a desktop Stop receipt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_cleanup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_operation_id: Option<String>,
+    /// Stale panel ownership inferred before Start. Automatic replay still needs admission.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inferred_release: bool,
     pub operation_id: String,
     pub lease_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,6 +247,8 @@ pub struct SystemSecretStore {
     account: String,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     linux_fallback_dir: Option<PathBuf>,
+    #[cfg(target_os = "macos")]
+    user_keychain: Option<security_framework::os::macos::keychain::SecKeychain>,
 }
 
 impl SystemSecretStore {
@@ -238,6 +256,21 @@ impl SystemSecretStore {
         Self {
             account: account.into(),
             linux_fallback_dir,
+            #[cfg(target_os = "macos")]
+            user_keychain: None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn in_user_keychain(
+        account: String,
+        keychain: security_framework::os::macos::keychain::SecKeychain,
+    ) -> Self {
+        debug_assert!(!account.is_empty());
+        Self {
+            account,
+            linux_fallback_dir: None,
+            user_keychain: Some(keychain),
         }
     }
 
@@ -266,6 +299,16 @@ impl SystemSecretStore {
 
     #[cfg(not(any(windows, target_os = "android")))]
     fn load_native(&self) -> Result<Option<Vec<u8>>, NativeStoreError> {
+        #[cfg(target_os = "macos")]
+        if let Some(keychain) = self.user_keychain.as_ref() {
+            return match keychain.find_generic_password(SERVICE_NAME, &self.account) {
+                Ok((bytes, _)) => Ok(Some(bytes.to_owned())),
+                Err(error) if error.code() == security_framework_sys::base::errSecItemNotFound => {
+                    Ok(None)
+                }
+                Err(error) => Err(macos_keychain_error(error)),
+            };
+        }
         let entry =
             keyring::Entry::new(SERVICE_NAME, &self.account).map_err(NativeStoreError::from)?;
         match entry.get_secret() {
@@ -277,6 +320,12 @@ impl SystemSecretStore {
 
     #[cfg(not(any(windows, target_os = "android")))]
     fn save_native(&self, bytes: &[u8]) -> Result<(), NativeStoreError> {
+        #[cfg(target_os = "macos")]
+        if let Some(keychain) = self.user_keychain.as_ref() {
+            return keychain
+                .set_generic_password(SERVICE_NAME, &self.account, bytes)
+                .map_err(macos_keychain_error);
+        }
         let entry =
             keyring::Entry::new(SERVICE_NAME, &self.account).map_err(NativeStoreError::from)?;
         entry.set_secret(bytes).map_err(NativeStoreError::from)
@@ -284,6 +333,24 @@ impl SystemSecretStore {
 
     #[cfg(not(any(windows, target_os = "android")))]
     fn delete_native(&self) -> Result<(), NativeStoreError> {
+        #[cfg(target_os = "macos")]
+        if let Some(keychain) = self.user_keychain.as_ref() {
+            return match keychain.find_generic_password(SERVICE_NAME, &self.account) {
+                Ok((_, item)) => {
+                    item.delete();
+                    match self.load_native()? {
+                        None => Ok(()),
+                        Some(_) => Err(NativeStoreError::Fatal(StorageError::RecoveryRequired(
+                            "legacy Keychain item could not be deleted",
+                        ))),
+                    }
+                }
+                Err(error) if error.code() == security_framework_sys::base::errSecItemNotFound => {
+                    Ok(())
+                }
+                Err(error) => Err(macos_keychain_error(error)),
+            };
+        }
         let entry =
             keyring::Entry::new(SERVICE_NAME, &self.account).map_err(NativeStoreError::from)?;
         match entry.delete_credential() {
@@ -451,6 +518,14 @@ enum NativeStoreError {
     #[cfg(target_os = "linux")]
     Unavailable,
     Fatal(StorageError),
+}
+
+#[cfg(target_os = "macos")]
+fn macos_keychain_error(error: security_framework::base::Error) -> NativeStoreError {
+    NativeStoreError::Fatal(StorageError::Keyring(format!(
+        "native Keychain status {}",
+        error.code()
+    )))
 }
 
 #[cfg(not(target_os = "android"))]
@@ -628,6 +703,9 @@ mod tests {
         );
         let pending = stored.pending_start.unwrap();
         assert_eq!(pending.egress_mode, StoredEgressMode::Ipv4);
+        assert_eq!(pending.issued_lease_id, None);
+        assert_eq!(pending.native_start_attempted, None);
+        assert!(!pending.refresh_probes_on_retry);
         assert!(pending.allow_alternate);
         assert!(pending.probes.is_empty());
     }
@@ -658,6 +736,7 @@ mod tests {
         .unwrap();
 
         assert!(pending.accept_warm);
+        assert!(!pending.inferred_release);
         let encoded = serde_json::to_value(pending).unwrap();
         assert!(!encoded
             .as_object()
@@ -669,11 +748,17 @@ mod tests {
             .contains_key("redundant_session_id"));
         assert!(encoded.as_object().unwrap().contains_key("failure_code"));
         assert!(encoded["failure_code"].is_null());
+        assert!(encoded.get("inferred_release").is_none());
+        assert!(encoded.get("background_cleanup").is_none());
+        assert!(encoded.get("start_operation_id").is_none());
     }
 
     #[test]
     fn recovery_v2_compensation_identity_round_trips_without_configuration() {
         let pending = StoredPendingCompensationStop {
+            background_cleanup: false,
+            start_operation_id: None,
+            inferred_release: true,
             operation_id: "22222222-2222-4222-8222-222222222222".to_string(),
             lease_id: "11111111-1111-4111-8111-111111111111".to_string(),
             recovery_contract_version: Some(2),
@@ -682,12 +767,20 @@ mod tests {
             failure_code: None,
         };
 
-        let encoded = serde_json::to_string(&pending).unwrap();
-        assert!(!encoded.contains("PrivateKey"));
-        assert_eq!(
-            serde_json::from_str::<StoredPendingCompensationStop>(&encoded).unwrap(),
-            pending
-        );
+        let cancelled_start = StoredPendingCompensationStop {
+            background_cleanup: true,
+            start_operation_id: Some("44444444-4444-4444-8444-444444444444".to_string()),
+            inferred_release: false,
+            ..pending.clone()
+        };
+        for stop in [pending, cancelled_start] {
+            let encoded = serde_json::to_string(&stop).unwrap();
+            assert!(!encoded.contains("PrivateKey"));
+            assert_eq!(
+                serde_json::from_str::<StoredPendingCompensationStop>(&encoded).unwrap(),
+                stop
+            );
+        }
     }
 
     #[test]

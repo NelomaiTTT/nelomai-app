@@ -26,12 +26,38 @@ struct ProbeApi {
     candidate_calls: AtomicUsize,
     probe_calls: AtomicUsize,
     all_probes_fail: AtomicBool,
+    down_recovered: AtomicBool,
+    down_listed: AtomicBool,
     start_request: Mutex<Option<ConnectionStartRequest>>,
+    next_start_error: Mutex<Option<CoreApiError>>,
     candidate_modes: Mutex<Vec<EgressMode>>,
+    candidate_failure: AtomicBool,
+    acquire_requests: Mutex<Vec<nelomai_contracts::RedundantStandbyAcquireRequest>>,
+    acquire_error: Mutex<CoreApiError>,
+    pause_acquire: AtomicBool,
+    acquire_entered: tokio::sync::Notify,
+    acquire_release: tokio::sync::Notify,
+    pause_candidates: AtomicBool,
+    candidates_entered: tokio::sync::Notify,
+    candidates_release: tokio::sync::Notify,
+    pause_measurements: AtomicBool,
+    measurement_entered: tokio::sync::Notify,
 }
 
 #[async_trait]
 impl CoreApi for ProbeApi {
+    async fn acquire_redundant_standby(
+        &self,
+        _access_token: &AccessSnapshot,
+        request: &nelomai_contracts::RedundantStandbyAcquireRequest,
+    ) -> Result<nelomai_contracts::RedundantStandbyAcquireResponse, CoreApiError> {
+        self.acquire_requests.lock().unwrap().push(request.clone());
+        if self.pause_acquire.load(Ordering::SeqCst) {
+            self.acquire_entered.notify_one();
+            self.acquire_release.notified().await;
+        }
+        Err(self.acquire_error.lock().unwrap().clone())
+    }
     async fn bootstrap(&self, _access_token: &AccessSnapshot) -> Result<Bootstrap, CoreApiError> {
         unreachable!("bootstrap is not used by this test")
     }
@@ -42,12 +68,16 @@ impl CoreApi for ProbeApi {
         request: &ConnectionStartRequest,
     ) -> Result<ConnectionStartResponse, CoreApiError> {
         *self.start_request.lock().unwrap() = Some(request.clone());
+        if let Some(error) = self.next_start_error.lock().unwrap().take() {
+            return Err(error);
+        }
         Ok(ConnectionStartResponse {
             api_version: ApiVersion::V1,
             request_id: "start-request".to_string(),
             connection: Connection {
                 lease_id: "lease-1".to_string(),
                 session_id: None,
+                async_stop_v1: false,
                 pool_id: None,
                 layer: request.layer,
                 transport_protocol: Default::default(),
@@ -123,19 +153,38 @@ impl ApplicationApi for ProbeApi {
     ) -> Result<ServerCandidatesResponse, CoreApiError> {
         self.candidate_calls.fetch_add(1, Ordering::SeqCst);
         self.candidate_modes.lock().unwrap().push(egress_mode);
+        if self.pause_candidates.load(Ordering::SeqCst) {
+            self.candidates_entered.notify_one();
+            self.candidates_release.notified().await;
+        }
+        if self.candidate_failure.load(Ordering::SeqCst) {
+            return Err(CoreApiError::Retryable);
+        }
         Ok(ServerCandidatesResponse {
             api_version: ApiVersion::V1,
             request_id: "candidate-request".to_string(),
             candidates: vec![
                 candidate("candidate-fast", layer, "https://fast.example/probe"),
                 candidate("candidate-down", layer, "https://down.example/probe"),
-            ],
+            ]
+            .into_iter()
+            .filter(|candidate| {
+                candidate.candidate_id != "candidate-down"
+                    || self.down_listed.load(Ordering::SeqCst)
+            })
+            .collect(),
         })
     }
 
     async fn probe_latency_ms(&self, probe_url: &str) -> Option<f64> {
         self.probe_calls.fetch_add(1, Ordering::SeqCst);
-        (!self.all_probes_fail.load(Ordering::SeqCst) && probe_url.contains("fast")).then_some(24.5)
+        if self.pause_measurements.load(Ordering::SeqCst) {
+            self.measurement_entered.notify_one();
+            std::future::pending::<()>().await;
+        }
+        (!self.all_probes_fail.load(Ordering::SeqCst)
+            && (probe_url.contains("fast") || self.down_recovered.load(Ordering::SeqCst)))
+        .then_some(24.5)
     }
 }
 
@@ -217,6 +266,855 @@ impl SecretStore for MemoryStore {
 }
 
 struct StoppedTunnel;
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn desktop_reserve_never_falls_back_to_single_on_an_old_helper() {
+    let (app, api) = application();
+    let options = ConnectOptions::unix_desktop_default();
+    let result = app
+        .desktop_connection_intent_attempt_guarded(options, 1_800_000_000, true, || true)
+        .await;
+    assert!(
+        matches!(result, Err(ApplicationError::Core(CoreError::Tunnel(ref code))) if code == "desktop_redundancy_unsupported")
+    );
+    assert!(api.start_request.lock().unwrap().is_none());
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn desktop_reserve_guard_cancels_before_any_start_and_old_caller_keeps_single_contract() {
+    let (app, api) = application();
+    let options = ConnectOptions::unix_desktop_default();
+    assert!(matches!(
+        app.desktop_connection_intent_attempt_guarded(options.clone(), 1_800_000_000, true, || {
+            false
+        })
+        .await,
+        Err(ApplicationError::RecoveryDeferred)
+    ));
+    assert!(api.start_request.lock().unwrap().is_none());
+    let _ = app
+        .connection_intent_attempt_guarded(options, 1_800_000_001, || true)
+        .await;
+    let request = api
+        .start_request
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("legacy panel request");
+    assert_ne!(request.reserve_enabled, Some(true));
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn desktop_tick_and_status_do_not_refresh_probes_or_start_an_ordinary_tunnel() {
+    let (app, api) = application();
+    app.refresh_probes(Layer::Stray, EgressMode::Ipv4, 1_800_000_000)
+        .await
+        .unwrap();
+    let calls = (
+        api.candidate_calls.load(Ordering::SeqCst),
+        api.probe_calls.load(Ordering::SeqCst),
+    );
+    for now in [1_800_000_001, 1_800_000_600, 1_900_000_000] {
+        assert!(app.desktop_redundancy_tick(now).await.unwrap().is_none());
+        assert!(app.desktop_redundancy_status().await.unwrap().is_none());
+    }
+    assert_eq!(
+        (
+            api.candidate_calls.load(Ordering::SeqCst),
+            api.probe_calls.load(Ordering::SeqCst)
+        ),
+        calls
+    );
+    assert!(api.start_request.lock().unwrap().is_none());
+}
+
+#[cfg(not(target_os = "android"))]
+mod desktop_reserve_probes {
+    use super::*;
+    use nelomai_client_storage::{
+        RuntimeAuthScope, RuntimePaths, RuntimeStateStore, RuntimeStateV1, StoredDesktopRedundancy,
+    };
+    use nelomai_client_tunnel::redundancy::{
+        protocol::{Command, Snapshot},
+        session::SessionState,
+        SessionScope, Slot,
+    };
+    use nelomai_contracts::RuntimeSlot;
+
+    struct PairStore {
+        paths: RuntimePaths,
+        state: Mutex<RuntimeStateV1>,
+    }
+    impl RuntimeStateStore for PairStore {
+        fn paths(&self) -> &RuntimePaths {
+            &self.paths
+        }
+        fn load(&self) -> Result<Option<RuntimeStateV1>, StorageError> {
+            Ok(Some(self.state.lock().unwrap().clone()))
+        }
+        fn save(&self, state: &RuntimeStateV1) -> Result<(), StorageError> {
+            *self.state.lock().unwrap() = state.clone();
+            Ok(())
+        }
+    }
+    struct PairTunnel(Mutex<Snapshot>);
+    #[async_trait]
+    impl TunnelController for PairTunnel {
+        async fn desktop_redundancy_supported(&self) -> Result<bool, TunnelError> {
+            Ok(true)
+        }
+        async fn start(&self, _: TunnelStartRequest) -> Result<(), TunnelError> {
+            panic!("no ordinary Start")
+        }
+        async fn stop(&self) -> Result<(), TunnelError> {
+            panic!("no ordinary Stop")
+        }
+        async fn status(&self) -> Result<TunnelStatus, TunnelError> {
+            Ok(TunnelStatus::Running)
+        }
+        async fn desktop_redundancy_command(
+            &self,
+            command: Command,
+        ) -> Result<Snapshot, TunnelError> {
+            let snapshot = self.0.lock().unwrap();
+            assert_eq!(command.scope(), &snapshot.session.scope);
+            assert!(
+                matches!(command, Command::Status { .. }),
+                "unexpected native effect"
+            );
+            Ok(snapshot.clone())
+        }
+    }
+    type PairApp = ClientApplication<ProbeApi, PairStore, PairTunnel, NoopLogger>;
+    fn pair_application() -> (PairApp, Arc<ProbeApi>, Arc<PairStore>, Arc<PairTunnel>) {
+        let (_, api) = application();
+        let response: ConnectionStartResponse = serde_json::from_str(include_str!(
+            "../../../contracts/fixtures/valid/connection-start-redundant-response.json"
+        ))
+        .unwrap();
+        let mut session = response.redundancy.unwrap();
+        session.standby = None;
+        let pair = StoredDesktopRedundancy {
+            primary_reported: true,
+            runtime_generation: 1,
+            connection_generation: 1,
+            start_operation_id: "30000000-0000-4000-8000-000000000001".into(),
+            request_fingerprint: "ab".repeat(32),
+            connection: response.connection,
+            session,
+            pending_acquire: None,
+            candidate: None,
+            stop: None,
+        };
+        let scope = SessionScope {
+            runtime: RuntimeSlot::Stable,
+            runtime_generation: 1,
+            connection_generation: 1,
+            session_id: pair.session.session_id.clone(),
+        };
+        let mut native = SessionState::new(
+            scope.clone(),
+            Slot::A,
+            pair.session.role_generation,
+            pair.session.membership_generation,
+        )
+        .unwrap();
+        native.primary_started(&scope).unwrap();
+        let tunnel = Arc::new(PairTunnel(Mutex::new(Snapshot {
+            session: native.snapshot(),
+            leases: [Some(pair.connection.lease_id.clone()), None],
+            current_leases: [Some(pair.connection.lease_id.clone()), None],
+            primary_ready: true,
+            standby_ready: false,
+            standby_failed: false,
+            stalled: false,
+            cleanup_pending: false,
+            retirement_pending: false,
+            warm_stop_v1: pair.session.warm_stop_v1,
+        })));
+        let paths = RuntimePaths::new(
+            "/synthetic-no-filesystem-access",
+            RuntimeSlot::Stable,
+            "0.2.16",
+        )
+        .unwrap();
+        let mut state = RuntimeStateV1::empty(&paths, false);
+        let access = support::snapshot("access-token");
+        state.auth_scope = Some(RuntimeAuthScope {
+            auth_epoch: access.auth_epoch(),
+            family: access.family().into(),
+            identity: access.identity().clone(),
+        });
+        state.desktop_redundancy = Some(pair);
+        let store = Arc::new(PairStore {
+            paths,
+            state: Mutex::new(state),
+        });
+        let mut auth = StoredAuth::new_install();
+        auth.access_token = Some("access-token".into());
+        auth.refresh_token = Some("refresh-token".into());
+        let auth_store = Arc::new(MemoryStore(Mutex::new(Some(auth))));
+        let local = CoreLocalStop::new(tunnel.clone());
+        let auth = Arc::new(support::TestOwner::new(
+            api.clone(),
+            auth_store,
+            local.clone(),
+        ));
+        let app = ClientApplication::new(
+            api.clone(),
+            store.clone(),
+            auth,
+            local,
+            Arc::new(NoopLogger),
+        );
+        (app, api, store, tunnel)
+    }
+
+    #[tokio::test]
+    async fn redundant_start_retry_replays_when_candidate_http_or_probes_fail() {
+        for candidate_http_failed in [true, false] {
+            let (app, api, store, _) = pair_application();
+            store.state.lock().unwrap().desktop_redundancy = None;
+            let options = ConnectOptions::unix_desktop_default();
+            let retryable = CoreApiError::Rejected {
+                code: "connection_retryable".into(),
+                message: "configuration issuance is unconfirmed".into(),
+                retry_after_seconds: Some(2),
+            };
+            *api.next_start_error.lock().unwrap() = Some(retryable.clone());
+            assert!(app
+                .desktop_connection_intent_attempt_guarded(
+                    options.clone(),
+                    1_800_000_000,
+                    true,
+                    || true,
+                )
+                .await
+                .is_err());
+            let first = api.start_request.lock().unwrap().take().unwrap();
+            assert_eq!(first.recovery_contract_version, Some(2));
+            assert!(first.probes.iter().any(|probe| probe.latency_ms.is_some()));
+
+            api.candidate_failure
+                .store(candidate_http_failed, Ordering::SeqCst);
+            api.all_probes_fail.store(true, Ordering::SeqCst);
+            *api.next_start_error.lock().unwrap() = Some(retryable);
+            let result = app
+                .desktop_connection_intent_attempt_guarded(options, 1_800_000_600, true, || true)
+                .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(ApplicationError::Core(CoreError::Api(CoreApiError::Rejected {
+                        ref code,
+                        ..
+                    }))) if code == "connection_retryable"
+                ),
+                "{result:?}, candidate_http_failed={candidate_http_failed}"
+            );
+            assert_eq!(*api.start_request.lock().unwrap(), Some(first));
+        }
+    }
+
+    #[tokio::test]
+    async fn redundant_start_with_rejected_probes_waits_for_new_measurements() {
+        for code in ["stale_probe_result", "probe_targets_unreachable"] {
+            let (app, api, store, _) = pair_application();
+            store.state.lock().unwrap().desktop_redundancy = None;
+            let options = ConnectOptions::unix_desktop_default();
+            let attempt = |now| {
+                app.desktop_connection_intent_attempt_guarded(options.clone(), now, true, || true)
+            };
+            api.all_probes_fail
+                .store(code == "probe_targets_unreachable", Ordering::SeqCst);
+            *api.next_start_error.lock().unwrap() = Some(CoreApiError::Rejected {
+                code: code.into(),
+                message: "probe measurements were rejected".into(),
+                retry_after_seconds: None,
+            });
+            assert!(attempt(1_800_000_000).await.is_err());
+            let first = api.start_request.lock().unwrap().take().unwrap();
+
+            api.all_probes_fail.store(true, Ordering::SeqCst);
+            *api.next_start_error.lock().unwrap() = Some(CoreApiError::Retryable);
+            assert!(attempt(1_800_000_002).await.is_err());
+            assert!(api.start_request.lock().unwrap().is_none(), "{code}");
+
+            api.all_probes_fail.store(false, Ordering::SeqCst);
+            assert!(attempt(1_800_000_004).await.is_err());
+            let second = api.start_request.lock().unwrap().take().unwrap();
+            assert_eq!(second.operation_id, first.operation_id);
+            assert_eq!(second.request_fingerprint, first.request_fingerprint);
+            assert_ne!(second.probes, first.probes);
+            assert!(second.probes.iter().any(|probe| probe.latency_ms.is_some()));
+            assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_reserve_refreshes_expired_cache_before_measured_acquire() {
+        let (app, api, store, _) = pair_application();
+        let first = app
+            .refresh_probes(Layer::Stray, EgressMode::Ipv4, 1_800_000_000)
+            .await
+            .unwrap();
+        assert!(app.desktop_redundancy_tick(1_800_000_600).await.is_err()); // synthetic acquire failure
+        assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 2);
+        let requests = api.acquire_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let probes = &requests[0].probes;
+        assert_eq!(probes.len(), 2);
+        let fast = probes
+            .iter()
+            .find(|p| p.candidate_id == "candidate-fast")
+            .unwrap();
+        assert_eq!(fast.latency_ms, Some(24.5));
+        assert_ne!(
+            fast.measured_at,
+            first
+                .probes
+                .iter()
+                .find(|p| p.candidate_id == "candidate-fast")
+                .unwrap()
+                .measured_at
+        );
+        assert_eq!(
+            store
+                .state
+                .lock()
+                .unwrap()
+                .desktop_redundancy
+                .as_ref()
+                .unwrap()
+                .pending_acquire
+                .as_ref()
+                .unwrap()
+                .probes,
+            *probes
+        );
+        assert!(api.start_request.lock().unwrap().is_none());
+    }
+    #[tokio::test]
+    async fn missing_reserve_refresh_error_never_sends_unmeasured_acquire() {
+        let (app, api, store, _) = pair_application();
+        app.refresh_probes(Layer::Stray, EgressMode::Ipv4, 1_800_000_000)
+            .await
+            .unwrap();
+        api.candidate_failure.store(true, Ordering::SeqCst);
+        assert!(app.desktop_redundancy_tick(1_800_000_600).await.is_err());
+        assert!(api.acquire_requests.lock().unwrap().is_empty());
+        assert!(store
+            .state
+            .lock()
+            .unwrap()
+            .desktop_redundancy
+            .as_ref()
+            .unwrap()
+            .pending_acquire
+            .is_none());
+        assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 2);
+    }
+    #[tokio::test]
+    async fn missing_reserve_reuses_fresh_scoped_measurement() {
+        let (app, api, store, _) = pair_application();
+        {
+            let mut state = store.state.lock().unwrap();
+            let connection = &mut state.desktop_redundancy.as_mut().unwrap().connection;
+            connection.layer = Layer::Tic;
+            connection.egress_mode = EgressMode::PreferIpv6;
+        }
+        app.refresh_probes(Layer::Stray, EgressMode::Ipv4, 1_800_000_000)
+            .await
+            .unwrap();
+        let measured = app
+            .refresh_probes(Layer::Tic, EgressMode::PreferIpv6, 1_800_000_000)
+            .await
+            .unwrap();
+        assert!(app.desktop_redundancy_tick(1_800_000_001).await.is_err());
+        assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            api.acquire_requests.lock().unwrap()[0].probes,
+            measured.probes
+        );
+    }
+    #[tokio::test]
+    async fn rejected_reserve_remeasures_recovered_candidate_on_next_allowed_tick() {
+        for initially_listed in [true, false] {
+            let (app, api, store, _) = pair_application();
+            api.down_listed.store(initially_listed, Ordering::SeqCst);
+            *api.acquire_error.lock().unwrap() =
+                CoreApiError::from(nelomai_client_api::ClientApiError::Api {
+                    status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    request_id: "standby-unavailable-regression".into(),
+                    code: "standby_unavailable".into(),
+                    message: "Suitable reserve is unavailable".into(),
+                    retry_after_seconds: Some(15),
+                });
+            let mut expected_request = None;
+            for (attempt, now) in [1_800_000_000, 1_800_000_015].into_iter().enumerate() {
+                if attempt == 1 {
+                    // B becomes listed and reachable during backoff.
+                    api.down_listed.store(true, Ordering::SeqCst);
+                    api.down_recovered.store(true, Ordering::SeqCst);
+                }
+                let result = app.desktop_redundancy_tick(now).await;
+                assert!(
+                    matches!(
+                        result,
+                        Err(ApplicationError::Core(CoreError::Api(CoreApiError::Rejected {
+                            ref code,
+                            ref message,
+                            retry_after_seconds: Some(15),
+                        }))) if code == "standby_unavailable" && message == "Suitable reserve is unavailable"
+                    ),
+                    "expected structured standby rejection, got {result:?}"
+                );
+                let requests = api.acquire_requests.lock().unwrap();
+                assert_eq!(requests.len(), attempt + 1);
+                let request = &requests[attempt];
+                let expected = expected_request.get_or_insert_with(|| request.clone());
+                // Only measurements may change: retain operation identity and scope.
+                expected.probes = request.probes.clone();
+                assert_eq!(request, expected);
+                let state = store.state.lock().unwrap();
+                let pair = state.desktop_redundancy.as_ref().unwrap();
+                assert_eq!(pair.pending_acquire.as_ref(), Some(request));
+                assert!(pair.candidate.is_none());
+                assert_eq!(
+                    request.probes.len(),
+                    if attempt == 0 && !initially_listed { 1 } else { 2 },
+                    "initially_listed={initially_listed}, attempt={attempt}: fresh discovery must include B"
+                );
+                let a = request
+                    .probes
+                    .iter()
+                    .find(|p| p.candidate_id == "candidate-fast")
+                    .unwrap();
+                assert_eq!(a.latency_ms, Some(24.5));
+                assert_eq!(a.failure_code, None);
+                assert_eq!(
+                    a.measured_at,
+                    if attempt == 0 {
+                        "2027-01-15T08:00:00Z"
+                    } else {
+                        "2027-01-15T08:00:15Z"
+                    }
+                );
+                let b = request
+                    .probes
+                    .iter()
+                    .find(|p| p.candidate_id == "candidate-down");
+                if attempt == 0 && !initially_listed {
+                    assert!(b.is_none());
+                } else if attempt == 0 {
+                    let b = b.unwrap();
+                    assert_eq!(b.latency_ms, None);
+                    assert_eq!(
+                        b.failure_code,
+                        Some(nelomai_contracts::ProbeFailureCode::Unknown)
+                    );
+                    assert_eq!(b.measured_at, "2027-01-15T08:00:00Z");
+                } else {
+                    let b = b.unwrap();
+                    assert_eq!(b.latency_ms, Some(24.5), "recovered B must be remeasured");
+                    assert_eq!(b.failure_code, None);
+                    assert_eq!(b.measured_at, "2027-01-15T08:00:15Z");
+                }
+                assert_eq!(api.candidate_calls.load(Ordering::SeqCst), attempt + 1);
+                assert_eq!(
+                    api.probe_calls.load(Ordering::SeqCst),
+                    1 + usize::from(initially_listed) + 2 * attempt
+                );
+                assert_eq!(
+                    *api.candidate_modes.lock().unwrap(),
+                    vec![pair.connection.egress_mode; attempt + 1]
+                );
+            }
+            assert!(api.start_request.lock().unwrap().is_none());
+        }
+    }
+    #[tokio::test]
+    async fn reserve_errors_invalidate_only_exact_unavailable() {
+        for error in [
+            CoreApiError::Retryable,
+            CoreApiError::Unauthorized,
+            CoreApiError::Rejected {
+                code: "other_rejection".into(),
+                message: "Other rejection".into(),
+                retry_after_seconds: Some(37),
+            },
+            CoreApiError::from(nelomai_client_api::ClientApiError::Api {
+                status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                request_id: "standby-unavailable-error-table".into(),
+                code: "standby_unavailable".into(),
+                message: "Suitable reserve is unavailable".into(),
+                retry_after_seconds: Some(15),
+            }),
+        ] {
+            for all_positive in [false, true] {
+                let (app, api, _, _) = pair_application();
+                *api.acquire_error.lock().unwrap() = error.clone();
+                api.down_recovered.store(all_positive, Ordering::SeqCst);
+                let measured = app
+                    .refresh_probes(Layer::Stray, EgressMode::Ipv4, 1_800_000_000)
+                    .await
+                    .unwrap();
+                let result = app.desktop_redundancy_tick(1_800_000_001).await;
+                assert!(
+                    match (&error, &result) {
+                        (
+                            CoreApiError::Unauthorized,
+                            Err(ApplicationError::Core(CoreError::SignedOut)),
+                        ) => true,
+                        (expected, Err(ApplicationError::Core(CoreError::Api(actual)))) =>
+                            expected == actual,
+                        _ => false,
+                    },
+                    "error={error:?}, all_positive={all_positive}: {result:?}"
+                );
+                assert_eq!(api.acquire_requests.lock().unwrap().len(), 1);
+                assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 1);
+                let cached = app
+                    .refresh_probes(Layer::Stray, EgressMode::Ipv4, 1_800_000_002)
+                    .await
+                    .unwrap();
+                let invalidated = matches!(&error, CoreApiError::Rejected { code, .. } if code == "standby_unavailable");
+                assert_eq!(cached == measured, !invalidated);
+                assert_eq!(
+                    api.candidate_calls.load(Ordering::SeqCst),
+                    1 + usize::from(invalidated)
+                );
+            }
+        }
+    }
+    #[tokio::test]
+    async fn rejected_reserve_invalidates_only_its_logical_cache_slot() {
+        for (layer, mode) in [
+            (Layer::Tic, EgressMode::Ipv4),
+            (Layer::Tic, EgressMode::PreferIpv6),
+            (Layer::Stray, EgressMode::Ipv4),
+            (Layer::Stray, EgressMode::PreferIpv6),
+        ] {
+            let (app, api, store, _) = pair_application();
+            {
+                let mut state = store.state.lock().unwrap();
+                let connection = &mut state.desktop_redundancy.as_mut().unwrap().connection;
+                connection.layer = layer;
+                connection.egress_mode = mode;
+            }
+            *api.acquire_error.lock().unwrap() = CoreApiError::Rejected {
+                code: "standby_unavailable".into(),
+                message: "Suitable reserve is unavailable".into(),
+                retry_after_seconds: Some(15),
+            };
+            let mut measured = Vec::new();
+            for (scope_layer, scope_mode) in [
+                (Layer::Tic, EgressMode::Ipv4),
+                (Layer::Tic, EgressMode::PreferIpv6),
+                (Layer::Stray, EgressMode::Ipv4),
+            ] {
+                measured.push(
+                    app.refresh_probes(scope_layer, scope_mode, 1_800_000_000)
+                        .await
+                        .unwrap(),
+                );
+            }
+            assert!(matches!(
+                app.desktop_redundancy_tick(1_800_000_001).await,
+                Err(ApplicationError::Core(CoreError::Api(CoreApiError::Rejected { ref code, .. })))
+                    if code == "standby_unavailable"
+            ));
+            assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 3);
+            for original in measured {
+                let same_slot = original.layer == layer
+                    && (layer == Layer::Stray || original.egress_mode == mode);
+                // Stray's two modes must both address the shared slot.
+                let scope_mode = if original.layer == Layer::Stray {
+                    EgressMode::PreferIpv6
+                } else {
+                    original.egress_mode
+                };
+                let cached = app
+                    .refresh_probes(original.layer, scope_mode, 1_800_000_002)
+                    .await
+                    .unwrap();
+                assert_eq!(cached == original, !same_slot);
+            }
+            assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 4);
+            assert_eq!(api.acquire_requests.lock().unwrap().len(), 1);
+        }
+    }
+    #[tokio::test]
+    async fn delayed_reserve_rejection_preserves_fresher_same_slot_probes() {
+        for (layer, mode) in [
+            (Layer::Tic, EgressMode::Ipv4),
+            (Layer::Tic, EgressMode::PreferIpv6),
+            (Layer::Stray, EgressMode::Ipv4),
+            (Layer::Stray, EgressMode::PreferIpv6),
+        ] {
+            let (app, api, store, _) = pair_application();
+            {
+                let mut state = store.state.lock().unwrap();
+                let connection = &mut state.desktop_redundancy.as_mut().unwrap().connection;
+                connection.layer = layer;
+                connection.egress_mode = mode;
+            }
+            *api.acquire_error.lock().unwrap() = CoreApiError::Rejected {
+                code: "standby_unavailable".into(),
+                message: "Delayed reserve rejection".into(),
+                retry_after_seconds: Some(15),
+            };
+            api.pause_acquire.store(true, Ordering::SeqCst);
+            let used = app
+                .refresh_probes(layer, mode, 1_800_000_000)
+                .await
+                .unwrap();
+            let (result, fresher) =
+                tokio::join!(app.desktop_redundancy_tick(1_800_000_001), async {
+                    api.acquire_entered.notified().await;
+                    assert_eq!(api.acquire_requests.lock().unwrap()[0].probes, used.probes);
+                    // Keep IDs and outcomes identical: the full measurements must match.
+                    let refresh_mode = if layer == Layer::Stray && mode == EgressMode::Ipv4 {
+                        EgressMode::PreferIpv6
+                    } else if layer == Layer::Stray {
+                        EgressMode::Ipv4
+                    } else {
+                        mode
+                    };
+                    let fresher = app
+                        .refresh_probes(layer, refresh_mode, 1_800_000_300)
+                        .await
+                        .unwrap();
+                    assert_ne!(fresher.probes, used.probes);
+                    api.acquire_release.notify_one();
+                    fresher
+                });
+            assert!(matches!(
+                result,
+                Err(ApplicationError::Core(CoreError::Api(CoreApiError::Rejected {
+                    ref code, ref message, retry_after_seconds: Some(15),
+                }))) if code == "standby_unavailable" && message == "Delayed reserve rejection"
+            ));
+            assert_eq!(
+                app.refresh_probes(layer, mode, 1_800_000_301)
+                    .await
+                    .unwrap(),
+                fresher
+            );
+            assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(api.probe_calls.load(Ordering::SeqCst), 4);
+            assert_eq!(api.acquire_requests.lock().unwrap().len(), 1);
+            assert_eq!(
+                store
+                    .state
+                    .lock()
+                    .unwrap()
+                    .desktop_redundancy
+                    .as_ref()
+                    .unwrap()
+                    .pending_acquire
+                    .as_ref()
+                    .unwrap()
+                    .probes,
+                used.probes
+            );
+        }
+    }
+    #[tokio::test]
+    async fn pending_acquire_replay_refreshes_measurements_but_keeps_operation_identity() {
+        let (app, api, store, _) = pair_application();
+        let measured = app
+            .refresh_probes(Layer::Stray, EgressMode::Ipv4, 1_800_000_000)
+            .await
+            .unwrap();
+        let mut request = {
+            let mut state = store.state.lock().unwrap();
+            let pair = state.desktop_redundancy.as_mut().unwrap();
+            let request = nelomai_contracts::RedundantStandbyAcquireRequest {
+                operation_id: "30000000-0000-4000-8000-000000000002".into(),
+                session_id: pair.session.session_id.clone(),
+                expected_role_generation: 0,
+                expected_membership_generation: 0,
+                replace_lease_id: None,
+                probes: measured.probes,
+            };
+            pair.pending_acquire = Some(request.clone());
+            request
+        };
+        assert!(app.desktop_redundancy_tick(1_800_000_600).await.is_err());
+        assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 2);
+        for probe in &mut request.probes {
+            probe.measured_at = "2027-01-15T08:10:00Z".into();
+        }
+        assert_eq!(*api.acquire_requests.lock().unwrap(), vec![request.clone()]);
+        assert_eq!(
+            store
+                .state
+                .lock()
+                .unwrap()
+                .desktop_redundancy
+                .as_ref()
+                .unwrap()
+                .pending_acquire,
+            Some(request)
+        );
+    }
+    #[tokio::test]
+    async fn healthy_absent_stopping_and_candidate_pairs_never_refresh() {
+        for (case, delayed_candidate) in [
+            ("healthy", false),
+            ("absent", false),
+            ("stopping", false),
+            ("candidate", false),
+            ("candidate", true),
+        ] {
+            let (app, api, store, tunnel) = pair_application();
+            let measured = app
+                .refresh_probes(Layer::Stray, EgressMode::Ipv4, 1_800_000_000)
+                .await
+                .unwrap();
+            api.pause_candidates
+                .store(delayed_candidate, Ordering::SeqCst);
+            let update = async {
+                if delayed_candidate {
+                    api.candidates_entered.notified().await;
+                }
+                let candidate = {
+                    let mut state = store.state.lock().unwrap();
+                    let mut native = tunnel.0.lock().unwrap();
+                    let pair = state.desktop_redundancy.as_mut().unwrap();
+                    match case {
+                        "healthy" => {
+                            let response: ConnectionStartResponse = serde_json::from_str(include_str!("../../../contracts/fixtures/valid/connection-start-redundant-response.json")).unwrap();
+                            pair.session.standby = response.redundancy.unwrap().standby;
+                            let lease = pair
+                                .session
+                                .standby
+                                .as_ref()
+                                .unwrap()
+                                .connection
+                                .lease_id
+                                .clone();
+                            native.leases[1] = Some(lease.clone());
+                            native.current_leases[1] = Some(lease);
+                            native.session.installed[1] = true;
+                            native.session.committed[1] = true;
+                            native.standby_ready = true;
+                        }
+                        "absent" => state.desktop_redundancy = None,
+                        "stopping" => {
+                            pair.stop = Some(nelomai_client_storage::StoredDesktopRedundantStop {
+                                background_cleanup: false,
+                                operation_id: "30000000-0000-4000-8000-000000000002".into(),
+                                active_lease_id: pair.connection.lease_id.clone(),
+                                role_generation: 0,
+                                membership_generation: 0,
+                                committed_leases: native.current_leases.clone(),
+                                retain_active_peer: false,
+                                role_confirmed: true,
+                            });
+                            native.session.phase =
+                                nelomai_client_tunnel::redundancy::session::SessionPhase::Stopping;
+                            native.primary_ready = false;
+                        }
+                        "candidate" => {
+                            let mut candidate: nelomai_contracts::RedundantStandbyAcquireResponse = serde_json::from_str(include_str!("../../../contracts/fixtures/valid/connection-redundant-standby-acquire-response.json")).unwrap();
+                            candidate.candidate_slot = nelomai_contracts::RedundancyMemberSlot::B;
+                            candidate.session.active_lease_id =
+                                Some(pair.connection.lease_id.clone());
+                            candidate.session.slot_b_lease_id = None;
+                            candidate.session.role_generation = 0;
+                            candidate.session.membership_generation = 0;
+                            native.leases[1] = Some(candidate.candidate_lease_id.clone());
+                            native.session.installed[1] = true;
+                            pair.candidate = Some(candidate);
+                        }
+                        _ => unreachable!(),
+                    }
+                    state
+                        .desktop_redundancy
+                        .as_ref()
+                        .and_then(|pair| pair.candidate.clone())
+                };
+                if delayed_candidate {
+                    api.candidates_release.notify_one();
+                }
+                candidate
+            };
+            let expected_candidate = if delayed_candidate {
+                // Candidate installation wins between probe-context selection and Core tick.
+                let (result, candidate) =
+                    tokio::join!(app.desktop_redundancy_tick(1_800_000_600), update);
+                assert!(result.is_ok(), "{result:?}");
+                api.pause_candidates.store(false, Ordering::SeqCst);
+                app.refresh_probes(Layer::Stray, EgressMode::Ipv4, 1_800_000_601)
+                    .await
+                    .unwrap();
+                candidate
+            } else {
+                let candidate = update.await;
+                // Check successful coordination preserves the fresh cache, then an expired one.
+                api.candidate_failure.store(true, Ordering::SeqCst);
+                assert!(
+                    app.desktop_redundancy_tick(1_800_000_001).await.is_ok(),
+                    "{case}"
+                );
+                assert_eq!(
+                    app.refresh_probes(Layer::Stray, EgressMode::Ipv4, 1_800_000_002)
+                        .await
+                        .unwrap(),
+                    measured
+                );
+                assert!(
+                    app.desktop_redundancy_tick(1_800_000_600).await.is_ok(),
+                    "{case}"
+                );
+                candidate
+            };
+            let calls = 1 + usize::from(delayed_candidate);
+            assert_eq!(api.candidate_calls.load(Ordering::SeqCst), calls, "{case}");
+            assert_eq!(api.probe_calls.load(Ordering::SeqCst), 2 * calls, "{case}");
+            assert!(api.acquire_requests.lock().unwrap().is_empty(), "{case}");
+            let state = store.state.lock().unwrap();
+            assert_eq!(
+                state
+                    .desktop_redundancy
+                    .as_ref()
+                    .and_then(|pair| pair.candidate.clone()),
+                expected_candidate
+            );
+            assert!(state
+                .desktop_redundancy
+                .as_ref()
+                .is_none_or(|pair| pair.pending_acquire.is_none()));
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn desktop_personal_tic_remains_single_even_when_preference_is_on() {
+    let (app, api) = application();
+    let _ = app
+        .desktop_connection_intent_attempt_guarded(
+            ConnectOptions::android_default(),
+            1_800_000_000,
+            true,
+            || true,
+        )
+        .await;
+    let request = api
+        .start_request
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("personal single request");
+    assert_ne!(request.reserve_enabled, Some(true));
+    assert_eq!(api.probe_calls.load(Ordering::SeqCst), 0);
+}
 
 #[async_trait]
 impl TunnelController for StoppedTunnel {
@@ -378,6 +1276,152 @@ async fn connection_uses_native_probe_cache_instead_of_webview_values() {
     assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn cleanup_retry_bypasses_the_probe_cache_and_waits_for_new_probes() {
+    let (application, api) = application();
+    let options = ConnectOptions {
+        layer: Layer::Stray,
+        tic_connection_mode: TicConnectionMode::Dynamic,
+        route_mode: RouteMode::Standalone,
+        egress_mode: EgressMode::Ipv4,
+        probes: Vec::new(),
+        allow_alternate: true,
+    };
+    api.down_listed.store(false, Ordering::SeqCst);
+    *api.next_start_error.lock().unwrap() = Some(CoreApiError::Rejected {
+        code: "connection_retryable".into(),
+        message: "pending cleanup".into(),
+        retry_after_seconds: Some(2),
+    });
+    assert!(application
+        .connection_intent_attempt(options.clone(), 1_800_000_000)
+        .await
+        .is_err());
+    let first = api.start_request.lock().unwrap().clone().unwrap();
+    assert_eq!(first.probes.len(), 1);
+
+    api.down_listed.store(true, Ordering::SeqCst);
+    api.down_recovered.store(true, Ordering::SeqCst);
+    api.candidate_failure.store(true, Ordering::SeqCst);
+    assert!(application
+        .connection_intent_attempt(options.clone(), 1_800_000_002)
+        .await
+        .is_err());
+    assert_eq!(*api.start_request.lock().unwrap(), Some(first.clone()));
+    api.candidate_failure.store(false, Ordering::SeqCst);
+    application
+        .connection_intent_attempt(options, 1_800_000_004)
+        .await
+        .unwrap();
+    let retried = api.start_request.lock().unwrap().clone().unwrap();
+    assert_eq!(retried.operation_id, first.operation_id);
+    assert_eq!(retried.probes.len(), 2);
+    assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 3);
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn stop_cancels_pending_candidate_fetch_before_retrying_start() {
+    assert_stop_cancels_probe_refresh(ProbeRefreshPause::CandidateRequest).await;
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn stop_cancels_pending_measurements_before_retrying_start() {
+    assert_stop_cancels_probe_refresh(ProbeRefreshPause::Measurement).await;
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn stop_cancels_probe_refresh_queued_behind_background_request() {
+    assert_stop_cancels_probe_refresh(ProbeRefreshPause::BackgroundRequest).await;
+}
+
+#[cfg(not(target_os = "android"))]
+#[derive(Clone, Copy)]
+enum ProbeRefreshPause {
+    CandidateRequest,
+    Measurement,
+    BackgroundRequest,
+}
+
+#[cfg(not(target_os = "android"))]
+async fn assert_stop_cancels_probe_refresh(pause: ProbeRefreshPause) {
+    let (application, api) = application();
+    let options = ConnectOptions {
+        layer: Layer::Stray,
+        tic_connection_mode: TicConnectionMode::Dynamic,
+        route_mode: RouteMode::Standalone,
+        egress_mode: EgressMode::Ipv4,
+        probes: Vec::new(),
+        allow_alternate: true,
+    };
+    *api.next_start_error.lock().unwrap() = Some(CoreApiError::Rejected {
+        code: "connection_retryable".into(),
+        message: "pending cleanup".into(),
+        retry_after_seconds: Some(2),
+    });
+    assert!(application
+        .connection_intent_attempt(options.clone(), 1_800_000_000)
+        .await
+        .is_err());
+    let first = api.start_request.lock().unwrap().clone().unwrap();
+    assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 1);
+
+    let measuring = matches!(pause, ProbeRefreshPause::Measurement);
+    api.pause_candidates.store(!measuring, Ordering::SeqCst);
+    api.pause_measurements.store(measuring, Ordering::SeqCst);
+    let deadline = std::time::Duration::from_secs(2);
+    let mut background = matches!(pause, ProbeRefreshPause::BackgroundRequest)
+        .then(|| Box::pin(application.refresh_probes(Layer::Tic, EgressMode::Ipv4, 1_800_000_002)));
+    if let Some(background) = background.as_mut() {
+        tokio::select! {
+            ready = tokio::time::timeout(deadline, api.candidates_entered.notified()) => ready.unwrap(),
+            result = background => panic!("background request did not take the probe lock: {result:?}"),
+        }
+    }
+    let mut retry = Box::pin(application.connection_intent_attempt(options, 1_800_000_002));
+    if background.is_some() {
+        let queued = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(retry.as_mut(), cx).is_pending())
+        })
+        .await;
+        assert!(queued);
+    } else {
+        let waiting = if measuring {
+            &api.measurement_entered
+        } else {
+            &api.candidates_entered
+        };
+        tokio::select! {
+            ready = tokio::time::timeout(deadline, waiting.notified()) => ready.unwrap(),
+            result = &mut retry => panic!("probe refresh did not wait: {result:?}"),
+        }
+    }
+    assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 2);
+
+    let (retried, stopped) =
+        tokio::time::timeout(deadline, async { tokio::join!(retry, application.stop()) })
+            .await
+            .expect("Stop must cancel the probe refresh while its request is pending");
+    assert!(matches!(
+        retried,
+        Err(ApplicationError::Core(CoreError::StartCancelled))
+    ));
+    assert!(matches!(
+        stopped,
+        Err(ApplicationError::Core(
+            CoreError::SavedConnectionUnavailable
+        ))
+    ));
+    assert_eq!(*api.start_request.lock().unwrap(), Some(first));
+    if let Some(background) = background {
+        api.candidates_release.notify_one();
+        background.await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn personal_tic_connection_skips_server_candidates() {
     let (application, api) = application();
@@ -470,8 +1514,22 @@ fn application_with_preflight(
         candidate_calls: AtomicUsize::new(0),
         probe_calls: AtomicUsize::new(0),
         all_probes_fail: AtomicBool::new(false),
+        down_recovered: AtomicBool::new(false),
+        down_listed: AtomicBool::new(true),
         start_request: Mutex::new(None),
+        next_start_error: Mutex::new(None),
         candidate_modes: Mutex::new(Vec::new()),
+        candidate_failure: AtomicBool::new(false),
+        acquire_requests: Mutex::new(Vec::new()),
+        acquire_error: Mutex::new(CoreApiError::Retryable),
+        pause_acquire: AtomicBool::new(false),
+        acquire_entered: tokio::sync::Notify::new(),
+        acquire_release: tokio::sync::Notify::new(),
+        pause_candidates: AtomicBool::new(false),
+        candidates_entered: tokio::sync::Notify::new(),
+        candidates_release: tokio::sync::Notify::new(),
+        pause_measurements: AtomicBool::new(false),
+        measurement_entered: tokio::sync::Notify::new(),
     });
     let store = Arc::new(MemoryStore::default());
     let mut auth = StoredAuth::new_install();
@@ -655,4 +1713,43 @@ impl support::TestAuthApi for ProbeApi {
     async fn logout(&self, _access_token: &str) -> Result<(), CoreApiError> {
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn desktop_intent_keeps_cancellation_across_preflight_wait() {
+    let preflight = Arc::new(PausedPreflight::default());
+    let (application, api) = application_with_preflight(preflight.clone());
+    let application = Arc::new(application);
+    let task_application = application.clone();
+    let start = tokio::spawn(async move {
+        task_application
+            .desktop_connection_intent_attempt_guarded(
+                ConnectOptions {
+                    layer: Layer::Stray,
+                    tic_connection_mode: TicConnectionMode::Dynamic,
+                    route_mode: RouteMode::Standalone,
+                    egress_mode: EgressMode::Ipv4,
+                    probes: Vec::new(),
+                    allow_alternate: true,
+                },
+                1_800_000_000,
+                true,
+                || true,
+            )
+            .await
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        preflight.entered.notified(),
+    )
+    .await
+    .unwrap();
+    application.signal_start_cancellation();
+    preflight.release.notify_one();
+    assert!(matches!(
+        start.await.unwrap(),
+        Err(ApplicationError::Core(CoreError::StartCancelled))
+    ));
+    assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 0);
+    assert!(api.start_request.lock().unwrap().is_none());
 }

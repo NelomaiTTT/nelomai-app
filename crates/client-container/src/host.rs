@@ -16,8 +16,11 @@ use crate::{
 };
 use crate::{InstalledRuntimeSelection, SelectionStartupError};
 use nelomai_client_api::{AccessSnapshot, ClientApi, RuntimeTarget};
+use nelomai_client_storage::{
+    CompletedRuntimeLogoutV1, ProtectedRecordStore, ProtectedRuntimeStore, RuntimeAuthScope,
+    RuntimeCleanupSnapshotV1, RuntimeRecordOwner, RuntimeStateStore,
+};
 use nelomai_client_storage::{ContainerOwnerLock, PreparedRuntimeStorage, ProtectedRecordFactory};
-use nelomai_client_storage::{RuntimeAuthScope, RuntimeCleanupSnapshotV1, RuntimeStateStore};
 use nelomai_contracts::RuntimeSlot;
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Arc};
@@ -32,6 +35,7 @@ pub struct PreparedHost<F: ProtectedRecordFactory> {
     pub selection: InstalledRuntimeSelection,
     pub storage: PreparedRuntimeStorage<F::Record>,
     pub records: F,
+    resource_root: PathBuf,
 }
 
 pub fn prepare_host<F: ProtectedRecordFactory>(
@@ -64,6 +68,39 @@ pub fn prepare_host<F: ProtectedRecordFactory>(
         selection,
         storage,
         records,
+        resource_root: resource_root.to_owned(),
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub fn prepare_macos_host(
+    data_root: &Path,
+    resource_root: &Path,
+    pinned_key: &[u8],
+) -> Result<PreparedHost<nelomai_client_storage::MacosRecordFactory>, SelectionStartupError> {
+    use nelomai_client_storage::MacosRecordFactory;
+    crate::startup_diagnostics::stage("host.owner_lock");
+    let owner = Arc::new(ContainerOwnerLock::try_acquire_for_macos_vault(data_root)?);
+    crate::startup_diagnostics::stage("host.runtime_selection");
+    let prepared = InstalledRuntimeSelection::prepare(
+        resource_root,
+        &owner,
+        Some(pinned_key),
+        "macos",
+        std::env::consts::ARCH,
+    )?;
+    prepared.check_owner(&owner)?;
+    crate::startup_diagnostics::stage("host.prepare_storage");
+    let (records, storage) =
+        MacosRecordFactory::prepare(&owner, prepared.manifest(), prepared.storage_slot())?;
+    let selection = prepared.commit(&owner)?;
+    crate::startup_diagnostics::stage("host.storage_ready");
+    Ok(PreparedHost {
+        owner,
+        selection,
+        storage,
+        records,
+        resource_root: resource_root.to_owned(),
     })
 }
 
@@ -356,6 +393,10 @@ pub enum HostResponseV1 {
 }
 #[async_trait::async_trait]
 pub trait PrivateOwnerCommands: Send + Sync {
+    fn check_fenced_login(&self) -> Result<(), PrivateError> {
+        Ok(())
+    }
+
     async fn dispatch(
         &self,
         target: &RuntimeTarget,
@@ -375,6 +416,12 @@ struct HostCommands {
 }
 #[async_trait::async_trait]
 impl PrivateOwnerCommands for HostCommands {
+    fn check_fenced_login(&self) -> Result<(), PrivateError> {
+        self.coordinator
+            .check_fenced_login()
+            .map_err(|_| PrivateError::RecoveryRequired)
+    }
+
     async fn dispatch(
         &self,
         target: &RuntimeTarget,
@@ -419,8 +466,13 @@ impl PrivateOwnerCommands for HostCommands {
                     .and_then(std::sync::Weak::upgrade)
                     .ok_or(PrivateError::Closed)?;
                 let peer = bridge.peer().map_err(|_| PrivateError::Closed)?;
-                peer.recover_logout(&broker, &self.coordinator, deadline)
-                    .await?;
+                peer.recover_logout(
+                    &broker,
+                    &self.coordinator,
+                    bridge.legacy_records.as_deref(),
+                    deadline,
+                )
+                .await?;
                 if Instant::now() >= recovery_deadline {
                     return Err(PrivateError::RecoveryRequired);
                 }
@@ -449,13 +501,21 @@ impl PrivateOwnerCommands for HostCommands {
                     crate::SwitchError::Broker(crate::BrokerError::RefreshRejected) => {
                         PrivateError::RefreshRejected
                     }
+                    crate::SwitchError::Broker(
+                        crate::BrokerError::AuthenticationOutcomeUnknown,
+                    ) => PrivateError::OutcomeUnknown,
                     _ => PrivateError::RecoveryRequired,
                 })?;
                 self.updater.recover(Some(recovery_deadline)).await?;
                 self.coordinator
                     .before_tunnel_start_until(recovery_deadline)
                     .await
-                    .map_err(|_| PrivateError::RecoveryRequired)?;
+                    .map_err(|error| match error {
+                        crate::SwitchError::Broker(crate::BrokerError::RefreshRejected) => {
+                            PrivateError::RefreshRejected
+                        }
+                        _ => PrivateError::RecoveryRequired,
+                    })?;
                 let active = timeout_at(deadline, broker.observe())
                     .await
                     .map_err(|_| PrivateError::RecoveryRequired)?
@@ -588,12 +648,236 @@ struct HostPeer {
     owner: Arc<RemoteOwner>,
     _service: OwnerService,
 }
+pub(crate) trait LegacyRuntimeRecords: Send + Sync {
+    fn snapshot(&self, scope: &RuntimeAuthScope) -> Result<RuntimeCleanupSnapshotV1, BrokerError>;
+    fn check_unscoped_source(
+        &self,
+        covered: Option<&RuntimeCleanupSnapshotV1>,
+    ) -> Result<(), BrokerError>;
+    fn prepare_retained_cleanup(
+        &self,
+        snapshot: &RuntimeCleanupSnapshotV1,
+        scope: &RuntimeAuthScope,
+    ) -> Result<RuntimeCleanupSnapshotV1, BrokerError>;
+    fn complete_cleanup(&self, snapshot: &RuntimeCleanupSnapshotV1) -> Result<(), BrokerError>;
+    fn prepare_logout(
+        &self,
+        receipt: &CompletedRuntimeLogoutV1,
+        interrupted: Option<&RuntimeCleanupSnapshotV1>,
+    ) -> Result<LegacyLogout, BrokerError>;
+}
+
+pub(crate) enum LegacyLogoutChild {
+    Complete(CompletedRuntimeLogoutV1),
+    Verify(RuntimeCleanupSnapshotV1),
+}
+
+pub(crate) struct LegacyLogout {
+    pub(crate) child: LegacyLogoutChild,
+    pub(crate) retained: Vec<RuntimeCleanupSnapshotV1>,
+}
+
+pub(crate) struct LegacyRecords<R: ProtectedRecordStore> {
+    pub(crate) stable: Arc<RuntimeRecordOwner<ProtectedRuntimeStore<R>>>,
+    pub(crate) retained: Vec<Arc<RuntimeRecordOwner<ProtectedRuntimeStore<R>>>>,
+}
+
+impl<R: ProtectedRecordStore> LegacyRecords<R> {
+    fn source(
+        &self,
+        slot: RuntimeSlot,
+        version: &str,
+    ) -> Result<&RuntimeRecordOwner<ProtectedRuntimeStore<R>>, BrokerError> {
+        let mut matching = self.retained.iter().filter(|owner| {
+            owner.paths().slot() == slot && owner.paths().runtime_version() == version
+        });
+        let source = matching.next().ok_or(BrokerError::RecoveryRequired)?;
+        if matching.next().is_some() {
+            return Err(BrokerError::RecoveryRequired);
+        }
+        Ok(source)
+    }
+
+    fn check_retained_cleanup(
+        &self,
+        snapshot: &RuntimeCleanupSnapshotV1,
+    ) -> Result<(), BrokerError> {
+        let source = self.source(snapshot.slot, &snapshot.runtime_version)?;
+        if source.cleanup_snapshot()? != *snapshot {
+            source.check_completed_cleanup(None)?;
+        }
+        Ok(())
+    }
+}
+
+impl<R: ProtectedRecordStore> LegacyRuntimeRecords for LegacyRecords<R> {
+    fn snapshot(&self, scope: &RuntimeAuthScope) -> Result<RuntimeCleanupSnapshotV1, BrokerError> {
+        let snapshot = self
+            .source(scope.identity.slot, &scope.identity.runtime_version)?
+            .cleanup_snapshot()?;
+        if snapshot.auth_scope.as_ref() != Some(scope) {
+            return Err(BrokerError::RecoveryRequired);
+        }
+        Ok(snapshot)
+    }
+
+    fn check_unscoped_source(
+        &self,
+        covered: Option<&RuntimeCleanupSnapshotV1>,
+    ) -> Result<(), BrokerError> {
+        for owner in &self.retained {
+            if covered.is_some_and(|snapshot| {
+                owner.paths().slot() == snapshot.slot
+                    && owner.paths().runtime_version() == snapshot.runtime_version
+            }) {
+                continue;
+            }
+            let state = owner
+                .operational()
+                .load()?
+                .ok_or(BrokerError::RecoveryRequired)?;
+            // The old child cannot see these records. No unscoped snapshot
+            // can prove that a different record's outstanding work is covered.
+            if state.auth_scope.is_none() && !state.operationally_empty() {
+                return Err(BrokerError::RecoveryRequired);
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_retained_cleanup(
+        &self,
+        snapshot: &RuntimeCleanupSnapshotV1,
+        scope: &RuntimeAuthScope,
+    ) -> Result<RuntimeCleanupSnapshotV1, BrokerError> {
+        self.check_retained_cleanup(snapshot)?;
+        let target = self
+            .stable
+            .operational()
+            .load()?
+            .ok_or(BrokerError::RecoveryRequired)?;
+        if !target.operationally_empty()
+            || target
+                .auth_scope
+                .as_ref()
+                .is_some_and(|current| current != scope)
+        {
+            return Err(BrokerError::RecoveryRequired);
+        }
+        Ok(target.cleanup_snapshot())
+    }
+
+    fn complete_cleanup(&self, snapshot: &RuntimeCleanupSnapshotV1) -> Result<(), BrokerError> {
+        let source = self.source(snapshot.slot, &snapshot.runtime_version)?;
+        // Only Common owns this namespace. Replay still requires it to be
+        // empty and unbound if the frozen cleanup was already applied.
+        source
+            .complete_cleanup(snapshot)
+            .or_else(|error| source.check_completed_cleanup(None).map_err(|_| error))?;
+        Ok(())
+    }
+
+    fn prepare_logout(
+        &self,
+        receipt: &CompletedRuntimeLogoutV1,
+        interrupted: Option<&RuntimeCleanupSnapshotV1>,
+    ) -> Result<LegacyLogout, BrokerError> {
+        let target = self
+            .stable
+            .operational()
+            .load()?
+            .ok_or(BrokerError::RecoveryRequired)?;
+        let is_selected =
+            |slot, version: &str| slot == target.slot && version == target.runtime_version;
+        let mut retained = Vec::new();
+        if let Some(snapshot) =
+            interrupted.filter(|state| !is_selected(state.slot, &state.runtime_version))
+        {
+            self.check_retained_cleanup(snapshot)?;
+            retained.push(snapshot.clone());
+        }
+        let identity = receipt.source.identity.as_ref();
+        let retained_receipt =
+            identity.filter(|identity| !is_selected(identity.slot, &identity.runtime_version));
+        if let Some(identity) = retained_receipt.filter(|identity| {
+            !retained.iter().any(|snapshot| {
+                snapshot.slot == identity.slot
+                    && snapshot.runtime_version == identity.runtime_version
+            })
+        }) {
+            let owner = self.source(identity.slot, &identity.runtime_version)?;
+            let snapshot = owner.cleanup_snapshot()?;
+            if snapshot.auth_scope.as_ref().is_some_and(|scope| {
+                &scope.identity == identity
+                    && scope.auth_epoch == receipt.source.auth_epoch
+                    && scope.family == receipt.source.family
+            }) {
+                retained.push(snapshot);
+            } else {
+                owner.check_completed_cleanup(None)?;
+            }
+        }
+        if target.cleanup_only || interrupted.is_some() {
+            // A pending journal can be the only fence after a lost child ACK.
+            // Preserve it if another namespace still owns operational work.
+            for owner in &self.retained {
+                if !retained.iter().any(|snapshot| {
+                    owner.paths().slot() == snapshot.slot
+                        && owner.paths().runtime_version() == snapshot.runtime_version
+                }) && !owner
+                    .operational()
+                    .load()?
+                    .ok_or(BrokerError::RecoveryRequired)?
+                    .operationally_empty()
+                {
+                    return Err(BrokerError::RecoveryRequired);
+                }
+            }
+        }
+        let target_snapshot = target.cleanup_snapshot();
+        let mut wire = receipt.clone();
+        if target.auth_scope.is_none() && !target.operationally_empty() {
+            return Err(BrokerError::RecoveryRequired);
+        }
+        if target.cleanup_only && target.auth_scope.is_none() {
+            // 0.3.11 accepts a legacy receipt for its empty startup fence.
+            wire.source.identity = None;
+        } else if Some(&target_snapshot) == interrupted {
+            if let Some(scope) = &target.auth_scope {
+                if scope.family != receipt.source.family
+                    || scope.auth_epoch != receipt.source.auth_epoch
+                {
+                    return Err(BrokerError::RecoveryRequired);
+                }
+                // A cancelled switch can advance the generation before local
+                // binding. Project its covered old scope on this IPC only.
+                wire.source.identity = Some(scope.identity.clone());
+            }
+        } else if retained_receipt.is_some() {
+            if target.cleanup_only || (interrupted.is_some() && !target.operationally_empty()) {
+                return Err(BrokerError::RecoveryRequired);
+            }
+            // Still validate the child's lease, without mutating a different
+            // selected scope for a receipt that only covers retained state.
+            return Ok(LegacyLogout {
+                child: LegacyLogoutChild::Verify(target_snapshot),
+                retained,
+            });
+        }
+        Ok(LegacyLogout {
+            child: LegacyLogoutChild::Complete(wire),
+            retained,
+        })
+    }
+}
+
 struct HostBridge {
     peer: Mutex<Option<HostPeer>>,
     native: HostNativePorts,
     broker: std::sync::OnceLock<std::sync::Weak<AuthBroker>>,
     updater: std::sync::OnceLock<std::sync::Weak<HostUpdater>>,
     push_gate: Arc<tokio::sync::Mutex<()>>,
+    legacy_records: Option<Box<dyn LegacyRuntimeRecords>>,
 }
 impl HostBridge {
     async fn replay_push_cleanup(&self) -> Result<(), BrokerError> {
@@ -685,7 +969,7 @@ impl RuntimeSwitchControl for HostBridge {
         source: &TransitionSourceSnapshot,
     ) -> Result<RuntimeCleanupHandoff, BrokerError> {
         self.peer()?
-            .runtime_cleanup_handoff(source)
+            .runtime_cleanup_handoff(source, self.legacy_records.as_deref())
             .await
             .map_err(|_| BrokerError::RecoveryRequired)
     }
@@ -700,7 +984,7 @@ impl RuntimeSwitchControl for HostBridge {
             Ok(peer) => peer.stop_local_for_transition().await,
             Err(_) => Ok(()),
         };
-        let native = self.native.stop.stop_local().await;
+        let native = self.native.stop.stop_local_for_transition().await;
         runtime.and(native)
     }
     async fn force_stop(
@@ -727,14 +1011,14 @@ impl RuntimeSwitchControl for HostBridge {
             .and_then(std::sync::Weak::upgrade)
             .ok_or(BrokerError::RecoveryRequired)?;
         self.peer()?
-            .complete_runtime_cleanup(&broker, snapshot, access)
+            .complete_runtime_cleanup(&broker, snapshot, access, self.legacy_records.as_deref())
             .await
             .map_err(|_| BrokerError::RecoveryRequired)
     }
 }
 
-/// UI-independent common owner. Runtime record wrappers are dropped at startup;
-/// selected child alone opens the declared runtime namespaces for full writes.
+/// UI-independent common owner. The selected child writes runtime state.
+/// Legacy rollback can also complete a stopped, retained source in Common.
 pub struct CommonHost {
     owner: Arc<ContainerOwnerLock>,
     installed: InstalledRuntimeSelection,
@@ -771,12 +1055,7 @@ impl CommonHost {
     where
         F::Record: 'static,
     {
-        let PreparedHost {
-            owner,
-            selection,
-            storage,
-            records,
-        } = prepare_host(
+        let prepared = prepare_host(
             data_root,
             resource_root,
             pinned_key,
@@ -784,12 +1063,39 @@ impl CommonHost {
             architecture,
             create_records,
         )?;
+        Self::from_prepared(prepared, api, profile, native)
+    }
+
+    /// Continue startup with the same verified resources and owner lock.
+    pub fn from_prepared<F: ProtectedRecordFactory + Send + 'static>(
+        prepared: PreparedHost<F>,
+        api: ClientApi,
+        profile: RuntimeClientProfile,
+        native: HostNativePorts,
+    ) -> Result<Self, HostError>
+    where
+        F::Record: 'static,
+    {
+        let PreparedHost {
+            owner,
+            selection,
+            storage,
+            records,
+            resource_root,
+        } = prepared;
+        let selected_state = storage.runtime.load().map_err(BrokerError::from)?;
+        let requires_transition = matches!(
+            selection.recovery(),
+            Some(SelectionRecovery::ContainerVersionChanged)
+        ) || selected_state
+            .as_ref()
+            .is_some_and(|state| state.cleanup_only);
         if let Some(native_storage) = &native.storage {
             // Native migration adapters are runtime classes too. Verify their
             // selected payload before a JNI callback can load any such class.
             #[cfg(unix)]
             verify_android_payload(
-                resource_root,
+                &resource_root,
                 selection.manifest(),
                 selection.target().runtime_slot,
                 unsafe { libc::geteuid() },
@@ -807,6 +1113,20 @@ impl CommonHost {
                 native_storage.acknowledge()?;
             }
         }
+        let legacy_records =
+            RemoteOwner::legacy_cleanup_target(profile.platform, selection.target()).then(|| {
+                let open = |store: &ProtectedRuntimeStore<F::Record>| {
+                    let paths = store.paths().clone();
+                    RuntimeRecordOwner::new(ProtectedRuntimeStore::new(
+                        records.record(paths.namespace()),
+                        paths,
+                    ))
+                };
+                Box::new(LegacyRecords {
+                    stable: open(&storage.runtime),
+                    retained: storage.retained.iter().map(open).collect(),
+                }) as Box<dyn LegacyRuntimeRecords>
+            });
         let migration = matches!(
             storage.migration,
             Some(nelomai_client_storage::MigrationOutcome::AwaitingBootstrap)
@@ -819,8 +1139,11 @@ impl CommonHost {
                 native: native.storage.clone(),
             }) as Arc<dyn MigrationCompletion>
         });
+        // 0.3.11 cannot decode newer retained records. Give the verified
+        // child only its selected namespace. Common owns the remaining
+        // namespaces under the container owner and switch execution locks.
         let namespaces = std::iter::once(&storage.runtime)
-            .chain(storage.retained.iter())
+            .chain(storage.retained.iter().filter(|_| legacy_records.is_none()))
             .map(|record| record.paths().namespace().to_owned())
             .collect();
         let bridge = Arc::new(HostBridge {
@@ -829,6 +1152,7 @@ impl CommonHost {
             broker: std::sync::OnceLock::new(),
             updater: std::sync::OnceLock::new(),
             push_gate: Arc::new(tokio::sync::Mutex::new(())),
+            legacy_records,
         });
         let api = api
             .with_app_version(&selection.target().container_version)
@@ -853,30 +1177,62 @@ impl CommonHost {
         let mut coordinator = SwitchCoordinator::open(owner.clone(), selection.manifest().clone())
             .map_err(|_| HostError::RecoveryRequired)?
             .attach(broker.clone(), bridge.clone());
-        let runtime = storage.runtime.load().map_err(BrokerError::from)?;
-        let requires_transition = matches!(
-            selection.recovery(),
-            Some(SelectionRecovery::ContainerVersionChanged)
-        ) || runtime.as_ref().is_some_and(|state| state.cleanup_only);
-        if requires_transition {
-            if storage.can_admit_signed_out_android
-                && !crate::update_barrier_pending(&owner)
-                    .map_err(|_| HostError::RecoveryRequired)?
+        if matches!(
+            profile.platform,
+            nelomai_contracts::Platform::Windows | nelomai_contracts::Platform::Linux
+        ) {
+            coordinator = coordinator
+                .preserve_startup_runtime()
+                .map_err(|_| HostError::RecoveryRequired)?;
+        }
+        if requires_transition
+            && storage.can_admit_signed_out_android
+            && !crate::update_barrier_pending(&owner).map_err(|_| HostError::RecoveryRequired)?
+            && coordinator
+                .snapshot()
+                .map_err(|_| HostError::RecoveryRequired)?
+                .is_none_or(|journal| journal.phase() == SwitchPhase::Complete)
+        {
+            // The committed Android inventory is already signed out and empty.
+            let mut state = selected_state.ok_or(HostError::RecoveryRequired)?;
+            if state.cleanup_only {
+                state.cleanup_only = false;
+                storage.runtime.save(&state).map_err(BrokerError::from)?;
+            }
+        } else if requires_transition {
+            // Before launching the child, the owner can prepare an empty
+            // runtime for sign-in if there is no pending runtime work.
+            let selected_empty = selected_state
+                .as_ref()
+                .is_some_and(|state| state.auth_scope.is_none() && state.operationally_empty());
+            let desktop = profile.platform != nelomai_contracts::Platform::Android;
+            let slot = selection.state().selected_slot;
+            let can_prepare_empty_runtime = desktop
+                && selection.state().pending_slot.is_none()
+                && selected_empty
+                && broker.can_prepare_empty_runtime_at_startup()?
                 && coordinator
                     .snapshot()
                     .map_err(|_| HostError::RecoveryRequired)?
-                    .is_none_or(|journal| journal.phase() == crate::SwitchPhase::Complete)
-            {
-                // No account or tunnel to reconcile. Admit the empty local
-                // record while the owner is exclusive, before publishing IPC.
-                let mut state = runtime.ok_or(HostError::RecoveryRequired)?;
-                if state.cleanup_only {
-                    state.cleanup_only = false;
+                    .is_none_or(|journal| journal.phase() == SwitchPhase::Complete)
+                && matches!(crate::update_barrier_pending(&owner), Ok(false))
+                && storage.retained.iter().all(|record| {
+                    matches!(record.load(), Ok(Some(state)) if state.operationally_empty())
+                });
+            if can_prepare_empty_runtime {
+                if let Some(mut state) = selected_state.filter(|state| state.cleanup_only) {
+                    state.complete_legacy_cleanup();
                     storage.runtime.save(&state).map_err(BrokerError::from)?;
                 }
+            } else if desktop
+                && slot == RuntimeSlot::Latest
+                && selected_state.is_some_and(|state| state.cleanup_only)
+            {
+                coordinator = coordinator
+                    .require_fenced_initial_transition(slot)
+                    .map_err(|_| HostError::RecoveryRequired)?;
             } else {
-                coordinator =
-                    coordinator.require_initial_transition(selection.state().selected_slot);
+                coordinator = coordinator.require_initial_transition(slot);
             }
         }
         let coordinator = Arc::new(coordinator);
@@ -903,7 +1259,7 @@ impl CommonHost {
         Ok(Self {
             owner,
             installed: selection,
-            resources: resource_root.to_owned(),
+            resources: resource_root,
             broker,
             coordinator,
             updater,
@@ -966,6 +1322,18 @@ impl CommonHost {
         self.updater
             .native_start_blocked()
             .map_err(|_| HostError::RecoveryRequired)
+    }
+
+    #[cfg(not(target_os = "android"))]
+    pub fn runtime_switch_blocks_native_start(&self) -> Result<bool, HostError> {
+        let status = self
+            .coordinator
+            .status_for(self.installed.target())
+            .map_err(|_| HostError::RecoveryRequired)?;
+        Ok(status.restart_required()
+            || status
+                .phase
+                .is_some_and(|phase| phase != SwitchPhase::Complete))
     }
 
     #[cfg(not(target_os = "android"))]

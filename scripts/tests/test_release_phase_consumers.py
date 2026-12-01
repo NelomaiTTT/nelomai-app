@@ -14,6 +14,10 @@ from scripts.tests.test_runtime_artifact import ArtifactFixture, SOURCE, SCRIPTS
 class ReleasePhaseConsumersTest(ArtifactFixture):
     def test_promotion_rechecks_signed_release_index_and_every_updater_payload(self):
         gates = module("release-candidate-gates")
+        # Exercise the desktop publishing contract independently of the
+        # integration checkout's current Android package version.
+        gates.VERSION = "0.4.6"
+        packages = gates.updater_packages(gates.VERSION, "desktop")
         self.assertTrue(callable(getattr(gates, "verify_updater_release", None)), "promotion updater trust recheck is missing")
         builder = module("build-release-platform")
         work = self.root / "index-signer"
@@ -24,7 +28,7 @@ class ReleasePhaseConsumersTest(ArtifactFixture):
         candidate = self.root / "updater-candidate"
         candidate.mkdir()
         artifacts = []
-        for platform, name in gates.PACKAGE_NAMES.items():
+        for (platform, architecture, kind), name in packages.items():
             path = candidate / name
             path.write_bytes((platform + " final bytes").encode())
             signature = "d" * 64
@@ -32,25 +36,57 @@ class ReleasePhaseConsumersTest(ArtifactFixture):
                 subprocess.run([str(ROOT / "node_modules/.bin/tauri"), "signer", "sign", str(path)],
                                env=environment, check=True, capture_output=True)
                 signature = path.with_name(name + ".sig").read_text().strip()
-            artifacts.append(dict(platform=platform, asset_name=name, size_bytes=path.stat().st_size,
+            artifacts.append(dict(platform=platform, architecture=architecture, package_kind=kind, asset_name=name, size_bytes=path.stat().st_size,
                 sha256=module("verify-runtime-artifact").digest(path), signature=signature))
+        image = candidate / packages["macos", "aarch64", "dmg"]
+        original_image = image.read_bytes()
         raw = json.dumps(dict(schema_version=1, version=gates.VERSION, artifacts=artifacts)).encode()
         manifest = candidate / "nelomai-release-manifest.json"
         manifest.write_bytes(raw)
         (candidate / "nelomai-release-manifest.sig").write_bytes(base64.b64encode(self.key.sign(raw)))
-        gates.verify_updater_release(candidate, self.public, public, "d" * 64)
+        gates.verify_updater_release(candidate, self.public, public, "", scope="desktop")
+        image.write_bytes(b"changed manual image bytes")
+        with self.assertRaisesRegex(ValueError, "digest"):
+            gates.verify_updater_release(candidate, self.public, public, "", scope="desktop")
+        image.write_bytes(original_image)
+        image_signature = image.with_suffix(".dmg.sig")
+        valid_image_signature = image_signature.read_bytes()
+        image_signature.write_bytes(b"wrong manual image signature")
+        with self.assertRaises(subprocess.CalledProcessError):
+            gates.verify_updater_release(candidate, self.public, public, "", scope="desktop")
+        image_signature.write_bytes(valid_image_signature)
         manifest.write_bytes(raw + b" ")
         with self.assertRaises(Exception):
-            gates.verify_updater_release(candidate, self.public, public, "d" * 64)
+            gates.verify_updater_release(candidate, self.public, public, "", scope="desktop")
         manifest.write_bytes(raw)
-        with self.assertRaisesRegex(ValueError, "certificate"):
-            gates.verify_updater_release(candidate, self.public, public, "e" * 64)
-        (candidate / gates.PACKAGE_NAMES["macos"]).write_bytes(b"changed bytes")
+        # Desktop releases have no APK certificate authority. A signed index
+        # cannot add Android or omit a required desktop target.
+        malformed = []
+        bad = json.loads(raw)
+        bad["artifacts"].append(dict(platform="android", asset_name="unexpected.apk"))
+        malformed.append(bad)
+        bad = json.loads(raw)
+        bad["artifacts"] = [item for item in bad["artifacts"] if item["package_kind"] != "dmg"]
+        malformed.append(bad)
+        for field, value in (("package_kind", "app"), ("architecture", "x86_64"), ("asset_name", "unexpected.dmg")):
+            bad = json.loads(raw)
+            next(item for item in bad["artifacts"] if item["package_kind"] == "dmg")[field] = value
+            malformed.append(bad)
+        for bad in malformed:
+            invalid = json.dumps(bad).encode()
+            manifest.write_bytes(invalid)
+            (candidate / "nelomai-release-manifest.sig").write_bytes(base64.b64encode(self.key.sign(invalid)))
+            with self.subTest(artifacts=bad["artifacts"]), self.assertRaises(ValueError):
+                gates.verify_updater_release(candidate, self.public, public, "", scope="desktop")
+        manifest.write_bytes(raw)
+        (candidate / "nelomai-release-manifest.sig").write_bytes(base64.b64encode(self.key.sign(raw)))
+        (candidate / packages["windows", "x86_64", "nsis"]).write_bytes(b"changed bytes")
         with self.assertRaisesRegex(ValueError, "digest"):
-            gates.verify_updater_release(candidate, self.public, public, "d" * 64)
+            gates.verify_updater_release(candidate, self.public, public, "", scope="desktop")
 
     def test_real_updater_signature_rejects_wrong_pin_changed_package_and_malformed_signature(self):
-        example = ROOT / "target/debug/examples/verify-updater-signature"
+        example = Path(os.environ.get("NELOMAI_UPDATER_SIGNATURE_VERIFIER",
+            ROOT / "target/debug/examples" / ("verify-updater-signature.exe" if os.name == "nt" else "verify-updater-signature")))
         self.assertTrue(example.is_file(), "Tauri-compatible updater signature verifier is missing")
         builder = module("build-release-platform")
         work = self.root / "signer"

@@ -8,6 +8,21 @@ Var NelomaiDefenderExclusionPath
 
 !define NelomaiRegistryKey "SOFTWARE\Nelomai\Client"
 !define NelomaiDefenderScript "${__FILEDIR__}\..\..\crates\windows-service\install\defender-exclusions.ps1"
+!if "$%NELOMAI_WINDOWS_UPDATE_HELPER%" == ""
+  !define NelomaiUpdateHelper "${__FILEDIR__}\..\platform-runtime\desktop-bundle\dispatcher\1\nelomai-windows-service.exe"
+!else
+  !define NelomaiUpdateHelper "$%NELOMAI_WINDOWS_UPDATE_HELPER%"
+!endif
+!if "$%NELOMAI_WINDOWS_UPDATE_MANIFEST%" == ""
+  !define NelomaiUpdateManifest "${__FILEDIR__}\..\platform-runtime\desktop-bundle\runtime\container-manifest-v1.json"
+!else
+  !define NelomaiUpdateManifest "$%NELOMAI_WINDOWS_UPDATE_MANIFEST%"
+!endif
+!if "$%NELOMAI_WINDOWS_UPDATE_SIGNATURE%" == ""
+  !define NelomaiUpdateSignature "${__FILEDIR__}\..\platform-runtime\desktop-bundle\runtime\container-manifest-v1.sig"
+!else
+  !define NelomaiUpdateSignature "$%NELOMAI_WINDOWS_UPDATE_SIGNATURE%"
+!endif
 
 ; One exact-path ownership implementation is shared with privileged runtime
 ; copying and repair. Embed it in both installer and uninstaller, never load
@@ -23,6 +38,12 @@ Var NelomaiDefenderExclusionPath
   IntOp $2 $2 & $0
   System::Call 'Kernel32::SetEnvironmentVariable(t "NELOMAI_DEFENDER_EXCLUSION_PATH", t "$NelomaiDefenderExclusionPath") i.r0'
   IntOp $2 $2 & $0
+  !if "${ACTION}" == "prune-source"
+    System::Call 'Kernel32::SetEnvironmentVariable(t "NELOMAI_DEFENDER_KEEP_LATEST_VERSION", t "$%NELOMAI_WINDOWS_AWG_LATEST_VERSION%") i.r0'
+    IntOp $2 $2 & $0
+    System::Call 'Kernel32::SetEnvironmentVariable(t "NELOMAI_DEFENDER_KEEP_STABLE_VERSION", t "$%NELOMAI_WINDOWS_AWG_STABLE_VERSION%") i.r0'
+    IntOp $2 $2 & $0
+  !endif
   ${If} $2 = 0
     DetailPrint "Unable to prepare managed Defender exclusion environment"
   ${Else}
@@ -113,9 +134,19 @@ Var NelomaiDefenderExclusionPath
 
   IfFileExists "$INSTDIR\nelomai-windows-service.exe" 0 nelomai_preinstall_done
     DetailPrint "Stopping the previous Nelomai tunnel service"
-    ExecWait '"$INSTDIR\nelomai-windows-service.exe" uninstall' $0
+    ; Recover the old, authenticated owned lifetime with the NEW implementation.
+    ; A broken installed helper must not prevent delivery of its own repair.
+    ; The signed staging/packaging gates bind these embedded bytes to the new
+    ; dispatcher. The temporary bootstrap only stages signed DATA; native cleanup
+    ; runs in a fresh protected child, never with a relaxed temporary-path ACL.
+    ; Unknown ownership/incomplete cleanup still fail closed; journals retained.
+    InitPluginsDir
+    File "/oname=$PLUGINSDIR\nelomai-update-helper.exe" "${NelomaiUpdateHelper}"
+    File "/oname=$PLUGINSDIR\nelomai-update-manifest-v1.json" "${NelomaiUpdateManifest}"
+    File "/oname=$PLUGINSDIR\nelomai-update-manifest-v1.sig" "${NelomaiUpdateSignature}"
+    ExecWait '"$PLUGINSDIR\nelomai-update-helper.exe" uninstall-from-bundle --manifest "$PLUGINSDIR\nelomai-update-manifest-v1.json" --signature "$PLUGINSDIR\nelomai-update-manifest-v1.sig"' $0
     ${If} $0 <> 0
-      MessageBox MB_ICONSTOP "Не удалось остановить предыдущую службу подключения Nelomai."
+      MessageBox MB_ICONSTOP "Не удалось остановить предыдущую службу подключения Nelomai." /SD IDOK
       Abort
     ${EndIf}
   nelomai_preinstall_done:
@@ -123,17 +154,28 @@ Var NelomaiDefenderExclusionPath
   ; Exclude only the AWG runtime DLL, not the application directory. This hook
   ; runs before NSIS extracts files, so real-time protection cannot quarantine
   ; the DLL between extraction and service installation.
-  StrCpy $NelomaiDefenderExclusionPath "$INSTDIR\runtime\engines\latest\0.2.16\amneziawg-tunnel.dll"
-  !insertmacro NelomaiManagedDefender "add"
+  ; NSIS leaves an unset $%...% reference literal. Require the packager marker.
+  !if "$%NELOMAI_WINDOWS_AWG_MANIFEST_VERSIONS%" == "1"
+    StrCpy $NelomaiDefenderExclusionPath "$INSTDIR\runtime\engines\latest\$%NELOMAI_WINDOWS_AWG_LATEST_VERSION%\amneziawg-tunnel.dll"
+    !insertmacro NelomaiManagedDefender "add"
+    !if "$%NELOMAI_WINDOWS_AWG_STABLE_VERSION%" != "none"
+      StrCpy $NelomaiDefenderExclusionPath "$INSTDIR\runtime\engines\stable\$%NELOMAI_WINDOWS_AWG_STABLE_VERSION%\amneziawg-tunnel.dll"
+      !insertmacro NelomaiManagedDefender "add"
+    !endif
+  !else
+    !error "Prepare the staged Windows container and NSIS bundle inputs before compiling"
+  !endif
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
   DetailPrint "Installing the Nelomai tunnel service"
   ExecWait '"$INSTDIR\nelomai-windows-service.exe" install --owner-sid "$NelomaiOwnerSid" --client-path "$INSTDIR\${MAINBINARYNAME}.exe"' $0
   ${If} $0 <> 0
-    MessageBox MB_ICONSTOP "Не удалось установить службу подключения Nelomai."
+    MessageBox MB_ICONSTOP "Не удалось установить службу подключения Nelomai." /SD IDOK
     Abort
   ${EndIf}
+  ; Common launch and uninstall still verify the source DLLs of this bundle.
+  !insertmacro NelomaiManagedDefender "prune-source"
 
   ; Tauri keeps the original Start menu shortcut during /UPDATE. Refresh
   ; existing shortcuts so Windows Search picks up the current executable icon.

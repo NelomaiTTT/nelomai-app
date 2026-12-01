@@ -22,9 +22,9 @@ use nelomai_contracts::{
     ConnectionOperationRequest, ConnectionOperationResponse, ConnectionStartRequest,
     ConnectionStartResponse, Device, EgressMode, Layer, LeaseStatus, PeerBinding, Platform,
     RouteMode, SplitTunnelAddressRule, SplitTunnelAddressRuleKind, SplitTunnelAddressRuleScope,
-    SplitTunnelApplyResult, SplitTunnelApplyStatus, SplitTunnelMode, SplitTunnelPolicy,
-    SplitTunnelRevision, SplitTunnelSelectedPackage, SplitTunnelSettingsUpdate, TicConnectionMode,
-    UpdateState,
+    SplitTunnelAddressRuleUpdate, SplitTunnelApplyResult, SplitTunnelApplyStatus, SplitTunnelMode,
+    SplitTunnelPolicy, SplitTunnelRevision, SplitTunnelSelectedPackage, SplitTunnelSettingsUpdate,
+    TicConnectionMode, UpdateState,
 };
 use std::{
     collections::VecDeque,
@@ -315,6 +315,51 @@ fn ambiguous_case_insensitive_package_match_is_never_applied() {
     .unwrap_err();
 
     assert_eq!(error, SplitTunnelPolicyError::EmptyIncludeSelection);
+}
+
+#[test]
+fn sparse_exclusions_that_exceed_unix_route_budget_are_rejected_before_start() {
+    let mut policy = policy(SplitTunnelMode::ExcludeSelected);
+    policy.excluded_ipv4_cidrs = (0u32..1024)
+        .map(|i| format!("{}/32", std::net::Ipv4Addr::from(0x4000_0001 + (i << 18))))
+        .collect();
+    nelomai_client_core::validate_split_tunnel_policy(&policy).unwrap();
+    for (count, linux_fits, macos_fits) in [
+        (1024, false, false),
+        (909, false, false),
+        (900, false, false),
+        (895, true, false),
+        (885, true, true),
+    ] {
+        policy.excluded_ipv4_cidrs.truncate(count);
+        for (platform, fits) in [
+            (TunnelPlatform::Macos, macos_fits),
+            (TunnelPlatform::Linux, linux_fits),
+            (TunnelPlatform::Windows, true),
+        ] {
+            let result = EffectiveSplitTunnelPolicy::build(
+                &policy,
+                &[],
+                TunnelCapabilities {
+                    platform,
+                    address_split_tunnel: true,
+                    ..Default::default()
+                },
+                Layer::Stray,
+                RouteMode::Standalone,
+            );
+            if fits {
+                assert!(result.is_ok(), "{platform:?} count={count}");
+            } else {
+                assert_eq!(
+                    result
+                        .expect_err(&format!("{platform:?} count={count}"))
+                        .stable_code(),
+                    "route_plan_too_large"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -736,6 +781,7 @@ async fn native_owned_policy_fixture(layer: Layer) -> (CoordinatorFixture, Conne
         })
         .unwrap();
     let running = Connection {
+        async_stop_v1: false,
         lease_id: "11111111-1111-4111-8111-111111111111".into(),
         session_id: Some("22222222-2222-4222-8222-222222222222".into()),
         pool_id: None,
@@ -2626,6 +2672,62 @@ async fn changed_hash_with_identical_effective_routes_is_applied_without_reconne
 }
 
 #[tokio::test]
+async fn late_policy_fetch_does_not_restart_the_desktop_tunnel_after_stop() {
+    let fixture = coordinator_fixture(capabilities(TunnelPlatform::Linux, None, true, false));
+    fixture
+        .core
+        .synchronize_split_tunnel(1_000, true)
+        .await
+        .unwrap();
+    fixture
+        .core
+        .start(
+            ConnectOptions {
+                layer: Layer::Tic,
+                tic_connection_mode: TicConnectionMode::Personal,
+                route_mode: RouteMode::ViaTak,
+                egress_mode: EgressMode::Ipv4,
+                probes: Vec::new(),
+                allow_alternate: true,
+            },
+            1_010,
+        )
+        .await
+        .unwrap();
+    let mut changed = policy(SplitTunnelMode::ExcludeSelected);
+    changed.revision = 8;
+    changed.policy_hash = format!("sha256:{}", "e".repeat(64));
+    changed.excluded_ipv4_cidrs = vec!["198.51.100.0/24".into()];
+    fixture.api.set_policy(changed.clone());
+    fixture.api.set_revision(8, changed.force_revision);
+    fixture.api.block_policy.store(true, Ordering::SeqCst);
+    let sync = fixture.core.synchronize_split_tunnel(1_300, true);
+    tokio::pin!(sync);
+    tokio::select! {
+        _ = fixture.api.policy_entered.notified() => (),
+        _ = &mut sync => panic!("policy fetch was not blocked"),
+    }
+    // The native Stop can finish before
+    // Core reconciles its Connected projection.
+    fixture.core.signal_start_cancellation();
+    *fixture.tunnel.status.lock().unwrap() = TunnelStatus::Stopped;
+    fixture.api.policy_release.notify_one();
+    assert_eq!(
+        sync.await.unwrap(),
+        SplitTunnelSyncOutcome::Updated { reconnected: false }
+    );
+    assert_eq!(fixture.tunnel.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *fixture.tunnel.status.lock().unwrap(),
+        TunnelStatus::Stopped
+    );
+    assert_eq!(
+        fixture.split_store.load().unwrap().cached_policy,
+        Some(changed)
+    );
+}
+
+#[tokio::test]
 async fn failed_reapply_and_failed_rollback_leave_the_tunnel_stopped() {
     let fixture = coordinator_fixture(android_35_capabilities());
     fixture
@@ -2724,6 +2826,277 @@ async fn settings_save_reports_apply_and_rollback_failures() {
             Some(expected_code)
         );
     }
+}
+
+#[tokio::test]
+async fn address_rule_edits_return_saved_list_even_when_live_application_fails() {
+    let fixture = coordinator_fixture(android_35_capabilities());
+    fixture
+        .core
+        .synchronize_split_tunnel(900, true)
+        .await
+        .unwrap();
+    fixture
+        .core
+        .start(ConnectOptions::android_default(), 1_000)
+        .await
+        .unwrap();
+    let mut policy = policy(SplitTunnelMode::ExcludeSelected);
+    policy.format_version = 2;
+    policy.address_revision = 1;
+    policy.policy_hash = format!("sha256:{}", "b".repeat(64));
+    policy.address_rules = vec![SplitTunnelAddressRule {
+        id: 42,
+        scope: SplitTunnelAddressRuleScope::ThisDevice,
+        kind: SplitTunnelAddressRuleKind::Domain,
+        value: "unresolved-address-rule.invalid".into(),
+    }];
+    fixture.api.set_policy(policy.clone());
+    let result = fixture
+        .core
+        .add_split_tunnel_address_rule(
+            &SplitTunnelAddressRuleUpdate {
+                value: policy.address_rules[0].value.clone(),
+                scope: SplitTunnelAddressRuleScope::ThisDevice,
+            },
+            1_100,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.policy, policy);
+    assert!(
+        matches!(result.apply_issue, Some(CoreError::SplitTunnel(code))
+        if code == "split_tunnel_domain_resolution_unavailable")
+    );
+    assert_eq!(
+        fixture.core.saved_split_tunnel_policy().await.unwrap(),
+        Some(policy.clone())
+    );
+    assert_eq!(fixture.tunnel.stops.load(Ordering::SeqCst), 0);
+
+    // A simultaneous panel policy change also requires native replacement on removal.
+    policy.address_rules.clear();
+    policy.address_revision = 2;
+    policy.policy_hash = format!("sha256:{}", "c".repeat(64));
+    policy.exclude_local_networks = false;
+    fixture.api.set_policy(policy.clone());
+    fixture.tunnel.fail_next_stops.store(1, Ordering::SeqCst);
+    let removed = fixture
+        .core
+        .remove_split_tunnel_address_rule(42, SplitTunnelAddressRuleScope::ThisDevice, 1_101)
+        .await
+        .unwrap();
+    assert!(removed.policy.address_rules.is_empty());
+    assert!(
+        matches!(removed.apply_issue, Some(CoreError::SplitTunnel(code))
+        if code == "split_tunnel_stop_failed")
+    );
+    assert_eq!(
+        fixture.core.saved_split_tunnel_policy().await.unwrap(),
+        Some(policy)
+    );
+    assert_eq!(fixture.tunnel.stops.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.api.policy_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.api.revision_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn first_desktop_address_edit_persists_the_panel_revision_without_polling() {
+    for platform in [TunnelPlatform::Macos, TunnelPlatform::Linux] {
+        let fixture = coordinator_fixture(capabilities(platform, None, true, false));
+        let mut policy = policy(SplitTunnelMode::ExcludeSelected);
+        policy.format_version = 2;
+        policy.address_revision = 15;
+        policy.address_rules = vec![SplitTunnelAddressRule {
+            id: 42,
+            scope: SplitTunnelAddressRuleScope::AllDevices,
+            kind: SplitTunnelAddressRuleKind::Ipv4,
+            value: "192.0.2.1".into(),
+        }];
+        fixture.api.set_policy(policy.clone());
+        let result = fixture
+            .core
+            .add_split_tunnel_address_rule(
+                &SplitTunnelAddressRuleUpdate {
+                    value: "192.0.2.1".into(),
+                    scope: SplitTunnelAddressRuleScope::AllDevices,
+                },
+                1_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.policy, policy);
+        assert!(result.apply_issue.is_none());
+        assert_eq!(
+            fixture
+                .split_store
+                .load()
+                .unwrap()
+                .observed_panel_revision
+                .unwrap()
+                .address_revision,
+            15
+        );
+        assert_eq!(fixture.api.revision_calls.load(Ordering::SeqCst), 0);
+        fixture.core.sign_out().await.unwrap();
+        assert!(matches!(
+            fixture.core.saved_split_tunnel_policy().await,
+            Err(CoreError::SignedOut)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn logout_during_an_address_edit_discards_the_old_accounts_panel_response() {
+    let fixture = Arc::new(coordinator_fixture(android_35_capabilities()));
+    fixture.api.block_address_edit.store(true, Ordering::SeqCst);
+    let worker = fixture.clone();
+    let edit = tokio::spawn(async move {
+        worker
+            .core
+            .add_split_tunnel_address_rule(
+                &SplitTunnelAddressRuleUpdate {
+                    value: "example.test".into(),
+                    scope: SplitTunnelAddressRuleScope::ThisDevice,
+                },
+                1_000,
+            )
+            .await
+    });
+    fixture.api.address_edit_entered.notified().await;
+    fixture.core.sign_out().await.unwrap();
+    fixture.api.address_edit_release.notify_one();
+    assert!(matches!(
+        edit.await.unwrap(),
+        Err(CoreError::StartCancelled)
+    ));
+    assert!(fixture.split_store.load().unwrap().cached_policy.is_none());
+}
+
+#[tokio::test]
+async fn stop_then_start_uses_an_address_deletion_committed_before_stop() {
+    let fixture = Arc::new(coordinator_fixture(capabilities(
+        TunnelPlatform::Linux,
+        None,
+        true,
+        false,
+    )));
+    let mut original = policy(SplitTunnelMode::ExcludeSelected);
+    original.format_version = 2;
+    original.address_revision = 1;
+    original.address_rules = vec![SplitTunnelAddressRule {
+        id: 42,
+        scope: SplitTunnelAddressRuleScope::ThisDevice,
+        kind: SplitTunnelAddressRuleKind::Ipv4,
+        value: "203.0.113.19".into(),
+    }];
+    fixture.api.set_policy(original.clone());
+    fixture
+        .core
+        .synchronize_split_tunnel(900, true)
+        .await
+        .unwrap();
+    fixture
+        .core
+        .start(ConnectOptions::android_default(), 1000)
+        .await
+        .unwrap();
+    assert!(fixture.tunnel.options.lock().unwrap()[0]
+        .excluded_ipv4_cidrs
+        .iter()
+        .any(|net| net == "203.0.113.19/32"));
+
+    let mut committed = original;
+    committed.address_revision += 1;
+    committed.policy_hash = format!("sha256:{}", "d".repeat(64));
+    committed.address_rules.clear();
+    fixture.api.block_address_edit.store(true, Ordering::SeqCst);
+    let active_edit = fixture.clone();
+    let edit = tokio::spawn(async move {
+        active_edit
+            .core
+            .remove_split_tunnel_address_rule(42, SplitTunnelAddressRuleScope::ThisDevice, 1001)
+            .await
+    });
+    fixture.api.address_edit_entered.notified().await;
+    // The panel has committed the change. Only its response is delayed.
+    fixture.api.set_policy(committed.clone());
+    let mut stop = Box::pin(fixture.core.stop_locally());
+    tokio::select! {
+        biased;
+        _ = &mut stop => panic!("Stop should wait for the in-flight policy command"),
+        _ = std::future::ready(()) => (),
+    }
+    fixture.api.address_edit_release.notify_one();
+    assert!(matches!(
+        edit.await.unwrap(),
+        Err(CoreError::StartCancelled)
+    ));
+    stop.await.unwrap();
+    assert_eq!(fixture.tunnel.starts.load(Ordering::SeqCst), 1);
+
+    fixture.api.stop_succeeds.store(true, Ordering::SeqCst);
+    fixture.core.complete_pending_stop().await.unwrap();
+    fixture
+        .core
+        .start(ConnectOptions::android_default(), 1002)
+        .await
+        .unwrap();
+    assert!(!fixture.tunnel.options.lock().unwrap()[1]
+        .excluded_ipv4_cidrs
+        .iter()
+        .any(|net| net == "203.0.113.19/32"));
+    assert_eq!(
+        fixture.split_store.load().unwrap().cached_policy,
+        Some(committed)
+    );
+}
+
+#[tokio::test]
+async fn invalid_or_unconfirmed_address_edits_never_return_a_saved_list() {
+    let fixture = coordinator_fixture(android_35_capabilities());
+    let request = |value: &str| SplitTunnelAddressRuleUpdate {
+        value: value.into(),
+        scope: SplitTunnelAddressRuleScope::ThisDevice,
+    };
+    assert!(
+        matches!(fixture.core.add_split_tunnel_address_rule(&request("ftp://example.test"), 1_000).await,
+        Err(CoreError::SplitTunnel(code)) if code == "split_tunnel_address_rule_invalid")
+    );
+    assert!(
+        matches!(fixture.core.remove_split_tunnel_address_rule(0, SplitTunnelAddressRuleScope::ThisDevice, 1_000).await,
+        Err(CoreError::SplitTunnel(code)) if code == "split_tunnel_address_rule_invalid")
+    );
+    fixture.api.online.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        fixture
+            .core
+            .add_split_tunnel_address_rule(&request("example.test"), 1_001)
+            .await,
+        Err(CoreError::Api(CoreApiError::Retryable))
+    ));
+    assert!(fixture.split_store.load().unwrap().cached_policy.is_none());
+}
+
+#[tokio::test]
+async fn an_address_mutation_with_a_failed_cache_write_returns_storage_error() {
+    let fixture = coordinator_fixture(android_35_capabilities());
+    let store = Arc::new(FailingSplitTunnelStore::default());
+    store.fail_saves.store(true, Ordering::SeqCst);
+    let core = support::core_with_split(
+        fixture.api.clone(),
+        fixture.secret_store.clone(),
+        store.clone(),
+        fixture.tunnel.clone(),
+        fixture.logger.clone(),
+    );
+    assert!(matches!(
+        core.remove_split_tunnel_address_rule(42, SplitTunnelAddressRuleScope::ThisDevice, 1_000)
+            .await,
+        Err(CoreError::Storage)
+    ));
+    assert!(store.load().unwrap().cached_policy.is_none());
+    assert!(fixture.api.apply_results.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -3494,6 +3867,55 @@ async fn detector_cancellation_storage_failure_has_no_cleanup_side_effect_before
 }
 
 #[tokio::test]
+#[cfg(not(target_os = "android"))]
+async fn network_restart_for_a_new_session_retires_the_stale_singleton() {
+    let fixture = coordinator_fixture(capabilities(TunnelPlatform::Linux, None, true, false));
+    fixture
+        .core
+        .synchronize_split_tunnel(1_000, false)
+        .await
+        .unwrap();
+    fixture
+        .tunnel
+        .set_fingerprints(["network-a", "network-b", "network-b"]);
+    let attempt = fixture
+        .core
+        .desktop_connection_intent_attempt_guarded_with_compensation(
+            ConnectOptions::android_default(),
+            1_010,
+            false,
+            fixture.core.start_cancellation_epoch(),
+            &|| true,
+        )
+        .await
+        .unwrap();
+    let mut compensation = attempt.compensation.unwrap();
+    let mut successor = attempt.connection;
+    successor.session_id = Some("33333333-3333-4333-8333-333333333333".into());
+    fixture.api.set_bootstrap_connection(successor.clone());
+    fixture.core.bootstrap_without_refresh(1_020).await.unwrap();
+    assert_eq!(
+        fixture.core.poll_physical_network(1_100).await.unwrap(),
+        PhysicalNetworkPollOutcome::ChangePending
+    );
+    assert_eq!(
+        fixture.core.poll_physical_network(1_130).await.unwrap(),
+        PhysicalNetworkPollOutcome::Reconnected
+    );
+    fixture
+        .core
+        .compensate_stale_connection_intent_result(&mut compensation)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.tunnel.status().await.unwrap(),
+        TunnelStatus::Running
+    );
+    assert_eq!(fixture.core.state().await.connection, Some(successor));
+    assert_eq!(fixture.api.stop_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn confirmed_desktop_network_change_restarts_only_the_local_tunnel() {
     let fixture = coordinator_fixture(capabilities(TunnelPlatform::Linux, None, true, false));
     fixture
@@ -3883,6 +4305,7 @@ async fn background_start_with_stale_working_policy_applies_first_settings_save(
             })
             .unwrap();
         let running = Connection {
+            async_stop_v1: false,
             lease_id: "11111111-1111-4111-8111-111111111111".into(),
             session_id: None,
             pool_id: None,
@@ -5638,6 +6061,7 @@ async fn background_start_bootstrap_recovers_configuration_and_reapplies_policy(
         let running = Connection {
             lease_id: "11111111-1111-4111-8111-111111111111".to_string(),
             session_id: None,
+            async_stop_v1: false,
             pool_id: None,
             layer: Layer::Tic,
             transport_protocol: Default::default(),
@@ -5732,6 +6156,12 @@ async fn windows_without_policy_keeps_lan_and_defers_late_policy_until_next_star
         fixture.core.split_tunnel_warning().await.as_deref(),
         Some("split_tunnel_local_only")
     );
+
+    assert!(!fixture
+        .core
+        .split_tunnel_settings_require_reconnect(&same_split_settings())
+        .await
+        .unwrap());
 
     fixture.api.policy_online.store(true, Ordering::SeqCst);
     for now in [1_001, 1_301] {
@@ -6079,12 +6509,24 @@ struct CoordinatorTunnel {
     block_owned_policy: AtomicBool,
     owned_policy_entered: Notify,
     owned_policy_release: Notify,
+    #[cfg(target_os = "macos")]
+    native_restart_stop_queue: tokio::sync::Mutex<()>,
+    #[cfg(target_os = "macos")]
+    native_restart_stop_entered: Notify,
+    #[cfg(target_os = "macos")]
+    native_wake_stamp: Mutex<Option<i64>>,
+    block_restart_stop: AtomicBool,
+    restart_stop_entered: Notify,
+    restart_stop_release: Notify,
     restart_starts: AtomicUsize,
     block_restart: AtomicBool,
     restart_release: Notify,
     options: Mutex<Vec<TunnelOptions>>,
     start_metadata: Mutex<Vec<(Option<QuickConnection>, QuickReconnect)>>,
     status: Mutex<TunnelStatus>,
+    block_next_status: AtomicBool,
+    status_entered: Notify,
+    status_release: Notify,
     fail_next_status: AtomicBool,
     fingerprints: Mutex<VecDeque<String>>,
     fingerprint_calls: AtomicUsize,
@@ -6161,12 +6603,40 @@ impl TunnelController for CoordinatorTunnel {
         self.start(request).await
     }
 
-    async fn stop_for_restart(&self) -> Result<(), TunnelError> {
-        if self.preserve_restart_intent.load(Ordering::SeqCst) {
-            Ok(())
-        } else {
-            self.stop().await
+    #[cfg(target_os = "macos")]
+    async fn stop_if_unowned_guarded(
+        &self,
+        mut guard: nelomai_client_tunnel::WakeDispatchGuard,
+    ) -> Result<(), TunnelError> {
+        let allowed = guard
+            .take_cancellation()
+            .expect("queued Stop must be revocable before dispatch");
+        self.native_restart_stop_entered.notify_one();
+        tokio::select! {
+            _ = allowed => return Err(TunnelError::Backend(nelomai_client_tunnel::WAKE_DISPATCH_DEFERRED.into())),
+            _ = self.native_restart_stop_queue.lock() => {}
         }
+        let current = *self.native_wake_stamp.lock().unwrap();
+        if !guard.is_current() || (current.is_some() && current != guard.wake_stamp()) {
+            return Err(TunnelError::Backend(
+                nelomai_client_tunnel::WAKE_DISPATCH_DEFERRED.into(),
+            ));
+        }
+        if self.independent_native_owner.load(Ordering::SeqCst) {
+            return Err(TunnelError::Backend("runtime_v2_owned".into()));
+        }
+        self.stop_for_restart().await
+    }
+
+    async fn stop_for_restart(&self) -> Result<(), TunnelError> {
+        if !self.preserve_restart_intent.load(Ordering::SeqCst) {
+            self.stop().await?;
+        }
+        if self.block_restart_stop.load(Ordering::SeqCst) {
+            self.restart_stop_entered.notify_one();
+            self.restart_stop_release.notified().await;
+        }
+        Ok(())
     }
 
     async fn start(&self, request: TunnelStartRequest) -> Result<(), TunnelError> {
@@ -6219,7 +6689,12 @@ impl TunnelController for CoordinatorTunnel {
         if self.fail_next_status.swap(false, Ordering::SeqCst) {
             return Err(TunnelError::Backend("test_status_failed".to_string()));
         }
-        Ok(*self.status.lock().unwrap())
+        let status = *self.status.lock().unwrap();
+        if self.block_next_status.swap(false, Ordering::SeqCst) {
+            self.status_entered.notify_one();
+            self.status_release.notified().await;
+        }
+        Ok(status)
     }
 
     async fn physical_network_fingerprint(&self) -> Result<Option<String>, TunnelError> {
@@ -6251,8 +6726,14 @@ impl TunnelController for CoordinatorTunnel {
 }
 
 struct CoordinatorApi {
+    block_address_edit: AtomicBool,
+    address_edit_entered: Notify,
+    address_edit_release: Notify,
     online: AtomicBool,
     policy_online: AtomicBool,
+    block_policy: AtomicBool,
+    policy_entered: Notify,
+    policy_release: Notify,
     revision: Mutex<SplitTunnelRevision>,
     policy: Mutex<SplitTunnelPolicy>,
     revision_calls: AtomicUsize,
@@ -6271,8 +6752,14 @@ struct CoordinatorApi {
 impl CoordinatorApi {
     fn new() -> Self {
         Self {
+            block_address_edit: AtomicBool::new(false),
+            address_edit_entered: Notify::new(),
+            address_edit_release: Notify::new(),
             online: AtomicBool::new(true),
             policy_online: AtomicBool::new(true),
+            block_policy: AtomicBool::new(false),
+            policy_entered: Notify::new(),
+            policy_release: Notify::new(),
             revision: Mutex::new(SplitTunnelRevision {
                 enabled: true,
                 revision: 7,
@@ -6380,6 +6867,7 @@ impl CoreApi for CoordinatorApi {
             connection: Connection {
                 lease_id: "11111111-1111-4111-8111-111111111111".to_string(),
                 session_id: None,
+                async_stop_v1: false,
                 pool_id: None,
                 layer: request.layer,
                 transport_protocol: Default::default(),
@@ -6421,6 +6909,7 @@ impl CoreApi for CoordinatorApi {
             connection: Connection {
                 lease_id: request.lease_id.clone(),
                 session_id: None,
+                async_stop_v1: false,
                 pool_id: None,
                 layer: Layer::Tic,
                 transport_protocol: Default::default(),
@@ -6469,6 +6958,10 @@ impl CoreApi for CoordinatorApi {
             return Err(CoreApiError::Retryable);
         }
         self.policy_calls.fetch_add(1, Ordering::SeqCst);
+        if self.block_policy.load(Ordering::SeqCst) {
+            self.policy_entered.notify_one();
+            self.policy_release.notified().await;
+        }
         Ok(self.policy.lock().unwrap().clone())
     }
 
@@ -6479,6 +6972,33 @@ impl CoreApi for CoordinatorApi {
     ) -> Result<SplitTunnelPolicy, CoreApiError> {
         self.available()?;
         self.settings_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.policy.lock().unwrap().clone())
+    }
+
+    async fn add_split_tunnel_address_rule(
+        &self,
+        _token: &AccessSnapshot,
+        _request: &SplitTunnelAddressRuleUpdate,
+    ) -> Result<SplitTunnelPolicy, CoreApiError> {
+        self.available()?;
+        if self.block_address_edit.load(Ordering::SeqCst) {
+            self.address_edit_entered.notify_one();
+            self.address_edit_release.notified().await;
+        }
+        Ok(self.policy.lock().unwrap().clone())
+    }
+
+    async fn remove_split_tunnel_address_rule(
+        &self,
+        _token: &AccessSnapshot,
+        _rule_id: i64,
+        _scope: SplitTunnelAddressRuleScope,
+    ) -> Result<SplitTunnelPolicy, CoreApiError> {
+        self.available()?;
+        if self.block_address_edit.load(Ordering::SeqCst) {
+            self.address_edit_entered.notify_one();
+            self.address_edit_release.notified().await;
+        }
         Ok(self.policy.lock().unwrap().clone())
     }
 
@@ -6506,5 +7026,1024 @@ impl CoreApi for CoordinatorApi {
 impl support::TestAuthApi for CoordinatorApi {
     async fn refresh(&self, _refresh_token: &str) -> Result<TokenResponse, CoreApiError> {
         Err(CoreApiError::Retryable)
+    }
+}
+
+#[tokio::test]
+#[cfg(not(target_os = "android"))]
+async fn pending_stop_observation_does_not_claim_a_desktop_local_restart() {
+    let fixture = Arc::new(restart_metadata_fixture(EgressMode::PreferIpv6).await);
+    let connection = fixture.core.state().await.connection.unwrap();
+    fixture
+        .tunnel
+        .block_restart_stop
+        .store(true, Ordering::SeqCst);
+    let recovery = tokio::spawn({
+        let fixture = fixture.clone();
+        let lease_id = connection.lease_id.clone();
+        async move {
+            fixture
+                .core
+                .recover_stalled_data_plane(&lease_id, StalledDataPlaneRecovery::RestartLocalTunnel)
+                .await
+        }
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        fixture.tunnel.restart_stop_entered.notified(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fixture.tunnel.status().await.unwrap(),
+        TunnelStatus::Stopped
+    );
+    let observed = fixture.core.state().await;
+    fixture.tunnel.restart_stop_release.notify_one();
+    assert_eq!(
+        recovery.await.unwrap().unwrap(),
+        StalledDataPlaneRecoveryOutcome::Reconnected
+    );
+    assert_eq!(observed.phase, Phase::Connected);
+    assert_eq!(observed.connection, Some(connection));
+    assert_eq!(fixture.core.state().await.phase, Phase::Connected);
+    assert_eq!(fixture.tunnel.stops.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.api.stop_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+#[cfg(not(target_os = "android"))]
+async fn delayed_stop_observation_neither_blocks_nor_overwrites_desktop_restart() {
+    let fixture = Arc::new(restart_metadata_fixture(EgressMode::PreferIpv6).await);
+    let connection = fixture.core.state().await.connection.unwrap();
+    *fixture.tunnel.status.lock().unwrap() = TunnelStatus::Stopped;
+    fixture
+        .tunnel
+        .block_next_status
+        .store(true, Ordering::SeqCst);
+    let poll = tokio::spawn({
+        let fixture = fixture.clone();
+        async move { fixture.core.state().await }
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        fixture.tunnel.status_entered.notified(),
+    )
+    .await
+    .unwrap();
+    let recovery = fixture
+        .core
+        .recover_stalled_data_plane(
+            &connection.lease_id,
+            StalledDataPlaneRecovery::RestartLocalTunnel,
+        )
+        .await;
+    fixture.tunnel.status_release.notify_one();
+    let observed = poll.await.unwrap();
+    assert_eq!(
+        recovery.unwrap(),
+        StalledDataPlaneRecoveryOutcome::Reconnected
+    );
+    assert_eq!(observed.phase, Phase::Connected);
+    assert_eq!(observed.connection, Some(connection));
+    assert_eq!(
+        fixture.tunnel.status().await.unwrap(),
+        TunnelStatus::Running
+    );
+    assert_eq!(fixture.api.stop_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn recovery_after_reopen_keeps_revoked_exclusion_out_macos() {
+    recovery_after_reopen_helper(TunnelPlatform::Macos).await;
+}
+
+#[tokio::test]
+async fn recovery_after_reopen_keeps_revoked_exclusion_out_linux() {
+    recovery_after_reopen_helper(TunnelPlatform::Linux).await;
+}
+
+async fn recovery_after_reopen_helper(platform: TunnelPlatform) {
+    let fixture = coordinator_fixture(TunnelCapabilities {
+        platform,
+        address_split_tunnel: true,
+        ..Default::default()
+    });
+    let revoked = "203.0.113.9/32";
+    let mut previous = policy(SplitTunnelMode::ExcludeSelected);
+    previous.exclude_local_networks = false;
+    previous.excluded_ipv4_cidrs = vec![revoked.into()];
+    let mut current = previous.clone();
+    current.revision += 1;
+    current.policy_hash = format!("sha256:{}", "b".repeat(64));
+    current.excluded_ipv4_cidrs.clear();
+    fixture.api.set_policy(current.clone());
+    fixture
+        .split_store
+        .save(&StoredSplitTunnelState {
+            cached_policy: Some(current.clone()),
+            previous_working_policy: Some(previous.clone()),
+            working_policy_hash: Some(previous.policy_hash),
+            failed_policy_hash: Some(current.policy_hash),
+            observed_panel_revision: Some(SplitTunnelRevision {
+                enabled: current.enabled,
+                revision: current.revision,
+                force_revision: current.force_revision,
+                address_revision: current.address_revision,
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let connection = fixture
+        .core
+        .start(ConnectOptions::android_default(), 1_000)
+        .await
+        .unwrap();
+    assert!(fixture
+        .tunnel
+        .options
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .excluded_ipv4_cidrs
+        .is_empty());
+    fixture.api.set_bootstrap_connection(connection.clone());
+
+    let local = nelomai_client_core::CoreLocalStop::new(fixture.tunnel.clone());
+    let reopened = ClientCore::with_split_tunnel_store(
+        fixture.api.clone(),
+        Arc::new(support::LegacyRuntime::new(fixture.secret_store.clone())),
+        fixture.split_store.clone(),
+        Arc::new(support::TestOwner::new(
+            fixture.api.clone(),
+            fixture.secret_store.clone(),
+            local.clone(),
+        )),
+        local,
+        fixture.logger.clone(),
+    );
+    reopened.bootstrap(1_050).await.unwrap();
+    assert_eq!(reopened.state().await.phase, Phase::Connected);
+    assert_eq!(
+        reopened
+            .recover_stalled_data_plane(
+                &connection.lease_id,
+                StalledDataPlaneRecovery::RestartLocalTunnel
+            )
+            .await
+            .unwrap(),
+        StalledDataPlaneRecoveryOutcome::Reconnected,
+    );
+    let dispatched = fixture.tunnel.options.lock().unwrap();
+    assert!(
+        !dispatched
+            .last()
+            .unwrap()
+            .excluded_ipv4_cidrs
+            .iter()
+            .any(|cidr| cidr == revoked),
+        "recovery after reopen dispatched the revoked CIDR {revoked}: {dispatched:?}"
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn recovery_filters_an_obsolete_running_plan_before_native_restart() {
+    let fixture = coordinator_fixture(TunnelCapabilities {
+        platform: TunnelPlatform::Macos,
+        address_split_tunnel: true,
+        ..Default::default()
+    });
+    let revoked = "203.0.113.9/32";
+    let mut previous = policy(SplitTunnelMode::ExcludeSelected);
+    previous.excluded_ipv4_cidrs = vec![revoked.into()];
+    fixture.api.set_policy(previous.clone());
+    fixture
+        .core
+        .synchronize_split_tunnel(900, true)
+        .await
+        .unwrap();
+    let connection = fixture
+        .core
+        .start(ConnectOptions::android_default(), 1_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .tunnel
+            .options
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .excluded_ipv4_cidrs,
+        [revoked]
+    );
+
+    let mut current = previous;
+    current.revision += 1;
+    current.policy_hash = format!("sha256:{}", "b".repeat(64));
+    current.excluded_ipv4_cidrs.clear();
+    fixture
+        .api
+        .set_revision(current.revision, current.force_revision);
+    fixture.api.set_policy(current);
+    fixture.api.policy_online.store(false, Ordering::SeqCst);
+    assert_eq!(
+        fixture
+            .core
+            .synchronize_split_tunnel(1_050, true)
+            .await
+            .unwrap(),
+        SplitTunnelSyncOutcome::CachedOffline
+    );
+    assert_eq!(
+        fixture
+            .core
+            .recover_stalled_data_plane(
+                &connection.lease_id,
+                StalledDataPlaneRecovery::RestartLocalTunnel
+            )
+            .await
+            .unwrap(),
+        StalledDataPlaneRecoveryOutcome::Reconnected
+    );
+    assert!(fixture
+        .tunnel
+        .options
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .excluded_ipv4_cidrs
+        .is_empty());
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn failed_policy_apply_does_not_restore_revoked_exclusion_macos() {
+    assert_safe_policy_apply_rollback(TunnelPlatform::Macos).await;
+}
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn failed_policy_apply_does_not_restore_revoked_exclusion_linux() {
+    assert_safe_policy_apply_rollback(TunnelPlatform::Linux).await;
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn assert_safe_policy_apply_rollback(platform: TunnelPlatform) {
+    let fixture = coordinator_fixture(TunnelCapabilities {
+        platform,
+        address_split_tunnel: true,
+        ..Default::default()
+    });
+    let revoked = "203.0.113.9/32";
+    let mut original = policy(SplitTunnelMode::ExcludeSelected);
+    original.format_version = 2;
+    original.excluded_ipv4_cidrs = vec![revoked.into()];
+    original.address_rules = vec![SplitTunnelAddressRule {
+        id: 1,
+        scope: SplitTunnelAddressRuleScope::ThisDevice,
+        kind: SplitTunnelAddressRuleKind::Domain,
+        value: "cached.invalid".into(),
+    }];
+    fixture
+        .api
+        .set_revision(original.revision, original.force_revision);
+    fixture.api.set_policy(original.clone());
+    fixture
+        .core
+        .synchronize_split_tunnel(900, true)
+        .await
+        .unwrap();
+    let mut stored = fixture.split_store.load().unwrap();
+    stored.domain_resolutions = vec![StoredSplitTunnelDomainResolution {
+        domain: "cached.invalid".into(),
+        ipv4_cidrs: vec!["198.51.100.10/32".into()],
+        resolved_at_unix: 900,
+    }];
+    fixture.split_store.save(&stored).unwrap();
+    let running = fixture
+        .core
+        .start(ConnectOptions::android_default(), 1_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .tunnel
+            .options
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .excluded_ipv4_cidrs,
+        ["198.51.100.10/32", revoked]
+    );
+    let initially_applied = fixture.split_store.load().unwrap();
+    assert_eq!(
+        initially_applied.working_policy_hash,
+        Some(original.policy_hash.clone())
+    );
+    assert_eq!(
+        initially_applied.working_policy_revision.unwrap().revision,
+        original.revision
+    );
+
+    let mut new = original;
+    new.revision += 1;
+    new.policy_hash = format!("sha256:{}", "b".repeat(64));
+    new.excluded_ipv4_cidrs.clear();
+    new.address_rules.clear();
+    fixture.api.set_revision(new.revision, new.force_revision);
+    fixture.api.set_policy(new.clone());
+    fixture.tunnel.fail_next_starts.store(1, Ordering::SeqCst);
+    assert_eq!(
+        fixture
+            .core
+            .synchronize_split_tunnel(1_050, true)
+            .await
+            .unwrap(),
+        SplitTunnelSyncOutcome::Updated { reconnected: true }
+    );
+
+    let saved = fixture.split_store.load().unwrap();
+    assert_eq!(
+        saved.observed_panel_revision.unwrap().revision,
+        new.revision
+    );
+    assert_eq!(saved.cached_policy, Some(new.clone()));
+    assert_eq!(saved.failed_policy_hash, Some(new.policy_hash));
+    assert!(saved.working_policy_hash.is_none());
+    assert!(saved.working_policy_revision.is_none());
+    assert!(saved.previous_working_policy.is_none());
+    assert!(saved.domain_resolutions.is_empty());
+    let state = fixture.core.state().await;
+    assert_eq!(state.phase, Phase::Connected);
+    assert_eq!(state.connection, Some(running));
+    assert_eq!(
+        fixture.core.split_tunnel_warning().await.as_deref(),
+        Some("split_tunnel_default_routes_restored")
+    );
+    assert_eq!(fixture.tunnel.starts.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        fixture.tunnel.options.lock().unwrap().last(),
+        Some(&TunnelOptions::default())
+    );
+    let results = fixture.api.apply_results.lock().unwrap();
+    let failed = results.last().unwrap();
+    assert_eq!(failed.status, SplitTunnelApplyStatus::Failed);
+    assert_eq!(
+        failed.error_code.as_deref(),
+        Some("split_tunnel_default_routes_restored")
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn equivalent_desktop_policy_preserves_routes_during_automatic_restart() {
+    for platform in [TunnelPlatform::Macos, TunnelPlatform::Linux] {
+        let fixture = coordinator_fixture(capabilities(platform, None, true, false));
+        let old = policy(SplitTunnelMode::ExcludeSelected);
+        fixture.api.set_policy(old.clone());
+        fixture
+            .core
+            .synchronize_split_tunnel(900, true)
+            .await
+            .unwrap();
+        let connection = fixture
+            .core
+            .start(ConnectOptions::android_default(), 1000)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture
+                .tunnel
+                .options
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .excluded_ipv4_cidrs,
+            old.excluded_ipv4_cidrs
+        );
+        let mut new = old.clone();
+        new.revision += 1;
+        new.policy_hash = format!("sha256:{}", "b".repeat(64));
+        new.selected_packages = vec!["com.example.chat".to_string()]; // Changes the policy, not desktop routes.
+        fixture.api.set_revision(new.revision, new.force_revision);
+        fixture.api.set_policy(new.clone());
+        assert_eq!(
+            fixture
+                .core
+                .synchronize_split_tunnel(1100, true)
+                .await
+                .unwrap(),
+            SplitTunnelSyncOutcome::Updated { reconnected: false }
+        );
+        assert_eq!(
+            fixture.split_store.load().unwrap().working_policy_hash,
+            Some(new.policy_hash)
+        );
+        assert_eq!(
+            fixture
+                .core
+                .recover_stalled_data_plane(
+                    &connection.lease_id,
+                    StalledDataPlaneRecovery::RestartLocalTunnel
+                )
+                .await
+                .unwrap(),
+            StalledDataPlaneRecoveryOutcome::Reconnected
+        );
+        assert_eq!(
+            fixture
+                .tunnel
+                .options
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .excluded_ipv4_cidrs,
+            old.excluded_ipv4_cidrs,
+            "valid exclusions were dropped on {platform:?}"
+        );
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test]
+async fn first_save_on_legacy_cache_does_not_restore_revoked_bypass() {
+    let fixture = coordinator_fixture(capabilities(TunnelPlatform::Macos, None, true, false));
+    let old = policy(SplitTunnelMode::ExcludeSelected);
+    fixture
+        .split_store
+        .save(&StoredSplitTunnelState {
+            cached_policy: Some(old.clone()),
+            working_policy_hash: Some(old.policy_hash.clone()),
+            last_full_sync_unix: Some(900),
+            last_revision_check_unix: Some(900),
+            ..Default::default()
+        })
+        .unwrap();
+    let _connection = fixture
+        .core
+        .start(ConnectOptions::android_default(), 1_000)
+        .await
+        .unwrap();
+    assert!(fixture
+        .split_store
+        .load()
+        .unwrap()
+        .observed_panel_revision
+        .is_none());
+    let mut new = old.clone();
+    new.revision += 1;
+    new.policy_hash = format!("sha256:{}", "b".repeat(64));
+    new.excluded_ipv4_cidrs.clear();
+    new.exclude_local_networks = false;
+    fixture.api.set_policy(new.clone());
+    fixture.tunnel.fail_next_starts.store(1, Ordering::SeqCst);
+    assert!(fixture
+        .core
+        .save_split_tunnel_settings(
+            &SplitTunnelSettingsUpdate {
+                mode: new.mode,
+                exclude_local_networks: false,
+                selected_packages: vec![],
+            },
+            1_050
+        )
+        .await
+        .is_err());
+    assert_eq!(fixture.split_store.load().unwrap().cached_policy, Some(new));
+    assert!(fixture.tunnel.options.lock().unwrap().last().unwrap().excluded_ipv4_cidrs.is_empty(),
+        "an old policy bypass was reinstalled although the successful settings response already revoked it");
+}
+
+#[tokio::test]
+async fn ordinary_save_requires_reconnect_confirmation_when_cache_is_superseded() {
+    let fixture = coordinator_fixture(capabilities(TunnelPlatform::Macos, None, true, false));
+    let old = policy(SplitTunnelMode::ExcludeSelected);
+    fixture.api.set_policy(old.clone());
+    fixture
+        .core
+        .synchronize_split_tunnel(900, true)
+        .await
+        .unwrap();
+    fixture
+        .core
+        .start(ConnectOptions::android_default(), 1_000)
+        .await
+        .unwrap();
+    let mut new = old;
+    new.revision += 1;
+    new.policy_hash = format!("sha256:{}", "b".repeat(64));
+    new.exclude_local_networks = false;
+    new.excluded_ipv4_cidrs.clear();
+    fixture.api.set_revision(new.revision, new.force_revision);
+    fixture.api.set_policy(new.clone());
+    fixture.api.policy_online.store(false, Ordering::SeqCst);
+    assert_eq!(
+        fixture
+            .core
+            .synchronize_split_tunnel(1_050, true)
+            .await
+            .unwrap(),
+        SplitTunnelSyncOutcome::CachedOffline
+    );
+    fixture.api.policy_online.store(true, Ordering::SeqCst);
+    let request = SplitTunnelSettingsUpdate {
+        mode: new.mode,
+        exclude_local_networks: false,
+        selected_packages: vec![],
+    };
+    let warned = fixture
+        .core
+        .split_tunnel_settings_require_reconnect(&request)
+        .await
+        .unwrap();
+    let before = fixture.tunnel.starts.load(Ordering::SeqCst);
+    fixture
+        .core
+        .save_split_tunnel_settings(&request, 1_055)
+        .await
+        .unwrap();
+    let after = fixture.tunnel.starts.load(Ordering::SeqCst);
+    assert!(after > before);
+    assert!(warned, "ordinary settings Save restarts the active tunnel without the expected confirmation: starts {before} -> {after}");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn route_resync_and_physical_restart_defer_start_after_power_scope_expires() {
+    for (policy_change, user_stop, failed_stop) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
+        let fixture = coordinator_fixture(capabilities(TunnelPlatform::Macos, None, true, false));
+        fixture
+            .api
+            .set_policy(policy(SplitTunnelMode::ExcludeSelected));
+        fixture
+            .core
+            .synchronize_split_tunnel(1_000, false)
+            .await
+            .unwrap();
+        fixture.tunnel.set_fingerprints(["network-a"]);
+        fixture
+            .core
+            .start(ConnectOptions::android_default(), 1_010)
+            .await
+            .unwrap();
+        if policy_change {
+            let mut changed = policy(SplitTunnelMode::ExcludeSelected);
+            changed.revision = 9;
+            changed.policy_hash = format!("sha256:{}", "b".repeat(64));
+            changed.excluded_ipv4_cidrs = vec!["198.51.100.0/24".into()];
+            fixture.api.set_policy(changed);
+            fixture.api.set_revision(9, 2);
+        } else {
+            fixture.tunnel.set_fingerprints(["network-b", "network-b"]);
+            assert_eq!(
+                fixture.core.poll_physical_network(1_100).await.unwrap(),
+                PhysicalNetworkPollOutcome::ChangePending,
+            );
+        }
+        fixture
+            .tunnel
+            .block_restart_stop
+            .store(true, Ordering::SeqCst);
+        if failed_stop {
+            fixture.tunnel.fail_next_stops.store(1, Ordering::SeqCst);
+            fixture
+                .tunnel
+                .block_next_status
+                .store(true, Ordering::SeqCst);
+        }
+        let allowed = AtomicBool::new(true);
+        let check = || allowed.load(Ordering::SeqCst);
+        let (outcome, ()) = tokio::join!(
+            async {
+                if policy_change {
+                    fixture
+                        .core
+                        .synchronize_split_tunnel_guarded(1_600, false, &check)
+                        .await
+                        .map(|_| ())
+                } else {
+                    fixture
+                        .core
+                        .poll_physical_network_guarded(1_130, check)
+                        .await
+                        .map(|_| ())
+                }
+            },
+            async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    if failed_stop {
+                        &fixture.tunnel.status_entered
+                    } else {
+                        &fixture.tunnel.restart_stop_entered
+                    }
+                    .notified(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    fixture.tunnel.status().await.unwrap(),
+                    TunnelStatus::Stopped
+                );
+                allowed.store(false, Ordering::SeqCst);
+                if failed_stop {
+                    fixture.tunnel.status_release.notify_one();
+                } else {
+                    fixture.tunnel.restart_stop_release.notify_one();
+                }
+            }
+        );
+        outcome.unwrap();
+        assert_eq!(
+            fixture.tunnel.restart_starts.load(Ordering::SeqCst),
+            0,
+            "policy change {policy_change}"
+        );
+        assert_eq!(fixture.core.state().await.phase, Phase::Stopping);
+        assert_eq!(
+            fixture
+                .split_store
+                .load()
+                .unwrap()
+                .applied_physical_network_fingerprint,
+            None
+        );
+        if user_stop {
+            fixture.api.stop_succeeds.store(true, Ordering::SeqCst);
+            fixture.core.stop().await.unwrap();
+            fixture.core.poll_physical_network(1_631).await.unwrap();
+            assert_eq!(fixture.tunnel.restart_starts.load(Ordering::SeqCst), 0);
+            assert_eq!(fixture.api.stop_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                fixture.tunnel.status().await.unwrap(),
+                TunnelStatus::Stopped
+            );
+            continue;
+        }
+        fixture
+            .tunnel
+            .set_fingerprints(["network-c", "network-c", "network-c"]);
+        fixture
+            .tunnel
+            .block_restart_stop
+            .store(false, Ordering::SeqCst);
+        assert_eq!(
+            fixture.core.poll_physical_network(1_631).await.unwrap(),
+            PhysicalNetworkPollOutcome::Reconnected
+        );
+        assert_eq!(fixture.core.state().await.phase, Phase::Connected);
+        assert_eq!(fixture.tunnel.restart_starts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fixture
+                .split_store
+                .load()
+                .unwrap()
+                .applied_physical_network_fingerprint
+                .as_deref(),
+            Some("network-c")
+        );
+        if policy_change {
+            assert_eq!(
+                fixture
+                    .tunnel
+                    .options
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .excluded_ipv4_cidrs,
+                vec!["198.51.100.0/24"]
+            );
+            fixture
+                .core
+                .synchronize_split_tunnel(1_650, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                fixture.split_store.load().unwrap().working_policy_hash,
+                Some(format!("sha256:{}", "b".repeat(64)))
+            );
+            assert_eq!(fixture.tunnel.restart_starts.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn wake_during_policy_fingerprint_defers_route_confirmation_without_replaying_start() {
+    let fixture = coordinator_fixture(capabilities(TunnelPlatform::Macos, None, true, false));
+    fixture
+        .api
+        .set_policy(policy(SplitTunnelMode::ExcludeSelected));
+    fixture
+        .core
+        .synchronize_split_tunnel(1_000, false)
+        .await
+        .unwrap();
+    fixture.tunnel.set_fingerprints(["network-a"]);
+    fixture
+        .core
+        .start(ConnectOptions::android_default(), 1_010)
+        .await
+        .unwrap();
+    let mut changed = policy(SplitTunnelMode::ExcludeSelected);
+    changed.revision = 9;
+    changed.policy_hash = format!("sha256:{}", "b".repeat(64));
+    changed.excluded_ipv4_cidrs = vec!["198.51.100.0/24".into()];
+    fixture.api.set_policy(changed);
+    fixture.api.set_revision(9, 2);
+    let before = fixture.tunnel.fingerprint_calls.load(Ordering::SeqCst);
+    fixture
+        .tunnel
+        .block_fingerprint
+        .store(true, Ordering::SeqCst);
+    let allowed = Arc::new(AtomicBool::new(true));
+    let scope = allowed.clone();
+    let (result, ()) = tokio::join!(
+        fixture
+            .core
+            .synchronize_split_tunnel_for_wake(1_600, false, Some(10), move || scope
+                .load(Ordering::SeqCst)),
+        async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while fixture.tunnel.fingerprint_calls.load(Ordering::SeqCst) == before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            allowed.store(false, Ordering::SeqCst);
+            fixture
+                .tunnel
+                .block_fingerprint
+                .store(false, Ordering::SeqCst);
+            fixture.tunnel.fingerprint_release.notify_one();
+        }
+    );
+    result.unwrap();
+    assert_eq!(fixture.core.state().await.phase, Phase::Stopping);
+    let stored = fixture.split_store.load().unwrap();
+    assert_eq!(stored.working_policy_hash, None);
+    assert_eq!(stored.applied_physical_network_fingerprint, None);
+    assert_eq!(
+        fixture
+            .core
+            .poll_physical_network_for_wake(1_630, Some(11), || true)
+            .await
+            .unwrap(),
+        PhysicalNetworkPollOutcome::Reconnected
+    );
+    assert_eq!(fixture.tunnel.restart_starts.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.core.state().await.phase, Phase::Connected);
+    assert_eq!(
+        fixture
+            .split_store
+            .load()
+            .unwrap()
+            .applied_physical_network_fingerprint,
+        None
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn interrupted_policy_rollback_retires_revoked_routes_and_keeps_failure_cooldown() {
+    let fixture = coordinator_fixture(capabilities(TunnelPlatform::Macos, None, true, false));
+    fixture
+        .api
+        .set_policy(policy(SplitTunnelMode::ExcludeSelected));
+    fixture
+        .core
+        .synchronize_split_tunnel(1_000, false)
+        .await
+        .unwrap();
+    fixture.tunnel.set_fingerprints(["network-a"]);
+    fixture
+        .core
+        .start(ConnectOptions::android_default(), 1_010)
+        .await
+        .unwrap();
+    let mut changed = policy(SplitTunnelMode::ExcludeSelected);
+    changed.revision = 9;
+    changed.policy_hash = format!("sha256:{}", "b".repeat(64));
+    changed.excluded_ipv4_cidrs = vec!["198.51.100.0/24".into()];
+    let changed_hash = changed.policy_hash.clone();
+    fixture.api.set_policy(changed);
+    fixture.api.set_revision(9, 2);
+    fixture.tunnel.fail_next_starts.store(1, Ordering::SeqCst);
+    fixture.tunnel.block_restart.store(true, Ordering::SeqCst);
+    let allowed = Arc::new(AtomicBool::new(true));
+    let scope = allowed.clone();
+    let (result, ()) = tokio::join!(
+        fixture
+            .core
+            .synchronize_split_tunnel_for_wake(1_600, false, Some(10), move || scope
+                .load(Ordering::SeqCst)),
+        async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while fixture.tunnel.restart_starts.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            allowed.store(false, Ordering::SeqCst);
+            fixture.tunnel.block_restart.store(false, Ordering::SeqCst);
+            fixture.tunnel.restart_release.notify_one();
+        }
+    );
+    result.unwrap();
+    assert_eq!(fixture.tunnel.restart_starts.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.core.state().await.phase, Phase::Stopping);
+    assert_eq!(
+        fixture
+            .core
+            .poll_physical_network_for_wake(1_630, Some(11), || true)
+            .await
+            .unwrap(),
+        PhysicalNetworkPollOutcome::Reconnected
+    );
+    assert_eq!(fixture.tunnel.restart_starts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        fixture
+            .tunnel
+            .options
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .policy_hash,
+        None
+    );
+    let state = fixture.split_store.load().unwrap();
+    assert_eq!(state.failed_policy_hash, Some(changed_hash));
+    assert_eq!(state.failed_policy_retry_after_unix, Some(5_230));
+    let report = state.pending_apply_results.last().unwrap();
+    assert_eq!(report.status, SplitTunnelApplyStatus::Failed);
+    assert_eq!(
+        report.error_code.as_deref(),
+        Some("split_tunnel_default_routes_restored")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn expired_queued_singleton_stop_keeps_running_lease_and_retries_the_original_repair() {
+    #[derive(Clone, Copy, Debug)]
+    enum Repair {
+        Routes,
+        Policy,
+        DataPlane,
+        Cancel,
+    }
+    for repair in [
+        Repair::Routes,
+        Repair::Policy,
+        Repair::DataPlane,
+        Repair::Cancel,
+    ] {
+        let fixture = Arc::new(coordinator_fixture(capabilities(
+            TunnelPlatform::Macos,
+            None,
+            true,
+            false,
+        )));
+        let original = policy(SplitTunnelMode::ExcludeSelected);
+        fixture.api.set_policy(original.clone());
+        fixture
+            .core
+            .synchronize_split_tunnel(1_000, false)
+            .await
+            .unwrap();
+        fixture.tunnel.set_fingerprints(["network-a"]);
+        let connection = fixture
+            .core
+            .start(ConnectOptions::android_default(), 1_010)
+            .await
+            .unwrap();
+        let mut changed = original.clone();
+        changed.revision = 9;
+        changed.policy_hash = format!("sha256:{}", "b".repeat(64));
+        changed.excluded_ipv4_cidrs = vec!["198.51.100.0/24".into()];
+        if matches!(repair, Repair::Policy) {
+            fixture.api.set_policy(changed.clone());
+            fixture.api.set_revision(9, 2);
+        }
+        if matches!(repair, Repair::Routes) {
+            fixture.tunnel.set_fingerprints(["network-b"]);
+            assert_eq!(
+                fixture.core.poll_physical_network(1_590).await.unwrap(),
+                PhysicalNetworkPollOutcome::ChangePending
+            );
+        }
+        let run = |now, stamp| {
+            let fixture = fixture.clone();
+            let lease_id = connection.lease_id.clone();
+            async move {
+                match repair {
+                    Repair::Routes => fixture
+                        .core
+                        .poll_physical_network_for_wake(now, Some(stamp), || true)
+                        .await
+                        .map(|outcome| outcome == PhysicalNetworkPollOutcome::Reconnected),
+                    Repair::Policy => fixture
+                        .core
+                        .synchronize_split_tunnel_for_wake(now, false, Some(stamp), || true)
+                        .await
+                        .map(|outcome| {
+                            outcome == SplitTunnelSyncOutcome::Updated { reconnected: true }
+                        }),
+                    Repair::DataPlane | Repair::Cancel => fixture
+                        .core
+                        .recover_stalled_data_plane_guarded_for_wake(
+                            &lease_id,
+                            StalledDataPlaneRecovery::RestartLocalTunnel,
+                            Some(stamp),
+                            || true,
+                        )
+                        .await
+                        .map(|outcome| outcome == StalledDataPlaneRecoveryOutcome::Reconnected),
+                }
+            }
+        };
+        let hold = fixture.tunnel.native_restart_stop_queue.lock().await;
+        *fixture.tunnel.native_wake_stamp.lock().unwrap() = Some(10);
+        let first = tokio::spawn(run(1_620, 10));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            fixture.tunnel.native_restart_stop_entered.notified(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{repair:?} bypassed guarded singleton Stop"));
+        assert_eq!(
+            fixture.tunnel.status().await.unwrap(),
+            TunnelStatus::Running
+        );
+        let waiting = fixture.core.state().await;
+        assert_eq!(waiting.phase, Phase::Connected);
+        assert_eq!(waiting.connection.as_ref(), Some(&connection));
+        assert_eq!(fixture.core.active_recovery_options().await, None);
+        *fixture.tunnel.native_wake_stamp.lock().unwrap() = Some(11);
+        if matches!(repair, Repair::Cancel) {
+            fixture.core.signal_start_cancellation();
+            let result = tokio::time::timeout(std::time::Duration::from_secs(1), first)
+                .await
+                .expect("retired epoch must release Stop while the queue is still held")
+                .unwrap();
+            assert!(matches!(result, Ok(false) | Err(CoreError::StartCancelled)));
+            drop(hold);
+        } else {
+            drop(hold);
+            assert!(!first.await.unwrap().unwrap(), "{repair:?}");
+        }
+        assert_eq!(fixture.tunnel.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.tunnel.restart_starts.load(Ordering::SeqCst), 0);
+        let observed = fixture.core.state().await;
+        assert_eq!(observed.phase, Phase::Connected);
+        assert_eq!(observed.connection, Some(connection.clone()));
+        assert_eq!(fixture.core.active_recovery_options().await, None);
+        let stored = fixture.split_store.load().unwrap();
+        assert_eq!(stored.working_policy_hash, Some(original.policy_hash));
+        assert_eq!(
+            stored.applied_physical_network_fingerprint.as_deref(),
+            Some("network-a")
+        );
+        if matches!(repair, Repair::DataPlane) {
+            // The old routes are still natively attested: reapplying the same
+            // policy must not replace the untouched instance.
+            fixture
+                .core
+                .synchronize_split_tunnel(1_620, true)
+                .await
+                .unwrap();
+            assert_eq!(fixture.tunnel.stops.load(Ordering::SeqCst), 0);
+            assert_eq!(fixture.tunnel.restart_starts.load(Ordering::SeqCst), 0);
+        }
+        if matches!(repair, Repair::Cancel) {
+            continue;
+        }
+        assert!(
+            run(1_621, 11).await.unwrap(),
+            "{repair:?} did not retry on the fresh wake"
+        );
+        assert_eq!(fixture.tunnel.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.tunnel.restart_starts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fixture.tunnel.status().await.unwrap(),
+            TunnelStatus::Running
+        );
     }
 }

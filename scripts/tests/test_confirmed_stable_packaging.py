@@ -119,7 +119,7 @@ class ConfirmedStablePackagingTest(ArtifactFixture):
         for path in (self.root / "root-index").iterdir():
             shutil.copyfile(path, stable / path.name)
         drafts = self.root / "drafts"
-        for platform, architecture in module("verify-runtime-artifact").TARGETS:
+        for platform, architecture in module("verify-runtime-artifact").release_targets(VERSION):
             folder = drafts / platform
             folder.mkdir(parents=True)
             for keyname in ("draft-public-key.raw", "runtime-public-key.raw"):

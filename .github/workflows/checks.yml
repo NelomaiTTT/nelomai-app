@@ -2,13 +2,18 @@ name: checks
 
 on:
   workflow_dispatch:
+    inputs:
+      windows_worker_native:
+        description: Run the optional Windows worker VM diagnostic instead of Linux packaging
+        type: boolean
+        default: false
   pull_request:
   push:
-    branches: [main, 'Future/windows-hot-standby-0.4.0', 'Future/diagnostics-032-login-upload']
+    branches: [main, 'Future/desktop-0.4.0']
 
 jobs:
   linux-package-diagnostic:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && !inputs.windows_worker_native
     name: Linux test AppImage (not a release)
     runs-on: ubuntu-22.04
     timeout-minutes: 60
@@ -75,6 +80,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Update Rustup trust before toolchain downloads
+        shell: bash
+        run: if command -v rustup >/dev/null; then if [[ "$RUNNER_OS" == macOS ]] && brew list --versions rustup >/dev/null 2>&1; then brew update; brew upgrade rustup; echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"; else rustup self update; fi; fi
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.88.0
@@ -97,9 +105,13 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.25.0"
+      - name: Update Rustup trust before toolchain downloads
+        shell: bash
+        run: if command -v rustup >/dev/null; then if [[ "$RUNNER_OS" == macOS ]] && brew list --versions rustup >/dev/null 2>&1; then brew update; brew upgrade rustup; echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"; else rustup self update; fi; fi
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.88.0
+          targets: aarch64-linux-android
       - uses: android-actions/setup-android@v3
         with:
           packages: ''
@@ -119,6 +131,12 @@ jobs:
             "$GITHUB_WORKSPACE/vendor/amneziawg-go"
       - name: Установить Android SDK и NDK
         run: sdkmanager "platforms;android-36" "build-tools;30.0.3" "build-tools;36.0.0" "ndk;28.2.13676358"
+      - name: Проверить Rust-контейнер Android
+        run: |
+          ndk_bin="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$ndk_bin/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$ndk_bin/llvm-ar"
+          cargo check --locked -p nelomai-android-container --target aarch64-linux-android
       - name: Проверить Android tunnel plugin
         run: |
           chmod +x src-tauri/gen/android/gradlew
@@ -183,25 +201,283 @@ jobs:
             -p plugins/push-android/android \
             testDebugUnitTest
 
-  windows:
-    if: github.event_name != 'workflow_dispatch'
+  windows-build:
+    if: github.event_name != 'workflow_dispatch' || (github.repository == 'NelomaiTTT/nelomai-app' && github.ref == 'refs/heads/Future/desktop-0.4.0' && inputs.windows_worker_native)
     runs-on: windows-latest
+    outputs:
+      manifest_sha256: ${{ steps.artifact.outputs.manifest_sha256 }}
+      artifact_name: ${{ steps.artifact.outputs.artifact_name }}
+    env:
+      SOURCE_SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+      - name: Update Rustup trust before toolchain downloads
+        shell: bash
+        run: if command -v rustup >/dev/null; then if [[ "$RUNNER_OS" == macOS ]] && brew list --versions rustup >/dev/null 2>&1; then brew update; brew upgrade rustup; echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"; else rustup self update; fi; fi
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.88.0
           components: rustfmt, clippy
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.10'
+          cache-dependency-path: workers/windows-go/go.sum
       - run: cargo check -p nelomai-windows-service --all-targets
+      - run: cargo clippy --locked -p nelomai-windows-service --all-targets -- -D warnings
       - run: cargo check -p nelomai-app
       - run: cargo test -p nelomai-client-updater
-      - run: cargo test -p nelomai-windows-service
+      - run: cargo test --locked -p nelomai-client-api
+      - id: updater_tests
+        run: |
+          $record = "$env:RUNNER_TEMP/updater-loader/prepared-manifest.json"
+          python scripts/windows/prepare-lib-test-manifest.py configure --record $record --config "$env:RUNNER_TEMP/updater-loader/runner.toml"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --config "$env:RUNNER_TEMP/updater-loader/runner.toml" -p nelomai-app --lib -- platform::updater:: connection_intent::recovery_integration::
+          $testExit = $LASTEXITCODE
+          python scripts/windows/prepare-lib-test-manifest.py verify --record $record
+          if ($testExit -ne 0) { exit $testExit }
+          exit $LASTEXITCODE
+      # Static evidence only. The original test failure remains the job result.
+      - name: Collect updater loader diagnostics
+        if: ${{ failure() && steps.updater_tests.outcome == 'failure' }}
+        timeout-minutes: 2
+        run: python scripts/windows/collect-loader-diagnostics.py --output "$env:RUNNER_TEMP/updater-loader"
+      - name: Retain updater loader diagnostics
+        if: ${{ always() && steps.updater_tests.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-updater-loader-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: ${{ runner.temp }}/updater-loader/
+          if-no-files-found: warn
+          retention-days: 1
+      # The actual factory invokes the audited unimpersonated SYSTEM cooperative
+      # lease. Run this one test separately under its real production principal;
+      # its selector/coordinator/ownership/native gates are not replaced.
+      - run: |
+          cargo test -p nelomai-windows-service -- --skip windows::member_carrier_factory::actual_execution::carrier_factory_selects_new_path_for_supported_pair
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/windows/test-member-file-operations.ps1
+      # Read-only existing HKCU key. Log the actual native in/out-size contract;
+      # this cannot grant SACL access, product key ownership or disposition.
+      - name: Readonly original-key security buffer gate
+        timeout-minutes: 2
+        run: |
+          $tests = & cargo test --locked -p nelomai-windows-service --lib native_security_buffer_sizes_readonly_descriptor_without_capacity_padding -- --list
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $selected = @($tests | Where-Object { $_ -match 'native_security_buffer_sizes_readonly_descriptor_without_capacity_padding: test$' })
+          if ($selected.Count -ne 1) { throw 'Expected exactly one readonly security-size gate; no empty-filter PASS' }
+          cargo test --locked -p nelomai-windows-service --lib native_security_buffer_sizes_readonly_descriptor_without_capacity_padding -- --nocapture --test-threads=1
+      # Fresh ephemeral HKCU fixtures only. Explicit opt-in does NOT enable any
+      # product deletion path or reuse historical unsafe ignored measurements.
+      - name: Isolated original-handle TxR conflict gate
+        timeout-minutes: 2
+        run: |
+          $tests = & cargo test --locked -p nelomai-windows-service --lib txr_transient_enlist_isolated_gate -- --ignored --list
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $selected = @($tests | Where-Object { $_ -match 'txr_transient_enlist_isolated_gate: test$' })
+          if ($selected.Count -ne 1) { throw 'Expected exactly one isolated TxR gate; no empty-filter PASS' }
+          cargo test --locked -p nelomai-windows-service --lib txr_transient_enlist_isolated_gate -- --ignored --nocapture --test-threads=1
+      - name: Actual factory runtime input
+        run: |
+          # The installed engine is the exact shipping build. Keep the ordinary
+          # test suite/debug assertions separate from the signed runtime fixture.
+          cargo build --locked -p nelomai-windows-service --bin nelomai-windows-service --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $engine = (Resolve-Path -LiteralPath 'target/release/nelomai-windows-service.exe').Path
+          Write-Output "Actual factory release engine bytes=$((Get-Item -LiteralPath $engine).Length)"
+          $runtime = Join-Path $env:RUNNER_TEMP 'factory-runtime'
+          # Reuse the pinned production dependency builder: SCM executes this
+          # exact-source engine with genuine WG/AWG tunnel DLLs, never DATA.
+          $peer = Join-Path $env:RUNNER_TEMP 'worker-peers.exe'
+          ./scripts/windows/prepare-runtime.ps1 -OutputDirectory $runtime -ServiceExecutable $engine -PeerTestExecutable $peer
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $runtime 'wintun.dll')).Hash.ToLowerInvariant() -ne 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce') {
+            throw 'Audited factory Wintun input hash mismatch'
+          }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $runtime 'wireguard.dll')).Hash.ToLowerInvariant() -ne 'b1b85e072c45d81358be29d94c599dc76652f912be8c0f0a41e2d5d89a6461d3') {
+            throw 'Audited factory WireGuard DLL hash mismatch'
+          }
+          "NELOMAI_FACTORY_RUNTIME_DIRECTORY=$runtime" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "NELOMAI_FACTORY_PEER_EXECUTABLE=$peer" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Assemble exact factory test artifact
+        id: artifact
+        env:
+          ARTIFACT_NAME: windows-factory-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+        run: |
+          $build = @(& cargo test --release --locked -p nelomai-windows-service --lib --no-run --message-format=json)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tests = @($build | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'nelomai_windows_service' -and $_.profile.test -and $_.executable
+          })
+          if ($tests.Count -ne 1) { throw 'Expected exactly one service library test executable' }
+          python scripts/windows/carrier-factory-artifact.py create `
+            --test-executable $tests[0].executable --runtime-directory $env:NELOMAI_FACTORY_RUNTIME_DIRECTORY `
+            --peer-executable $env:NELOMAI_FACTORY_PEER_EXECUTABLE `
+            --output "$env:RUNNER_TEMP/factory-artifact" --source-sha $env:SOURCE_SHA --artifact-name $env:ARTIFACT_NAME
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.artifact.outputs.artifact_name }}
+          path: ${{ runner.temp }}/factory-artifact/
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-native:
+    # The 0.4 push requires the common build; worker VM diagnostics are manual.
+    # Main/PR still execute the complete legacy compatibility matrix.
+    if: github.event_name != 'workflow_dispatch' && !(github.event_name == 'push' && github.ref == 'refs/heads/Future/desktop-0.4.0')
+    needs: [windows-build]
+    name: windows-native (${{ matrix.case }})
+    runs-on: windows-2022
+    env:
+      SOURCE_SHA: ${{ github.sha }}
+      MANIFEST_SHA256: ${{ needs.windows-build.outputs.manifest_sha256 }}
+      ARTIFACT_NAME: ${{ needs.windows-build.outputs.artifact_name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        case:
+          - primary
+          - standby
+          - retire-stop
+          - hot-pair-stop
+          - network-route-postflight
+          - metrics-post-read-error
+          - module-load-read-error
+          - module-load-read-unwind
+          - resolver-reference-error
+          - resolver-reference-unwind
+          - carrier-ack
+          - carrier-unwind
+          - member-ack
+          - member-unwind
+          - running-ack
+          - running-unwind
+          - cold
+          - primary-data-denial
+          - creator-ack
+          - initial-native-ack
+          - initial-native-unwind
+          - fresh-ack
+          - starting-ack
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+      - name: Require successful build artifact outputs
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:ARTIFACT_NAME) -or $env:MANIFEST_SHA256 -notmatch '^[a-f0-9]{64}$') {
+            throw 'Missing successful build artifact outputs; no fallback'
+          }
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.windows-build.outputs.artifact_name }}
+          path: ${{ runner.temp }}/factory-artifact/
+      - name: Verify current-source factory artifact before execution
+        run: |
+          python scripts/windows/carrier-factory-artifact.py verify `
+            --directory "$env:RUNNER_TEMP/factory-artifact" --source-sha $env:SOURCE_SHA --manifest-sha256 $env:MANIFEST_SHA256
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # One fresh runner per case; retain the SAME unimpersonated SYSTEM harness
+      # and its exact fault/completion counts. No build or previous-run fallback.
+      - name: Actual factory lifecycle under SYSTEM
+        timeout-minutes: 55
+        run: |
+          ./scripts/windows/test-carrier-factory-system.ps1 -TestExecutable "$env:RUNNER_TEMP/factory-artifact/factory-tests.exe" `
+            -RuntimeDirectory "$env:RUNNER_TEMP/factory-artifact/runtime" `
+            -OutputDirectory $env:RUNNER_TEMP -Case ${{ matrix.case }}
+      - name: Retain actual factory diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-native-result-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}-${{ matrix.case }}
+          path: |
+            ${{ runner.temp }}/carrier-factory-system-*/factory.log
+            ${{ runner.temp }}/carrier-factory-system-*/factory.log.stdout
+            ${{ runner.temp }}/carrier-factory-system-*/factory.log.stderr
+            ${{ runner.temp }}/carrier-factory-system-*/result.json
+            ${{ runner.temp }}/carrier-factory-system-*/etw-*
+          if-no-files-found: warn
+          retention-days: 1
+
+  windows-worker-native:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'NelomaiTTT/nelomai-app' && github.ref == 'refs/heads/Future/desktop-0.4.0' && inputs.windows_worker_native
+    needs: [windows-build]
+    runs-on: [self-hosted, Windows, x64, nelomai-040-worker-host]
+    timeout-minutes: 15
+    concurrency:
+      group: nelomai-040-worker-vm
+      cancel-in-progress: false
+    env:
+      SOURCE_SHA: ${{ github.sha }}
+      MANIFEST_SHA256: ${{ needs.windows-build.outputs.manifest_sha256 }}
+      NELOMAI_WORKER_HOST: ${{ vars.NELOMAI_WORKER_HOST }}
+      NELOMAI_WORKER_VM_ID: ${{ vars.NELOMAI_WORKER_VM_ID }}
+      NELOMAI_WORKER_VM_NAME: ${{ vars.NELOMAI_WORKER_VM_NAME }}
+      NELOMAI_WORKER_SNAPSHOT_ID: ${{ vars.NELOMAI_WORKER_SNAPSHOT_ID }}
+      NELOMAI_WORKER_SNAPSHOT_NAME: ${{ vars.NELOMAI_WORKER_SNAPSHOT_NAME }}
+      NELOMAI_WORKER_CREDENTIAL_FILE: ${{ vars.NELOMAI_WORKER_CREDENTIAL_FILE }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.windows-build.outputs.artifact_name }}
+          path: ${{ runner.temp }}/factory-artifact/
+      - name: Actual worker promotion in clean VM with external host peers
+        run: |
+          $required = @('NELOMAI_WORKER_HOST', 'NELOMAI_WORKER_VM_ID', 'NELOMAI_WORKER_VM_NAME', 'NELOMAI_WORKER_SNAPSHOT_ID', 'NELOMAI_WORKER_SNAPSHOT_NAME', 'NELOMAI_WORKER_CREDENTIAL_FILE')
+          foreach ($name in $required) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) { throw "Missing explicit worker host boundary: $name" }
+          }
+          $peerAddresses = @(Get-NetIPAddress -InterfaceAlias 'vEthernet (Default Switch)' -AddressFamily IPv4 -ErrorAction Stop)
+          if ($peerAddresses.Count -ne 1) { throw 'Expected exactly one IPv4 address on the Hyper-V Default Switch' }
+          ./scripts/windows/test-worker-factory-vm.ps1 `
+            -ArtifactDirectory "$env:RUNNER_TEMP/factory-artifact" -SourceSha $env:SOURCE_SHA -ManifestSha256 $env:MANIFEST_SHA256 `
+            -HostName $env:NELOMAI_WORKER_HOST -VmId ([Guid]$env:NELOMAI_WORKER_VM_ID) -VmName $env:NELOMAI_WORKER_VM_NAME `
+            -SnapshotId ([Guid]$env:NELOMAI_WORKER_SNAPSHOT_ID) -SnapshotName $env:NELOMAI_WORKER_SNAPSHOT_NAME `
+            -CredentialFile $env:NELOMAI_WORKER_CREDENTIAL_FILE -PeerAddress $peerAddresses[0].IPAddress -OutputDirectory $env:RUNNER_TEMP
+      - name: Retain exact worker VM and peer evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-worker-native-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
+          path: ${{ runner.temp }}/worker-factory-vm-*/
+          if-no-files-found: warn
+          retention-days: 1
+
+  windows:
+    if: ${{ always() && github.event_name != 'workflow_dispatch' }}
+    needs: [windows-build, windows-native]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require common build and every isolated native factory case
+        env:
+          BUILD_RESULT: ${{ needs.windows-build.result }}
+          NATIVE_RESULT: ${{ needs.windows-native.result }}
+          UNIFIED_PUSH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/Future/desktop-0.4.0' }}
+        run: |
+          test "$BUILD_RESULT" = success
+          if [ "$UNIFIED_PUSH" = true ]; then
+            test "$NATIVE_RESULT" = skipped
+          else
+            test "$NATIVE_RESULT" = success
+          fi
 
   macos:
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' && !(github.repository == 'NelomaiTTT/nelomai-app' && github.ref == 'refs/heads/Future/desktop-0.4.0' && github.event_name == 'push')
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Update Rustup trust before toolchain downloads
+        shell: bash
+        run: if command -v rustup >/dev/null; then if [[ "$RUNNER_OS" == macOS ]] && brew list --versions rustup >/dev/null 2>&1; then brew update; brew upgrade rustup; echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"; else rustup self update; fi; fi
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.88.0
@@ -218,10 +494,118 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - name: Bootstrap Python trust after emSign incident
+        shell: bash
+        run: |
+          python -m pip install "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
+          python -m pip install "certifi==2026.10.19"
       - run: python -m pip install "cryptography>=45,<46" "PyYAML>=6,<7"
+      - name: Isolated contracts Rustup home
+        run: echo "RUSTUP_HOME=$RUNNER_TEMP/nelomai-contracts-rustup" >> "$GITHUB_ENV"
+      - name: Update Rustup trust before toolchain downloads
+        shell: bash
+        run: if command -v rustup >/dev/null; then if [[ "$RUNNER_OS" == macOS ]] && brew list --versions rustup >/dev/null 2>&1; then brew update; brew upgrade rustup; echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"; else rustup self update; fi; fi
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.88.0
       - run: cargo build --locked -p nelomai-contracts --bin verify-runtime-manifest
       - run: python contracts/python/validate_fixtures.py
       - run: python scripts/release-workflow-check.py
+
+  macos-development:
+    if: github.repository == 'NelomaiTTT/nelomai-app' && github.ref == 'refs/heads/Future/desktop-0.4.0' && github.event_name == 'push'
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      SOURCE_SHA: ${{ github.sha }}
+      CARGO_BUILD_TARGET: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require exact current source and unprivileged Apple Silicon runner
+        id: guard
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          [[ "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || fail 'Unsupported event'
+          [[ "$GITHUB_REPOSITORY" == NelomaiTTT/nelomai-app ]] || fail 'Unexpected repository'
+          [[ "$GITHUB_REF" == refs/heads/Future/desktop-0.4.0 ]] || fail 'Unexpected branch'
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || fail 'source_sha must be a full lowercase 40-hex commit SHA'
+          [[ "$SOURCE_SHA" == "$GITHUB_SHA" ]] || fail 'source_sha differs from the workflow source SHA; dispatch the current branch HEAD'
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]] || fail 'Checkout differs from source_sha'
+          [[ "$(git rev-parse refs/remotes/origin/Future/desktop-0.4.0)" == "$SOURCE_SHA" ]] || fail 'Branch HEAD moved; run the current source SHA'
+          [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]] || fail 'Source checkout is not clean'
+          [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]] || fail 'Expected native macOS arm64'
+          [[ "$(id -u)" != 0 ]] || fail 'Development checks must run without root'
+      - name: Update Rustup trust before toolchain downloads
+        shell: bash
+        run: if command -v rustup >/dev/null; then if [[ "$RUNNER_OS" == macOS ]] && brew list --versions rustup >/dev/null 2>&1; then brew update; brew upgrade rustup; echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"; else rustup self update; fi; fi
+      - uses: dtolnay/rust-toolchain@master
+        id: rust
+        with:
+          toolchain: 1.88.0
+          targets: aarch64-apple-darwin
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v7.1.0
+        id: node
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Bootstrap Python trust after emSign incident
+        run: |
+          python -m pip install "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
+          python -m pip install "certifi==2026.10.19"
+      - name: Install locked frontend dependencies
+        id: npm
+        run: npm ci
+      - name: Build real frontend for the desktop runtime
+        id: frontend
+        run: npm run build
+      # Independent checks retain every failure and still expose compile/test
+      # diagnostics when formatting fails. Guards and setup must have succeeded.
+      - name: macOS installation and identity regressions without privilege
+        if: ${{ !cancelled() && steps.guard.outcome == 'success' }}
+        run: python3 -m unittest discover -s scripts/tests -p 'test_macos_common_*.py'
+      - name: Clippy Unix service targets
+        if: ${{ !cancelled() && steps.guard.outcome == 'success' && steps.rust.outcome == 'success' }}
+        run: cargo clippy --locked --target "$CARGO_BUILD_TARGET" -p nelomai-unix-service --all-targets -- -D warnings
+      - name: Existing Unix service tests without privilege
+        if: ${{ !cancelled() && steps.guard.outcome == 'success' && steps.rust.outcome == 'success' }}
+        run: cargo test --locked --target "$CARGO_BUILD_TARGET" -p nelomai-unix-service
+      - name: Shared contract, tunnel, coordinator and application regressions
+        if: ${{ !cancelled() && steps.guard.outcome == 'success' && steps.rust.outcome == 'success' }}
+        run: >-
+          cargo test --locked --target "$CARGO_BUILD_TARGET"
+          -p nelomai-contracts -p nelomai-client-tunnel
+          -p nelomai-client-core -p nelomai-client-application
+          -p nelomai-client-api -p nelomai-client-updater
+      - name: macOS runtime and Keychain rollback regressions
+        if: ${{ !cancelled() && steps.guard.outcome == 'success' && steps.rust.outcome == 'success' }}
+        run: python3 scripts/test-macos-rollback.py
+      - name: macOS updater authorization and recovery tests
+        if: ${{ !cancelled() && steps.guard.outcome == 'success' && steps.rust.outcome == 'success' && steps.frontend.outcome == 'success' }}
+        run: >-
+          cargo test --locked --target "$CARGO_BUILD_TARGET" -p nelomai-app --lib -- platform::updater:: connection_intent::recovery_integration::
+      - name: macOS relaunch after runtime switch and update
+        if: ${{ !cancelled() && steps.guard.outcome == 'success' && steps.rust.outcome == 'success' && steps.frontend.outcome == 'success' }}
+        run: >-
+          cargo test --locked --target "$CARGO_BUILD_TARGET" -p nelomai-app --lib macos_launch::update_tests::
+      - name: Clippy desktop application and runtime targets
+        if: ${{ !cancelled() && steps.guard.outcome == 'success' && steps.rust.outcome == 'success' && steps.frontend.outcome == 'success' }}
+        run: cargo clippy --locked --target "$CARGO_BUILD_TARGET" -p nelomai-app --features desktop-runtime --all-targets -- -D warnings
+      - name: Compile and link service, application and desktop runtime binaries
+        if: ${{ !cancelled() && steps.guard.outcome == 'success' && steps.rust.outcome == 'success' && steps.frontend.outcome == 'success' }}
+        run: >-
+          cargo build --locked --target "$CARGO_BUILD_TARGET"
+          -p nelomai-unix-service -p nelomai-app
+          --features nelomai-app/desktop-runtime --bins

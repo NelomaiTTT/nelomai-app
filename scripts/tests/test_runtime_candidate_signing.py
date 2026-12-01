@@ -21,7 +21,8 @@ class RuntimeCandidateSigningTest(ArtifactFixture):
         arguments = ["sign-runtime-candidate.py", "--mode", "sign_candidate",
                      "--drafts", str(drafts), "--output", str(output), "--source-sha", SOURCE,
                      "--signing-key", str(self.keyfile), "--public-key", str(self.public)]
-        with patch.dict(os.environ, {}, clear=True), patch("sys.argv", arguments), contextlib.redirect_stdout(io.StringIO()) as stdout:
+        verifier = {key: value for key, value in os.environ.items() if key == "NELOMAI_RUNTIME_CONTRACT_VERIFIER"}
+        with patch.dict(os.environ, verifier, clear=True), patch("sys.argv", arguments), contextlib.redirect_stdout(io.StringIO()) as stdout:
             signer.main()
         digest = stdout.getvalue().strip()
         module("release-candidate-gates").verify_runtime_release(

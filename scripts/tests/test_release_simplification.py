@@ -7,6 +7,7 @@ import contextlib
 import io
 import subprocess
 import zipfile
+from pathlib import Path
 from unittest.mock import patch
 
 from scripts.tests.test_runtime_artifact import ArtifactFixture, SOURCE, ROOT, module
@@ -21,14 +22,29 @@ class ReleaseSimplificationTest(ArtifactFixture):
     def test_android_only_finalizer_preserves_exact_signatures_and_inventory(self):
         self.check_finalizer("android")
 
-    def check_finalizer(self, scope):
+    def test_bridge_finalizer_preserves_archive_and_adds_dmg_to_signed_manifest(self):
+        self.check_finalizer("desktop", "0.4.1")
+
+    def test_post_bridge_finalizer_ships_dmg_without_legacy_archive(self):
+        self.check_finalizer("desktop", "0.4.6")
+
+    def check_finalizer(self, scope, version=None):
         signed = self.root / "signed"
         consumer = module("finalize-release-candidate")
+        version = version or consumer.gates.VERSION
+        self.enterContext(patch.multiple(consumer.gates, VERSION=version,
+            PACKAGE_NAMES={platform: name.replace(consumer.gates.VERSION, version)
+                           for platform, name in consumer.gates.PACKAGE_NAMES.items()},
+            MACOS_DMG_NAME=f"nelomai-{version}-macos-aarch64.dmg",
+            PUBLISH_ASSETS=consumer.gates.publication_assets(version)))
         release = release_fixtures.RuntimeReleaseSetTest.four_candidates(self, version=consumer.gates.VERSION)
         if scope == "android":
             for path in release.iterdir():
                 if "-android-aarch64." not in path.name:
                     path.unlink()
+        elif scope == "desktop":
+            for path in release.glob("*android*"):
+                path.unlink()
         shutil.copytree(release, signed / "release")
         digest = module("build-runtime-release-set").build(signed / "release", self.root / "root-index",
             consumer.gates.VERSION, SOURCE, self.keyfile, self.public, scope=scope)
@@ -44,12 +60,18 @@ class ReleaseSimplificationTest(ArtifactFixture):
                     archive.writestr("classes.dex", b"fixture" * 300000)
             else:
                 package.write_bytes(b"fixture" * 300000)
+            entries = {"shipping": dict(name=package.name,
+                sha256=consumer.verifier.digest(package), size_bytes=package.stat().st_size)}
+            if platform == "macos":
+                image = package.with_name(f"nelomai-{version}-macos-aarch64.dmg")
+                image.write_bytes(b"verified manual-install image fixture")
+                entries["dmg"] = dict(name=image.name, sha256=consumer.verifier.digest(image), size_bytes=image.stat().st_size)
             (folder / "package-digests.json").write_text(json.dumps(dict(
                 source_sha=SOURCE, release_set_sha256=digest, mode="build_only", release_scope=scope, platform=platform,
-                architecture=architecture, packages={"shipping": dict(name=package.name,
-                    sha256=consumer.verifier.digest(package), size_bytes=package.stat().st_size)})))
-        for suffix in (".tar.gz", ".tar.gz.sha256"):
-            (packages / "android/shipping" / (f"nelomai-{consumer.gates.VERSION}-amneziawg-android-source" + suffix)).write_bytes(b"source fixture")
+                architecture=architecture, packages=entries)))
+        if scope != "desktop":
+            for suffix in (".tar.gz", ".tar.gz.sha256"):
+                (packages / "android/shipping" / (f"nelomai-{consumer.gates.VERSION}-amneziawg-android-source" + suffix)).write_bytes(b"source fixture")
         output, work = self.root / "finalized", self.root / "finalization"
         arguments = ["finalize-release-candidate", "--packages", str(packages), "--signed", str(signed),
                      "--output", str(output), "--private-key", str(self.keyfile), "--public-key", str(self.public),
@@ -70,6 +92,17 @@ class ReleaseSimplificationTest(ArtifactFixture):
         inventory = json.loads((output / "candidate/candidate-inventory.json").read_bytes())
         self.assertEqual(set(inventory["assets"]), consumer.gates.publish_assets(scope))
         self.assertEqual(inventory["release_scope"], scope)
+        if scope == "desktop":
+            self.assertIn(f"nelomai-{version}-macos-aarch64.dmg", inventory["assets"])
+            self.assertIn(f"nelomai-{version}-macos-aarch64.dmg.sig", inventory["assets"])
+            artifacts = json.loads((output / "candidate/nelomai-release-manifest.json").read_bytes())["artifacts"]
+            mac_formats = {"dmg"} if version == "0.4.6" else {"app", "dmg"}
+            self.assertEqual(len(artifacts), 2 + len(mac_formats))
+            self.assertEqual({item["package_kind"] for item in artifacts if item["platform"] == "macos"}, mac_formats)
+            self.assertEqual(len(inventory["assets"]), 17 if version == "0.4.6" else 18)
+            if version == "0.4.6":
+                self.assertFalse((output / "candidate" / consumer.gates.PACKAGE_NAMES["macos"]).exists())
+                self.assertFalse((work / ("shipping-" + consumer.gates.PACKAGE_NAMES["macos"])).exists())
         self.assertEqual(inventory["purpose"], "shipping")
         self.assertEqual(inventory["run_attempt"], 3)
         self.assertEqual(set(json.loads(result.getvalue())), {"inventory_sha256"})
@@ -105,7 +138,9 @@ class ReleaseSimplificationTest(ArtifactFixture):
                      "--release-set-sha256", digest, "--platform", "linux", "--architecture", "x86_64"]
         if diagnostic:
             arguments.append("--include-acceptance")
-        with patch.object(sys, "argv", arguments), patch.dict(os.environ, {}, clear=True), \
+        verifier_env = {name: os.environ[name] for name in ("NELOMAI_RUNTIME_CONTRACT_VERIFIER",)
+                        if name in os.environ}
+        with patch.object(sys, "argv", arguments), patch.dict(os.environ, verifier_env, clear=True), \
              patch.object(consumer.builder, "run", side_effect=lambda *a, **kw: commands.append(a)), \
              patch.object(consumer.container, "package_desktop", side_effect=native_package):
             try:
@@ -122,23 +157,40 @@ class ReleaseSimplificationTest(ArtifactFixture):
 
     def test_desktop_wrapper_uses_staged_ui_without_tauri_before_build_hook(self):
         consumer = module("build-runtime-acceptance-container")
-        staged = self.root / "staged"
+        root = self.root / "source with spaces"
+        (root / "src-tauri").mkdir(parents=True)
+        staged = self.root / "staged payload"
         ui = staged / "runtime/engines/latest/0.2.20/webview"
         ui.mkdir(parents=True)
         (ui / "index.html").write_text("signed UI")
         (staged / "runtime/container-manifest-v1.json").write_text(json.dumps({
             "slots": [{"slot": "latest", "manifest": {"runtime_version": "0.2.20"}}]}))
-        output = self.root / "package"
+        # Windows packaging also requires the authenticated dispatcher metadata.
+        helper = staged / "dispatcher/1/nelomai-windows-service.exe"
+        helper.parent.mkdir(parents=True)
+        helper.write_bytes(b"staged dispatcher")
+        (staged / "runtime/container-manifest-v1.sig").write_bytes(b"staged signature")
 
         class NativeBuildReached(Exception):
             pass
 
-        with patch.object(consumer.subprocess, "run", side_effect=NativeBuildReached):
-            with self.assertRaises(NativeBuildReached):
-                consumer.package_desktop(staged, output, self.public, "macos", "aarch64", root=ROOT)
-        config = json.loads((output / "bundle-config.json").read_bytes())
-        self.assertEqual(config.get("build", {}).get("beforeBuildCommand"), "")
-        self.assertEqual(config["build"]["frontendDist"], str(ui.resolve()))
+        for platform, architecture in (("macos", "aarch64"), ("windows", "x86_64"), ("linux", "x86_64")):
+            with self.subTest(platform=platform):
+                shutil.copyfile(ROOT / "src-tauri" / f"bundle.{platform}.conf.json",
+                                root / "src-tauri" / f"bundle.{platform}.conf.json")
+                output = self.root / (platform + " package")
+                with patch.object(consumer.subprocess, "run", side_effect=NativeBuildReached):
+                    with self.assertRaises(NativeBuildReached):
+                        consumer.package_desktop(staged, output, self.public, platform, architecture, root=root)
+                config = json.loads((output / "bundle-config.json").read_bytes())
+                self.assertEqual(config.get("build", {}).get("beforeBuildCommand"), "")
+                frontend = config["build"]["frontendDist"]
+                # A Windows drive path is parsed as FrontendDist::Url (scheme "d"),
+                # so joining startup-failure.html panics instead of opening the error UI.
+                self.assertTrue(frontend.startswith("./"), frontend)
+                self.assertEqual(frontend, "./../../staged payload/runtime/engines/latest/0.2.20/webview")
+                self.assertEqual((root / "src-tauri" / frontend).resolve(), ui.resolve())
+                self.assertEqual((root / "src-tauri" / frontend / "index.html").read_bytes(), b"signed UI")
 
     def test_publication_selects_exact_retained_artifact_after_rerun(self):
         consumer = module("check-publication-inputs")

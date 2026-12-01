@@ -1,14 +1,195 @@
 use async_trait::async_trait;
+use nelomai_client_tunnel::redundancy::{protocol as redundant_protocol, session::SessionPhase};
 use nelomai_client_tunnel::{
     detect_configuration_transport, DesktopTunnelOptions, TunnelCapabilities, TunnelController,
     TunnelError, TunnelMetrics, TunnelPlatform, TunnelStartRequest, TunnelStatus, TunnelTransport,
 };
 pub use nelomai_contracts::dispatcher;
+#[cfg(any(windows, test))]
+pub mod broker_diagnostics;
+#[cfg(any(windows, test))]
+mod install_recovery;
+pub mod member_actor;
+mod member_carrier;
+mod member_carrier_control;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_creator.rs"]
+mod member_carrier_creator;
+mod member_carrier_guard;
+#[cfg(any(windows, test))]
+mod member_cold_deadline;
+// Exercise the actual native guard codec/cleanup policy in normal host Cargo
+// tests. Native BFE effects remain cfg(windows); this is not a second algorithm.
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_guard.rs"]
+mod member_carrier_guard_native;
+mod member_carrier_native_ownership;
+mod member_carrier_pair;
+mod member_carrier_rows;
+mod member_diagnostic;
+#[cfg(any(windows, test))]
+#[allow(dead_code)] // Factual bindings; actual carrier factory integration is gated.
+mod member_native_guid;
+pub use member_diagnostic::PairFailure;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_keys.rs"]
+mod assembly_keys;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_boot.rs"]
+mod member_boot;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_assembly.rs"]
+mod member_carrier_assembly;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_bootstrap.rs"]
+mod member_carrier_bootstrap;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_coordinator.rs"]
+mod member_carrier_coordinator;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_coordinator_rows.rs"]
+mod member_carrier_coordinator_rows;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_creators.rs"]
+mod member_carrier_creators;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_guard_attestor.rs"]
+mod member_carrier_guard_attestor;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_member_controller.rs"]
+mod member_carrier_member_controller;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_members.rs"]
+mod member_carrier_members;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_module.rs"]
+mod member_carrier_module;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_module_terminal_read.rs"]
+mod member_carrier_module_terminal_read;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_network.rs"]
+mod member_carrier_network;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_network_owner.rs"]
+mod member_carrier_network_owner;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_payload.rs"]
+mod member_carrier_payload;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_preload.rs"]
+mod member_carrier_preload;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_provider.rs"]
+mod member_carrier_provider;
+#[cfg(not(windows))]
+#[path = "windows/member_carrier_ready.rs"]
+mod member_carrier_ready;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_recovery.rs"]
+mod member_carrier_recovery;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_registry_metadata.rs"]
+mod member_carrier_registry_metadata;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_runtime.rs"]
+mod member_carrier_runtime;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_wintun_lock.rs"]
+mod member_carrier_wintun_lock;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_wintun_package.rs"]
+mod member_carrier_wintun_package;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_wintun_tests.rs"]
+mod member_carrier_wintun_tests;
+mod member_dns;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_files.rs"]
+mod member_files;
+#[cfg(all(test, not(windows)))]
+use member_files::member_session;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_guard_gate.rs"]
+mod member_carrier_guard_gate;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_lifecycle_gate.rs"]
+mod member_carrier_lifecycle_gate;
+#[cfg(not(windows))]
+#[path = "windows/member_carrier_member_gate.rs"]
+mod member_carrier_member_gate;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_network_baseline.rs"]
+mod member_carrier_network_baseline;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_network_gate.rs"]
+mod member_carrier_network_gate;
+#[cfg(not(windows))]
+#[path = "windows/member_carrier_original_read.rs"]
+mod member_carrier_original_read;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_pair_io.rs"]
+mod member_carrier_pair_io;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_pair_store.rs"]
+mod member_carrier_pair_store;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_probe_gate.rs"]
+mod member_carrier_probe_gate;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_probes.rs"]
+mod member_carrier_probes;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_startup.rs"]
+mod member_carrier_startup;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_terminal_graph.rs"]
+mod member_carrier_terminal_graph;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/member_carrier_terminal_release.rs"]
+mod member_carrier_terminal_release;
+#[cfg(any(windows, test))]
+mod member_fresh_read;
+mod member_guard;
+mod member_interface_description;
+pub mod member_metrics;
+#[cfg(any(windows, test))]
+mod member_native_deadline;
+#[cfg(any(windows, test))]
+mod member_original;
+mod member_owner;
+mod member_pair;
+mod member_physical;
+pub mod member_plan;
+mod member_reboot;
+pub mod member_routes;
+#[cfg(any(windows, test))]
+mod member_serialized_lease;
+mod member_source;
+#[cfg(any(windows, test))]
+mod member_worker_guard;
+mod member_worker_stop;
+pub mod redundancy;
+#[cfg(any(windows, test))]
+mod service_lifecycle;
+
+#[cfg(test)]
+fn test_engine_path(name: &str) -> std::path::PathBuf {
+    // These paths are identities for fake IO, never files to create or execute.
+    // A rooted Unix path is not absolute on Windows (it has no drive prefix).
+    let root = if cfg!(windows) {
+        "C:/trusted"
+    } else {
+        "/trusted"
+    };
+    std::path::Path::new(root).join(name)
+}
 
 /// Selection/lifetime routing shared by the production named-pipe transport and
-/// injected transports. Only explicit Start may create an engine lifetime.
+/// injected transports. A bound Version may create a verified engine lifetime
+/// to query capabilities, but only an explicit Start may start a VPN.
 pub fn exchange_selected(
-    request: Request,
+    mut request: Request,
     expected: Option<&dispatcher::EngineIdentity>,
     mut lifecycle: impl FnMut(
         &dispatcher::DispatcherRequest,
@@ -21,16 +202,25 @@ pub fn exchange_selected(
     let ready = lifecycle(&dispatcher::DispatcherRequest::Version {
         contract_version: 1,
     })?;
+    let recovery_pending = ready.is_recovery_pending();
     let reported = ready
         .identity
-        .filter(|_| ready.ok && ready.contract_version == 1)
+        .filter(|_| (ready.ok || recovery_pending) && ready.contract_version == 1)
         .ok_or(ServiceError::UnauthorizedClient)?;
     if expected.is_some_and(|expected| {
         expected.manifest_sha256 != reported.manifest_sha256
             || expected.container_version != reported.container_version
-            || ready.running && expected != &reported
+            || (ready.running || recovery_pending) && expected != &reported
     }) {
         return Err(ServiceError::UnauthorizedClient);
+    }
+    // Carry known cleanup through Common as a product response. Transport
+    // failure would look like a broken IPC channel to the runtime.
+    if recovery_pending {
+        return Ok(Response::failure(dispatcher::DISPATCHER_RECOVERY_PENDING));
+    }
+    if let Request::DefenderStatus { identity, .. } = &mut request {
+        *identity = expected.cloned();
     }
     let identity = expected.unwrap_or(&reported).clone();
     if matches!(request, Request::Stop { .. }) {
@@ -48,15 +238,21 @@ pub fn exchange_selected(
             Err(ServiceError::Backend("dispatcher_stop_failed".into()))
         };
     }
-    if !matches!(request, Request::Start { .. }) {
+    let starts_engine = matches!(&request, Request::Start { .. })
+        || matches!(&request, Request::Redundant { request, .. } if request.is_start())
+        || (matches!(&request, Request::Version { .. }) && !ready.running && expected.is_some());
+    if !starts_engine {
         if !ready.running {
             return match request {
-                Request::Status { .. } => Ok(Response::success(Some(ServiceTunnelState::Stopped))),
+                Request::Status { .. } | Request::StopIfUnowned { .. } => {
+                    Ok(Response::success(Some(ServiceTunnelState::Stopped)))
+                }
                 Request::Version { .. } => {
                     let mut response = Response::success(None);
                     response.service_version = Some(identity.runtime_version);
                     Ok(response)
                 }
+                Request::DefenderStatus { .. } if expected.is_some() => private(request),
                 _ => Err(ServiceError::Backend("engine_not_running".into())),
             };
         }
@@ -73,12 +269,103 @@ pub fn exchange_selected(
             return Err(ServiceError::Backend("dispatcher_start_failed".into()));
         }
     }
+    // Use the existing private wire command, including on Stable. It checks
+    // pair ownership in the engine instead of shutting down the entire engine.
+    if matches!(request, Request::StopIfUnowned { .. }) {
+        request = Request::stop();
+    }
     private(request)
 }
 
 #[cfg(test)]
 mod selected_transport_tests {
     use super::*;
+    fn identity() -> dispatcher::EngineIdentity {
+        dispatcher::EngineIdentity {
+            slot: nelomai_contracts::RuntimeSlot::Latest,
+            runtime_version: "0.3.3".into(),
+            runtime_contract_version: 1,
+            container_version: "0.3.3".into(),
+            manifest_sha256: "a".repeat(64),
+        }
+    }
+
+    #[test]
+    fn bound_version_queries_actual_cold_and_running_engine_capabilities() {
+        for running in [false, true] {
+            for supported in [false, true] {
+                let identity = identity();
+                let mut launches = 0;
+                let mut private_calls = 0;
+                let response = exchange_selected(
+                    Request::version(),
+                    Some(&identity),
+                    |request| match request {
+                        dispatcher::DispatcherRequest::Version { .. } => Ok(
+                            dispatcher::DispatcherResponse::success(identity.clone(), running),
+                        ),
+                        dispatcher::DispatcherRequest::Start {
+                            identity: selected, ..
+                        } => {
+                            assert_eq!(selected, &identity);
+                            launches += 1;
+                            Ok(dispatcher::DispatcherResponse::success(
+                                identity.clone(),
+                                true,
+                            ))
+                        }
+                        _ => panic!("Version must not stop or clean up an engine"),
+                    },
+                    |request| {
+                        assert!(matches!(request, Request::Version { .. }), "no VPN Start");
+                        private_calls += 1;
+                        // Missing capability on legacy wire responses defaults to false.
+                        let mut response: Response = serde_json::from_value(serde_json::json!({
+                            "ok": true, "protocolVersion": PROTOCOL_VERSION,
+                            "serviceVersion": "0.3.3"
+                        }))
+                        .unwrap();
+                        response.desktop_redundancy_v1 = supported;
+                        Ok(response)
+                    },
+                )
+                .unwrap();
+                assert_eq!(response.desktop_redundancy_v1, supported);
+                assert_eq!(
+                    private_calls, 1,
+                    "capability must come from selected engine"
+                );
+                assert_eq!(launches, usize::from(!running));
+            }
+        }
+    }
+
+    #[test]
+    fn version_rejects_mismatched_running_or_newly_started_engine() {
+        for running in [false, true] {
+            let expected = identity();
+            let mut wrong = expected.clone();
+            wrong.runtime_version = "other".into();
+            let response = exchange_selected(
+                Request::version(),
+                Some(&expected),
+                |request| {
+                    Ok(dispatcher::DispatcherResponse::success(
+                        if matches!(request, dispatcher::DispatcherRequest::Version { .. })
+                            && !running
+                        {
+                            expected.clone()
+                        } else {
+                            wrong.clone()
+                        },
+                        running || matches!(request, dispatcher::DispatcherRequest::Start { .. }),
+                    ))
+                },
+                |_| panic!("identity mismatch must never reach private engine"),
+            );
+            assert!(response.is_err());
+        }
+    }
     #[test]
     fn bound_stable_request_never_adopts_latest_from_dispatcher_version() {
         let stable = dispatcher::EngineIdentity {
@@ -119,6 +406,154 @@ mod selected_transport_tests {
             );
         }
     }
+
+    struct RetireTransport(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl ServiceTransport for RetireTransport {
+        async fn exchange(&self, request: Request) -> Result<Response, ServiceError> {
+            if !matches!(request, Request::Stop { .. }) {
+                return Err(ServiceError::Backend("expected dispatcher Stop".into()));
+            }
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Response::success(Some(ServiceTunnelState::Stopped)))
+        }
+    }
+
+    #[tokio::test]
+    async fn retiring_an_engine_uses_dispatcher_stop_instead_of_scoped_tunnel_stop() {
+        let tunnel = WindowsTunnelController::new(RetireTransport(Default::default()));
+        tunnel.retire_engine().await.unwrap();
+        assert_eq!(
+            tunnel
+                .transport()
+                .0
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn unowned_stop_routes_through_the_selected_engines_pair_guard() {
+        struct SelectedTransport {
+            running: bool,
+            pair_owns_tunnel: bool,
+        }
+
+        #[async_trait]
+        impl ServiceTransport for SelectedTransport {
+            async fn exchange(&self, request: Request) -> Result<Response, ServiceError> {
+                let identity = identity();
+                exchange_selected(
+                    request,
+                    Some(&identity),
+                    |request| match request {
+                        dispatcher::DispatcherRequest::Version { .. } => Ok(
+                            dispatcher::DispatcherResponse::success(identity.clone(), self.running),
+                        ),
+                        _ => panic!("unowned Stop must not start or retire the engine"),
+                    },
+                    |request| {
+                        assert!(self.running, "no private dispatch without an engine");
+                        assert_eq!(request, Request::stop(), "legacy private wire request");
+                        if self.pair_owns_tunnel {
+                            Ok(Response::failure("redundancy_session_owned"))
+                        } else {
+                            Ok(Response::success(Some(ServiceTunnelState::Stopped)))
+                        }
+                    },
+                )
+            }
+        }
+
+        for (running, pair_owns_tunnel) in [(true, true), (true, false), (false, false)] {
+            let tunnel = WindowsTunnelController::new(SelectedTransport {
+                running,
+                pair_owns_tunnel,
+            });
+            assert_eq!(tunnel.stop_if_unowned().await.is_err(), pair_owns_tunnel);
+        }
+    }
+
+    #[test]
+    fn dispatcher_cleanup_pending_stays_a_retryable_native_reply() {
+        let identity = identity();
+        for request in [
+            Request::status(),
+            Request::version(),
+            Request::stop(),
+            Request::stop_if_unowned(),
+            Request::start("unused".into()),
+        ] {
+            let response = exchange_selected(
+                request,
+                Some(&identity),
+                |request| {
+                    assert!(matches!(
+                        request,
+                        dispatcher::DispatcherRequest::Version { .. }
+                    ));
+                    Ok(dispatcher::DispatcherResponse {
+                        contract_version: 1,
+                        ok: false,
+                        identity: Some(identity.clone()),
+                        running: false,
+                        error: Some("dispatcher_recovery_pending".into()),
+                    })
+                },
+                |_| panic!("failed recovery cannot reach a private engine"),
+            )
+            .unwrap();
+            assert!(!response.ok);
+            assert_eq!(
+                response.error_code.as_deref(),
+                Some("dispatcher_recovery_pending")
+            );
+            assert_eq!(response.state, None);
+        }
+    }
+
+    #[test]
+    fn dispatcher_cleanup_pending_requires_the_selected_identity() {
+        let identity = identity();
+        let mut wrong = identity.clone();
+        wrong.slot = nelomai_contracts::RuntimeSlot::Stable;
+        for response in [
+            dispatcher::DispatcherResponse::failure(),
+            dispatcher::DispatcherResponse {
+                contract_version: 1,
+                ok: false,
+                identity: Some(wrong),
+                running: false,
+                error: Some("dispatcher_recovery_pending".into()),
+            },
+            dispatcher::DispatcherResponse {
+                contract_version: 2,
+                ok: false,
+                identity: Some(identity.clone()),
+                running: false,
+                error: Some("dispatcher_recovery_pending".into()),
+            },
+            dispatcher::DispatcherResponse {
+                contract_version: 1,
+                ok: false,
+                identity: Some(identity.clone()),
+                running: true,
+                error: Some("dispatcher_recovery_pending".into()),
+            },
+        ] {
+            assert!(matches!(
+                exchange_selected(
+                    Request::stop_if_unowned(),
+                    Some(&identity),
+                    |_| Ok(response.clone()),
+                    |_| panic!("invalid dispatcher response cannot reach a private engine"),
+                ),
+                Err(ServiceError::UnauthorizedClient)
+            ));
+        }
+    }
+
     #[test]
     fn stop_then_passive_polls_do_not_reopen_the_engine() {
         let identity = dispatcher::EngineIdentity {
@@ -166,6 +601,95 @@ mod selected_transport_tests {
         );
         assert!(exchange_selected(Request::diagnostics(), None, &mut lifecycle, private).is_err());
         assert!(!running);
+        for slot in [
+            nelomai_contracts::RuntimeSlot::Latest,
+            nelomai_contracts::RuntimeSlot::Stable,
+        ] {
+            let mut selected = identity.clone();
+            selected.slot = slot;
+            for (state, dll_present) in [
+                (DefenderExclusionState::Excluded, true),
+                (DefenderExclusionState::Missing, true),
+                (DefenderExclusionState::Unavailable, false),
+            ] {
+                let status = DefenderStatus {
+                    state,
+                    dll_present,
+                    detail_code: None,
+                    antivirus_products: Vec::new(),
+                    antivirus_detail_code: None,
+                };
+                let response = exchange_selected(
+                    Request::defender_status(),
+                    Some(&selected),
+                    |request| {
+                        assert!(matches!(
+                            request,
+                            dispatcher::DispatcherRequest::Version { .. }
+                        ));
+                        Ok(dispatcher::DispatcherResponse::success(
+                            identity.clone(),
+                            false,
+                        ))
+                    },
+                    |request| {
+                        assert_eq!(request.diagnostic_name(), "defender_status");
+                        assert_eq!(
+                            serde_json::to_value(request).unwrap()["identity"],
+                            serde_json::to_value(&selected).unwrap()
+                        );
+                        let mut response = Response::success(None);
+                        response.defender_status = Some(status.clone());
+                        Ok(response)
+                    },
+                )
+                .unwrap();
+                assert_eq!(response.defender_status, Some(status));
+            }
+            for stale in ["manifest", "container", "running_slot"] {
+                let mut reported = identity.clone();
+                match stale {
+                    "manifest" => reported.manifest_sha256 = "b".repeat(64),
+                    "container" => reported.container_version = "other".into(),
+                    _ => {
+                        reported.slot = if slot == nelomai_contracts::RuntimeSlot::Latest {
+                            nelomai_contracts::RuntimeSlot::Stable
+                        } else {
+                            nelomai_contracts::RuntimeSlot::Latest
+                        }
+                    }
+                }
+                assert_eq!(
+                    exchange_selected(
+                        Request::defender_status(),
+                        Some(&selected),
+                        |request| {
+                            assert!(matches!(
+                                request,
+                                dispatcher::DispatcherRequest::Version { .. }
+                            ));
+                            Ok(dispatcher::DispatcherResponse::success(
+                                reported.clone(),
+                                stale == "running_slot",
+                            ))
+                        },
+                        |_| panic!("stale selection must not reach Defender status"),
+                    )
+                    .unwrap_err(),
+                    ServiceError::UnauthorizedClient
+                );
+            }
+        }
+        assert!(exchange_selected(
+            Request::defender_status(),
+            None,
+            |_| Ok(dispatcher::DispatcherResponse::success(
+                identity.clone(),
+                false
+            )),
+            |_| panic!("unbound status must keep its stopped-engine rejection"),
+        )
+        .is_err());
     }
 }
 use serde::{Deserialize, Serialize};
@@ -270,6 +794,10 @@ pub struct Response {
     pub diagnostics: Option<String>,
     #[serde(default)]
     pub defender_status: Option<DefenderStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redundancy: Option<redundant_protocol::Snapshot>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desktop_redundancy_v1: bool,
     pub error_code: Option<String>,
 }
 
@@ -284,6 +812,8 @@ impl Response {
             metrics: None,
             diagnostics: None,
             defender_status: None,
+            redundancy: None,
+            desktop_redundancy_v1: false,
             error_code: None,
         }
     }
@@ -298,18 +828,27 @@ impl Response {
             metrics: None,
             diagnostics: None,
             defender_status: None,
+            redundancy: None,
+            desktop_redundancy_v1: false,
             error_code: Some(error_code.into()),
         }
     }
 }
 
 pub enum Request {
+    Redundant {
+        protocol_version: u16,
+        request: redundant_protocol::Command,
+    },
     Start {
         protocol_version: u16,
         configuration: Zeroizing<String>,
         options: DesktopTunnelOptions,
     },
     Stop {
+        protocol_version: u16,
+    },
+    StopIfUnowned {
         protocol_version: u16,
     },
     Status {
@@ -330,6 +869,7 @@ pub enum Request {
     },
     DefenderStatus {
         protocol_version: u16,
+        identity: Option<dispatcher::EngineIdentity>,
     },
     RebindUdp {
         protocol_version: u16,
@@ -339,8 +879,10 @@ pub enum Request {
 impl Request {
     pub fn diagnostic_name(&self) -> &'static str {
         match self {
+            Self::Redundant { .. } => "redundant",
             Self::Start { .. } => "start",
             Self::Stop { .. } => "stop",
+            Self::StopIfUnowned { .. } => "stop_if_unowned",
             Self::Status { .. } => "status",
             Self::Version { .. } => "version",
             Self::PhysicalNetworkFingerprint { .. } => "physical_network_fingerprint",
@@ -352,9 +894,15 @@ impl Request {
     }
 
     pub fn is_lifecycle_event(&self) -> bool {
+        if let Self::Redundant { request, .. } = self {
+            return !matches!(request, redundant_protocol::Command::Status { .. });
+        }
         matches!(
             self,
-            Self::Start { .. } | Self::Stop { .. } | Self::RebindUdp { .. }
+            Self::Start { .. }
+                | Self::Stop { .. }
+                | Self::StopIfUnowned { .. }
+                | Self::RebindUdp { .. }
         )
     }
 
@@ -372,6 +920,12 @@ impl Request {
 
     pub fn stop() -> Self {
         Self::Stop {
+            protocol_version: PROTOCOL_VERSION,
+        }
+    }
+
+    pub fn stop_if_unowned() -> Self {
+        Self::StopIfUnowned {
             protocol_version: PROTOCOL_VERSION,
         }
     }
@@ -410,6 +964,7 @@ impl Request {
     pub fn defender_status() -> Self {
         Self::DefenderStatus {
             protocol_version: PROTOCOL_VERSION,
+            identity: None,
         }
     }
 
@@ -421,15 +976,21 @@ impl Request {
 
     pub fn protocol_version(&self) -> u16 {
         match self {
+            Self::Redundant {
+                protocol_version, ..
+            } => *protocol_version,
             Self::Start {
                 protocol_version, ..
             }
             | Self::Stop { protocol_version }
+            | Self::StopIfUnowned { protocol_version }
             | Self::Status { protocol_version }
             | Self::Version { protocol_version }
             | Self::PhysicalNetworkFingerprint { protocol_version }
             | Self::Diagnostics { protocol_version }
-            | Self::DefenderStatus { protocol_version }
+            | Self::DefenderStatus {
+                protocol_version, ..
+            }
             | Self::RebindUdp { protocol_version }
             | Self::Metrics {
                 protocol_version, ..
@@ -441,6 +1002,16 @@ impl Request {
 impl PartialEq for Request {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
+            (
+                Self::Redundant {
+                    protocol_version: left_version,
+                    request: left,
+                },
+                Self::Redundant {
+                    protocol_version: right_version,
+                    request: right,
+                },
+            ) => left_version == right_version && redundant_command_eq(left, right),
             (
                 Self::Start {
                     protocol_version: left_version,
@@ -466,6 +1037,14 @@ impl PartialEq for Request {
                 },
             )
             | (
+                Self::StopIfUnowned {
+                    protocol_version: left,
+                },
+                Self::StopIfUnowned {
+                    protocol_version: right,
+                },
+            )
+            | (
                 Self::Status {
                     protocol_version: left,
                 },
@@ -508,11 +1087,13 @@ impl PartialEq for Request {
             (
                 Self::DefenderStatus {
                     protocol_version: left,
+                    identity: left_identity,
                 },
                 Self::DefenderStatus {
                     protocol_version: right,
+                    identity: right_identity,
                 },
-            ) => left == right,
+            ) => left == right && left_identity == right_identity,
             (
                 Self::Metrics {
                     protocol_version: left_version,
@@ -530,9 +1111,205 @@ impl PartialEq for Request {
 
 impl Eq for Request {}
 
+// Command deliberately owns a non-Clone secret configuration. Compare borrowed
+// fields directly, without serializing extra plaintext copies for equality.
+fn redundant_command_eq(
+    left: &redundant_protocol::Command,
+    right: &redundant_protocol::Command,
+) -> bool {
+    use redundant_protocol::Command::*;
+    let member_eq = |a: &redundant_protocol::Member, b: &redundant_protocol::Member| {
+        a.slot == b.slot
+            && a.lease_id == b.lease_id
+            && a.probe == b.probe
+            && a.configuration.as_bytes() == b.configuration.as_bytes()
+    };
+    if left.scope() != right.scope() {
+        return false;
+    }
+    match (left, right) {
+        (
+            Start {
+                scope: _,
+                primary: a,
+                role_generation: ar,
+                membership_generation: am,
+                warm_stop_v1: aw,
+                options: ao,
+            },
+            Start {
+                scope: _,
+                primary: b,
+                role_generation: br,
+                membership_generation: bm,
+                warm_stop_v1: bw,
+                options: bo,
+            },
+        ) => member_eq(a, b) && (ar, am, aw, ao) == (br, bm, bw, bo),
+        (
+            Attach {
+                scope: _,
+                member: a,
+                expected_revision: ar,
+                expected_network_epoch: ae,
+                expected_membership_generation: ax,
+                membership_generation: am,
+            },
+            Attach {
+                scope: _,
+                member: b,
+                expected_revision: br,
+                expected_network_epoch: be,
+                expected_membership_generation: bx,
+                membership_generation: bm,
+            },
+        ) => member_eq(a, b) && (ar, ae, ax, am) == (br, be, bx, bm),
+        (
+            StageCandidate {
+                scope: _,
+                member: a,
+                expected_revision: ar,
+                expected_network_epoch: ae,
+                expected_membership_generation: am,
+            },
+            StageCandidate {
+                scope: _,
+                member: b,
+                expected_revision: br,
+                expected_network_epoch: be,
+                expected_membership_generation: bm,
+            },
+        ) => member_eq(a, b) && (ar, ae, am) == (br, be, bm),
+        (
+            RemoveStandby {
+                scope: _,
+                slot: a,
+                lease_id: al,
+                expected_revision: ar,
+                expected_network_epoch: ae,
+                expected_membership_generation: am,
+            },
+            RemoveStandby {
+                scope: _,
+                slot: b,
+                lease_id: bl,
+                expected_revision: br,
+                expected_network_epoch: be,
+                expected_membership_generation: bm,
+            },
+        ) => (a, al, ar, ae, am) == (b, bl, br, be, bm),
+        (
+            RetireInactive {
+                scope: _,
+                slot: a,
+                lease_id: al,
+                expected_revision: ar,
+                expected_network_epoch: ae,
+                expected_membership_generation: am,
+            },
+            RetireInactive {
+                scope: _,
+                slot: b,
+                lease_id: bl,
+                expected_revision: br,
+                expected_network_epoch: be,
+                expected_membership_generation: bm,
+            },
+        ) => (a, al, ar, ae, am) == (b, bl, br, be, bm),
+        (
+            CommitCandidate {
+                scope: _,
+                slot: a,
+                expected_revision: ar,
+                expected_network_epoch: ae,
+                session: am,
+            },
+            CommitCandidate {
+                scope: _,
+                slot: b,
+                expected_revision: br,
+                expected_network_epoch: be,
+                session: bm,
+            },
+        ) => (a, ar, ae, am) == (b, br, be, bm),
+        (
+            ConfirmRole {
+                scope: _,
+                expected_revision: ar,
+                expected_network_epoch: ae,
+                response: a,
+            },
+            ConfirmRole {
+                scope: _,
+                expected_revision: br,
+                expected_network_epoch: be,
+                response: b,
+            },
+        ) => (ar, ae, a) == (br, be, b),
+        (
+            PrepareRecoveryStop {
+                scope: _,
+                expected_revision: ar,
+                expected_network_epoch: ae,
+            },
+            PrepareRecoveryStop {
+                scope: _,
+                expected_revision: br,
+                expected_network_epoch: be,
+            },
+        ) => (ar, ae) == (br, be),
+        (
+            RefreshSplitTunnel {
+                scope: _,
+                expected_revision: ar,
+                expected_network_epoch: ae,
+                expected_role_generation: ag,
+                expected_membership_generation: am,
+                options: a,
+            },
+            RefreshSplitTunnel {
+                scope: _,
+                expected_revision: br,
+                expected_network_epoch: be,
+                expected_role_generation: bg,
+                expected_membership_generation: bm,
+                options: b,
+            },
+        ) => (ar, ae, ag, am, a) == (br, be, bg, bm, b),
+        (Status { scope: _ }, Status { scope: _ })
+        | (Stop { scope: _ }, Stop { scope: _ })
+        | (PrepareStop { scope: _ }, PrepareStop { scope: _ })
+        | (NetworkChanged { scope: _ }, NetworkChanged { scope: _ }) => true,
+        // Keep this exhaustive over Command so a new shared variant requires
+        // an explicit equality implementation instead of silently breaking Eq.
+        _ => match left {
+            Start { .. }
+            | Attach { .. }
+            | StageCandidate { .. }
+            | RemoveStandby { .. }
+            | RetireInactive { .. }
+            | CommitCandidate { .. }
+            | ConfirmRole { .. }
+            | RefreshSplitTunnel { .. }
+            | Status { .. }
+            | Stop { .. }
+            | PrepareStop { .. }
+            | PrepareRecoveryStop { .. }
+            | NetworkChanged { .. } => false,
+        },
+    }
+}
+
 impl fmt::Debug for Request {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Redundant {
+                protocol_version, ..
+            } => formatter
+                .debug_struct("Redundant")
+                .field("protocol_version", protocol_version)
+                .field("request", &"<redacted>")
+                .finish(),
             Self::Start {
                 protocol_version,
                 options,
@@ -545,6 +1322,10 @@ impl fmt::Debug for Request {
                 .finish(),
             Self::Stop { protocol_version } => formatter
                 .debug_struct("Stop")
+                .field("protocol_version", protocol_version)
+                .finish(),
+            Self::StopIfUnowned { protocol_version } => formatter
+                .debug_struct("StopIfUnowned")
                 .field("protocol_version", protocol_version)
                 .finish(),
             Self::Status { protocol_version } => formatter
@@ -571,7 +1352,9 @@ impl fmt::Debug for Request {
                 .debug_struct("Diagnostics")
                 .field("protocol_version", protocol_version)
                 .finish(),
-            Self::DefenderStatus { protocol_version } => formatter
+            Self::DefenderStatus {
+                protocol_version, ..
+            } => formatter
                 .debug_struct("DefenderStatus")
                 .field("protocol_version", protocol_version)
                 .finish(),
@@ -586,6 +1369,11 @@ impl fmt::Debug for Request {
 #[derive(Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum RequestRef<'a> {
+    Redundant {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+        request: &'a redundant_protocol::Command,
+    },
     Start {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
@@ -593,6 +1381,10 @@ enum RequestRef<'a> {
         options: &'a DesktopTunnelOptions,
     },
     Stop {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+    },
+    StopIfUnowned {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
     },
@@ -620,6 +1412,8 @@ enum RequestRef<'a> {
     DefenderStatus {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        identity: Option<&'a dispatcher::EngineIdentity>,
     },
     RebindUdp {
         #[serde(rename = "protocolVersion")]
@@ -633,6 +1427,13 @@ impl Serialize for Request {
         S: serde::Serializer,
     {
         match self {
+            Self::Redundant {
+                protocol_version,
+                request,
+            } => RequestRef::Redundant {
+                protocol_version: *protocol_version,
+                request,
+            },
             Self::Start {
                 protocol_version,
                 configuration,
@@ -643,6 +1444,9 @@ impl Serialize for Request {
                 options,
             },
             Self::Stop { protocol_version } => RequestRef::Stop {
+                protocol_version: *protocol_version,
+            },
+            Self::StopIfUnowned { protocol_version } => RequestRef::StopIfUnowned {
                 protocol_version: *protocol_version,
             },
             Self::Status { protocol_version } => RequestRef::Status {
@@ -666,8 +1470,12 @@ impl Serialize for Request {
             Self::Diagnostics { protocol_version } => RequestRef::Diagnostics {
                 protocol_version: *protocol_version,
             },
-            Self::DefenderStatus { protocol_version } => RequestRef::DefenderStatus {
+            Self::DefenderStatus {
+                protocol_version,
+                identity,
+            } => RequestRef::DefenderStatus {
                 protocol_version: *protocol_version,
+                identity: identity.as_ref(),
             },
             Self::RebindUdp { protocol_version } => RequestRef::RebindUdp {
                 protocol_version: *protocol_version,
@@ -680,6 +1488,11 @@ impl Serialize for Request {
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum RequestOwned {
+    Redundant {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+        request: redundant_protocol::Command,
+    },
     Start {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
@@ -688,6 +1501,10 @@ enum RequestOwned {
         options: DesktopTunnelOptions,
     },
     Stop {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+    },
+    StopIfUnowned {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
     },
@@ -715,6 +1532,8 @@ enum RequestOwned {
     DefenderStatus {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
+        #[serde(default)]
+        identity: Option<dispatcher::EngineIdentity>,
     },
     RebindUdp {
         #[serde(rename = "protocolVersion")]
@@ -728,6 +1547,13 @@ impl<'de> Deserialize<'de> for Request {
         D: serde::Deserializer<'de>,
     {
         Ok(match RequestOwned::deserialize(deserializer)? {
+            RequestOwned::Redundant {
+                protocol_version,
+                request,
+            } => Self::Redundant {
+                protocol_version,
+                request,
+            },
             RequestOwned::Start {
                 protocol_version,
                 configuration,
@@ -738,6 +1564,9 @@ impl<'de> Deserialize<'de> for Request {
                 options,
             },
             RequestOwned::Stop { protocol_version } => Self::Stop { protocol_version },
+            RequestOwned::StopIfUnowned { protocol_version } => {
+                Self::StopIfUnowned { protocol_version }
+            }
             RequestOwned::Status { protocol_version } => Self::Status { protocol_version },
             RequestOwned::Version { protocol_version } => Self::Version { protocol_version },
             RequestOwned::PhysicalNetworkFingerprint { protocol_version } => {
@@ -753,9 +1582,13 @@ impl<'de> Deserialize<'de> for Request {
             RequestOwned::Diagnostics { protocol_version } => {
                 Self::Diagnostics { protocol_version }
             }
-            RequestOwned::DefenderStatus { protocol_version } => {
-                Self::DefenderStatus { protocol_version }
-            }
+            RequestOwned::DefenderStatus {
+                protocol_version,
+                identity,
+            } => Self::DefenderStatus {
+                protocol_version,
+                identity,
+            },
             RequestOwned::RebindUdp { protocol_version } => Self::RebindUdp { protocol_version },
         })
     }
@@ -783,12 +1616,16 @@ pub enum ServiceError {
     InvalidRequest,
     #[error("IPC client is not authorized")]
     UnauthorizedClient,
+    #[error("IPC client is not authorized")]
+    BrokerRejected(nelomai_contracts::dispatcher::BrokerDenial),
     #[error("service path cannot be quoted safely")]
     UnsafePath,
     #[error("service protocol version is unsupported")]
     UnsupportedProtocol,
     #[error("Windows tunnel backend failed: {0}")]
     Backend(String),
+    #[error("Windows redundant operation failed: {0}")]
+    PairOperation(PairFailure),
 }
 
 impl ServiceError {
@@ -797,10 +1634,11 @@ impl ServiceError {
             Self::FrameTooLarge => "frame_too_large",
             Self::TruncatedFrame => "truncated_frame",
             Self::InvalidRequest => "invalid_request",
-            Self::UnauthorizedClient => "unauthorized_client",
+            Self::UnauthorizedClient | Self::BrokerRejected(_) => "unauthorized_client",
             Self::UnsafePath => "unsafe_path",
             Self::UnsupportedProtocol => "unsupported_protocol",
             Self::Backend(code) => stable_route_error_code(code).unwrap_or("service_unavailable"),
+            Self::PairOperation(_) => "redundant_actor_failed",
         }
     }
 }
@@ -832,11 +1670,36 @@ fn stable_route_error_code(code: &str) -> Option<&'static str> {
         "multiple_tunnel_services_detected" => "multiple_tunnel_services_detected",
         "udp_rebind_failed" => "udp_rebind_failed",
         "udp_rebind_unsupported" => "udp_rebind_unsupported",
+        "redundancy_unsupported" => "redundancy_unsupported",
+        "member_runtime_factory_failed" => "member_runtime_factory_failed",
+        "redundant_actor_failed" => "redundant_actor_failed",
+        "dispatcher_start_failed" => "dispatcher_start_failed",
+        "engine_channel_failed" => "engine_channel_failed",
         _ => return None,
     })
 }
 
 pub trait ServiceTunnelBackend {
+    /// Opt in only once a native composite factory owns the full lifecycle.
+    fn supports_redundancy(&self) -> bool {
+        false
+    }
+    fn current_redundancy_snapshot(&self) -> Option<redundant_protocol::Snapshot> {
+        None
+    }
+    /// The composite owner validates scope/runtime against its actual layout.
+    fn redundant(
+        &mut self,
+        _request: redundant_protocol::Command,
+    ) -> Result<redundant_protocol::Snapshot, ServiceError> {
+        Err(ServiceError::Backend("redundancy_unsupported".into()))
+    }
+    fn tick(&mut self, _now: u64) -> Result<(), ServiceError> {
+        Ok(())
+    }
+    fn shutdown(&mut self) -> Result<ServiceTunnelState, ServiceError> {
+        self.stop()
+    }
     fn start(
         &mut self,
         configuration: &str,
@@ -883,12 +1746,41 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
         &self.backend
     }
 
+    pub fn tick(&mut self, now: u64) -> Result<(), ServiceError> {
+        self.backend.tick(now)
+    }
+
+    pub fn shutdown(&mut self) -> Result<ServiceTunnelState, ServiceError> {
+        self.backend.shutdown()
+    }
+
     pub fn handle(&mut self, request: Request) -> Response {
         if request.protocol_version() != PROTOCOL_VERSION {
             return Response::failure(ServiceError::UnsupportedProtocol.code());
         }
 
         let result = match request {
+            Request::Redundant { request, .. } => self.backend.redundant(request).map(|snapshot| {
+                // Readiness and cleanup come from the scoped owner. This layer
+                // must not infer runtime/layout authority or rewrite the scope.
+                let state = if snapshot.cleanup_pending {
+                    ServiceTunnelState::Stopping
+                } else {
+                    match snapshot.session.phase {
+                        SessionPhase::Running if snapshot.primary_ready => {
+                            ServiceTunnelState::Running
+                        }
+                        SessionPhase::Running | SessionPhase::Starting => {
+                            ServiceTunnelState::Starting
+                        }
+                        SessionPhase::Stopping => ServiceTunnelState::Stopping,
+                        SessionPhase::Stopped => ServiceTunnelState::Stopped,
+                    }
+                };
+                let mut response = Response::success(Some(state));
+                response.redundancy = Some(snapshot);
+                response
+            }),
             Request::Start {
                 configuration,
                 options,
@@ -907,17 +1799,19 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
                         .start(configuration.as_str(), &options, transport)
                 })
                 .map(|state| Response::success(Some(state))),
-            Request::Stop { .. } => self
+            Request::Stop { .. } | Request::StopIfUnowned { .. } => self
                 .backend
                 .stop()
                 .map(|state| Response::success(Some(state))),
-            Request::Status { .. } => self
-                .backend
-                .status()
-                .map(|state| Response::success(Some(state))),
+            Request::Status { .. } => self.backend.status().map(|state| {
+                let mut response = Response::success(Some(state));
+                response.redundancy = self.backend.current_redundancy_snapshot();
+                response
+            }),
             Request::Version { .. } => {
                 let mut response = Response::success(None);
                 response.service_version = Some(self.service_version.clone());
+                response.desktop_redundancy_v1 = self.backend.supports_redundancy();
                 Ok(response)
             }
             Request::PhysicalNetworkFingerprint { .. } => self
@@ -1036,6 +1930,34 @@ impl<T> WindowsTunnelController<T> {
 }
 
 impl<T: ServiceTransport> WindowsTunnelController<T> {
+    /// On Common's bound transport, dispatcher Stop confirms owned cleanup
+    /// and engine exit before it acknowledges retirement.
+    pub async fn retire_engine(&self) -> Result<(), TunnelError> {
+        let response = self
+            .transport
+            .exchange(Request::stop())
+            .await
+            .map_err(to_tunnel_error)?;
+        require_state(response, ServiceTunnelState::Stopped)
+    }
+
+    /// Capture the authenticated helper's current scope at command time, never
+    /// a GUI-cached session. Failed Status must not authorize a legacy fallback.
+    async fn current_redundancy_snapshot(
+        &self,
+    ) -> Result<Option<redundant_protocol::Snapshot>, TunnelError> {
+        let response = self
+            .transport
+            .exchange(Request::status())
+            .await
+            .map_err(to_tunnel_error)?;
+        validate_response(&response)?;
+        if response.state.is_none() {
+            return Err(TunnelError::Backend("missing_tunnel_service_state".into()));
+        }
+        Ok(response.redundancy)
+    }
+
     pub async fn service_version(&self) -> Result<String, TunnelError> {
         let response = self
             .transport
@@ -1075,6 +1997,57 @@ impl<T: ServiceTransport> WindowsTunnelController<T> {
 
 #[async_trait]
 impl<T: ServiceTransport> TunnelController for WindowsTunnelController<T> {
+    async fn desktop_redundancy_absent(&self) -> Result<bool, TunnelError> {
+        let response = self
+            .transport
+            .exchange(Request::status())
+            .await
+            .map_err(to_tunnel_error)?;
+        validate_response(&response)?;
+        let state = response
+            .state
+            .ok_or_else(|| TunnelError::Backend("missing_tunnel_service_state".into()))?;
+        Ok(state == ServiceTunnelState::Stopped && response.redundancy.is_none())
+    }
+
+    async fn desktop_redundancy_supported(&self) -> Result<bool, TunnelError> {
+        let response = self
+            .transport
+            .exchange(Request::version())
+            .await
+            .map_err(to_tunnel_error)?;
+        validate_response(&response)?;
+        Ok(response.desktop_redundancy_v1)
+    }
+
+    async fn desktop_redundancy_command(
+        &self,
+        command: redundant_protocol::Command,
+    ) -> Result<redundant_protocol::Snapshot, TunnelError> {
+        // Structural validation only. The native owner separately authenticates
+        // this scope against its actual runtime and current session.
+        command
+            .validate(command.scope().runtime)
+            .map_err(|_| TunnelError::Backend("invalid_redundant_command".into()))?;
+        let scope = command.scope().clone();
+        let response = self
+            .transport
+            .exchange(Request::Redundant {
+                protocol_version: PROTOCOL_VERSION,
+                request: command,
+            })
+            .await
+            .map_err(to_tunnel_error)?;
+        validate_response(&response)?;
+        let snapshot = response
+            .redundancy
+            .ok_or_else(|| TunnelError::Backend("missing_redundancy_snapshot".into()))?;
+        if snapshot.session.scope != scope {
+            return Err(TunnelError::Backend("redundancy_scope_mismatch".into()));
+        }
+        Ok(snapshot)
+    }
+
     async fn start(&self, mut request: TunnelStartRequest) -> Result<(), TunnelError> {
         request
             .options
@@ -1137,9 +2110,30 @@ impl<T: ServiceTransport> TunnelController for WindowsTunnelController<T> {
     }
 
     async fn stop(&self) -> Result<(), TunnelError> {
+        if let Some(snapshot) = self.current_redundancy_snapshot().await? {
+            let stopped = self
+                .desktop_redundancy_command(redundant_protocol::Command::Stop {
+                    scope: snapshot.session.scope,
+                })
+                .await?;
+            return if stopped.session.phase == SessionPhase::Stopped && !stopped.cleanup_pending {
+                Ok(())
+            } else {
+                Err(TunnelError::Backend("redundancy_cleanup_pending".into()))
+            };
+        }
         let response = self
             .transport
             .exchange(Request::stop())
+            .await
+            .map_err(to_tunnel_error)?;
+        require_state(response, ServiceTunnelState::Stopped)
+    }
+
+    async fn stop_if_unowned(&self) -> Result<(), TunnelError> {
+        let response = self
+            .transport
+            .exchange(Request::stop_if_unowned())
             .await
             .map_err(to_tunnel_error)?;
         require_state(response, ServiceTunnelState::Stopped)
@@ -1197,6 +2191,18 @@ impl<T: ServiceTransport> TunnelController for WindowsTunnelController<T> {
     }
 
     async fn rebind_udp(&self) -> Result<bool, TunnelError> {
+        if let Some(snapshot) = self.current_redundancy_snapshot().await? {
+            let rebound = self
+                .desktop_redundancy_command(redundant_protocol::Command::NetworkChanged {
+                    scope: snapshot.session.scope,
+                })
+                .await?;
+            return if rebound.session.phase == SessionPhase::Running && !rebound.cleanup_pending {
+                Ok(true)
+            } else {
+                Err(TunnelError::Backend("redundancy_rebind_incomplete".into()))
+            };
+        }
         let response = self
             .transport
             .exchange(Request::rebind_udp())
@@ -1302,15 +2308,23 @@ pub fn authorize_client(
     policy: &ClientPolicy,
     identity: &ClientIdentity,
 ) -> Result<(), ServiceError> {
-    let sid_matches = identity.sid == policy.owner_sid;
-    let path_matches = normalize_windows_path(&identity.process_path)
-        == normalize_windows_path(&policy.installed_client_path);
+    authorize_client_classified(policy, identity).map_err(|_| ServiceError::UnauthorizedClient)
+}
 
-    if sid_matches && path_matches {
-        Ok(())
-    } else {
-        Err(ServiceError::UnauthorizedClient)
+fn authorize_client_classified(
+    policy: &ClientPolicy,
+    identity: &ClientIdentity,
+) -> Result<(), nelomai_contracts::dispatcher::BrokerDenial> {
+    use nelomai_contracts::dispatcher::BrokerDenial;
+    if identity.sid != policy.owner_sid {
+        return Err(BrokerDenial::SidMismatch);
     }
+    if normalize_windows_path(&identity.process_path)
+        != normalize_windows_path(&policy.installed_client_path)
+    {
+        return Err(BrokerDenial::PathMismatch);
+    }
+    Ok(())
 }
 
 pub fn service_command_line(
@@ -1453,6 +2467,22 @@ fn normalize_windows_path(path: &Path) -> String {
 #[cfg(test)]
 mod service_error_tests {
     use super::ServiceError;
+
+    #[test]
+    fn startup_stage_codes_are_visible_without_exposing_backend_details() {
+        for code in [
+            "member_runtime_factory_failed",
+            "redundant_actor_failed",
+            "dispatcher_start_failed",
+            "engine_channel_failed",
+        ] {
+            assert_eq!(ServiceError::Backend(code.into()).code(), code);
+            assert_eq!(
+                ServiceError::Backend(format!("{code}: SECRET path or credentials")).code(),
+                "service_unavailable"
+            );
+        }
+    }
 
     #[test]
     fn exposes_only_allowlisted_backend_codes() {

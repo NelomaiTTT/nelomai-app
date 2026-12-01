@@ -120,6 +120,13 @@ pub struct RecoveryPolicyContext {
 
 pub fn classify_recovery(code: &str, context: RecoveryPolicyContext) -> RecoveryDecision {
     match code {
+        // The credential owner controls when the next refresh HTTP request can
+        // run, including Retry-After. Recheck access without advancing the
+        // connection's network backoff or allocating another Start operation.
+        "auth_refresh_pending" => RecoveryDecision::RetryAfter(2),
+        "connection_retryable" => {
+            RecoveryDecision::RetryAfter(context.retry_after_seconds.unwrap_or(2).clamp(1, 900))
+        }
         "transport_error"
         | "http_5xx"
         | "connection_unavailable"
@@ -127,6 +134,8 @@ pub fn classify_recovery(code: &str, context: RecoveryPolicyContext) -> Recovery
         | "configuration_fetch_failed"
         | "binding_sync_failed"
         | "connection_release_pending"
+        | "redundancy_stop_pending"
+        | nelomai_contracts::dispatcher::DISPATCHER_RECOVERY_PENDING
         | "connection_release_failed"
         | "connection_stop_failed"
         | "probe_results_required"
@@ -139,9 +148,9 @@ pub fn classify_recovery(code: &str, context: RecoveryPolicyContext) -> Recovery
         | "physical_egress_unavailable"
         | "local_networks_unavailable"
         | "installed_applications_unavailable" => RecoveryDecision::RetrySameOperation,
-        "connection_no_longer_active" | "tunnel_handshake_timeout" => {
-            RecoveryDecision::RetryNewOperation
-        }
+        "connection_no_longer_active"
+        | "tunnel_handshake_timeout"
+        | "probe_targets_unreachable" => RecoveryDecision::RetryNewOperation,
         "connection_stall_recycle_rate_limited"
         | "operation_in_progress"
         | "device_operation_busy" => {
@@ -304,6 +313,25 @@ pub(crate) fn request_fingerprint_v2(
     fingerprint
 }
 
+pub(crate) fn blocking_redundant_stop_request_fingerprint(
+    request: &nelomai_contracts::RedundantStopRequest,
+) -> String {
+    let retain_active_peer = if request.retain_active_peer {
+        "\"retain_active_peer\":true,"
+    } else {
+        ""
+    };
+    let canonical = format!(
+        concat!(
+            "{{\"kind\":\"redundant_stop\",\"lease_id\":\"{}\",",
+            "\"operation_id\":\"{}\",{}\"session_id\":\"{}\"}}"
+        ),
+        request.lease_id, request.operation_id, retain_active_peer, request.session_id,
+    );
+    format!("{:x}", Sha256::digest(canonical.as_bytes()))
+}
+
+#[cfg(not(target_os = "android"))]
 pub(crate) fn stalled_stop_request_fingerprint_v1(lease_id: &str) -> String {
     let canonical = format!(
         concat!(
@@ -396,6 +424,10 @@ impl ConnectionIntentCoordinator {
 
     pub const fn status(&self) -> ConnectionIntentStatus {
         self.status
+    }
+
+    pub const fn attempt_in_progress(&self) -> bool {
+        self.attempt_generation.is_some()
     }
 
     /// A completed intent, never an in-flight attempt or scheduled recovery.

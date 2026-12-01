@@ -14,9 +14,12 @@ use std::{
 
 pub const MANIFEST_NAME: &str = "container-manifest-v1.json";
 pub const SIGNATURE_NAME: &str = "container-manifest-v1.sig";
+pub const UPDATE_HELPER_MANIFEST_NAME: &str = "nelomai-update-manifest-v1.json";
+pub const UPDATE_HELPER_SIGNATURE_NAME: &str = "nelomai-update-manifest-v1.sig";
 /// A root-owned atomic pointer containing the immutable generation basename.
 pub const POINTER_NAME: &str = "container-manifest.json";
 pub const ACTIVE_ENGINE_NAME: &str = "engine-active";
+pub const DISPATCHER_RECOVERY_PENDING: &str = "dispatcher_recovery_pending";
 pub const MAX_DISPATCHER_FRAME: usize = 4096;
 pub const MAX_ENGINE_FRAME: usize = 1024 * 1024;
 const POLICY_NAME: &str = "installation-policy.json";
@@ -154,6 +157,14 @@ impl DispatcherResponse {
             running: false,
             error: Some("dispatcher_rejected".into()),
         }
+    }
+
+    pub fn is_recovery_pending(&self) -> bool {
+        self.contract_version == 1
+            && !self.ok
+            && !self.running
+            && self.identity.is_some()
+            && self.error.as_deref() == Some(DISPATCHER_RECOVERY_PENDING)
     }
 }
 pub fn encode_frame(value: &impl Serialize) -> io::Result<Vec<u8>> {
@@ -293,6 +304,64 @@ fn broker_file_identity(file: &File) -> io::Result<BrokerFileIdentity> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerDenial {
+    UidMismatch,
+    SidMismatch,
+    PathMismatch,
+    ExecutableDigestMismatch,
+    ExecutableUnavailableOrChanged,
+}
+
+impl BrokerDenial {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::UidMismatch => "uid_mismatch",
+            Self::SidMismatch => "sid_mismatch",
+            Self::PathMismatch => "path_mismatch",
+            Self::ExecutableDigestMismatch => "executable_digest_mismatch",
+            Self::ExecutableUnavailableOrChanged => "executable_unavailable_or_changed",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct BrokerAuthorizationError {
+    pub reason: BrokerDenial,
+    error: io::Error,
+}
+
+impl BrokerAuthorizationError {
+    fn denied(reason: BrokerDenial) -> Self {
+        Self {
+            reason,
+            error: blocked(),
+        }
+    }
+
+    fn unavailable(error: io::Error) -> Self {
+        Self {
+            reason: BrokerDenial::ExecutableUnavailableOrChanged,
+            error,
+        }
+    }
+}
+
+fn authorize_broker_identity(
+    policy: &BrokerPolicy,
+    owner: &str,
+    kernel_executable: &Path,
+) -> Result<(), BrokerAuthorizationError> {
+    if owner != policy.owner {
+        return Err(BrokerAuthorizationError::denied(BrokerDenial::UidMismatch));
+    }
+    // Never canonicalize an untrusted peer path into an allowed alias.
+    if kernel_executable != policy.executable {
+        return Err(BrokerAuthorizationError::denied(BrokerDenial::PathMismatch));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 pub struct BrokerAuthorizationCache {
     verified: Option<(BrokerPolicy, BrokerFileIdentity)>,
@@ -306,11 +375,20 @@ impl BrokerAuthorizationCache {
         owner: &str,
         kernel_executable: &Path,
     ) -> io::Result<()> {
-        if owner != policy.owner || kernel_executable != policy.executable {
-            return Err(blocked());
-        }
-        let mut file = open_regular(kernel_executable)?;
-        let before = broker_file_identity(&file)?;
+        self.authorize_classified(policy, owner, kernel_executable)
+            .map_err(|error| error.error)
+    }
+
+    pub fn authorize_classified(
+        &mut self,
+        policy: &BrokerPolicy,
+        owner: &str,
+        kernel_executable: &Path,
+    ) -> Result<(), BrokerAuthorizationError> {
+        authorize_broker_identity(policy, owner, kernel_executable)?;
+        let mut file =
+            open_regular(kernel_executable).map_err(BrokerAuthorizationError::unavailable)?;
+        let before = broker_file_identity(&file).map_err(BrokerAuthorizationError::unavailable)?;
         if self
             .verified
             .as_ref()
@@ -324,16 +402,25 @@ impl BrokerAuthorizationCache {
         let mut hash = Sha256::new();
         let mut buffer = [0; 65536];
         loop {
-            let count = file.read(&mut buffer)?;
+            let count = file
+                .read(&mut buffer)
+                .map_err(BrokerAuthorizationError::unavailable)?;
             if count == 0 {
                 break;
             }
             hash.update(&buffer[..count]);
         }
-        let after = broker_file_identity(&file)?;
-        if before != after || format!("{:x}", hash.finalize()) != policy.sha256 {
+        let after = broker_file_identity(&file).map_err(BrokerAuthorizationError::unavailable)?;
+        let denial = if before != after {
+            Some(BrokerDenial::ExecutableUnavailableOrChanged)
+        } else if format!("{:x}", hash.finalize()) != policy.sha256 {
+            Some(BrokerDenial::ExecutableDigestMismatch)
+        } else {
+            None
+        };
+        if let Some(reason) = denial {
             self.verified = None;
-            return Err(blocked());
+            return Err(BrokerAuthorizationError::denied(reason));
         }
         self.verified = Some((policy.clone(), after));
         Ok(())
@@ -345,26 +432,60 @@ impl BrokerAuthorizationCache {
 }
 impl BrokerPolicy {
     pub fn authorize(&self, owner: &str, kernel_executable: &Path) -> io::Result<()> {
-        // Never canonicalize an untrusted peer path into an allowed alias.
-        if owner != self.owner
-            || kernel_executable != self.executable
-            || file_digest(kernel_executable)? != self.sha256
-        {
-            return Err(blocked());
+        self.authorize_classified(owner, kernel_executable)
+            .map_err(|error| error.error)
+    }
+
+    pub fn authorize_classified(
+        &self,
+        owner: &str,
+        kernel_executable: &Path,
+    ) -> Result<(), BrokerAuthorizationError> {
+        authorize_broker_identity(self, owner, kernel_executable)?;
+        let digest =
+            file_digest(kernel_executable).map_err(BrokerAuthorizationError::unavailable)?;
+        if digest != self.sha256 {
+            return Err(BrokerAuthorizationError::denied(
+                BrokerDenial::ExecutableDigestMismatch,
+            ));
         }
         Ok(())
     }
 }
 
 /// The file is held for the entire operation, including private-engine IPC.
-pub struct MutationGuard(File);
+pub struct MutationGuard {
+    file: File,
+    path: PathBuf,
+    identity: BrokerFileIdentity,
+}
 impl MutationGuard {
+    /// Reattest the retained mutation-lock capability before a native effect.
+    /// The private file cannot be cloned/unlocked through this API. Matching
+    /// a path string alone is insufficient: both the still-held file and a
+    /// fresh no-follow open must match the original captured file identity.
+    /// This is lock continuity, NOT authentication of the enclosing runtime,
+    /// directory ACL, boot, lifecycle generation or authority over a NIC.
+    pub fn verify_at(&self, path: &Path) -> io::Result<()> {
+        if std::path::absolute(path)? != self.path
+            || mutation_lock_identity(&self.file)? != self.identity
+        {
+            return Err(blocked());
+        }
+        reject_link(&self.path)?;
+        let current = open_regular(&self.path)?;
+        if mutation_lock_identity(&current)? != self.identity {
+            return Err(blocked());
+        }
+        Ok(())
+    }
     pub fn acquire(root: &Path) -> io::Result<Self> {
         Self::at(&root.join("mutation.lock"))
     }
     pub fn at(path: &Path) -> io::Result<Self> {
+        let path = std::path::absolute(path)?;
         if path.exists() {
-            reject_link(path)?;
+            reject_link(&path)?;
         }
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
@@ -375,22 +496,65 @@ impl MutationGuard {
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
-        let file = options.open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(blocked());
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+            );
         }
+        let file = options.open(&path)?;
+        // Reject aliases before even changing permissions on this file.
+        mutation_lock_identity(&file)?;
+        // A rejected contender must not chmod the retained owner's file and
+        // thereby alter its captured identity before it acquires the lock.
+        file.try_lock_exclusive()?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        file.try_lock_exclusive()?;
-        Ok(Self(file))
+        let identity = mutation_lock_identity(&file)?;
+        let guard = Self {
+            file,
+            path,
+            identity,
+        };
+        guard.verify_at(&guard.path)?;
+        Ok(guard)
     }
+}
+fn mutation_lock_identity(file: &File) -> io::Result<BrokerFileIdentity> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(blocked());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 {
+            return Err(blocked());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(blocked());
+        }
+    }
+    broker_file_identity(file)
 }
 impl Drop for MutationGuard {
     fn drop(&mut self) {
-        let _ = FileExt::unlock(&self.0);
+        let _ = FileExt::unlock(&self.file);
     }
 }
 
@@ -532,6 +696,29 @@ pub struct VerifiedLayout {
     pub identity: EngineIdentity,
     pub broker: BrokerPolicy,
     engine: PathBuf,
+    dispatcher_size: u64,
+    dispatcher_sha256: String,
+}
+/// Verified DATA for copying a cleanup helper. Not a runtime layout, execution
+/// permission, Source, native-empty receipt or authority over any old resource.
+pub struct VerifiedUpdateHelper {
+    manifest: Vec<u8>,
+    signature: Vec<u8>,
+    helper: Vec<u8>,
+}
+impl VerifiedUpdateHelper {
+    /// Caller must exclusively create/pin a new private stage first. Create-new
+    /// files only; partial failure leaves the stage recoverable, never overwrites.
+    pub fn write_stage(&self, directory: &Path) -> io::Result<PathBuf> {
+        write_new(&directory.join(UPDATE_HELPER_MANIFEST_NAME), &self.manifest)?;
+        write_new(
+            &directory.join(UPDATE_HELPER_SIGNATURE_NAME),
+            &self.signature,
+        )?;
+        let helper = directory.join("nelomai-windows-service.exe");
+        write_new(&helper, &self.helper)?;
+        Ok(helper)
+    }
 }
 impl VerifiedLayout {
     pub fn engine_path(&self) -> PathBuf {
@@ -542,6 +729,11 @@ impl VerifiedLayout {
             .join("dispatcher/1")
             .join(self.engine.file_name().expect("verified engine filename"))
     }
+    /// Signed payload identity of the separate dispatcher copy, not a digest
+    /// learned from whichever file happens to occupy its current path.
+    pub fn dispatcher_payload_identity(&self) -> (u64, &str) {
+        (self.dispatcher_size, &self.dispatcher_sha256)
+    }
     pub fn authorize(&self, identity: &EngineIdentity) -> io::Result<()> {
         if identity != &self.identity {
             Err(blocked())
@@ -551,6 +743,53 @@ impl VerifiedLayout {
     }
 }
 impl Installation {
+    /// Staging DATA only. The temporary executable is never promoted to an
+    /// engine/Source or given cleanup rights by this signed-byte check.
+    pub fn update_helper_payload(
+        &self,
+        manifest: &[u8],
+        signature: &[u8],
+        kernel_executable: &Path,
+    ) -> io::Result<VerifiedUpdateHelper> {
+        if self.platform != "windows"
+            || manifest.len() > 1024 * 1024
+            || signature.len() != 64
+            || !kernel_executable.is_absolute()
+            || fs::canonicalize(kernel_executable)? != kernel_executable
+        {
+            return Err(blocked());
+        }
+        let verified = verify_container_manifest(
+            manifest,
+            signature,
+            &self.key,
+            &self.platform,
+            &self.architecture,
+        )
+        .map_err(|_| blocked())?;
+        let entry = verified
+            .latest()
+            .files
+            .iter()
+            .find(|entry| {
+                entry.path == self.engine_name() && entry.role == RuntimeFileRole::Executable
+            })
+            .ok_or_else(blocked)?;
+        if entry.size_bytes == 0 || entry.size_bytes > 16 * 1024 * 1024 {
+            return Err(blocked());
+        }
+        let helper = read_bounded(kernel_executable, 16 * 1024 * 1024)?;
+        if helper.len() as u64 != entry.size_bytes || digest(&helper) != entry.sha256 {
+            return Err(blocked());
+        }
+        // Retain the exact authenticated bytes; copying never reopens the
+        // untrusted temporary source after verification.
+        Ok(VerifiedUpdateHelper {
+            manifest: manifest.to_vec(),
+            signature: signature.to_vec(),
+            helper,
+        })
+    }
     pub fn production(root: &Path) -> io::Result<Self> {
         let mut installation = Self::for_owner(
             root,
@@ -561,6 +800,56 @@ impl Installation {
         );
         installation.strict_ancestors = true;
         Ok(installation)
+    }
+    /// Dedicated cleanup-only staged executable. Native callers additionally
+    /// retain actual private-directory and no-write/delete executable pins.
+    pub fn load_staged_installer_recovery(
+        &self,
+        kernel_executable: &Path,
+        slot: RuntimeSlot,
+    ) -> io::Result<VerifiedLayout> {
+        if !kernel_executable.is_absolute()
+            || fs::canonicalize(kernel_executable)? != kernel_executable
+            || kernel_executable.file_name() != Some(std::ffi::OsStr::new(self.engine_name()))
+        {
+            return Err(blocked());
+        }
+        let directory = kernel_executable.parent().ok_or_else(blocked)?;
+        let name = directory
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(blocked)?;
+        let nonce = name.strip_prefix("stage-").ok_or_else(blocked)?;
+        if !(16..=64).contains(&nonce.len())
+            || !nonce
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            || directory.parent()
+                != Some(
+                    fs::canonicalize(&self.root)?
+                        .join("update-recovery")
+                        .as_path(),
+                )
+        {
+            return Err(blocked());
+        }
+        self.trusted_ancestors(kernel_executable)?;
+        for path in [
+            directory.to_path_buf(),
+            kernel_executable.to_path_buf(),
+            directory.join(UPDATE_HELPER_MANIFEST_NAME),
+            directory.join(UPDATE_HELPER_SIGNATURE_NAME),
+        ] {
+            trusted(&path, self.owner)?;
+        }
+        self.update_helper_payload(
+            &read_bounded(&directory.join(UPDATE_HELPER_MANIFEST_NAME), 1024 * 1024)?,
+            &read_bounded(&directory.join(UPDATE_HELPER_SIGNATURE_NAME), 64)?,
+            kernel_executable,
+        )?;
+        // Signed new helper metadata grants no OLD resource identity. The old
+        // full signed selected runtime and broker remain independently required.
+        self.load_slot(slot)
     }
     /// Explicit trust/ownership injection used by owned test fixtures, never CLI input.
     pub fn for_owner(
@@ -678,6 +967,38 @@ impl Installation {
         }
         Ok(stable)
     }
+    /// Installer cleanup has a different kernel executable from the old engine.
+    /// Its incoming signed source never substitutes for the installed lifetime.
+    pub fn load_installer_recovery(
+        &self,
+        source: &Path,
+        kernel_executable: &Path,
+        slot: RuntimeSlot,
+    ) -> io::Result<VerifiedLayout> {
+        if !source.is_absolute() || !kernel_executable.is_absolute() {
+            return Err(blocked());
+        }
+        trusted(source, self.owner)?;
+        self.trusted_ancestors(source)?;
+        let source = fs::canonicalize(source)?;
+        let expected = source
+            .parent()
+            .ok_or_else(blocked)?
+            .join(self.engine_name());
+        trusted(&expected, self.owner)?;
+        self.trusted_ancestors(&expected)?;
+        if fs::canonicalize(&expected)? != kernel_executable {
+            return Err(blocked());
+        }
+        let (manifest, _) = self.verified_manifest(&source)?;
+        let signed_engine = self.verify_files(&source, &manifest)?;
+        if file_digest(&expected)? != file_digest(&signed_engine)? {
+            return Err(blocked());
+        }
+        // The NEW installer is authorized by its own full signed package; the
+        // OLD cleanup identity still comes only from the installed selected slot.
+        self.load_slot(slot)
+    }
     pub fn load_slot(&self, slot: RuntimeSlot) -> io::Result<VerifiedLayout> {
         self.trusted_ancestors(&self.root)?;
         trusted(&self.root, self.owner)?;
@@ -695,6 +1016,30 @@ impl Installation {
         }
         let (verified, hash) = self.verified_manifest(&directory)?;
         let engine = self.verify_slot_files(&directory, &verified, slot)?;
+        // Installation always copies the Latest signed helper into dispatcher/1,
+        // including when an engine is later selected from Stable. A matching SCM
+        // path is not authority over a changed/unverified dispatcher executable.
+        let dispatcher_entry = verified
+            .selected(RuntimeSlot::Latest)
+            .ok_or_else(blocked)?
+            .files
+            .iter()
+            .find(|entry| {
+                entry.path == self.engine_name() && entry.role == RuntimeFileRole::Executable
+            })
+            .ok_or_else(blocked)?;
+        let dispatcher_dir = directory.join("dispatcher");
+        trusted(&dispatcher_dir, self.owner)?;
+        trusted(&dispatcher_dir.join("1"), self.owner)?;
+        let dispatcher = dispatcher_dir.join("1").join(self.engine_name());
+        trusted(&dispatcher, self.owner)?;
+        let metadata = reject_link(&dispatcher)?;
+        if !metadata.is_file()
+            || metadata.len() != dispatcher_entry.size_bytes
+            || file_digest(&dispatcher)? != dispatcher_entry.sha256
+        {
+            return Err(blocked());
+        }
         let broker: BrokerPolicy =
             serde_json::from_slice(&read_bounded(&directory.join(POLICY_NAME), 8192)?)
                 .map_err(|_| blocked())?;
@@ -710,6 +1055,8 @@ impl Installation {
         Ok(VerifiedLayout {
             directory,
             engine,
+            dispatcher_size: dispatcher_entry.size_bytes,
+            dispatcher_sha256: dispatcher_entry.sha256.clone(),
             broker,
             identity: EngineIdentity {
                 slot,
@@ -964,13 +1311,27 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// Native tunnel member, not the Stable/Latest runtime selection. The engine
+/// owns both members; this closed selector never carries a caller-supplied path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TunnelSlot {
+    A,
+    B,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum EnginePrimitive {
     StartWireguard,
     StartAmneziawg,
     StopServices,
     RebindService,
+    StartWireguardSlot { slot: TunnelSlot },
+    StartAmneziawgSlot { slot: TunnelSlot },
+    StopSlot { slot: TunnelSlot },
+    RebindWireguardSlot { slot: TunnelSlot },
+    RebindAmneziawgSlot { slot: TunnelSlot },
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1083,8 +1444,21 @@ pub struct ProcessDispatcher {
     #[cfg(unix)]
     tree_owner: Option<std::os::unix::net::UnixStream>,
     channel_failed: bool,
+    supports_idle_tick: bool,
     broker_authorization: BrokerAuthorizationCache,
 }
+
+enum DispatchError {
+    Rejected,
+    RecoveryPending,
+}
+
+impl From<io::Error> for DispatchError {
+    fn from(_: io::Error) -> Self {
+        Self::Rejected
+    }
+}
+
 impl ProcessDispatcher {
     pub fn new(installation: Installation) -> io::Result<Self> {
         let layout = if installation.root.join(ACTIVE_ENGINE_NAME).exists() {
@@ -1106,12 +1480,17 @@ impl ProcessDispatcher {
             #[cfg(unix)]
             tree_owner: None,
             channel_failed: false,
+            supports_idle_tick: false,
             broker_authorization: BrokerAuthorizationCache::default(),
         })
     }
-    pub fn authorize_broker(&mut self, owner: &str, executable: &Path) -> io::Result<()> {
+    pub fn authorize_broker(
+        &mut self,
+        owner: &str,
+        executable: &Path,
+    ) -> Result<(), BrokerAuthorizationError> {
         self.broker_authorization
-            .authorize(&self.layout.broker, owner, executable)
+            .authorize_classified(&self.layout.broker, owner, executable)
     }
     pub fn handle(
         &mut self,
@@ -1119,26 +1498,55 @@ impl ProcessDispatcher {
         primitive: &mut impl FnMut(EnginePrimitive, &Path) -> io::Result<()>,
     ) -> DispatcherResponse {
         match self.handle_inner(request, primitive) {
-            Ok(()) => {
-                let running = !self.channel_failed
-                    && self
-                        .child
-                        .as_mut()
-                        .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
-                DispatcherResponse::success(self.layout.identity.clone(), running)
-            }
-            Err(_) => DispatcherResponse::failure(),
+            // An exit after the cleanup check must not turn this reply into
+            // an unacknowledged absence. The next request will see the exit.
+            Ok(()) => DispatcherResponse::success(
+                self.layout.identity.clone(),
+                !self.channel_failed && self.child.is_some(),
+            ),
+            Err(DispatchError::RecoveryPending) => DispatcherResponse {
+                identity: Some(self.layout.identity.clone()),
+                error: Some(DISPATCHER_RECOVERY_PENDING.into()),
+                ..DispatcherResponse::failure()
+            },
+            Err(DispatchError::Rejected) => DispatcherResponse::failure(),
         }
     }
     fn handle_inner(
         &mut self,
         request: DispatcherRequest,
         primitive: &mut impl FnMut(EnginePrimitive, &Path) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> Result<(), DispatchError> {
         if request.contract() != 1 {
-            return Err(blocked());
+            return Err(DispatchError::Rejected);
         }
         if !request.is_mutation() {
+            // The native tunnel may outlive its engine. Recover the verified
+            // owner and require cleanup acknowledgement before reporting absence.
+            if self.channel_failed
+                || self
+                    .child
+                    .as_mut()
+                    .map(|child| child.try_wait())
+                    .transpose()?
+                    .flatten()
+                    .is_some()
+                || (self.child.is_none()
+                    && self
+                        .installation
+                        .root
+                        .join(ACTIVE_ENGINE_NAME)
+                        .try_exists()?)
+            {
+                self.handle_inner(
+                    DispatcherRequest::Stop {
+                        contract_version: 1,
+                        identity: self.layout.identity.clone(),
+                    },
+                    primitive,
+                )
+                .map_err(|_| DispatchError::RecoveryPending)?;
+            }
             return Ok(());
         }
         let _guard = MutationGuard::acquire(&self.installation.root)?;
@@ -1148,7 +1556,7 @@ impl ProcessDispatcher {
                     || self.channel_failed
                     || self.installation.root.join(ACTIVE_ENGINE_NAME).exists()
                 {
-                    return Err(blocked());
+                    return Err(DispatchError::Rejected);
                 }
                 let selected = self.installation.load_slot(identity.slot)?;
                 selected.authorize(identity)?;
@@ -1163,12 +1571,18 @@ impl ProcessDispatcher {
                 self.installation.cleanup_previous()
             }
             _ => Ok(()),
-        }
+        }?;
+        Ok(())
     }
     fn start(
         &mut self,
         primitive: &mut impl FnMut(EnginePrimitive, &Path) -> io::Result<()>,
     ) -> io::Result<()> {
+        if let Some(child) = self.child.as_mut() {
+            if child.try_wait()?.is_some() {
+                self.stop(primitive)?;
+            }
+        }
         if self.channel_failed {
             return Err(blocked());
         }
@@ -1188,10 +1602,12 @@ impl ProcessDispatcher {
         &mut self,
         primitive: &mut impl FnMut(EnginePrimitive, &Path) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.supports_idle_tick = false;
         let verified = self.installation.load_slot(self.layout.identity.slot)?;
         verified.authorize(&self.layout.identity)?;
         let marker = self.installation.root.join(ACTIVE_ENGINE_NAME);
-        if !marker.exists() {
+        let created_marker = !marker.try_exists()?;
+        if created_marker {
             write_new(
                 &marker,
                 &serde_json::to_vec(&self.layout.identity).map_err(|_| blocked())?,
@@ -1237,7 +1653,10 @@ impl ProcessDispatcher {
                 self.channel_failed = false;
             }
             Err(error) => {
-                fs::remove_file(marker)?;
+                // A failed recovery launch cannot clear the old owner's record.
+                if created_marker {
+                    fs::remove_file(marker)?;
+                }
                 return Err(error);
             }
         }
@@ -1245,12 +1664,22 @@ impl ProcessDispatcher {
             &encode_frame(&serde_json::json!({"dispatcher_control":"ready"}))?,
             primitive,
         )?;
+        // A live process is not a ready engine. Fence all subsequent traffic
+        // until the complete READY response has been accepted, including JSON
+        // decoding failures and explicit negative acknowledgements. Keep the
+        // recovery marker: only stop's owned cleanup acknowledgement clears it.
+        self.channel_failed = true;
         let response: serde_json::Value =
             serde_json::from_slice(frame_body(&response, MAX_ENGINE_FRAME)?)
                 .map_err(|_| blocked())?;
         if response.get("engine_ready") != Some(&serde_json::Value::Bool(true)) {
             return Err(blocked());
         }
+        // Old engines omit this field. Only an explicit true enables a broker
+        // wakeup; capability/runtime availability is otherwise unchanged.
+        self.supports_idle_tick =
+            response.get("supports_idle_tick") == Some(&serde_json::Value::Bool(true));
+        self.channel_failed = false;
         Ok(())
     }
     fn stop(
@@ -1280,7 +1709,7 @@ impl ProcessDispatcher {
                 }
             }
         }
-        if self.child.is_none() && marker.exists() {
+        if self.child.is_none() && marker.try_exists()? {
             // A crashed owner may have left tunnel state. Never adopt a live
             // orphan; recover only after its kernel-held lifetime lease ends.
             let lease = MutationGuard::at(&self.installation.root.join("engine-owner.lock"))?;
@@ -1298,6 +1727,8 @@ impl ProcessDispatcher {
             &encode_frame(&serde_json::json!({"dispatcher_control":"stop"}))?,
             primitive,
         )?;
+        // A live recovery child is not reusable until owned cleanup completes.
+        self.channel_failed = true;
         let response: serde_json::Value =
             serde_json::from_slice(frame_body(&response, MAX_ENGINE_FRAME)?)
                 .map_err(|_| blocked())?;
@@ -1324,8 +1755,48 @@ impl ProcessDispatcher {
             self.tree_owner = None;
         }
         fs::remove_file(marker)?;
+        self.channel_failed = false;
         Ok(())
     }
+    pub fn supports_idle_tick(&self) -> bool {
+        self.child.is_some() && self.supports_idle_tick && !self.channel_failed
+    }
+
+    /// An opt-in engine may request SCM cleanup from its idle timer. Exchange a
+    /// private tick so exchange_inner continues servicing its inherited-pipe
+    /// primitives even without GUI traffic. Call under the same owner mutex and
+    /// process watchdog as relay/handle. Never launch or recover a child here.
+    pub fn idle_tick(
+        &mut self,
+        primitive: &mut impl FnMut(EnginePrimitive, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.child.is_none() || !self.supports_idle_tick {
+            return Ok(());
+        }
+        if self.channel_failed {
+            return Err(blocked());
+        }
+        let _guard = MutationGuard::acquire(&self.installation.root)?;
+        let response = self.exchange(
+            &encode_frame(&serde_json::json!({"dispatcher_control":"tick"}))?,
+            primitive,
+        )?;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct TickAck {
+            engine_tick: bool,
+        }
+        let valid = frame_body(&response, MAX_ENGINE_FRAME)
+            .ok()
+            .and_then(|body| serde_json::from_slice::<TickAck>(body).ok())
+            .is_some_and(|ack| ack.engine_tick);
+        if !valid {
+            self.channel_failed = true;
+            return Err(blocked());
+        }
+        Ok(())
+    }
+
     pub fn relay(
         &mut self,
         frame: &[u8],
@@ -1333,7 +1804,7 @@ impl ProcessDispatcher {
     ) -> io::Result<Vec<u8>> {
         frame_body(frame, MAX_ENGINE_FRAME)?;
         let _guard = MutationGuard::acquire(&self.installation.root)?;
-        if self.child.is_none() {
+        if self.child.is_none() || self.channel_failed {
             return Err(blocked());
         }
         self.exchange(frame, primitive)

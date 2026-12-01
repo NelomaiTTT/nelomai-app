@@ -18,6 +18,16 @@ spec = importlib.util.spec_from_file_location("builder", Path(__file__).with_nam
 builder = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(builder)
 gates, verifier = builder.gates, builder.verifier
+common = verifier.load_script("sign-macos-common-package.py")
+
+
+def verify_macos_common_signature(index, mode, pin):
+    if mode == "build_only":
+        return None
+    expected = verifier.load_script("sign-macos-common-package.py").signature_metadata(pin)
+    if index.get("macos_common_signature") != expected:
+        raise ValueError("macOS candidate lacks pinned common code signature verification")
+    return expected
 
 
 def apk_payload(archive):
@@ -31,12 +41,13 @@ def apk_payload(archive):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("packages", "signed", "output", "private-key", "public-key", "work", "sdk"):
+    for name in ("packages", "signed", "output", "private-key", "public-key", "work"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--sdk", type=Path)
     for name in ("source-sha", "release-set-sha256"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--mode", choices=("build_only", "sign_candidate"), default="build_only")
-    parser.add_argument("--scope", choices=("all", "android"), default="all")
+    parser.add_argument("--scope", choices=("all", "android", "desktop"), default="all")
     args = parser.parse_args()
     targets = gates.release_targets(args.scope)
     if {path.name for path in args.packages.iterdir()} != {platform for platform, _ in targets}:
@@ -52,6 +63,8 @@ def main():
     cli = builder.ROOT / "node_modules/.bin/tauri"
     final_inputs = args.work / "collector"
     final_inputs.mkdir()
+    macos_common_signature = None
+    manual_image = None
     for platform, architecture in targets:
         folder = args.packages / platform
         index = json.loads((folder / "package-digests.json").read_bytes())
@@ -63,6 +76,25 @@ def main():
         expected = index["packages"]["shipping"]
         if expected != dict(name=name, sha256=verifier.digest(path), size_bytes=path.stat().st_size):
             raise ValueError("native package changed before final signing")
+        if platform == "macos" and gates.VERSION.startswith("0.4."):
+            macos_common_signature = verify_macos_common_signature(
+                index, args.mode, os.environ.get("NELOMAI_MACOS_SIGNER_SHA1", ""))
+            image = common.require_dmg(index, folder, gates.MACOS_DMG_NAME)
+            manual_image = args.work / gates.MACOS_DMG_NAME
+            shutil.copyfile(image, manual_image)
+            before = verifier.digest(manual_image)
+            if before != index["packages"]["dmg"]["sha256"]:
+                raise ValueError("DMG changed while copying verified input")
+            builder.run(cli, "signer", "sign", manual_image, env=environment, capture=True)
+            if verifier.digest(manual_image) != before:
+                raise ValueError("DMG signing changed final image bytes")
+            builder.script("collect-release-artifact.py", "--search-root", args.work, "--output-dir", final_inputs,
+                "--version", gates.VERSION, "--platform", platform, "--architecture", architecture,
+                "--package-kind", "dmg")
+            if (platform, architecture, "app") not in gates.updater_packages(gates.VERSION):
+                # The native archive was verified above as a signing input, but
+                # releases after the compatibility bridge ship only the DMG.
+                continue
         destination = args.work / ("shipping-" + name)
         shutil.copyfile(path, destination)
         if platform == "android":
@@ -93,21 +125,29 @@ def main():
     candidate = args.output / "candidate"
     builder.script("build-release-manifest.py", "--input-dir", final_inputs, "--output-dir", candidate,
                    "--version", gates.VERSION, env=environment)
+    if manual_image is not None:
+        signature = manual_image.with_suffix(".dmg.sig")
+        shutil.copyfile(signature, candidate / signature.name)
     for path in (args.signed / "release").iterdir():
         shutil.copyfile(path, candidate / path.name)
-    for suffix in (".tar.gz", ".tar.gz.sha256"):
-        name = f"nelomai-{gates.VERSION}-amneziawg-android-source" + suffix
-        shutil.copyfile(args.packages / "android/shipping" / name, candidate / name)
+    if ("android", "aarch64") in targets:
+        for suffix in (".tar.gz", ".tar.gz.sha256"):
+            name = f"nelomai-{gates.VERSION}-amneziawg-android-source" + suffix
+            shutil.copyfile(args.packages / "android/shipping" / name, candidate / name)
+        android_signer = json.loads((final_inputs / "android-aarch64.artifact.json").read_bytes())["signature"]
+    else:
+        android_signer = ""
     if {path.name for path in candidate.iterdir()} != gates.publish_assets(args.scope):
         raise ValueError("final candidate must match the exact ordinary shipping asset allowlist")
     updater_public = args.work / "updater-public.b64"
     updater_public.write_text(environment["NELOMAI_UPDATER_PUBLIC_KEY"])
-    android_metadata = json.loads((final_inputs / "android-aarch64.artifact.json").read_bytes())
-    gates.verify_updater_release(candidate, args.public_key, updater_public, android_metadata["signature"], scope=args.scope)
+    gates.verify_updater_release(candidate, args.public_key, updater_public, android_signer, scope=args.scope)
     inventory = dict(source_sha=args.source_sha, release_set_sha256=args.release_set_sha256, mode=args.mode,
         trust=policy["trust"], purpose="shipping", release_scope=args.scope, run_id=os.environ["GITHUB_RUN_ID"],
         run_attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]), environment_ids=identities,
         assets={path.name: verifier.digest(path) for path in candidate.iterdir()})
+    if macos_common_signature is not None:
+        inventory["macos_common_signature"] = macos_common_signature
     (candidate / "candidate-inventory.json").write_bytes(verifier.load_script("build-runtime-release-set.py").canonical(inventory))
     print(json.dumps(dict(inventory_sha256=verifier.digest(candidate / "candidate-inventory.json"))))
 

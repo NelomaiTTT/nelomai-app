@@ -23,10 +23,15 @@ import zipfile
 
 BASE = "632cc4b40872c559a75e5d7104b72bae17ac91c3"
 VERSION = json.loads((Path(__file__).resolve().parents[1] / "package.json").read_text())["version"]
-STABLE_VERSION = "0.2.21"
-STABLE_SOURCE = "1e0ec39711111333d0c5cdcd5298f453f9b5cfa9"
-STABLE_ROOT_SHA256 = "007a1d823e7f113502ebfa9f74d712c9c13b1716a5b906f60dca157db1730bb6"
-STABLE_RUN_ID = "39945653209"
+if VERSION.startswith("0.4."):
+    STABLE_VERSION = "0.3.11"
+    STABLE_SOURCE = "c6bb7a719846c11edfb7d058f19e2da99837aad7"
+    STABLE_ROOT_SHA256 = "deb059042cfb1ac7357c5855711e7b2616f7332ed0a19522470f20f6634cde2f"
+else:
+    STABLE_VERSION = "0.2.21"
+    STABLE_SOURCE = "1e0ec39711111333d0c5cdcd5298f453f9b5cfa9"
+    STABLE_ROOT_SHA256 = "007a1d823e7f113502ebfa9f74d712c9c13b1716a5b906f60dca157db1730bb6"
+    STABLE_RUN_ID = "39945653209"
 SIGNING_ENVIRONMENT = "release-candidate-signing"
 FINALIZATION_ENVIRONMENT = "release-candidate-finalization"
 ACCEPTANCE_ENVIRONMENT = "release-candidate-acceptance"
@@ -35,26 +40,69 @@ CANDIDATE_ENVIRONMENTS = (SIGNING_ENVIRONMENT, FINALIZATION_ENVIRONMENT, ACCEPTA
 ENVIRONMENTS = (*CANDIDATE_ENVIRONMENTS, PUBLICATION_ENVIRONMENT)
 PACKAGE_NAMES = {
     "linux": f"nelomai-{VERSION}-linux-x86_64.AppImage", "windows": f"nelomai-{VERSION}-windows-x86_64.exe",
-    "macos": f"nelomai-{VERSION}-macos-aarch64.app.tar.gz", "android": f"nelomai-{VERSION}-android-aarch64.apk"}
+    "macos": f"nelomai-{VERSION}-macos-aarch64.app.tar.gz",
+    "android": f"nelomai-{VERSION}-android-aarch64.apk",
+}
+MACOS_DMG_NAME = f"nelomai-{VERSION}-macos-aarch64.dmg"
 
-def release_targets(scope="all"):
-    targets = (("android", "aarch64"), ("linux", "x86_64"), ("macos", "aarch64"), ("windows", "x86_64"))
-    if scope == "all":
-        return targets
-    if scope == "android":
-        return targets[:1]
-    raise ValueError("unknown release scope")
+
+def release_targets(scope="all", version=None):
+    version = VERSION if version is None else version
+    desktops = (("linux", "x86_64"), ("macos", "aarch64"), ("windows", "x86_64"))
+    desktop_version = tuple(map(int, version.split("."))) >= (0, 4)
+    if desktop_version:
+        if scope in ("all", "desktop"):
+            return desktops
+    elif scope == "all":
+        return (("android", "aarch64"), *desktops)
+    elif scope == "android":
+        return (("android", "aarch64"),)
+    raise ValueError("release scope differs from the version family")
+
+
+def updater_packages(version, scope="all"):
+    """0.4.1 ships both macOS formats for the archive-only updater."""
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
+        raise ValueError("unsupported shipping release version")
+    formats = {
+        "linux": ("appimage", "AppImage"),
+        "windows": ("nsis", "exe"),
+        "macos": ("app", "app.tar.gz"),
+        "android": ("apk", "apk"),
+    }
+    packages = {}
+    for platform, architecture in release_targets(scope, version):
+        kind, suffix = formats[platform]
+        stem = f"nelomai-{version}-{platform}-{architecture}"
+        if platform == "macos" and tuple(map(int, version.split("."))) >= (0, 4):
+            packages[platform, architecture, "dmg"] = stem + ".dmg"
+            if tuple(map(int, version.split("."))) >= (0, 4, 2):
+                continue
+        packages[platform, architecture, kind] = f"{stem}.{suffix}"
+    return packages
+
+
+def publication_assets(version, scope="all"):
+    targets = release_targets(scope, version)
+    packages = updater_packages(version, scope)
+    assets = set(packages.values()) | {
+        "nelomai-release-manifest.json", "nelomai-release-manifest.sig",
+        f"nelomai-runtime-{version}-release-set.manifest.json",
+        f"nelomai-runtime-{version}-release-set.manifest.sig",
+        *(f"nelomai-runtime-{version}-{platform}-{arch}{suffix}"
+          for platform, arch in targets
+          for suffix in (".zip", ".manifest.json", ".manifest.sig")),
+    }
+    if ("android", "aarch64") in targets:
+        assets.update(f"nelomai-{version}-amneziawg-android-source{suffix}"
+                      for suffix in (".tar.gz", ".tar.gz.sha256"))
+    if ("macos", "aarch64", "dmg") in packages:
+        assets.add(f"nelomai-{version}-macos-aarch64.dmg.sig")
+    return frozenset(assets)
 
 
 def publish_assets(scope="all"):
-    targets = release_targets(scope)
-    return frozenset(PACKAGE_NAMES[platform] for platform, _ in targets) | {
-        "nelomai-release-manifest.json", "nelomai-release-manifest.sig",
-        f"nelomai-{VERSION}-amneziawg-android-source.tar.gz", f"nelomai-{VERSION}-amneziawg-android-source.tar.gz.sha256",
-        f"nelomai-runtime-{VERSION}-release-set.manifest.json", f"nelomai-runtime-{VERSION}-release-set.manifest.sig",
-        *(f"nelomai-runtime-{VERSION}-{platform}-{architecture}{suffix}"
-          for platform, architecture in targets
-          for suffix in (".zip", ".manifest.json", ".manifest.sig"))}
+    return publication_assets(VERSION, scope)
 
 
 PUBLISH_ASSETS = publish_assets()
@@ -152,7 +200,9 @@ def require_publishable_inventory(inventory, run_id, source, environment_ids, ru
             or inventory.get("source_sha") != source or str(inventory.get("run_id")) != str(run_id)
             or not environment_ids or inventory.get("environment_ids") != environment_ids):
         raise ValueError("test-key, build-only or foreign candidate is permanently nonpublishable")
-    packages = {PACKAGE_NAMES[platform] for platform, _ in release_targets(scope)}
+    packages = set(updater_packages(VERSION, scope).values())
+    if ("macos", "aarch64", "dmg") in updater_packages(VERSION, scope):
+        packages.add(MACOS_DMG_NAME + ".sig")
     if inventory.get("release_scope", "all") != scope:
         raise ValueError("candidate release scope mismatch")
     assets = inventory.get("assets", {})
@@ -328,16 +378,17 @@ def verify_updater_release(directory, runtime_public_key, updater_public_key, an
         base64.b64decode(signature.read_bytes().strip(), validate=True), body)
     document = json.loads(body)
     artifacts = document.get("artifacts", [])
-    platforms = {platform for platform, _ in release_targets(scope)}
-    if (document.get("schema_version") != 1 or document.get("version") != VERSION or len(artifacts) != len(platforms)
-            or {item.get("platform") for item in artifacts} != platforms):
-        raise ValueError("signed release index must identify the exact selected packages")
+    expected = updater_packages(VERSION, scope)
+    identities = [(item.get("platform"), item.get("architecture"), item.get("package_kind")) for item in artifacts]
+    if (document.get("schema_version") != 1 or document.get("version") != VERSION
+            or len(identities) != len(expected) or set(identities) != set(expected)):
+        raise ValueError("signed release index must identify all exact ordinary packages")
     executable = os.environ.get("NELOMAI_UPDATER_SIGNATURE_VERIFIER", str(Path(__file__).resolve().parents[1]
         / "target/debug/examples" / ("verify-updater-signature.exe" if os.name == "nt" else "verify-updater-signature")))
     with tempfile.TemporaryDirectory(prefix="updater-final-verification-") as temporary:
         for artifact in artifacts:
             platform = artifact["platform"]
-            if artifact.get("asset_name") != PACKAGE_NAMES[platform]:
+            if artifact.get("asset_name") != expected[(platform, artifact["architecture"], artifact["package_kind"])]:
                 raise ValueError("signed release contains a nonpublishable package")
             package = directory / artifact["asset_name"]
             if file_hash(package) != artifact.get("sha256") or package.stat().st_size != artifact.get("size_bytes"):
@@ -346,10 +397,21 @@ def verify_updater_release(directory, runtime_public_key, updater_public_key, an
                 if not re.fullmatch(r"[0-9a-f]{64}", android_signer_sha256) or artifact.get("signature") != android_signer_sha256:
                     raise ValueError("signed APK certificate differs from explicit release certificate pin")
             else:
-                signature_file = Path(temporary) / (platform + ".sig")
+                signature_file = Path(temporary) / (artifact["asset_name"] + ".sig")
                 signature_file.write_text(artifact["signature"])
                 subprocess.run([executable, str(package), str(signature_file), str(updater_public_key)],
                                check=True, capture_output=True)
+    # Keep the separately distributed DMG signature verifiable for manual
+    # installation too; the signed manifest now authenticates DMG selection.
+    image_name = expected.get(("macos", "aarch64", "dmg"))
+    if image_name:
+        image, image_signature = directory / image_name, directory / (image_name + ".sig")
+        file_hash(image)
+        file_hash(image_signature)
+        if not 0 < image_signature.stat().st_size <= 4096:
+            raise ValueError("DMG signature size limit")
+        subprocess.run([executable, str(image), str(image_signature), str(updater_public_key)],
+                       check=True, capture_output=True)
 
 
 def main():
@@ -385,7 +447,7 @@ def main():
     candidate.add_argument("--artifact-id", required=True)
     candidate.add_argument("--artifact-archive", type=Path, required=True)
     candidate.add_argument("--run-attempt", type=int, required=True)
-    candidate.add_argument("--scope", choices=("all", "android"), default="all")
+    candidate.add_argument("--scope", choices=("all", "android", "desktop"), default="all")
     args = parser.parse_args()
     if args.command == "mode":
         require_operation(args.mode, args.operation)

@@ -131,6 +131,7 @@ fn enrolled_journal_with_snapshot(target: RuntimeTarget) -> serde_json::Value {
         identity: identity.clone(),
     };
     let snapshot = RuntimeCleanupSnapshotV1 {
+        redundant_session_ids: Vec::new(),
         slot: identity.slot,
         runtime_version: identity.runtime_version.clone(),
         auth_scope: Some(scope.clone()),
@@ -446,6 +447,7 @@ fn public_cleanup_projection_rejects_every_secret_marker_and_oversized_aggregate
         "[Interface]",
     ] {
         let snapshot = RuntimeCleanupSnapshotV1 {
+            redundant_session_ids: Vec::new(),
             slot: RuntimeSlot::Latest,
             runtime_version: "0.2.16".into(),
             auth_scope: None,
@@ -463,6 +465,7 @@ fn public_cleanup_projection_rejects_every_secret_marker_and_oversized_aggregate
 
     let snapshot = RuntimeCleanupSnapshotV1 {
         slot: RuntimeSlot::Latest,
+        redundant_session_ids: Vec::new(),
         runtime_version: "0.2.16".into(),
         auth_scope: None,
         lease_ids: (0..1024)
@@ -498,6 +501,9 @@ fn actual_runtime_record_projects_known_and_legacy_unknown_cleanup_without_secre
     });
     legacy.pending_start = Some(StoredPendingStart {
         operation_id: "legacy-start".into(),
+        issued_lease_id: None,
+        native_start_attempted: None,
+        refresh_probes_on_retry: false,
         redundancy_contract_version: None,
         reserve_enabled: None,
         layer: nelomai_contracts::Layer::Tic,
@@ -511,6 +517,9 @@ fn actual_runtime_record_projects_known_and_legacy_unknown_cleanup_without_secre
         cancel_operation_id: None,
     });
     legacy.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        background_cleanup: false,
+        start_operation_id: None,
+        inferred_release: false,
         operation_id: "legacy-stop".into(),
         recovery_contract_version: None,
         redundant_session_id: None,

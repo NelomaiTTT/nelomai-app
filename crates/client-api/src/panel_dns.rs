@@ -21,7 +21,7 @@ const PANEL_BACKUP: Ipv4Addr = Ipv4Addr::new(45, 144, 221, 68);
 
 #[cfg(test)]
 #[path = "panel_dns_https_tests.rs"]
-mod https_tests;
+pub(crate) mod https_tests;
 
 /// Keep the URL, TLS server name and certificate validation unchanged. Only
 /// failed OS DNS resolution of the exact panel hostname uses the independent
@@ -39,17 +39,35 @@ pub fn panel_http_client_builder() -> ClientBuilder {
 /// Also used by the desktop updater, whose HTTP client is a different reqwest
 /// version. Zero ports let each HTTP client preserve the port in its URL.
 pub async fn resolve_panel_addresses(host: &str) -> io::Result<Vec<SocketAddr>> {
-    with_panel_fallback(host, os_lookup(host), async {
-        if host.eq_ignore_ascii_case(PANEL_HOST) {
-            os_lookup(PANEL_BACKUP_HOST).await
+    with_panel_fallback(host, os_lookup(host), os_lookup).await
+}
+
+// Both ordinary and scoped resolvers use exactly this allowlist, secondary
+// name and absolute DNS budget. The numeric address never changes URL identity.
+pub(crate) struct PanelDnsFallback {
+    pub secondary: Option<&'static str>,
+    pub deadline: tokio::time::Instant,
+    pub address: SocketAddr,
+}
+
+impl PanelDnsFallback {
+    pub fn for_host(host: &str) -> Option<Self> {
+        let secondary = if host.eq_ignore_ascii_case(PANEL_HOST) {
+            Some(PANEL_BACKUP_HOST)
+        } else if host.eq_ignore_ascii_case(PANEL_BACKUP_HOST) {
+            None
         } else {
-            Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "no secondary DNS name",
-            ))
-        }
-    })
-    .await
+            return None;
+        };
+        let address = SocketAddr::from((PANEL_BACKUP, 0));
+        #[cfg(test)]
+        let address = https_tests::backup_address().unwrap_or(address);
+        Some(Self {
+            secondary,
+            deadline: tokio::time::Instant::now() + PANEL_DNS_TIMEOUT,
+            address,
+        })
+    }
 }
 
 /// The only approved alternate HTTPS origin. Paths and query strings stay intact.
@@ -111,9 +129,21 @@ async fn os_lookup(host: &str) -> io::Result<Vec<SocketAddr>> {
     if let Some(lookup) = https_tests::system_lookup(host) {
         return lookup.await;
     }
-    tokio::net::lookup_host((host, 0))
-        .await
-        .map(|addresses| addresses.collect())
+    if let Ok(address) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![SocketAddr::new(address, 0)]);
+    }
+    let host = host.to_owned();
+    #[cfg(test)]
+    let lookup = BLOCKING_LOOKUP.with(|slot| slot.borrow().clone());
+    crate::blocking::read(move || {
+        #[cfg(test)]
+        if let Some(lookup) = lookup {
+            return lookup(&host);
+        }
+        std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), 0))
+            .map(|addresses| addresses.collect())
+    })
+    .await
 }
 
 struct PanelDns;
@@ -127,17 +157,22 @@ impl Resolve for PanelDns {
     }
 }
 
-async fn with_panel_fallback(
+async fn with_panel_fallback<Fut>(
     host: &str,
     lookup: impl Future<Output = io::Result<Vec<SocketAddr>>>,
-    secondary_lookup: impl Future<Output = io::Result<Vec<SocketAddr>>>,
-) -> io::Result<Vec<SocketAddr>> {
-    if !host.eq_ignore_ascii_case(PANEL_HOST) && !host.eq_ignore_ascii_case(PANEL_BACKUP_HOST) {
+    secondary_lookup: impl FnOnce(&'static str) -> Fut,
+) -> io::Result<Vec<SocketAddr>>
+where
+    Fut: Future<Output = io::Result<Vec<SocketAddr>>>,
+{
+    let Some(policy) = PanelDnsFallback::for_host(host) else {
         return lookup.await;
-    }
-    let deadline = tokio::time::Instant::now() + PANEL_DNS_TIMEOUT;
-    let primary = tokio::time::timeout_at(deadline, lookup);
-    let secondary = tokio::time::timeout_at(deadline, secondary_lookup);
+    };
+    let primary = tokio::time::timeout_at(policy.deadline, lookup);
+    let secondary = tokio::time::timeout_at(policy.deadline, async {
+        let name = policy.secondary.ok_or(io::ErrorKind::NotFound)?;
+        secondary_lookup(name).await
+    });
     pin_mut!(primary, secondary);
     let secondary_result = match select(primary, secondary).await {
         Either::Left((result, secondary)) => match result {
@@ -154,10 +189,7 @@ async fn with_panel_fallback(
             return Ok(addresses);
         }
     }
-    let address = SocketAddr::from((PANEL_BACKUP, 0));
-    #[cfg(test)]
-    let address = https_tests::backup_address().unwrap_or(address);
-    Ok(vec![address])
+    Ok(vec![policy.address])
 }
 
 #[cfg(test)]
@@ -213,7 +245,7 @@ mod tests {
         host: &str,
         lookup: impl Future<Output = io::Result<Vec<SocketAddr>>>,
     ) -> io::Result<Vec<SocketAddr>> {
-        with_panel_fallback(host, lookup, ready(Err(dns_error()))).await
+        with_panel_fallback(host, lookup, |_| ready(Err(dns_error()))).await
     }
 
     #[tokio::test]
@@ -315,4 +347,51 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(start.elapsed(), Duration::from_secs(2));
     }
+}
+
+#[cfg(test)]
+type BlockingLookup = Arc<dyn Fn(&str) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
+#[cfg(test)]
+thread_local! { static BLOCKING_LOOKUP:std::cell::RefCell<Option<BlockingLookup>>=const{std::cell::RefCell::new(None)}; }
+#[cfg(test)]
+#[test]
+fn cancelled_ordinary_dns_in_blocking_queue_never_starts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (release, wait) = std::sync::mpsc::channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = started.send(());
+            let _ = wait.recv();
+        });
+        ready.await.unwrap();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let observed = ran.clone();
+        BLOCKING_LOOKUP.with(|slot| {
+            slot.replace(Some(Arc::new(move |_| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Ok(vec!["127.0.0.1:0".parse().unwrap()])
+            })))
+        });
+        assert!(tokio::time::timeout(
+            Duration::from_millis(20),
+            resolve_panel_addresses("foreign.invalid")
+        )
+        .await
+        .is_err());
+        BLOCKING_LOOKUP.with(|slot| slot.replace(None));
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        assert_eq!(
+            ran.load(Ordering::SeqCst),
+            0,
+            "ordinary DNS began after its cancelled future was dropped"
+        );
+    });
 }

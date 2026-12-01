@@ -8,6 +8,7 @@ use crate::resource_usage::ResourceSnapshot;
 use nelomai_client_api::{DiagnosticRuntimeIdentity, DiagnosticUploadRequest};
 use nelomai_client_core::{CoreLogEvent, CoreLogger};
 use nelomai_client_tunnel::TunnelMetrics;
+use nelomai_contracts::ProbeFailureCode;
 use serde::Serialize;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -50,10 +51,12 @@ pub(crate) async fn diagnostic_runtime_snapshot(
 ) -> Option<nelomai_contracts::RuntimeIdentity> {
     use tauri::Manager;
     let controls = app.try_state::<std::sync::Arc<crate::runtime_control::RuntimeControls>>()?;
-    let status = controls.status().await.ok()?;
-    diagnostic_identity_from_status(status)
+    #[cfg(target_os = "android")]
+    return diagnostic_identity_from_status(controls.status().await.ok()?);
+    #[cfg(not(target_os = "android"))]
+    controls.diagnostic_snapshot()
 }
-
+#[cfg(any(target_os = "android", test))]
 fn diagnostic_identity_from_status(
     status: nelomai_client_container::RuntimeSwitchStatusV1,
 ) -> Option<nelomai_contracts::RuntimeIdentity> {
@@ -106,6 +109,7 @@ pub(crate) struct ConnectionIntentDiagnosticActions {
 pub(crate) struct ConnectionIntentDiagnosticsEpisode {
     report_queued: bool,
     notification_sent: bool,
+    auth_wait_since: Option<std::time::Instant>,
 }
 
 impl ConnectionIntentDiagnosticsEpisode {
@@ -113,9 +117,26 @@ impl ConnectionIntentDiagnosticsEpisode {
         &mut self,
         delay_seconds: u64,
     ) -> ConnectionIntentDiagnosticActions {
+        self.auth_wait_since = None;
         if delay_seconds < 300 {
             return ConnectionIntentDiagnosticActions::default();
         }
+        self.observe_slow_recovery()
+    }
+
+    pub(crate) fn observe_auth_retry(
+        &mut self,
+        now: std::time::Instant,
+    ) -> ConnectionIntentDiagnosticActions {
+        let since = *self.auth_wait_since.get_or_insert(now);
+        // Short local checks should still report a persistent auth outage.
+        if now.saturating_duration_since(since) < Duration::from_secs(120) {
+            return ConnectionIntentDiagnosticActions::default();
+        }
+        self.observe_slow_recovery()
+    }
+
+    fn observe_slow_recovery(&mut self) -> ConnectionIntentDiagnosticActions {
         let actions = ConnectionIntentDiagnosticActions {
             queue_report: !self.report_queued,
             notify_user: !self.notification_sent,
@@ -161,6 +182,7 @@ impl ConnectionIntentReasonClass {
     pub(crate) fn from_code(code: &str) -> Self {
         match code {
             "transport_error"
+            | "probe_targets_unreachable"
             | "android_service_dispatch_unavailable"
             | "endpoint_route_lost"
             | "endpoint_route_unavailable"
@@ -190,6 +212,7 @@ impl ConnectionIntentReasonClass {
             | "awg3_profile_apply_failed"
             | "awg3_profile_transform_mismatch" => Self::Profile,
             "signed_out"
+            | "auth_refresh_pending"
             | "access_expired"
             | "background_credential_unavailable"
             | "invalid_background_token"
@@ -282,6 +305,8 @@ const MAX_ANDROID_NETWORK_INCIDENT_REPORT_BYTES: usize = 48 * 1024;
 
 pub struct AppDiagnostics {
     directory: PathBuf,
+    #[cfg(desktop)]
+    update_log_directory: Option<PathBuf>,
     write_gate: Mutex<()>,
     resource_baseline: ResourceSnapshot,
     #[cfg(desktop)]
@@ -323,6 +348,10 @@ struct TunnelMetricsLogRecord<'a> {
     handshake_age_seconds: Option<u64>,
     probe_succeeded: Option<bool>,
     latency_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe_failure_code: Option<&'a ProbeFailureCode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request_id: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -393,6 +422,8 @@ impl AppDiagnostics {
             #[cfg(desktop)]
             network_incidents,
             directory,
+            #[cfg(desktop)]
+            update_log_directory: None,
             write_gate: Mutex::new(()),
             resource_baseline,
         };
@@ -411,6 +442,44 @@ impl AppDiagnostics {
             );
         }
         Ok(diagnostics)
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn with_update_log_directory(mut self, directory: PathBuf) -> Self {
+        self.update_log_directory = Some(directory);
+        self
+    }
+
+    #[cfg(desktop)]
+    fn include_update_log(&self, application: String) -> String {
+        use crate::support_diagnostics::{checked_open, safe_event};
+
+        let Some(directory) = &self.update_log_directory else {
+            return application;
+        };
+        const BUDGET: usize = 8 * 1024;
+        let read = |name, maximum| {
+            checked_open(directory, Path::new(name), false)
+                .and_then(|file| read_file_tail(file, maximum))
+                .unwrap_or_default()
+        };
+        let previous = read("update-diagnostics.previous.jsonl", BUDGET / 2);
+        let current = read("update-diagnostics.jsonl", BUDGET);
+        let raw = tail_string(&format!("{previous}{current}"), BUDGET);
+        let mut update = String::new();
+        for line in raw.lines() {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if value["kind"] == "update.operation.failed" {
+                if let Some(event) = safe_event(value) {
+                    update.push_str(&serde_json::Value::Object(event).to_string());
+                    update.push('\n');
+                }
+            }
+        }
+        let application = tail_string(&application, MAX_APPLICATION_REPORT_BYTES - update.len());
+        format!("{application}{update}")
     }
 
     pub fn record_named(
@@ -510,7 +579,8 @@ impl AppDiagnostics {
         operation_id: &str,
         sample: &TunnelMetrics,
         previous: Option<&TunnelMetrics>,
-        probe_result: Option<Option<u32>>,
+        probe_result: Option<&Result<u32, ProbeFailureCode>>,
+        request_id: Option<&str>,
     ) {
         let timestamp_unix = now_unix();
         let now_millis = timestamp_unix.max(0) as u64 * 1_000;
@@ -532,8 +602,10 @@ impl AppDiagnostics {
             handshake_age_seconds: sample
                 .latest_handshake_epoch_millis
                 .map(|handshake| now_millis.saturating_sub(handshake) / 1_000),
-            probe_succeeded: probe_result.map(|result| result.is_some()),
-            latency_ms: probe_result.flatten(),
+            probe_succeeded: probe_result.map(Result::is_ok),
+            latency_ms: probe_result.and_then(|result| result.as_ref().ok().copied()),
+            probe_failure_code: probe_result.and_then(|result| result.as_ref().err()),
+            request_id,
         };
         self.append_serialized(&record);
     }
@@ -543,13 +615,17 @@ impl AppDiagnostics {
         connection_id: &str,
         sample: &TunnelMetrics,
         previous: Option<&TunnelMetrics>,
+        ip_packet_deltas: Option<(u64, u64)>,
     ) -> Option<TunnelMetricsObservation> {
         #[cfg(desktop)]
         {
-            match self
-                .network_incidents
-                .observe(connection_id, sample, previous, now_unix())
-            {
+            match self.network_incidents.observe_with_ip_activity(
+                connection_id,
+                sample,
+                previous,
+                now_unix(),
+                ip_packet_deltas,
+            ) {
                 Ok(result) => {
                     if let Some(error_kind) = result.persistence_error_kind {
                         self.record_named(
@@ -582,8 +658,39 @@ impl AppDiagnostics {
         }
         #[cfg(not(desktop))]
         {
-            let _ = (connection_id, sample, previous);
+            let _ = (connection_id, sample, previous, ip_packet_deltas);
             None
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn restart_tunnel_ip_observation(&self, connection_id: &str) {
+        if let Err(error) = self.network_incidents.restart_ip_observation(connection_id) {
+            self.record_named(
+                "diagnostics.network_incident_reset_failed",
+                Some(connection_id),
+                None,
+                Some(&error.kind().to_string()),
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn confirm_tunnel_ip_recovery(&self, connection_id: &str, observed_at: i64) {
+        let error = match self
+            .network_incidents
+            .confirm_ip_recovery(connection_id, observed_at)
+        {
+            Ok(result) => result.persistence_error_kind,
+            Err(error) => Some(error.kind()),
+        };
+        if let Some(error) = error {
+            self.record_named(
+                "diagnostics.network_incident_write_failed",
+                Some(connection_id),
+                None,
+                Some(&error.to_string()),
+            );
         }
     }
 
@@ -690,6 +797,8 @@ impl AppDiagnostics {
         };
         application_log = include_android_startup_log(&self.directory, application_log);
         application_log = include_refresh_log(&self.directory, application_log);
+        #[cfg(desktop)]
+        let application_log = self.include_update_log(application_log);
         #[cfg(desktop)]
         let network_incident_device_id = self.network_incidents.current_device_id()?;
         #[cfg(desktop)]
@@ -921,6 +1030,7 @@ impl AppDiagnostics {
                 format!("{previous}{current}")
             },
         );
+        let application_log = self.include_update_log(application_log);
         let resource_usage = self
             .automatic_resource_baseline
             .lock()
@@ -1070,12 +1180,17 @@ fn include_refresh_log(directory: &Path, application_log: String) -> String {
     let previous =
         read_tail(&directory.join("auth-refresh.previous.jsonl"), BUDGET / 2).unwrap_or_default();
     let current = read_tail(&directory.join("auth-refresh.jsonl"), BUDGET).unwrap_or_default();
-    let refresh = tail_string(&format!("{previous}{current}"), BUDGET);
+    let refresh = tail_string(&format!("{previous}{current}"), BUDGET * 3 / 4);
+    let login_previous =
+        read_tail(&directory.join("auth-login.previous.jsonl"), BUDGET / 8).unwrap_or_default();
+    let login_current =
+        read_tail(&directory.join("auth-login.jsonl"), BUDGET / 4).unwrap_or_default();
+    let login = tail_string(&format!("{login_previous}{login_current}"), BUDGET / 4);
     let application = tail_string(
         &application_log,
-        MAX_APPLICATION_REPORT_BYTES - refresh.len(),
+        MAX_APPLICATION_REPORT_BYTES - refresh.len() - login.len(),
     );
-    format!("{application}{refresh}")
+    format!("{application}{refresh}{login}")
 }
 
 #[cfg(target_os = "android")]
@@ -1179,17 +1294,19 @@ impl CoreLogger for AppDiagnostics {
 
 fn read_tail(path: &Path, maximum: usize) -> io::Result<String> {
     match File::open(path) {
-        Ok(mut file) => {
-            let length = file.metadata()?.len();
-            let read_length = length.min(maximum as u64) as usize;
-            file.seek(SeekFrom::Start(length.saturating_sub(read_length as u64)))?;
-            let mut bytes = vec![0; read_length];
-            file.read_exact(&mut bytes)?;
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
-        }
+        Ok(file) => read_file_tail(file, maximum),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(error),
     }
+}
+
+fn read_file_tail(mut file: File, maximum: usize) -> io::Result<String> {
+    let length = file.metadata()?.len();
+    let read_length = length.min(maximum as u64) as usize;
+    file.seek(SeekFrom::Start(length.saturating_sub(read_length as u64)))?;
+    let mut bytes = vec![0; read_length];
+    file.read_exact(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(unix)]
@@ -1409,6 +1526,59 @@ mod tests {
             timestamp >= before && timestamp <= after,
             "marker must use epoch milliseconds: {timestamp}"
         );
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn update_diagnostics_project_only_safe_failure_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        let common = directory.path().join("common");
+        fs::create_dir(&common).unwrap();
+        fs::write(
+            common.join("update-diagnostics.jsonl"),
+            concat!(
+                "{\"timestamp_unix\":123,\"kind\":\"update.operation.failed\",",
+                "\"stage\":\"download\",\"code\":\"update_download_interrupted\",",
+                "\"downloaded_bytes\":512,\"expected_bytes\":1024,",
+                "\"raw\":\"private request details\"}\n",
+                "{\"kind\":\"auth.login.failed\",\"code\":\"retryable\"}\n",
+                "not a diagnostic event\n"
+            ),
+        )
+        .unwrap();
+        let diagnostics = AppDiagnostics::new(
+            directory.path().join("runtime-diagnostics"),
+            ResourceSnapshot::capture_for_test(),
+        )
+        .unwrap()
+        .with_update_log_directory(common);
+        let report = diagnostics
+            .build_report(ResourceSnapshot::capture_for_test())
+            .unwrap();
+        let log = report.application_log;
+        assert!(log.contains("update_download_interrupted"));
+        assert!(log.contains("\"downloaded_bytes\":512"));
+        assert!(log.contains("\"expected_bytes\":1024"));
+        assert!(!log.contains("private request details"));
+        assert!(!log.contains("auth.login.failed"));
+        assert!(!log.contains("not a diagnostic event"));
+    }
+
+    #[test]
+    fn manual_report_includes_owner_login_failure_after_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let event = "{\"timestamp_unix\":123,\"kind\":\"auth.login.failed\",\"operation_id\":\"11111111-1111-4111-8111-111111111111\",\"code\":\"connect_timeout\"}\n";
+        fs::write(directory.path().join("auth-login.jsonl"), event).unwrap();
+        let diagnostics = AppDiagnostics::new(
+            directory.path().into(),
+            ResourceSnapshot::capture_for_test(),
+        )
+        .unwrap();
+        assert!(diagnostics
+            .build_report(ResourceSnapshot::capture_for_test())
+            .unwrap()
+            .application_log
+            .contains(event));
     }
 
     #[test]
@@ -1872,6 +2042,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn short_auth_rechecks_still_report_a_prolonged_wait_once() {
+        let mut episode = ConnectionIntentDiagnosticsEpisode::default();
+        let start = std::time::Instant::now();
+        for second in [0, 2, 119] {
+            assert_eq!(
+                episode.observe_auth_retry(start + Duration::from_secs(second)),
+                ConnectionIntentDiagnosticActions::default()
+            );
+        }
+        assert_eq!(
+            episode.observe_auth_retry(start + Duration::from_secs(120)),
+            ConnectionIntentDiagnosticActions {
+                queue_report: true,
+                notify_user: true,
+            }
+        );
+        assert_eq!(
+            episode.observe_auth_retry(start + Duration::from_secs(122)),
+            ConnectionIntentDiagnosticActions::default()
+        );
+    }
+
     #[cfg(desktop)]
     #[test]
     fn connection_intent_diagnostics_payload_contains_only_safe_structured_fields() {
@@ -1932,10 +2125,20 @@ mod tests {
             assert!(report.tunnel_running.is_none());
             assert!(report.connection_lease_id.is_none());
         }
+        assert!(candidate.report.tunnel_session_id.is_none());
+        assert!(candidate.report.sequence.is_none());
+        assert!(candidate.report.interval_started_at_unix.is_none());
+        assert!(candidate.report.interval_ended_at_unix.is_none());
+        assert!(candidate.report.tunnel_running.is_none());
+        assert!(candidate.report.connection_lease_id.is_none());
     }
 
     #[test]
     fn connection_intent_reason_classes_do_not_echo_unknown_codes() {
+        assert_eq!(
+            ConnectionIntentReasonClass::from_code("probe_targets_unreachable"),
+            ConnectionIntentReasonClass::Network,
+        );
         assert_eq!(
             ConnectionIntentReasonClass::from_code("transport_error"),
             ConnectionIntentReasonClass::Network,
@@ -2113,22 +2316,49 @@ mod tests {
             probe_target: None,
         };
 
-        diagnostics.record_tunnel_metrics("session-1", &sample, Some(&previous), Some(Some(42)));
+        diagnostics.record_tunnel_metrics(
+            "session-1",
+            &sample,
+            Some(&previous),
+            Some(&Ok(42)),
+            Some("probe-success"),
+        );
+        diagnostics.record_tunnel_metrics(
+            "session-2",
+            &sample,
+            None,
+            Some(&Err(ProbeFailureCode::Timeout)),
+            Some("probe-timeout"),
+        );
+        diagnostics.record_tunnel_metrics("session-3", &sample, None, None, None);
 
         let report = diagnostics
             .build_report(ResourceSnapshot::capture_for_test())
             .unwrap();
-        let record = report
+        let records: Vec<_> = report
             .application_log
             .lines()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|record| record["kind"] == "tunnel.data_plane_snapshot")
-            .unwrap();
+            .filter(|record| record["kind"] == "tunnel.data_plane_snapshot")
+            .collect();
+        assert_eq!(records.len(), 3);
+        let [record, failed, skipped] = records.as_slice() else {
+            unreachable!()
+        };
         assert_eq!(record["received_delta_bytes"], 45);
         assert_eq!(record["sent_delta_bytes"], 15);
         assert_eq!(record["latest_handshake_epoch_millis"], 1);
         assert_eq!(record["probe_succeeded"], true);
         assert_eq!(record["latency_ms"], 42);
+        assert!(record.get("probe_failure_code").is_none());
+        assert_eq!(record["request_id"], "probe-success");
+        assert_eq!(failed["probe_succeeded"], false);
+        assert_eq!(failed["latency_ms"], serde_json::Value::Null);
+        assert_eq!(failed["probe_failure_code"], "timeout");
+        assert_eq!(failed["request_id"], "probe-timeout");
+        assert_eq!(skipped["probe_succeeded"], serde_json::Value::Null);
+        assert!(skipped.get("probe_failure_code").is_none());
+        assert!(skipped.get("request_id").is_none());
         let _ = fs::remove_dir_all(directory);
     }
 

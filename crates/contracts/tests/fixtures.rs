@@ -476,8 +476,20 @@ fn warm_stop_extension_is_optional_and_typed() {
         serde_json::from_str(&fixture("valid/connection-redundant-stop.json")).unwrap();
     stop["retain_active_peer"] = Value::Bool(true);
     assert!(schema_is_valid("connection-redundancy.schema.json", &stop));
+    let retain: RedundantStopRequest = serde_json::from_value(stop.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(retain).unwrap()["retain_active_peer"],
+        true
+    );
+    stop.as_object_mut().unwrap().remove("retain_active_peer");
+    let release: RedundantStopRequest = serde_json::from_value(stop.clone()).unwrap();
+    assert!(serde_json::to_value(release)
+        .unwrap()
+        .get("retain_active_peer")
+        .is_none());
     stop["retain_active_peer"] = Value::String("true".into());
     assert!(!schema_is_valid("connection-redundancy.schema.json", &stop));
+    assert!(serde_json::from_value::<RedundantStopRequest>(stop).is_err());
 }
 
 #[test]
@@ -828,4 +840,69 @@ fn dot_ready_fixtures_and_invalid_metadata_agree_with_schema() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn bootstrap_connection_async_stop_extension_is_optional_and_typed() {
+    let mut value: Value = serde_json::from_str(&fixture("valid/bootstrap.json")).unwrap();
+    for (field, expected) in [
+        (None, Some(false)),
+        (Some(Value::Bool(false)), Some(false)),
+        (Some(Value::Bool(true)), Some(true)),
+        (Some(Value::String("true".into())), None),
+        (Some(Value::Null), None),
+    ] {
+        if let Some(field) = field {
+            value["connection"]["async_stop_v1"] = field;
+        }
+        assert_eq!(
+            schema_is_valid("bootstrap.schema.json", &value),
+            expected.is_some()
+        );
+        let parsed = serde_json::from_value::<Bootstrap>(value.clone());
+        assert_eq!(
+            parsed.ok().map(|b| b.connection.unwrap().async_stop_v1),
+            expected
+        );
+    }
+}
+
+#[test]
+fn async_stop_extension_is_optional_and_typed() {
+    let mut start: Value =
+        serde_json::from_str(&fixture("valid/connection-start-redundant-response.json")).unwrap();
+    let legacy: ConnectionStartResponse = serde_json::from_value(start.clone()).unwrap();
+    assert!(!legacy.redundancy.unwrap().async_stop_v1);
+    start["redundancy"]["async_stop_v1"] = true.into();
+    assert!(
+        serde_json::from_value::<ConnectionStartResponse>(start.clone())
+            .unwrap()
+            .redundancy
+            .unwrap()
+            .async_stop_v1
+    );
+    start["redundancy"]["async_stop_v1"] = "true".into();
+    assert!(!schema_is_valid(
+        "connection-start-response.schema.json",
+        &start
+    ));
+    assert!(serde_json::from_value::<ConnectionStartResponse>(start).is_err());
+    let mut stop: Value =
+        serde_json::from_str(&fixture("valid/connection-redundant-stop.json")).unwrap();
+    let legacy: RedundantStopRequest = serde_json::from_value(stop.clone()).unwrap();
+    assert!(!legacy.background_cleanup);
+    assert!(serde_json::to_value(legacy)
+        .unwrap()
+        .get("background_cleanup")
+        .is_none());
+    stop["background_cleanup"] = true.into();
+    assert!(schema_is_valid("connection-redundancy.schema.json", &stop));
+    let negotiated: RedundantStopRequest = serde_json::from_value(stop.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(negotiated).unwrap()["background_cleanup"],
+        true
+    );
+    stop["background_cleanup"] = "true".into();
+    assert!(!schema_is_valid("connection-redundancy.schema.json", &stop));
+    assert!(serde_json::from_value::<RedundantStopRequest>(stop).is_err());
 }

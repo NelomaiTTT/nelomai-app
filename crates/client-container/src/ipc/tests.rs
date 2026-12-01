@@ -22,6 +22,38 @@ async fn poll_pending<T>(future: std::pin::Pin<&mut impl std::future::Future<Out
     .await;
 }
 
+#[tokio::test]
+async fn dropping_inflight_access_closes_real_auth_channel_but_completed_access_does_not() {
+    for cancel in [false, true] {
+        let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), true);
+        fixture
+            .parent
+            .admit_empty_current(&fixture.broker)
+            .await
+            .unwrap();
+        fixture.client.access(None).await.unwrap();
+        let held = crate::auth_broker::hold_test_issuance(&fixture.broker).await;
+        let mut access = Box::pin(fixture.client.access(None));
+        poll_pending(access.as_mut()).await;
+        if cancel {
+            drop(access);
+            drop(held);
+            let result = fixture.client.access(None).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(nelomai_client_core::CoreError::AuthRecoveryRequired)
+                ),
+                "{result:?}"
+            );
+        } else {
+            drop(held);
+            access.await.unwrap();
+            fixture.client.access(None).await.unwrap();
+        }
+    }
+}
+
 async fn queued_remote_issuance_is_cancelled(login: bool, expire: bool) {
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
@@ -237,7 +269,7 @@ async fn remote_cleanup_rebinds_only_after_broker_generation_changes() {
     let access = fixture.broker.access_token(None).await.unwrap();
     fixture
         .parent
-        .complete_runtime_cleanup(&fixture.broker, &frozen, &access)
+        .complete_runtime_cleanup(&fixture.broker, &frozen, &access, None)
         .await
         .unwrap();
     let current = fixture.record.cleanup_snapshot().unwrap();
@@ -258,6 +290,618 @@ async fn remote_cleanup_rebinds_only_after_broker_generation_changes() {
 }
 
 #[tokio::test]
+async fn stable_0311_admission_replays_after_redundant_source_cleanup() {
+    check_stable_0311_cleanup(
+        Platform::Macos,
+        RuntimeSlot::Latest,
+        None,
+        true,
+        LegacyDebt::None,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stable_0311_admission_replays_after_redundant_source_cleanup_linux() {
+    check_stable_0311_cleanup(
+        Platform::Linux,
+        RuntimeSlot::Latest,
+        None,
+        true,
+        LegacyDebt::None,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stable_0311_logout_replays_before_target_binding() {
+    check_stable_0311_cleanup(
+        Platform::Windows,
+        RuntimeSlot::Latest,
+        Some(RuntimeSlot::Stable),
+        true,
+        LegacyDebt::None,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stable_0311_logout_replays_before_server_resume() {
+    check_stable_0311_cleanup(
+        Platform::Linux,
+        RuntimeSlot::Latest,
+        Some(RuntimeSlot::Latest),
+        true,
+        LegacyDebt::None,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stable_0311_logout_clears_ordinary_latest_source() {
+    check_stable_0311_cleanup(
+        Platform::Linux,
+        RuntimeSlot::Latest,
+        Some(RuntimeSlot::Stable),
+        false,
+        LegacyDebt::None,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stable_0311_logout_clears_same_namespace_after_cancel_resume() {
+    check_stable_0311_cleanup(
+        Platform::Linux,
+        RuntimeSlot::Stable,
+        Some(RuntimeSlot::Stable),
+        false,
+        LegacyDebt::None,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stable_0311_logout_keeps_fence_with_unrelated_retained_debt() {
+    for target_fenced in [true, false] {
+        check_stable_0311_cleanup(
+            Platform::Linux,
+            RuntimeSlot::Latest,
+            Some(RuntimeSlot::Stable),
+            false,
+            LegacyDebt::Retained,
+            target_fenced,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn stable_0311_logout_keeps_pending_switch_with_unrelated_selected_debt() {
+    check_stable_0311_cleanup(
+        Platform::Linux,
+        RuntimeSlot::Latest,
+        Some(RuntimeSlot::Latest),
+        false,
+        LegacyDebt::Selected,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stable_0311_logout_keeps_pending_switch_with_unbound_selected_split_debt() {
+    check_stable_0311_cleanup(
+        Platform::Linux,
+        RuntimeSlot::Latest,
+        Some(RuntimeSlot::Stable),
+        false,
+        LegacyDebt::SelectedSplit,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stable_0311_unscoped_handoff_and_resume_preserve_retained_debt() {
+    check_stable_0311_cleanup(
+        Platform::Linux,
+        RuntimeSlot::Latest,
+        None,
+        false,
+        LegacyDebt::UnscopedRetained,
+        true,
+    )
+    .await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegacyDebt {
+    None,
+    Retained,
+    Selected,
+    SelectedSplit,
+    UnscopedRetained,
+}
+
+async fn check_stable_0311_cleanup(
+    platform: Platform,
+    source_slot: RuntimeSlot,
+    logout: Option<RuntimeSlot>,
+    with_pair: bool,
+    unrelated_debt: LegacyDebt,
+    target_fenced: bool,
+) {
+    use nelomai_client_core::RuntimeWriterQuiescence;
+
+    struct LegacyChild {
+        inventory: RuntimeRecordInventory<ProtectedRuntimeStore<Record>>,
+        stable: Arc<RuntimeRecordOwner<ProtectedRuntimeStore<Record>>>,
+        fail_completion: std::sync::atomic::AtomicBool,
+    }
+    impl ScopeAdmission for LegacyChild {
+        fn check_scope(&self, scope: &RuntimeAuthScope) -> Result<(), PrivateError> {
+            self.inventory.check_scope(scope)
+        }
+        fn bind_empty_scope(
+            &self,
+            scope: &RuntimeAuthScope,
+            writers: &RuntimeWriterQuiescence,
+        ) -> Result<(), PrivateError> {
+            self.inventory.bind_empty_scope(scope, writers)
+        }
+        fn cleanup_snapshot_for(
+            &self,
+            scope: Option<&RuntimeAuthScope>,
+        ) -> Result<RuntimeCleanupSnapshotV1, PrivateError> {
+            self.inventory.cleanup_snapshot_for(scope)
+        }
+        fn complete_cleanup(
+            &self,
+            snapshot: &RuntimeCleanupSnapshotV1,
+            scope: &RuntimeAuthScope,
+            writers: &RuntimeWriterQuiescence,
+        ) -> Result<(), PrivateError> {
+            // The exact 0.3.11 parser rejects this field before calling admission.
+            assert!(serde_json::to_value(snapshot)
+                .unwrap()
+                .get("redundant_session_ids")
+                .is_none());
+            if self.fail_completion.swap(false, Ordering::SeqCst) {
+                return Err(PrivateError::RecoveryRequired);
+            }
+            self.inventory.complete_cleanup(snapshot, scope, writers)
+        }
+        fn complete_logout(
+            &self,
+            receipt: &CompletedRuntimeLogoutV1,
+            writers: &RuntimeWriterQuiescence,
+        ) -> Result<(), PrivateError> {
+            use crate::{RuntimeAdmission, RuntimeCacheAdmission};
+
+            // 0.3.11 knows only the supplied selected namespace here. It
+            // rejects an identified receipt while the target is unbound
+            // and still fenced, unlike current RuntimeCacheAdmission.
+            let snapshot = self.stable.cleanup_snapshot().unwrap();
+            if receipt.source.identity.as_ref().is_some_and(|identity| {
+                identity.slot != snapshot.slot
+                    || identity.runtime_version != snapshot.runtime_version
+                    || (snapshot.auth_scope.is_none() && snapshot.cleanup_only)
+            }) {
+                return Err(PrivateError::RecoveryRequired);
+            }
+            RuntimeCacheAdmission::new(self.stable.clone())
+                .complete_logout(receipt, writers)
+                .map_err(|_| PrivateError::RecoveryRequired)
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let stable_paths = RuntimePaths::new(root.path(), RuntimeSlot::Stable, "0.3.11").unwrap();
+    let same_namespace = source_slot == RuntimeSlot::Stable;
+    let source_paths = if same_namespace {
+        stable_paths.clone()
+    } else {
+        RuntimePaths::new(root.path(), RuntimeSlot::Latest, "0.4.2").unwrap()
+    };
+    let target = RuntimeTarget {
+        container_version: "0.4.2".into(),
+        runtime_version: "0.3.11".into(),
+        runtime_contract_version: 1,
+        runtime_slot: RuntimeSlot::Stable,
+    };
+    let auth_store = Arc::new(ProtectedAuthStore::new(Record::default()));
+    let mut auth = AuthStoreV1::from_legacy(&StoredAuth::new_install());
+    auth.access_token = Some("synthetic-access".into());
+    auth.refresh_token = Some("synthetic-refresh".into());
+    let source_identity = RuntimeTarget {
+        runtime_version: source_paths.runtime_version().into(),
+        runtime_slot: source_slot,
+        ..target.clone()
+    }
+    .identity(Some(8))
+    .unwrap();
+    auth.confirmed_identity = Some(source_identity.clone());
+    auth.session_generation = Some(8);
+    auth_store.save(&auth).unwrap();
+    let unscoped = unrelated_debt == LegacyDebt::UnscopedRetained;
+    let (api, bootstrap) = if unscoped {
+        auth.confirmed_identity = None;
+        auth.session_generation = None;
+        auth_store.save(&auth).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = ClientApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let router = axum::Router::new().route(
+            "/api/client/v1/bootstrap",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "device": {"id":"device", "name":"fixture", "platform":"linux",
+                        "runtime_version":null, "runtime_contract_version":null,
+                        "runtime_slot":null, "session_generation":null}
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (api, Some(server))
+    } else {
+        (ClientApi::new("http://127.0.0.1:9").unwrap(), None)
+    };
+    let (parent_socket, child_socket) = private_socketpair().unwrap();
+    let parent = RemoteOwner::new(
+        parent_socket,
+        LaunchBinding::fixture(target.clone(), "legacy-stable"),
+        RuntimeClientProfile {
+            platform,
+            platform_version: None,
+            architecture: "aarch64".into(),
+        },
+    )
+    .unwrap();
+    let broker = Arc::new(AuthBroker::new(api, auth_store.clone(), parent.clone()).unwrap());
+    let mut auth = auth_store.load().unwrap().unwrap();
+    auth.broker.as_mut().unwrap().confirmed_device_id = Some("device".into());
+    auth_store.save(&auth).unwrap();
+    let source_backend = Record::default();
+    let source = ProtectedRuntimeStore::new(source_backend.clone(), source_paths.clone());
+    let mut state = RuntimeStateV1::empty(&source_paths, unscoped);
+    state.auth_scope = (!unscoped).then(|| RuntimeAuthScope {
+        auth_epoch: 0,
+        family: auth.broker.as_ref().unwrap().family.clone(),
+        identity: source_identity,
+    });
+    if with_pair {
+        state.desktop_redundancy = Some(
+        serde_json::from_value(serde_json::json!({
+            "runtime_generation": 1, "connection_generation": 1, "start_operation_id": "start",
+            "request_fingerprint": "ab".repeat(32),
+            "connection": {"lease_id":"primary", "session_id":"pair", "layer":"stray",
+                "tic_connection_mode":"personal", "route_mode":"standalone",
+                "status":"connected", "pinned":false, "stopped_at":null},
+            "session": {"session_id":"pair", "state":"ready", "role_generation":1,
+                "membership_generation":1, "virtual_address_v4":"192.0.2.2", "standby_desired":true}
+        }))
+        .unwrap(),
+        );
+    } else {
+        state.saved_connection = Some(StoredConnection {
+            lease_id: "ordinary-lease".into(),
+            pool_id: None,
+            layer: nelomai_contracts::Layer::Stray,
+            tic_connection_mode: nelomai_contracts::TicConnectionMode::Dynamic,
+            route_mode: nelomai_contracts::RouteMode::Standalone,
+            egress_mode: nelomai_contracts::EgressMode::Ipv4,
+            probe_url: None,
+            kind: StoredConnectionKind::DynamicWarm,
+            configuration: "synthetic".into(),
+            valid_until_unix: Some(1_900_000_000),
+        });
+    }
+    source.save(&state).unwrap();
+    let frozen = state.cleanup_snapshot();
+    let stable = if same_namespace {
+        ProtectedRuntimeStore::new(source_backend.clone(), stable_paths)
+    } else {
+        let store = ProtectedRuntimeStore::new(Record::default(), stable_paths.clone());
+        let mut selected = RuntimeStateV1::empty(&stable_paths, target_fenced);
+        if unrelated_debt == LegacyDebt::Selected {
+            let mut scope = state.auth_scope.clone().unwrap();
+            scope.identity = target.identity(Some(7)).unwrap();
+            selected.auth_scope = Some(scope);
+            selected.saved_connection = Some(state.saved_connection.clone().unwrap());
+        }
+        if unrelated_debt == LegacyDebt::SelectedSplit {
+            selected.applied_split_tunnel.last_full_sync_unix = Some(1);
+        }
+        store.save(&selected).unwrap();
+        store
+    };
+    let stable = RuntimeRecordOwner::new(stable);
+    let old_paths = RuntimePaths::new(root.path(), RuntimeSlot::Latest, "0.4.1").unwrap();
+    let old = ProtectedRuntimeStore::new(Record::default(), old_paths.clone());
+    let mut old_state = RuntimeStateV1::empty(&old_paths, false);
+    old_state.auth_scope = state.auth_scope.clone().map(|mut scope| {
+        scope.identity.slot = old_paths.slot();
+        scope.identity.runtime_version = old_paths.runtime_version().into();
+        scope
+    });
+    if unrelated_debt == LegacyDebt::Retained {
+        old_state.saved_connection = Some(state.saved_connection.clone().unwrap());
+    }
+    old.save(&old_state).unwrap();
+    let old = RuntimeRecordOwner::new(old);
+    let _service = parent.serve(broker.clone()).unwrap();
+    let local = CoreLocalStop::new(Arc::new(Tunnel::default()));
+    let child = Arc::new(ChildAdmission::new(
+        "legacy-stable".into(),
+        local.runtime_writer_gates(),
+        Arc::new(LegacyChild {
+            inventory: RuntimeRecordInventory::new(stable.clone(), Vec::new()),
+            stable: stable.clone(),
+            fail_completion: (!unscoped).into(),
+        }),
+    ));
+    let client = PrivateRuntimeAuthClient::new(child_socket, child.clone(), local);
+    let open_source = || ProtectedRuntimeStore::new(source_backend.clone(), source_paths.clone());
+    let legacy = crate::host::LegacyRecords {
+        stable: stable.clone(),
+        retained: (!same_namespace)
+            .then(|| RuntimeRecordOwner::new(open_source()))
+            .into_iter()
+            .chain([old.clone()])
+            .collect(),
+    };
+    if let Some(bootstrap) = bootstrap {
+        let original = broker.transition_source().await.unwrap();
+        bootstrap.abort();
+        assert!(original.identity().is_none());
+        let selected = stable.cleanup_snapshot().unwrap();
+        assert!(selected.cleanup_only);
+        assert_eq!(
+            parent
+                .runtime_cleanup_handoff(&original, Some(&legacy))
+                .await
+                .err(),
+            Some(PrivateError::RecoveryRequired)
+        );
+        assert_eq!(
+            open_source().load().unwrap().unwrap().cleanup_snapshot(),
+            frozen
+        );
+        open_source()
+            .save(&RuntimeStateV1::empty(&source_paths, false))
+            .unwrap();
+        let handoff = parent
+            .runtime_cleanup_handoff(&original, Some(&legacy))
+            .await
+            .unwrap();
+        assert_eq!(handoff.snapshot(), &selected);
+        drop(handoff);
+
+        // An older journal could already contain the unscoped selected
+        // snapshot. A resumed generation must still check the omitted debt.
+        open_source().save(&state).unwrap();
+        auth.confirmed_identity = Some(target.identity(Some(9)).unwrap());
+        auth.session_generation = Some(9);
+        auth_store.save(&auth).unwrap();
+        let access = broker.access_token(None).await.unwrap();
+        assert_eq!(
+            parent
+                .complete_runtime_cleanup(&broker, &selected, &access, Some(&legacy))
+                .await,
+            Err(PrivateError::RecoveryRequired)
+        );
+        assert_eq!(stable.cleanup_snapshot().unwrap(), selected);
+        assert_eq!(
+            open_source().load().unwrap().unwrap().cleanup_snapshot(),
+            frozen
+        );
+        return;
+    }
+    if !same_namespace {
+        let original = broker.transition_source().await.unwrap();
+        let handoff = parent
+            .runtime_cleanup_handoff(&original, Some(&legacy))
+            .await
+            .unwrap();
+        assert_eq!(handoff.snapshot(), &frozen);
+        assert_eq!(
+            open_source().load().unwrap().unwrap().cleanup_snapshot(),
+            frozen
+        );
+        drop(handoff);
+    }
+    if logout != Some(RuntimeSlot::Latest) {
+        auth.confirmed_identity = Some(target.identity(Some(9)).unwrap());
+        auth.session_generation = Some(9);
+        auth_store.save(&auth).unwrap();
+    }
+    if logout.is_some() {
+        let stable_state_before = stable.operational().load().unwrap();
+        let stable_before = stable.cleanup_snapshot().unwrap();
+        let resumed = broker.transition_source().await.unwrap();
+        let receipt = CompletedRuntimeLogoutV1 {
+            operation_id: "11111111-1111-4111-8111-111111111111".into(),
+            source: RuntimeLogoutSourceV1 {
+                auth_epoch: resumed.auth_epoch(),
+                family: resumed.family().into(),
+                identity: resumed.identity().cloned(),
+                device_id: resumed.device_id().into(),
+                scope_fingerprint: resumed.scope_fingerprint().into(),
+            },
+            code: "session_revoked_cleanup_accepted".into(),
+            cleanup_reconcile_operation_id: None,
+        };
+        auth.logout_state = LogoutState::LoggedOut;
+        auth.access_token = None;
+        auth.refresh_token = None;
+        auth.completed_runtime_logout = Some(receipt.clone());
+        auth_store.save(&auth).unwrap();
+        let deadline = Instant::now() + REQUEST_BUDGET;
+        let lease = parent.prepare(deadline).await.unwrap();
+        if target_fenced || same_namespace {
+            assert!(parent
+                .control(
+                    ControlV1::CompleteLogout {
+                        lease: lease.clone(),
+                        receipt: receipt.clone(),
+                    },
+                    deadline
+                )
+                .await
+                .is_err());
+        }
+        let mut wrong = receipt.clone();
+        wrong.operation_id = "22222222-2222-4222-8222-222222222222".into();
+        assert!(parent
+            .complete_logout_under_lease(
+                &broker,
+                lease.clone(),
+                &wrong,
+                Some(&frozen),
+                Some(&legacy),
+                deadline
+            )
+            .await
+            .is_err());
+        assert_eq!(stable.cleanup_snapshot().unwrap(), stable_before);
+        assert_eq!(
+            open_source().load().unwrap().unwrap().cleanup_snapshot(),
+            frozen
+        );
+        if unrelated_debt != LegacyDebt::None {
+            let pending = [Some(&frozen)]
+                .into_iter()
+                .chain((unrelated_debt == LegacyDebt::SelectedSplit).then_some(None));
+            for interrupted in pending {
+                assert_eq!(
+                    parent
+                        .complete_logout_under_lease(
+                            &broker,
+                            lease.clone(),
+                            &receipt,
+                            interrupted,
+                            Some(&legacy),
+                            deadline,
+                        )
+                        .await,
+                    Err(PrivateError::RecoveryRequired)
+                );
+            }
+            assert_eq!(stable.operational().load().unwrap(), stable_state_before);
+            assert_eq!(
+                old.cleanup_snapshot().unwrap(),
+                old_state.cleanup_snapshot()
+            );
+            assert_eq!(
+                open_source().load().unwrap().unwrap().cleanup_snapshot(),
+                frozen
+            );
+            assert_eq!(
+                broker.completed_runtime_logout().await.unwrap(),
+                Some(receipt)
+            );
+            return;
+        }
+
+        child.abort(&lease);
+        assert!(parent
+            .complete_logout_under_lease(
+                &broker,
+                lease,
+                &receipt,
+                Some(&frozen),
+                Some(&legacy),
+                deadline,
+            )
+            .await
+            .is_err());
+        assert_eq!(stable.cleanup_snapshot().unwrap(), stable_before);
+        assert_eq!(
+            open_source().load().unwrap().unwrap().cleanup_snapshot(),
+            frozen
+        );
+        let lease = parent.prepare(deadline).await.unwrap();
+        for interrupted in [Some(&frozen), Some(&frozen), None] {
+            parent
+                .complete_logout_under_lease(
+                    &broker,
+                    lease.clone(),
+                    &receipt,
+                    interrupted,
+                    Some(&legacy),
+                    deadline,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(open_source().load().unwrap().unwrap().operationally_empty());
+        let selected = stable.cleanup_snapshot().unwrap();
+        assert!(!selected.cleanup_only);
+        assert!(selected.auth_scope.is_none());
+        assert_eq!(
+            old.cleanup_snapshot().unwrap(),
+            old_state.cleanup_snapshot()
+        );
+        assert_eq!(
+            broker.completed_runtime_logout().await.unwrap(),
+            Some(receipt)
+        );
+        return;
+    }
+    let access = broker.access_token(None).await.unwrap();
+    let mut wrong = frozen.clone();
+    wrong.redundant_session_ids = vec!["other-pair".into()];
+    assert!(parent
+        .complete_runtime_cleanup(&broker, &wrong, &access, Some(&legacy))
+        .await
+        .is_err());
+    assert_eq!(
+        open_source().load().unwrap().unwrap().cleanup_snapshot(),
+        frozen
+    );
+
+    assert_eq!(
+        parent
+            .complete_runtime_cleanup(&broker, &frozen, &access, Some(&legacy))
+            .await,
+        Err(PrivateError::RecoveryRequired)
+    );
+    assert_eq!(
+        open_source().load().unwrap().unwrap().cleanup_snapshot(),
+        frozen
+    );
+    assert!(stable.cleanup_snapshot().unwrap().cleanup_only);
+    parent
+        .complete_runtime_cleanup(&broker, &frozen, &access, Some(&legacy))
+        .await
+        .unwrap();
+    assert!(open_source().load().unwrap().unwrap().operationally_empty());
+    let cleaned: serde_json::Value =
+        serde_json::from_slice(&source_backend.load_record().unwrap().unwrap()).unwrap();
+    assert!(cleaned["payload"].get("desktop_redundancy").is_none());
+    assert_eq!(
+        client
+            .access(None)
+            .await
+            .unwrap()
+            .identity()
+            .session_generation,
+        Some(9)
+    );
+    // Both completed writes are replayable if the journal commit was interrupted.
+    parent
+        .complete_runtime_cleanup(&broker, &frozen, &access, Some(&legacy))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn remote_handoff_closes_admission_until_explicit_recovery() {
     let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), true);
     let mut auth = fixture.auth.load().unwrap().unwrap();
@@ -271,7 +915,7 @@ async fn remote_handoff_closes_admission_until_explicit_recovery() {
     let source = fixture.broker.transition_source().await.unwrap();
     let handoff = fixture
         .parent
-        .runtime_cleanup_handoff(&source)
+        .runtime_cleanup_handoff(&source, None)
         .await
         .unwrap();
     assert_eq!(handoff.snapshot().runtime_version, "0.2.16");
@@ -609,24 +1253,25 @@ async fn dropping_client_logout_waiter_does_not_abort_already_started_owner_revo
     server.abort();
 }
 
-struct HeldRuntimeRestart {
+struct HeldRuntimeCommand {
+    expected: crate::host::HostRequestV1,
     entered: tokio::sync::Notify,
     stop_checks_complete: tokio::sync::Notify,
     stage: AtomicUsize,
 }
 
 #[async_trait::async_trait]
-impl crate::host::PrivateOwnerCommands for HeldRuntimeRestart {
+impl crate::host::PrivateOwnerCommands for HeldRuntimeCommand {
     async fn dispatch(
         &self,
         _: &RuntimeTarget,
         request: crate::host::HostRequestV1,
         _: Instant,
     ) -> Result<crate::host::HostResponseV1, PrivateError> {
-        assert!(matches!(
-            request,
-            crate::host::HostRequestV1::RuntimeRestart
-        ));
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::to_value(&self.expected).unwrap(),
+        );
         self.stage.store(1, Ordering::SeqCst);
         self.entered.notify_one();
         self.stop_checks_complete.notified().await;
@@ -637,8 +1282,36 @@ impl crate::host::PrivateOwnerCommands for HeldRuntimeRestart {
 
 #[tokio::test]
 async fn accepted_runtime_restart_survives_peer_eof_until_owner_release() {
+    assert_runtime_command_survives_peer_eof(
+        Platform::Android,
+        crate::host::HostRequestV1::RuntimeRestart,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn windows_and_linux_runtime_switch_commands_survive_peer_eof() {
+    use crate::host::HostRequestV1;
+    for platform in [Platform::Windows, Platform::Linux] {
+        for request in [
+            HostRequestV1::RuntimeSelect {
+                slot: RuntimeSlot::Stable,
+            },
+            HostRequestV1::RuntimeCancel,
+            HostRequestV1::RuntimeReady,
+        ] {
+            assert_runtime_command_survives_peer_eof(platform, request).await;
+        }
+    }
+}
+
+async fn assert_runtime_command_survives_peer_eof(
+    platform: Platform,
+    request: crate::host::HostRequestV1,
+) {
     let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), true);
-    let commands = Arc::new(HeldRuntimeRestart {
+    let commands = Arc::new(HeldRuntimeCommand {
+        expected: request.clone(),
         entered: tokio::sync::Notify::new(),
         stop_checks_complete: tokio::sync::Notify::new(),
         stage: AtomicUsize::new(0),
@@ -656,7 +1329,7 @@ async fn accepted_runtime_restart_survives_peer_eof_until_owner_release() {
             "restart-eof",
         ),
         RuntimeClientProfile {
-            platform: Platform::Android,
+            platform,
             platform_version: None,
             architecture: "aarch64".into(),
         },
@@ -667,19 +1340,14 @@ async fn accepted_runtime_restart_survives_peer_eof_until_owner_release() {
     let _service = owner.serve(fixture.broker.clone()).unwrap();
     write_frame(
         &mut runtime_socket,
-        FrameV1::new(
-            42,
-            MessageV1::Request(AuthRequestV1::Owner {
-                request: crate::host::HostRequestV1::RuntimeRestart,
-            }),
-        ),
+        FrameV1::new(42, MessageV1::Request(AuthRequestV1::Owner { request })),
         Instant::now() + REQUEST_BUDGET,
     )
     .await
     .unwrap();
     tokio::time::timeout(Duration::from_secs(1), commands.entered.notified())
         .await
-        .expect("restart must enter common owner dispatch");
+        .expect("command must enter common owner dispatch");
     drop(runtime_socket);
     tokio::time::timeout(Duration::from_secs(1), async {
         while owner.is_connected() {
@@ -696,7 +1364,7 @@ async fn accepted_runtime_restart_survives_peer_eof_until_owner_release() {
         }
     })
     .await
-    .expect("accepted restart must release owner after stop checks despite peer EOF");
+    .expect("accepted command must release owner after stop checks despite peer EOF");
 }
 
 #[derive(Clone, Default)]
@@ -753,6 +1421,9 @@ async fn legacy_logout_recovers_empty_orphan_scope_but_preserves_operational_sta
     });
     let mut pending = empty.clone();
     pending.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        background_cleanup: false,
+        start_operation_id: None,
+        inferred_release: false,
         operation_id: "synthetic-stop".into(),
         lease_id: "synthetic-lease".into(),
         accept_warm: false,
@@ -925,6 +1596,7 @@ struct Tunnel(
     AtomicBool,
     AtomicBool,
     AtomicBool,
+    tokio::sync::Notify,
 );
 #[async_trait::async_trait]
 impl TunnelController for Tunnel {
@@ -939,7 +1611,7 @@ impl TunnelController for Tunnel {
     async fn stop(&self) -> Result<(), TunnelError> {
         self.0.fetch_add(1, Ordering::SeqCst);
         if self.5.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
+            self.6.notified().await;
         }
         if self.2.load(Ordering::SeqCst) {
             return Err(TunnelError::Backend("redundant_stop_pending".into()));
@@ -2407,10 +3079,14 @@ async fn login_diagnostics_preserve_private_failure_before_core_conversion() {
             .await
             .unwrap();
         }
-        assert!(matches!(
-            login.await.unwrap(),
-            Err(nelomai_client_core::CoreError::StartCancelled)
-        ));
+        use nelomai_client_core::CoreError;
+        match (error, login.await.unwrap()) {
+            (PrivateError::Closed, Err(CoreError::AuthRecoveryRequired))
+                if !cfg!(target_os = "android") => {}
+            (_, Err(CoreError::StartCancelled))
+                if error == PrivateError::Cancelled || cfg!(target_os = "android") => {}
+            (_, result) => panic!("unexpected Login result for {error:?}: {result:?}"),
+        }
         assert_eq!(*events.lock().unwrap(), vec![(expected_stage, error)]);
     }
 }
@@ -2707,16 +3383,103 @@ async fn readmission_rejects_changed_authority_after_scope_check() {
 #[tokio::test]
 async fn private_access_waits_for_live_refresh_without_false_recovery() {
     for stale_request in [false, true] {
-        private_access_during_refresh(stale_request, false).await;
+        private_access_during_refresh(stale_request, None).await;
     }
 }
 
 #[tokio::test]
 async fn private_access_preserves_recovery_after_failed_refresh() {
-    private_access_during_refresh(false, true).await;
+    for body in [
+        r#"{"request_id":"synthetic","code":"refresh_rate_limited","message":"synthetic"}"#,
+        "Too many requests",
+    ] {
+        private_access_during_refresh(false, Some(body)).await;
+    }
 }
 
-async fn private_access_during_refresh(stale_request: bool, fail: bool) {
+#[tokio::test]
+async fn private_access_honors_retry_after_when_error_body_stalls() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = ClientApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let observed = observed.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut chunk = [0; 1024];
+                loop {
+                    let read = socket.read(&mut chunk).await.unwrap();
+                    assert!(read > 0);
+                    request.extend_from_slice(&chunk[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                assert!(request.starts_with(b"POST /api/client/v1/auth/refresh-recoverable "));
+                let attempt = observed.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    // Send complete headers followed by an incomplete body.
+                    socket
+                        .write_all(
+                            concat!(
+                                "HTTP/1.1 429 Too Many Requests\r\n",
+                                "Retry-After: 30\r\n",
+                                "Content-Type: application/json\r\n",
+                                "Content-Length: 100\r\n\r\n{",
+                            )
+                            .as_bytes(),
+                        )
+                        .await
+                        .unwrap();
+                    std::future::pending::<()>().await;
+                } else {
+                    socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                }
+            });
+        }
+    });
+    let fixture = Fixture::new(api, true);
+    let mut initial = fixture.auth.load().unwrap().unwrap();
+    initial.broker.as_mut().unwrap().confirmed_device_id = Some("device".into());
+    fixture.auth.save(&initial).unwrap();
+    fixture
+        .parent
+        .admit_empty_current(&fixture.broker)
+        .await
+        .unwrap();
+    let old = fixture.client.access(None).await.unwrap();
+    let result = fixture
+        .client
+        .request(
+            AuthRequestV1::AccessToken {
+                stamp: Some(crate::ScopeStamp::from_access(&old)),
+                stale: Some(old),
+            },
+            Instant::now() + AUTH_REPLY_MARGIN + Duration::from_secs(2),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(PrivateError::RefreshPending)),
+        "{result:?}"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(matches!(
+        fixture.client.access(None).await,
+        Err(nelomai_client_core::CoreError::AuthRefreshPending)
+    ));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "Retry-After was already sent in complete response headers"
+    );
+    server.abort();
+}
+
+async fn private_access_during_refresh(stale_request: bool, rate_limit_body: Option<&'static str>) {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let calls = Arc::new(AtomicUsize::new(0));
@@ -2734,8 +3497,13 @@ async fn private_access_during_refresh(stale_request: bool, fail: bool) {
             observed.fetch_add(1, Ordering::SeqCst);
             incoming.notify_one();
             released.notified().await;
-            if fail {
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            if let Some(body) = rate_limit_body {
+                (
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", "30")],
+                    body,
+                )
+                    .into_response()
             } else {
                 axum::Json(serde_json::json!({
                     "api_version":"1", "request_id":"synthetic", "token_type":"Bearer",
@@ -2776,15 +3544,20 @@ async fn private_access_during_refresh(stale_request: bool, fail: bool) {
     release.notify_one();
     let refreshed = refresh.await.unwrap();
     let result = waiting.await;
-    if fail {
-        assert!(refreshed.is_err());
-        assert!(matches!(
-            result,
-            Err(nelomai_client_core::CoreError::Api(
-                nelomai_client_core::CoreApiError::Retryable
-            ))
-        ));
-        assert!(fixture.client.access(None).await.is_err());
+    if rate_limit_body.is_some() {
+        use nelomai_client_core::CoreError::AuthRefreshPending;
+        assert!(matches!(refreshed, Err(AuthRefreshPending)));
+        assert!(matches!(result, Err(AuthRefreshPending)));
+        // Let the initial local cooldown elapse. The panel's longer delay
+        // must still prevent the next access check from issuing any HTTP.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let retry = tokio::time::timeout(Duration::from_secs(1), fixture.client.access(None)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "Retry-After must prevent repeat HTTP"
+        );
+        assert!(matches!(retry, Ok(Err(AuthRefreshPending))), "{retry:?}");
         assert!(fixture
             .auth
             .load()
@@ -3635,6 +4408,30 @@ impl crate::host::PrivateOwnerCommands for LogoutReady {
     }
 }
 
+#[derive(Default)]
+struct LoginAdmissionCommands {
+    fenced: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl crate::host::PrivateOwnerCommands for LoginAdmissionCommands {
+    fn check_fenced_login(&self) -> Result<(), PrivateError> {
+        if self.fenced.load(Ordering::SeqCst) {
+            return Err(PrivateError::RecoveryRequired);
+        }
+        Ok(())
+    }
+
+    async fn dispatch(
+        &self,
+        _: &RuntimeTarget,
+        _: crate::host::HostRequestV1,
+        _: Instant,
+    ) -> Result<crate::host::HostResponseV1, PrivateError> {
+        panic!("the password request must not dispatch a host command")
+    }
+}
+
 #[tokio::test]
 async fn android_logout_lost_reply_retries_quick_clear_without_reissuing_logout() {
     let (api, calls, server) = logout_panel().await;
@@ -3827,6 +4624,9 @@ async fn android_logout_retries_a_slow_stop_after_confirmed_panel_logout() {
     assert_eq!(clears.load(Ordering::SeqCst), 0);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     runtime.tunnel.5.store(false, Ordering::SeqCst);
+    // The native stop already in flight must settle before a retry may pass
+    // the local stop gate. Releasing this fake models that bounded response.
+    runtime.tunnel.6.notify_one();
     assert!(runtime
         .client
         .recover_pending_android_logout()
@@ -4045,6 +4845,174 @@ async fn android_logout_retries_failed_quick_clear_before_next_login() {
 }
 
 #[tokio::test]
+async fn owner_login_preserves_auth_until_logout_and_startup_cleanup_finish() {
+    let (api, _, server) = logout_panel().await;
+    let fixture = Fixture::new(api, true);
+    let mut auth = fixture.auth.load().unwrap().unwrap();
+    auth.broker.as_mut().unwrap().confirmed_device_id =
+        Some("11111111-1111-4111-8111-111111111111".into());
+    fixture.auth.save(&auth).unwrap();
+    fixture.broker.logout().await.unwrap();
+    let pending = fixture.auth.load().unwrap().unwrap();
+    assert!(pending.completed_runtime_logout.is_some());
+
+    let (owner_socket, runtime_socket) = private_socketpair().unwrap();
+    let commands = Arc::new(LoginAdmissionCommands::default());
+    let owner = RemoteOwner::new_with_owner(
+        owner_socket,
+        LaunchBinding::fixture(
+            RuntimeTarget {
+                container_version: "0.2.16".into(),
+                runtime_version: "0.2.16".into(),
+                runtime_contract_version: 1,
+                runtime_slot: RuntimeSlot::Stable,
+            },
+            "logout-recovery",
+        ),
+        RuntimeClientProfile {
+            platform: Platform::Macos,
+            platform_version: None,
+            architecture: "aarch64".into(),
+        },
+        None,
+        Some(commands.clone()),
+    )
+    .unwrap();
+    let _service = owner.serve(fixture.broker.clone()).unwrap();
+    let child = Arc::new(ChildAdmission::new(
+        "logout-recovery".into(),
+        fixture.local.runtime_writer_gates(),
+        Arc::new(RuntimeRecordInventory::new(fixture.record.clone(), vec![])),
+    ));
+    let client = PrivateRuntimeAuthClient::new(runtime_socket, child, fixture.local.clone());
+    assert!(matches!(
+        client.login(password_login()).await,
+        Err(nelomai_client_core::CoreError::AuthRecoveryRequired)
+    ));
+    assert_eq!(fixture.auth.load().unwrap().unwrap(), pending);
+
+    let receipt = pending.completed_runtime_logout.unwrap();
+    fixture
+        .broker
+        .finish_runtime_logout_cleanup(&receipt)
+        .await
+        .unwrap();
+    commands.fenced.store(true, Ordering::SeqCst);
+    let before = fixture.auth.load().unwrap().unwrap();
+    assert!(matches!(
+        client.login(password_login()).await,
+        Err(nelomai_client_core::CoreError::AuthRecoveryRequired)
+    ));
+    assert_eq!(fixture.auth.load().unwrap().unwrap(), before);
+    server.abort();
+}
+
+async fn timed_out_logout_can_retry_and_login(budget: Duration) {
+    use std::sync::atomic::AtomicBool;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = ClientApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let accept = Arc::new(AtomicBool::new(false));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let server_accept = accept.clone();
+    let server_requests = requests.clone();
+    let logins = Arc::new(AtomicUsize::new(0));
+    let server_logins = logins.clone();
+    let router = axum::Router::new()
+        .route("/api/client/v1/auth/logout-runtime", axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+            let accept = server_accept.clone();
+            let requests = server_requests.clone();
+            async move {
+                requests.lock().unwrap().push(request);
+                if !accept.load(Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+                axum::Json(serde_json::json!({"api_version":"1","request_id":"synthetic","code":"session_revoked_cleanup_accepted"}))
+            }
+        }))
+        .route("/api/client/v1/auth/login", axum::routing::post(move || {
+            server_logins.fetch_add(1, Ordering::SeqCst);
+            async { axum::Json(serde_json::json!({
+                "api_version":"1","request_id":"synthetic","token_type":"Bearer",
+                "access_token":"new-access","access_expires_in":900,"refresh_token":"new-refresh","refresh_expires_in":3600,
+                "access":{"state":"active","can_login":true,"can_connect":true,"expires_at":null},
+                "device":{"id":"device","name":"synthetic","platform":"macos","container_version":"0.2.16",
+                "runtime_version":"0.2.16","runtime_contract_version":1,"runtime_slot":"stable","session_generation":1}
+            })) }
+        }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let fixture = Fixture::new(api, true);
+    fixture
+        .parent
+        .admit_empty_current(&fixture.broker)
+        .await
+        .unwrap();
+    let old_access = fixture.client.access(None).await.unwrap();
+    let (stamp, _) = fixture.broker.observe_stamped().await.unwrap();
+    let started = Instant::now();
+    let first_result = fixture
+        .client
+        .request(
+            AuthRequestV1::Logout {
+                stamp: Some(stamp),
+                cancel_login_request: None,
+            },
+            started + budget,
+        )
+        .await;
+    assert!(
+        matches!(first_result, Err(PrivateError::Timeout)),
+        "{first_result:?}"
+    );
+    assert!(
+        started.elapsed() < budget,
+        "the timeout reply must fit the original IPC budget"
+    );
+    assert!(
+        fixture.parent.is_connected(),
+        "a remote Logout timeout must leave auth usable"
+    );
+    let saved = fixture.auth.load().unwrap().unwrap();
+    assert_eq!(saved.logout_state, LogoutState::Pending);
+    let proof = saved.broker.unwrap().pending_logout.unwrap();
+    assert!(fixture.tunnel.0.load(Ordering::SeqCst) > 0);
+    assert!(fixture.child.check(&transport::scope(&old_access)).is_err());
+    assert_eq!(
+        fixture.client.state().await.unwrap(),
+        RuntimeAuthState::LogoutPending
+    );
+    assert!(matches!(
+        fixture.client.login(password_login()).await,
+        Err(nelomai_client_core::CoreError::AuthRecoveryRequired)
+    ));
+    assert_eq!(logins.load(Ordering::SeqCst), 0);
+
+    accept.store(true, Ordering::SeqCst);
+    fixture.client.logout().await.unwrap();
+    assert_eq!(
+        fixture.auth.load().unwrap().unwrap().logout_state,
+        LogoutState::LoggedOut
+    );
+    {
+        let requests = requests.lock().unwrap();
+        assert!(requests.len() >= 2);
+        for request in requests.iter() {
+            assert_eq!(request["operation_id"], proof.operation_id);
+            assert_eq!(request["refresh_token"], proof.refresh_proof);
+        }
+    }
+    let access = fixture.client.login(password_login()).await.unwrap();
+    assert_eq!(logins.load(Ordering::SeqCst), 1);
+    assert_eq!(access.access_token(), "new-access");
+    fixture.child.check(&transport::scope(&access)).unwrap();
+    assert_eq!(
+        fixture.client.state().await.unwrap(),
+        RuntimeAuthState::Active
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn android_logout_does_not_touch_a_new_authenticated_scope() {
     let (api, calls, server) = logout_panel().await;
     let state = tempfile::tempdir().unwrap();
@@ -4069,6 +5037,16 @@ async fn android_logout_does_not_touch_a_new_authenticated_scope() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(!marker.exists());
     server.abort();
+}
+
+#[tokio::test]
+async fn logout_timeout_preserves_pending_proof_and_allows_retry_then_login() {
+    timed_out_logout_can_retry_and_login(Duration::from_millis(500)).await;
+}
+
+#[tokio::test]
+async fn logout_timeout_reply_fits_full_ipc_budget_and_allows_retry_then_login() {
+    timed_out_logout_can_retry_and_login(REQUEST_BUDGET).await;
 }
 
 #[tokio::test]
@@ -4228,6 +5206,78 @@ async fn closed_or_saturated_revoke_outbox_cannot_suppress_logout_http_or_lose_p
         );
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn successor_can_logout_a_rejected_transition_source_over_ipc() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = ClientApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let logouts = Arc::new(AtomicUsize::new(0));
+    let observed = logouts.clone();
+    let router = axum::Router::new().route(
+        "/api/client/v1/auth/logout-runtime",
+        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let observed = observed.clone();
+            async move {
+                assert_eq!(body["refresh_token"], "synthetic-refresh");
+                observed.fetch_add(1, Ordering::SeqCst);
+                axum::Json(serde_json::json!({"code": "already_inactive"}))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let fixture = Fixture::new(api, true);
+    let mut saved = fixture.auth.load().unwrap().unwrap();
+    let target = RuntimeTarget::from_identity(saved.confirmed_identity.as_ref().unwrap());
+    let source = RuntimeTarget {
+        container_version: "0.2.15".into(),
+        runtime_version: "0.2.15".into(),
+        runtime_slot: RuntimeSlot::Latest,
+        ..target.clone()
+    }
+    .identity(saved.session_generation)
+    .unwrap();
+    saved.confirmed_identity = Some(source.clone());
+    let meta = saved.broker.as_mut().unwrap();
+    meta.confirmed_device_id = Some("old-device".into());
+    meta.transition_authorities.push(TransitionAuthorityV1 {
+        schema_version: 1,
+        reconcile_operation_id: uuid::Uuid::new_v4().to_string(),
+        request_fingerprint: "a".repeat(64),
+        source_auth_epoch: saved.auth_epoch,
+        source_family: meta.family.clone(),
+        source_identity: Some(source.clone()),
+        source_device_id: "old-device".into(),
+        source_scope_fingerprint: "b".repeat(64),
+        expected_session_generation: saved.session_generation,
+        target_identity: target.identity(None).unwrap(),
+        cleanup_contract_version: 1,
+        cleanup_access_proof: "synthetic-access".into(),
+        resume_refresh_proof: "synthetic-refresh".into(),
+        legacy_refresh_completed: false,
+        superseded_by: None,
+        dispatch_state: TransitionDispatchStateV1::RefreshRejected,
+        reconcile_receipt: None,
+        resume_ticket: None,
+        resume_evidence: None,
+    });
+    fixture.auth.save(&saved).unwrap();
+    fixture.client.logout().await.unwrap();
+    let receipt = fixture
+        .broker
+        .completed_runtime_logout()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.source.identity, Some(source));
+    assert_eq!(receipt.source.device_id, "old-device");
+    assert_eq!(
+        fixture.client.state().await.unwrap(),
+        RuntimeAuthState::LoggedOut
+    );
+    fixture.client.logout().await.unwrap();
+    assert_eq!(logouts.load(Ordering::SeqCst), 1);
+    server.abort();
 }
 
 #[tokio::test]
@@ -4405,9 +5455,146 @@ async fn logout_then_login_refreshes_scope_before_reaching_http() {
     server.abort();
 }
 
+async fn rejected_login_fixture(
+    status: u16,
+    code: &'static str,
+    accept_retry: bool,
+) -> (Fixture, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = ClientApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let router = axum::Router::new().route("/api/client/v1/auth/login", axum::routing::post(move || {
+        let counted = counted.clone();
+        async move {
+            if counted.fetch_add(1, Ordering::SeqCst) > 0 && accept_retry {
+                return (axum::http::StatusCode::OK, axum::Json(serde_json::json!({
+                    "api_version":"1","request_id":"synthetic","token_type":"Bearer",
+                    "access_token":"new-access","access_expires_in":900,"refresh_token":"new-refresh","refresh_expires_in":3600,
+                    "access":{"state":"active","can_login":true,"can_connect":true,"expires_at":null},
+                    "device":{"id":"device","name":"synthetic","platform":"macos","container_version":"0.2.16",
+                    "runtime_version":"0.2.16","runtime_contract_version":1,"runtime_slot":"stable","session_generation":1}
+                })));
+            }
+            (axum::http::StatusCode::from_u16(status).unwrap(), axum::Json(serde_json::json!({
+                "request_id":"synthetic", "code":code,"message":"do-not-forward-panel-text"
+            })))
+        }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (Fixture::new(api, false), calls, server)
+}
+
+fn password_login() -> RuntimeLogin {
+    RuntimeLogin {
+        login: "synthetic".into(),
+        password: "synthetic".into(),
+        device_name: "fixture".into(),
+    }
+}
+
+#[tokio::test]
+async fn private_login_preserves_safe_panel_rejection_codes() {
+    for (status, code) in [
+        (401, "invalid_credentials"),
+        (403, "app_access_unavailable"),
+        (409, "device_limit_reached"),
+        (429, "login_rate_limited"),
+        (422, "invalid_request"),
+    ] {
+        let (fixture, calls, server) = rejected_login_fixture(status, code, false).await;
+        let result = fixture.client.login(password_login()).await;
+        assert!(
+            matches!(&result, Err(nelomai_client_core::CoreError::Api(nelomai_client_core::CoreApiError::Rejected { code: actual, message, .. }))
+            if actual == code && !message.contains("do-not-forward-panel-text")),
+            "{code}: {result:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn failed_private_login_refreshes_scope_for_retry_without_bootstrap() {
+    let (fixture, calls, server) = rejected_login_fixture(401, "invalid_credentials", false).await;
+    assert!(fixture.client.login(password_login()).await.is_err());
+    let mut corrected = password_login();
+    corrected.login = "corrected".into();
+    assert!(fixture.client.login(corrected).await.is_err());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "retry must reach the panel with a fresh fence"
+    );
+    fixture.client.logout().await.unwrap();
+    assert_eq!(
+        fixture.broker.auth_state().await.unwrap(),
+        crate::BrokerAuthState::LoggedOut
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn freed_device_slot_allows_private_login_without_restart() {
+    let (fixture, calls, server) = rejected_login_fixture(409, "device_limit_reached", true).await;
+    assert!(fixture.client.login(password_login()).await.is_err());
+    assert_eq!(
+        fixture.broker.auth_state().await.unwrap(),
+        crate::BrokerAuthState::LoggedOut
+    );
+    let access = fixture.client.login(password_login()).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    fixture.child.check(&transport::scope(&access)).unwrap();
+    assert_eq!(
+        fixture.client.state().await.unwrap(),
+        RuntimeAuthState::Active
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn retained_runtime_without_login_rejection_opt_in_gets_legacy_error() {
+    let (fixture, _, server) = rejected_login_fixture(409, "device_limit_reached", false).await;
+    let (stamp, _) = fixture.broker.observe_stamped().await.unwrap();
+    let request: AuthRequestV1 = serde_json::from_value(serde_json::json!({
+        "kind":"login", "stamp":stamp, "request":password_login()
+    }))
+    .unwrap();
+    assert!(matches!(
+        fixture
+            .client
+            .request(request, Instant::now() + REQUEST_BUDGET)
+            .await,
+        Err(PrivateError::Service)
+    ));
+    assert_eq!(
+        fixture.broker.auth_state().await.unwrap(),
+        crate::BrokerAuthState::LoggedOut
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn unknown_private_login_then_logout_can_reauthenticate_same_account() {
+    let (fixture, calls, server) = rejected_login_fixture(502, "unknown_result", true).await;
+    assert!(fixture.client.login(password_login()).await.is_err());
+    assert_eq!(
+        fixture.client.state().await.unwrap(),
+        RuntimeAuthState::AuthenticationOutcomeUnknown
+    );
+    assert!(fixture.client.logout().await.is_err());
+    // Like the user, explicitly return to Login after the failed logout.
+    let access = fixture.client.login(password_login()).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    fixture.child.check(&transport::scope(&access)).unwrap();
+    server.abort();
+}
+
 #[tokio::test]
 async fn pre_logout_state_reply_cannot_restore_invalidated_cached_scope() {
-    for logout_reply_first in [false, true] {
+    for (logout_reply_first, logout_fails) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
         let stamp_fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), false);
         let (old_stamp, _) = stamp_fixture.broker.observe_stamped().await.unwrap();
         let new_stamp_fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), true);
@@ -4606,12 +5793,21 @@ async fn pre_logout_state_reply_cannot_restore_invalidated_cached_scope() {
             .unwrap();
         child.commit(&lease, &new_scope).unwrap();
         child.grant(&lease, &new_scope).unwrap();
+        let logout_response = || {
+            if logout_fails {
+                AuthResponseV1::Error {
+                    error: PrivateError::Service,
+                }
+            } else {
+                AuthResponseV1::Done
+            }
+        };
         if logout_reply_first {
             write_frame(
                 &mut owner_socket,
                 FrameV1::new(
                     second_logout_request.id,
-                    MessageV1::Response(AuthResponseV1::Done),
+                    MessageV1::Response(logout_response()),
                 ),
                 deadline(),
             )
@@ -4641,14 +5837,14 @@ async fn pre_logout_state_reply_cannot_restore_invalidated_cached_scope() {
                 &mut owner_socket,
                 FrameV1::new(
                     second_logout_request.id,
-                    MessageV1::Response(AuthResponseV1::Done),
+                    MessageV1::Response(logout_response()),
                 ),
                 deadline(),
             )
             .await
             .unwrap();
         }
-        second_logout.await.unwrap().unwrap();
+        assert_eq!(second_logout.await.unwrap().is_err(), logout_fails);
 
         let next_login_client = client.clone();
         let next_login = tokio::spawn(async move {
@@ -5443,141 +6639,6 @@ async fn nlm092_rejected_access_preserves_admission_and_protocol_fences() {
             assert!(!client.is_channel_closed());
         }
     }
-}
-
-async fn rejected_login_fixture(
-    status: u16,
-    code: &'static str,
-    accept_retry: bool,
-) -> (Fixture, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let counted = calls.clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let api = ClientApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-    let router = axum::Router::new().route("/api/client/v1/auth/login", axum::routing::post(move || {
-        let counted = counted.clone();
-        async move {
-            if counted.fetch_add(1, Ordering::SeqCst) > 0 && accept_retry {
-                return (axum::http::StatusCode::OK, axum::Json(serde_json::json!({
-                    "api_version":"1","request_id":"synthetic","token_type":"Bearer",
-                    "access_token":"new-access","access_expires_in":900,"refresh_token":"new-refresh","refresh_expires_in":3600,
-                    "access":{"state":"active","can_login":true,"can_connect":true,"expires_at":null},
-                    "device":{"id":"device","name":"synthetic","platform":"macos","container_version":"0.2.16",
-                    "runtime_version":"0.2.16","runtime_contract_version":1,"runtime_slot":"stable","session_generation":1}
-                })));
-            }
-            (axum::http::StatusCode::from_u16(status).unwrap(), axum::Json(serde_json::json!({
-                "request_id":"synthetic", "code":code,"message":"do-not-forward-panel-text"
-            })))
-        }
-    }));
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (Fixture::new(api, false), calls, server)
-}
-
-fn password_login() -> RuntimeLogin {
-    RuntimeLogin {
-        login: "synthetic".into(),
-        password: "synthetic".into(),
-        device_name: "fixture".into(),
-    }
-}
-
-#[tokio::test]
-async fn private_login_preserves_safe_panel_rejection_codes() {
-    for (status, code) in [
-        (401, "invalid_credentials"),
-        (403, "app_access_unavailable"),
-        (409, "device_limit_reached"),
-        (429, "login_rate_limited"),
-        (422, "invalid_request"),
-    ] {
-        let (fixture, calls, server) = rejected_login_fixture(status, code, false).await;
-        let result = fixture.client.login(password_login()).await;
-        assert!(
-            matches!(&result, Err(nelomai_client_core::CoreError::Api(nelomai_client_core::CoreApiError::Rejected { code: actual, message, .. }))
-            if actual == code && !message.contains("do-not-forward-panel-text")),
-            "{code}: {result:?}"
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        server.abort();
-    }
-}
-
-#[tokio::test]
-async fn failed_private_login_refreshes_scope_for_retry_without_bootstrap() {
-    let (fixture, calls, server) = rejected_login_fixture(401, "invalid_credentials", false).await;
-    assert!(fixture.client.login(password_login()).await.is_err());
-    let mut corrected = password_login();
-    corrected.login = "corrected".into();
-    assert!(fixture.client.login(corrected).await.is_err());
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        2,
-        "retry must reach the panel with a fresh fence"
-    );
-    fixture.client.logout().await.unwrap();
-    assert_eq!(
-        fixture.broker.auth_state().await.unwrap(),
-        crate::BrokerAuthState::LoggedOut
-    );
-    server.abort();
-}
-
-#[tokio::test]
-async fn freed_device_slot_allows_private_login_without_restart() {
-    let (fixture, calls, server) = rejected_login_fixture(409, "device_limit_reached", true).await;
-    assert!(fixture.client.login(password_login()).await.is_err());
-    assert_eq!(
-        fixture.broker.auth_state().await.unwrap(),
-        crate::BrokerAuthState::LoggedOut
-    );
-    let access = fixture.client.login(password_login()).await.unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    fixture.child.check(&transport::scope(&access)).unwrap();
-    assert_eq!(
-        fixture.client.state().await.unwrap(),
-        RuntimeAuthState::Active
-    );
-    server.abort();
-}
-
-#[tokio::test]
-async fn retained_runtime_without_login_rejection_opt_in_gets_legacy_error() {
-    let (fixture, _, server) = rejected_login_fixture(409, "device_limit_reached", false).await;
-    let (stamp, _) = fixture.broker.observe_stamped().await.unwrap();
-    let request: AuthRequestV1 = serde_json::from_value(serde_json::json!({
-        "kind":"login", "stamp":stamp, "request":password_login()
-    }))
-    .unwrap();
-    assert!(matches!(
-        fixture
-            .client
-            .request(request, Instant::now() + REQUEST_BUDGET)
-            .await,
-        Err(PrivateError::Service)
-    ));
-    assert_eq!(
-        fixture.broker.auth_state().await.unwrap(),
-        crate::BrokerAuthState::LoggedOut
-    );
-    server.abort();
-}
-
-#[tokio::test]
-async fn unknown_private_login_then_logout_can_reauthenticate_same_account() {
-    let (fixture, calls, server) = rejected_login_fixture(502, "unknown_result", true).await;
-    assert!(fixture.client.login(password_login()).await.is_err());
-    assert_eq!(
-        fixture.client.state().await.unwrap(),
-        RuntimeAuthState::AuthenticationOutcomeUnknown
-    );
-    assert!(fixture.client.logout().await.is_err());
-    // Like the user, explicitly return to Login after the failed logout.
-    let access = fixture.client.login(password_login()).await.unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    fixture.child.check(&transport::scope(&access)).unwrap();
-    server.abort();
 }
 
 #[tokio::test]

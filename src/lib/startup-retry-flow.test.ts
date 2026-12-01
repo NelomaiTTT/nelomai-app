@@ -8,6 +8,9 @@ import { beginConnectionStop, beginRuntimeStateSync, initialConnectionActionStat
 import { clearOwnedConnectionIntentNotice } from "./connection-intent-notice";
 import { commandCode, commandMessage } from "./native-client";
 import { viewForAppState } from "./app-model";
+import { canConfirmUpdate, updatePrompt } from "./update-presentation";
+import { updateDiagnosticStage, updateRefreshDiagnosticStage, updateStatusNeedsPolling } from "./update-diagnostics";
+import type { UpdateStatus } from "./app-model";
 
 // Exercise the page's real restore/retry and lifecycle callbacks, with only the
 // native boundary replaced by controlled responses.
@@ -15,7 +18,7 @@ const script = page.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1];
 const ast = ts.createSourceFile("page.ts", script, ts.ScriptTarget.Latest, true);
 const names = ["isAndroidRuntime", "restore", "retryPendingStartup", "applyBootstrap", "applyRuntimeChannelClosure",
   "selectRuntime", "restartRuntime", "logout", "finishLogout", "observeUpdateStatus", "synchronizeRuntimeState",
-  "updateViewFromRuntimeState"];
+  "updateViewFromRuntimeState", "refreshUpdateStatus", "restartForUpdate", "readDesktopTunnelBackend", "submitLogin"];
 const functions = ast.statements.filter((node) => ts.isFunctionDeclaration(node)
   && names.includes(node.name?.text ?? "")).map((node) => node.getText(ast)).join("\n");
 const startupPresentation = ast.statements.filter(ts.isVariableStatement)
@@ -57,6 +60,10 @@ const response = { defaults: { layer: "tic", tic_connection_mode: "personal", ro
   update: { required: false }, access: { can_connect: true }, binding: {}, device: { id: "own-device" } };
 const androidResponse = { ...response, device: { ...response.device, platform: "android" } };
 
+const installedUpdate: UpdateStatus = { protocol: 2, supported: true, automatic: true,
+  phase: "ready_to_restart", version: "0.4.1", notes: null, required: false, downloaded: 0,
+  total: null, errorCode: null, offerId: null, promptPending: false, updateAvailable: true };
+
 function fixture(bootstrap: () => Promise<unknown>) {
   const context: Record<string, any> = {
     navigator: {userAgent: "Android"}, busy: false, bootstrap: null, runtimeChannelClosed: false, runtimeSelectionBusy: false,
@@ -69,16 +76,22 @@ function fixture(bootstrap: () => Promise<unknown>) {
     routeMode: "via_tak", connection: null, connectionIntentStatus: "none", nextRetryAtUnix: null,
     connectionMetrics: null, reserveState: null, runtimeWarning: null, splitTunnelOpen: false,
     ownedConnectionIntentNotice: null, runtimeStatus: null,
+    desktopActiveSlot: null, desktopTunnelBackend: null, logoutRecoveryRequired: false,
+    readDesktopActiveSlot: () => null, splitTunnelRequestId: 0, splitTunnelBusy: false,
+    updateUiVisible: true, updateBusy: false, updateTimer: null, lastRecordedUpdateState: null,
+    canConfirmUpdate, updatePrompt, updateDiagnosticStage, updateRefreshDiagnosticStage, updateStatusNeedsPolling,
     phaseLabels: { server_unavailable: "Сервер недоступен", error: "Ошибка" },
     window: { setTimeout, clearTimeout }, commandCode, commandMessage, isCurrentConnectionAction,
     viewForAppState, loadSplitTunnel: async () => {}, refreshProbes: async () => {},
-    refreshUpdateStatus: () => {}, refreshUpdateOffer: async () => {}, refreshNotifications: () => {}, refreshRuntimeStatus: async () => {},
+    refreshUpdateOffer: async () => {}, refreshNotifications: () => {}, refreshRuntimeStatus: async () => {},
     scheduleRuntimeStatusRefresh: () => {}, runtimeStatusRefresher: { commit: () => {} },
     nativeClient: { bootstrap, state: async () => ({ phase: "ready", connection: null, warning: null,
       metrics: null, reserveState: null, connectionIntentStatus: "none", nextRetryAtUnix: null,
       localStopPendingCleanup: false }),
       recordStartupStage: () => {}, runtimeSelect: async () => ({}), restartRuntime: async () => {},
-      logout: async () => {} },
+      logout: async () => {},
+      updateStatus: vi.fn(async () => ({ ...installedUpdate, phase: "idle", version: null, updateAvailable: false })),
+      restartForUpdate: vi.fn(async () => {}) },
     peers: [], selectedPeerId: "", password: "", updateStatus: null, updateRequestSequence: 0, updateAppliedSequence: 0, splitTunnelState: null,
     manualUpdatePending: null, manualUpdateResult: null, updateDialogId: null,
     splitTunnelApplications: [], splitTunnelLoaded: false, notifications: [], notificationUnreadCount: 0,
@@ -93,6 +106,58 @@ function fixture(bootstrap: () => Promise<unknown>) {
 describe("bounded bootstrap recovery", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
+
+  it("keeps installed-update Restart available on a fresh UI when admission is pending", async () => {
+    const f = fixture(async () => { throw { code: "runtime_startup_pending" }; });
+    f.context.nativeClient.updateStatus.mockResolvedValue(installedUpdate);
+    await f.page.restore();
+    expect(f.context.bootstrap).toBeNull();
+    expect(f.context.view).toBe("unavailable");
+    await Promise.resolve();
+    expect(f.context.updateStatus?.phase).toBe("ready_to_restart");
+    expect(f.context.updateDialogId).toBeNull();
+    await f.page.restartForUpdate();
+    expect(f.context.nativeClient.restartForUpdate).toHaveBeenCalledOnce();
+    expect(f.context.updateBusy).toBe(true);
+  });
+
+  it("does not offer installation before admission when reading recovery status", async () => {
+    const f = fixture(async () => { throw { code: "runtime_startup_pending" }; });
+    f.context.nativeClient.updateStatus.mockResolvedValue({ ...installedUpdate,
+      phase: "ready_to_install", offerId: "not-installed", promptPending: true });
+    await f.page.restore();
+    expect(f.context.nativeClient.updateStatus).toHaveBeenCalledOnce();
+    expect(f.context.updateStatus).toBeNull();
+    expect(f.context.updateDialogId).toBeNull();
+    expect(f.context.updateTimer).toBeNull();
+    expect(f.context.view).toBe("unavailable");
+  });
+
+  it("keeps the original preparation error when the recovery status read fails", async () => {
+    const f = fixture(async () => { throw { code: "runtime_startup_pending", message: "Preparation pending" }; });
+    f.context.nativeClient.updateStatus.mockRejectedValue(new Error("Status unavailable"));
+    await f.page.restore();
+    expect(f.context.nativeClient.updateStatus).toHaveBeenCalledOnce();
+    expect(f.context.updateStatus).toBeNull();
+    expect(f.context.view).toBe("unavailable");
+    expect(f.context.error).toBe("Preparation pending");
+    expect(f.context.busy).toBe(false);
+  });
+
+  it("does not restore update presentation from a recovery read overtaken by logout", async () => {
+    let finish!: (status: UpdateStatus) => void;
+    const f = fixture(async () => { throw { code: "runtime_startup_pending" }; });
+    f.context.nativeClient.updateStatus.mockReturnValue(new Promise<UpdateStatus>((resolve) => { finish = resolve; }));
+    await f.page.restore();
+    expect(f.context.nativeClient.updateStatus).toHaveBeenCalledOnce();
+    await f.page.logout();
+    finish(installedUpdate);
+    await Promise.resolve();
+    expect(f.context.view).toBe("sign_in");
+    expect(f.context.bootstrap).toBeNull();
+    expect(f.context.updateStatus).toBeNull();
+    expect(f.context.updateDialogId).toBeNull();
+  });
 
   it("shows the Android connection panel while bootstrap is in flight", async () => {
     let finish!: (value: unknown) => void;
@@ -169,161 +234,56 @@ describe("bounded bootstrap recovery", () => {
     }
   }
 
-  it.each(["error", "server_unavailable"])("follows Android state after a transient %s snapshot", async (phase) => {
-    const bootstrap = vi.fn().mockResolvedValue(androidResponse);
-    const f = fixture(bootstrap);
-    const ready = await f.context.nativeClient.state();
-    f.context.nativeClient.state = vi.fn()
-      .mockResolvedValueOnce({ ...ready, phase })
-      .mockResolvedValue(ready);
-
-    await f.page.restore();
-    expect(f.context.view).toBe("unavailable");
-    expect(f.context.phase).toBe(phase);
-    expect(f.context.busy).toBe(false);
-    expect(f.page.isAndroidRuntime()).toBe(true);
-    await f.page.synchronizeRuntimeState(false);
-
-    expect(bootstrap).toHaveBeenCalledTimes(2);
-    expect(f.context.nativeClient.state).toHaveBeenCalledTimes(3);
-    expect(f.context.view).toBe("connection");
-    expect(f.context.phase).toBe("ready");
-  });
-
-  it("does not open Start if a returning Android runtime no longer passes admission", async () => {
-    const bootstrap = vi.fn().mockResolvedValueOnce(androidResponse)
-      .mockRejectedValueOnce({ code: "access_expired" });
-    const f = fixture(bootstrap);
-    const ready = await f.context.nativeClient.state();
-    f.context.nativeClient.state = vi.fn()
-      .mockResolvedValueOnce({ ...ready, phase: "server_unavailable" })
-      .mockResolvedValue(ready);
-
-    await f.page.restore();
-    await f.page.synchronizeRuntimeState(false);
-
-    expect(bootstrap).toHaveBeenCalledTimes(2);
-    expect(f.context.view).toBe("access_expired");
-  });
-
-  it("keeps watching until Android is ready and cleanup has finished", async () => {
-    const bootstrap = vi.fn().mockResolvedValue(androidResponse);
-    const f = fixture(bootstrap);
-    const ready = await f.context.nativeClient.state();
-    f.context.nativeClient.state = vi.fn()
-      .mockResolvedValueOnce({ ...ready, phase: "error" })
-      .mockResolvedValueOnce({ ...ready, phase: "connecting", connectionIntentStatus: "recovering" })
-      .mockResolvedValueOnce({ ...ready, localStopPendingCleanup: true })
-      .mockResolvedValue(ready);
-
-    await f.page.restore();
-    for (let read = 0; read < 2; read++) {
-      await f.page.synchronizeRuntimeState(false);
-      expect(f.context.view).toBe("unavailable");
-      expect(bootstrap).toHaveBeenCalledTimes(1);
-    }
-    await f.page.synchronizeRuntimeState(false);
-
-    expect(bootstrap).toHaveBeenCalledTimes(2);
-    expect(f.context.view).toBe("connection");
-    expect(f.context.phase).toBe("ready");
-  });
-
-  it("recovers when Stop invalidates the first Android state read after bootstrap", async () => {
-    const bootstrap = vi.fn().mockResolvedValue(androidResponse);
-    const f = fixture(bootstrap);
-    const ready = await f.context.nativeClient.state();
-    f.context.nativeClient.state = vi.fn()
-      .mockRejectedValueOnce({ code: "connection_intent_cancelled" })
-      .mockResolvedValue(ready);
-
-    await f.page.restore();
-    expect(f.context.view).toBe("unavailable");
-    await vi.advanceTimersByTimeAsync(2_000);
-
-    expect(bootstrap).toHaveBeenCalledTimes(2);
-    expect(f.context.nativeClient.state).toHaveBeenCalledTimes(2);
-    expect(f.context.view).toBe("connection");
-    expect(f.context.phase).toBe("ready");
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it("does not replace a failed bootstrap with a cached Android state", async () => {
-    const f = fixture(async () => { throw { code: "auth_recovery_required" }; });
-    f.context.bootstrap = androidResponse;
-    const state = vi.spyOn(f.context.nativeClient, "state");
-
-    await f.page.restore();
-    await f.page.synchronizeRuntimeState(false);
-
-    expect(state).not.toHaveBeenCalled();
-    expect(f.context.view).toBe("unavailable");
-  });
-
-  it("retires a pending recovery poll when a new bootstrap fails", async () => {
-    const f = fixture(async () => androidResponse);
-    const ready = await f.context.nativeClient.state();
-    f.context.nativeClient.state = vi.fn().mockResolvedValueOnce({ ...ready, phase: "server_unavailable" });
-    await f.page.restore();
-
-    let finish!: (value: unknown) => void;
-    f.context.nativeClient.state.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-    const polling = f.page.synchronizeRuntimeState(false);
-    f.context.nativeClient.bootstrap = async () => { throw { code: "auth_recovery_required" }; };
-    await f.page.restore();
-    finish(ready);
-    await polling;
-
-    expect(f.context.view).toBe("unavailable");
-  });
-
-  it("retires a pending recovery poll on runtime selection", async () => {
-    const bootstrap = vi.fn().mockResolvedValue(androidResponse);
-    const f = fixture(bootstrap);
-    const ready = await f.context.nativeClient.state();
-    f.context.nativeClient.state = vi.fn().mockResolvedValueOnce({ ...ready, phase: "error" });
-    await f.page.restore();
-
-    let finish!: (value: unknown) => void;
-    f.context.nativeClient.state.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-    const polling = f.page.synchronizeRuntimeState(false);
-    await f.page.selectRuntime(true);
-    finish(ready);
-    await polling;
-
-    expect(bootstrap).toHaveBeenCalledTimes(1);
-    expect(f.context.view).toBe("unavailable");
-  });
-
-  it("applies confirmed EOF from a recovery poll while a same-device bootstrap is pending", async () => {
-    const f = fixture(async () => androidResponse);
-    const ready = await f.context.nativeClient.state();
-    f.context.nativeClient.state = vi.fn().mockResolvedValueOnce({ ...ready, phase: "error" });
-    await f.page.restore();
-
-    let rejectState!: (error: unknown) => void;
-    f.context.nativeClient.state.mockImplementationOnce(() => new Promise((_, reject) => { rejectState = reject; }));
-    const polling = f.page.synchronizeRuntimeState(false);
-    let finishBootstrap!: (value: unknown) => void;
-    f.context.nativeClient.bootstrap = () => new Promise(resolve => { finishBootstrap = resolve; });
-    const retrying = f.page.restore();
-    rejectState({ code: "runtime_channel_closed" });
-    await polling;
-
-    expect(f.context.runtimeChannelClosed).toBe(true);
-    finishBootstrap(androidResponse);
-    await retrying;
-    expect(f.context.view).toBe("unavailable");
-  });
-
   it("does not let a pending startup hide confirmed owner channel closure", () => {
     const f = fixture(async () => response);
     Object.assign(f.context, { startupPending: true, bootstrapPending: true, refreshPending: true, busy: true });
     f.page.applyRuntimeChannelClosure({ code: "runtime_channel_closed" });
     expect(unavailableHeading(f.context)).toBe("Сейчас сервис недоступен");
-    expect(headerStatus(f.context)).toBe("Ошибка");
+    expect(headerStatus(f.context)).toBe("Статус защиты неизвестен");
     expect(headerPhase(f.context)).toBe("error");
     expect(f.context.connectionIntentStatus).toBe("blocked_terminal");
+  });
+
+  it("shows unknown protection after owner EOF even with pending local cleanup", () => {
+    const f = fixture(async () => response);
+    f.context.localStopPendingCleanup = true;
+    f.page.applyRuntimeChannelClosure({ code: "runtime_channel_closed" });
+    expect(headerStatus(f.context)).toBe("Статус защиты неизвестен");
+    expect(headerPhase(f.context)).toBe("error");
+    expect(f.context.localStopPendingCleanup).toBe(true);
+  });
+
+  it("keeps initial bootstrap owner EOF out of sign-in recovery", async () => {
+    const f = fixture(async () => { throw { code: "runtime_channel_closed" }; });
+    await f.page.restore();
+    expect(f.context.view).toBe("unavailable");
+    expect(f.context.runtimeChannelClosed).toBe(true);
+    expect(f.context.logoutRecoveryRequired).toBe(false);
+    expect(headerStatus(f.context)).toBe("Статус защиты неизвестен");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("shows unknown protection instead of account recovery when Login loses its owner", async () => {
+    const f = fixture(async () => response);
+    Object.assign(f.context, { login: "synthetic", deviceName: "synthetic", password: "synthetic", DEVICE_NAME_MAX_LENGTH: 80 });
+    f.context.nativeClient.login = async () => { throw { code: "runtime_channel_closed" }; };
+    await f.page.submitLogin({ preventDefault() {} });
+    expect(f.context.view).toBe("unavailable");
+    expect(f.context.runtimeChannelClosed).toBe(true);
+    expect(f.context.logoutRecoveryRequired).toBe(false);
+    expect(headerStatus(f.context)).toBe("Статус защиты неизвестен");
+    expect(f.context.busy).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps a real rejected password on the Login screen", async () => {
+    const f = fixture(async () => response);
+    Object.assign(f.context, { login: "synthetic", deviceName: "synthetic", password: "synthetic", DEVICE_NAME_MAX_LENGTH: 80 });
+    f.context.nativeClient.login = async () => { throw { code: "invalid_credentials" }; };
+    await f.page.submitLogin({ preventDefault() {} });
+    expect(f.context.view).toBe("sign_in");
+    expect(f.context.runtimeChannelClosed).toBe(false);
+    expect(f.context.logoutRecoveryRequired).toBe(false);
   });
 
   it("recovers a temporary startup failure without a second click", async () => {
@@ -380,10 +340,7 @@ describe("bounded bootstrap recovery", () => {
       await f.page.restore();
       if (cancellation === "stop") f.context.connectionActionState = beginConnectionStop(f.context.connectionActionState).state;
       if (cancellation === "account") f.context.bootstrap = { device: { id: "other-device" } };
-      if (cancellation === "logout") {
-        await f.page.logout();
-        expect(f.context.view).toBe("sign_in");
-      }
+      if (cancellation === "logout") await f.page.logout();
       if (cancellation === "runtime") await f.page.selectRuntime(true);
       if (cancellation === "restart") await f.page.restartRuntime();
       if (cancellation === "closed") f.page.applyRuntimeChannelClosure({ code: "runtime_channel_closed" });

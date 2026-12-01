@@ -4,6 +4,9 @@ use crate::{
     ServiceTunnelBackend, TunnelRequestHandler, MAX_FRAME_SIZE,
 };
 use async_trait::async_trait;
+#[cfg(target_os = "macos")]
+use nelomai_client_tunnel::{StallRebindGuard, WakeDispatchGuard};
+use nelomai_contracts::dispatcher::{BrokerPolicy, ProcessDispatcher};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -14,6 +17,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const DISPATCHER_BUSY: &str = "dispatcher_busy";
 const REQUEST_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(40);
 
 struct RequestWatchdog {
@@ -109,28 +113,66 @@ impl UnixSocketTransport {
         &self.path
     }
 
-    fn exchange_blocking(&self, request: Request) -> Result<Response, ServiceError> {
+    fn exchange_blocking(
+        &self,
+        request: Request,
+        check_dispatch: impl Fn() -> Result<(), ServiceError>,
+    ) -> Result<Response, ServiceError> {
+        check_dispatch()?;
         if let Some(binding) = &self.common {
             return binding
                 .with_identity(
                     matches!(
                         request,
-                        Request::Stop { .. } | Request::Status { .. } | Request::Version { .. }
+                        Request::Stop { .. }
+                            | Request::StopIfUnowned { .. }
+                            | Request::Status { .. }
+                            | Request::Version { .. }
                     ),
-                    |expected| Ok(self.exchange_bound(request, expected)),
+                    |expected| Ok(self.exchange_bound(request, expected, &check_dispatch)),
                 )
                 .map_err(|_| ServiceError::UnauthorizedClient)?;
         }
-        self.exchange_bound(request, None)
+        self.exchange_bound(request, None, &check_dispatch)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn exchange_guarded(
+        &self,
+        request: Request,
+        can_dispatch: impl Fn() -> bool + Send + 'static,
+        cancelled: ServiceError,
+    ) -> Result<Response, ServiceError> {
+        let transport = self.clone();
+        let (worker, _lifetime) = tokio::sync::oneshot::channel::<()>();
+        tokio::task::spawn_blocking(move || {
+            transport.exchange_blocking(request, || {
+                if can_dispatch() && !worker.is_closed() {
+                    Ok(())
+                } else {
+                    Err(cancelled.clone())
+                }
+            })
+        })
+        .await
+        .map_err(|_| ServiceError::Backend("helper_task_failed".into()))?
     }
 
     fn exchange_bound(
         &self,
-        request: Request,
+        mut request: Request,
         expected: Option<&nelomai_contracts::dispatcher::EngineIdentity>,
+        check_dispatch: &impl Fn() -> Result<(), ServiceError>,
     ) -> Result<Response, ServiceError> {
         if request.protocol_version() != crate::PROTOCOL_VERSION {
             return Err(ServiceError::UnsupportedProtocol);
+        }
+        if let Request::Redundant { request, .. } = &request {
+            // Reject malformed Start before giving it lifecycle authority. The
+            // native session owner still authenticates the actual runtime.
+            request
+                .validate(request.scope().runtime)
+                .map_err(|_| ServiceError::InvalidRequest)?;
         }
         if let Some(dispatcher_path) = &self.dispatcher_path {
             use nelomai_contracts::dispatcher as d;
@@ -166,10 +208,19 @@ impl UnixSocketTransport {
                     Err(ServiceError::Backend("dispatcher_stop_failed".into()))
                 };
             }
-            if !matches!(request, Request::Start { .. }) {
+            // Version may bring up a verified engine to discover its private
+            // capabilities, but never starts a tunnel. Unbound Common queries
+            // retain their passive pre-auth behavior; only a bound runtime may
+            // acquire lifecycle authority. Status/Stop/Attach remain passive.
+            let starts_engine = matches!(&request, Request::Start { .. })
+                || matches!(&request, Request::Redundant { request, .. } if request.is_start())
+                || (matches!(&request, Request::Version { .. })
+                    && !version.running
+                    && (self.common.is_none() || expected.is_some()));
+            if !starts_engine {
                 if !version.running {
                     match request {
-                        Request::Status { .. } => {
+                        Request::Status { .. } | Request::StopIfUnowned { .. } => {
                             return Ok(Response::success(Some(crate::ServiceTunnelState::Stopped)));
                         }
                         Request::Version { .. } => {
@@ -185,10 +236,15 @@ impl UnixSocketTransport {
                     }
                 }
             } else {
-                let started = dispatcher_exchange(&d::DispatcherRequest::Start {
-                    contract_version: 1,
-                    identity: identity.clone(),
-                })?;
+                check_dispatch()?;
+                let started = dispatcher_exchange_at_guarded(
+                    dispatcher_path,
+                    &d::DispatcherRequest::Start {
+                        contract_version: 1,
+                        identity: identity.clone(),
+                    },
+                    check_dispatch,
+                )?;
                 if !started.ok
                     || !started.running
                     || started.contract_version != 1
@@ -198,9 +254,19 @@ impl UnixSocketTransport {
                 }
             }
         }
+        // Keep protocol v5 engines (including embedded Stable) compatible.
+        // This translation happens AFTER the lifecycle Stop interception, so
+        // the engine's ordinary Stop retains its pair ownership guard.
+        if matches!(request, Request::StopIfUnowned { .. }) {
+            request = Request::stop();
+        }
+        check_dispatch()?;
         let mut stream = UnixStream::connect(&self.path).map_err(transport_error)?;
         configure_stream(&stream)?;
         let frame = encode_request(&request)?;
+        // A cancellation may have arrived while connecting to the private
+        // engine. A request that has already started writing can finish.
+        check_dispatch()?;
         stream.write_all(&frame).map_err(transport_error)?;
         let response = read_frame(&mut stream)?;
         decode_response(&response)
@@ -217,24 +283,76 @@ fn dispatcher_exchange_at(
     path: &Path,
     request: &nelomai_contracts::dispatcher::DispatcherRequest,
 ) -> Result<nelomai_contracts::dispatcher::DispatcherResponse, ServiceError> {
+    dispatcher_exchange_at_guarded(path, request, || Ok(()))
+}
+
+fn dispatcher_exchange_at_guarded(
+    path: &Path,
+    request: &nelomai_contracts::dispatcher::DispatcherRequest,
+    check_dispatch: impl FnOnce() -> Result<(), ServiceError>,
+) -> Result<nelomai_contracts::dispatcher::DispatcherResponse, ServiceError> {
     use nelomai_contracts::dispatcher as d;
-    let mut stream = UnixStream::connect(path).map_err(transport_error)?;
+    let mut stream = UnixStream::connect(path).map_err(dispatcher_transport_error)?;
     configure_stream(&stream)?;
+    let frame = d::encode_frame(request).map_err(transport_error)?;
+    check_dispatch()?;
     stream
-        .write_all(&d::encode_frame(request).map_err(transport_error)?)
-        .map_err(transport_error)?;
-    let frame = d::read_frame(&mut stream, d::MAX_DISPATCHER_FRAME).map_err(transport_error)?;
-    serde_json::from_slice(d::frame_body(&frame, d::MAX_DISPATCHER_FRAME).map_err(transport_error)?)
-        .map_err(|_| ServiceError::InvalidRequest)
+        .write_all(&frame)
+        .map_err(dispatcher_transport_error)?;
+    let frame =
+        d::read_frame(&mut stream, d::MAX_DISPATCHER_FRAME).map_err(dispatcher_transport_error)?;
+    let response: d::DispatcherResponse = serde_json::from_slice(
+        d::frame_body(&frame, d::MAX_DISPATCHER_FRAME).map_err(transport_error)?,
+    )
+    .map_err(|_| ServiceError::InvalidRequest)?;
+    if response.contract_version == 1
+        && !response.ok
+        && !response.running
+        && response.identity.is_none()
+        && response.error.as_deref() == Some(DISPATCHER_BUSY)
+    {
+        return Err(ServiceError::DispatcherBusy);
+    }
+    Ok(response)
 }
 
 #[async_trait]
 impl ServiceTransport for UnixSocketTransport {
     async fn exchange(&self, request: Request) -> Result<Response, ServiceError> {
         let transport = self.clone();
-        tokio::task::spawn_blocking(move || transport.exchange_blocking(request))
+        tokio::task::spawn_blocking(move || transport.exchange_blocking(request, || Ok(())))
             .await
             .map_err(|_| ServiceError::Backend("helper_task_failed".to_string()))?
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn exchange_wake_mutation(
+        &self,
+        request: Request,
+        guard: WakeDispatchGuard,
+    ) -> Result<Response, ServiceError> {
+        if !request.allows_wake_dispatch() {
+            return Err(ServiceError::InvalidRequest);
+        }
+        self.exchange_guarded(
+            request,
+            move || guard.is_current(),
+            ServiceError::WakeDispatchDeferred,
+        )
+        .await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn exchange_stall_rebind(
+        &self,
+        guard: StallRebindGuard,
+    ) -> Result<Response, ServiceError> {
+        self.exchange_guarded(
+            Request::rebind_udp(),
+            move || guard.is_current(),
+            ServiceError::Backend("udp_rebind_cancelled".into()),
+        )
+        .await
     }
 }
 
@@ -408,8 +526,26 @@ fn validate_parent_directory(path: &Path) -> io::Result<()> {
 
 pub fn serve_dispatcher_one(
     listener: &UnixListener,
-    owner: &Arc<Mutex<nelomai_contracts::dispatcher::ProcessDispatcher>>,
+    owner: &Arc<Mutex<ProcessDispatcher>>,
     private: bool,
+) -> Result<(), ServiceError> {
+    serve_dispatcher_connection(listener, owner, private, None)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn serve_dispatcher_lifecycle_one(
+    listener: &UnixListener,
+    owner: &Arc<Mutex<ProcessDispatcher>>,
+    broker: &BrokerPolicy,
+) -> Result<(), ServiceError> {
+    serve_dispatcher_connection(listener, owner, false, Some(broker))
+}
+
+fn serve_dispatcher_connection(
+    listener: &UnixListener,
+    owner: &Arc<Mutex<ProcessDispatcher>>,
+    private: bool,
+    busy_broker: Option<&BrokerPolicy>,
 ) -> Result<(), ServiceError> {
     let (mut stream, _) = listener.accept().map_err(transport_error)?;
     configure_stream(&stream)?;
@@ -421,26 +557,59 @@ pub fn serve_dispatcher_one(
             .as_pathname()
             .and_then(Path::parent)
             .ok_or(ServiceError::InvalidRequest)?;
-        serve_dispatcher_stream(&mut stream, &identity, owner, private, directory)
+        match (
+            serve_dispatcher_stream(&mut stream, &identity, owner, private, directory),
+            busy_broker,
+        ) {
+            (Err(ServiceError::DispatcherBusy), Some(broker)) => {
+                reply_dispatcher_busy(&mut stream, &identity, broker)
+            }
+            (result, _) => result,
+        }
     })();
     watchdog.complete();
     result
 }
 
+fn reply_dispatcher_busy(
+    stream: &mut (impl Read + Write),
+    identity: &ClientIdentity,
+    broker: &BrokerPolicy,
+) -> Result<(), ServiceError> {
+    use nelomai_contracts::dispatcher as d;
+    broker
+        .authorize_classified(&identity.uid.to_string(), &identity.process_path)
+        .map_err(|error| ServiceError::BrokerRejected(error.reason))?;
+
+    // Drain the authorized request before closing the socket so the peer
+    // receives the negative reply. The retry passes normal dispatch checks.
+    let frame = d::read_frame(stream, d::MAX_DISPATCHER_FRAME).map_err(transport_error)?;
+    let mut response = d::DispatcherResponse::failure();
+    if d::decode_request(&frame).is_ok() {
+        response.error = Some(DISPATCHER_BUSY.into());
+    }
+    let output = d::encode_frame(&response).map_err(transport_error)?;
+    stream.write_all(&output).map_err(transport_error)?;
+    stream.flush().map_err(transport_error)
+}
+
 fn serve_dispatcher_stream(
     stream: &mut (impl Read + Write),
     identity: &ClientIdentity,
-    owner: &Arc<Mutex<nelomai_contracts::dispatcher::ProcessDispatcher>>,
+    owner: &Arc<Mutex<ProcessDispatcher>>,
     private: bool,
     _runtime_directory: &Path,
 ) -> Result<(), ServiceError> {
     use nelomai_contracts::dispatcher as d;
-    let mut dispatcher = owner
-        .try_lock()
-        .map_err(|_| ServiceError::Backend("dispatcher_busy".into()))?;
+    let mut dispatcher = owner.try_lock().map_err(|error| match error {
+        std::sync::TryLockError::WouldBlock => ServiceError::DispatcherBusy,
+        std::sync::TryLockError::Poisoned(_) => {
+            ServiceError::Backend("dispatcher_lock_poisoned".into())
+        }
+    })?;
     dispatcher
         .authorize_broker(&identity.uid.to_string(), &identity.process_path)
-        .map_err(|_| ServiceError::UnauthorizedClient)?;
+        .map_err(|error| ServiceError::BrokerRejected(error.reason))?;
     let frame = d::read_frame(
         stream,
         if private {
@@ -538,6 +707,14 @@ fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>, ServiceError> {
         .read_exact(&mut frame[4..])
         .map_err(|_| ServiceError::TruncatedFrame)?;
     Ok(frame)
+}
+
+fn dispatcher_transport_error(error: io::Error) -> ServiceError {
+    match error.kind() {
+        // Unix socket deadlines can surface as EAGAIN (WouldBlock).
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ServiceError::DispatcherTimeout,
+        _ => transport_error(error),
+    }
 }
 
 fn transport_error(error: io::Error) -> ServiceError {
@@ -661,21 +838,28 @@ mod dispatcher_response_tests {
     #[test]
     fn persisted_diagnostics_still_require_verified_broker_and_protocol() {
         let (root, owner) = super::dispatcher_test_support::owned_dispatcher();
-        for peer in [
-            ClientIdentity {
-                uid: unsafe { libc::geteuid() } + 1,
-                process_path: std::env::current_exe().unwrap(),
-            },
-            ClientIdentity {
-                uid: unsafe { libc::geteuid() },
-                process_path: PathBuf::from("/untrusted-client"),
-            },
+        use d::BrokerDenial;
+        for (peer, reason) in [
+            (
+                ClientIdentity {
+                    uid: unsafe { libc::geteuid() } + 1,
+                    process_path: std::env::current_exe().unwrap(),
+                },
+                BrokerDenial::UidMismatch,
+            ),
+            (
+                ClientIdentity {
+                    uid: unsafe { libc::geteuid() },
+                    process_path: PathBuf::from("/untrusted-client"),
+                },
+                BrokerDenial::PathMismatch,
+            ),
         ] {
             let mut stream = io::Cursor::new(encode_request(&Request::diagnostics()).unwrap());
-            assert_eq!(
-                serve_dispatcher_stream(&mut stream, &peer, &owner, true, root.path()),
-                Err(ServiceError::UnauthorizedClient)
-            );
+            let error =
+                serve_dispatcher_stream(&mut stream, &peer, &owner, true, root.path()).unwrap_err();
+            assert_eq!(error.code(), "unauthorized_client");
+            assert_eq!(error, ServiceError::BrokerRejected(reason));
             assert_eq!(
                 stream.position(),
                 0,
@@ -722,6 +906,58 @@ mod dispatcher_response_tests {
     }
 
     #[test]
+    fn busy_lifecycle_socket_returns_a_retryable_error() {
+        let (root, owner) = super::dispatcher_test_support::owned_dispatcher();
+        let socket = root.path().join("lifecycle.sock");
+        let listener = bind_listener(&socket, unsafe { libc::geteuid() }).unwrap();
+        let guard = owner.lock().unwrap();
+        let expected = guard.layout.identity.clone();
+        let broker = guard.layout.broker.clone();
+        let server_owner = owner.clone();
+        let server = std::thread::spawn(move || {
+            let busy = serve_dispatcher_lifecycle_one(&listener, &server_owner, &broker);
+            serve_dispatcher_lifecycle_one(&listener, &server_owner, &broker).unwrap();
+            busy
+        });
+        let version = d::DispatcherRequest::Version {
+            contract_version: 1,
+        };
+        let busy = dispatcher_exchange_at(&socket, &version);
+        drop(guard);
+
+        let verified = dispatcher_exchange_at(&socket, &version).unwrap();
+        let published = server.join().unwrap();
+        assert!(
+            matches!(busy, Err(ServiceError::DispatcherBusy)),
+            "{busy:?}"
+        );
+        assert!(published.is_ok(), "{published:?}");
+        assert!(verified.ok);
+        assert_eq!(verified.identity, Some(expected));
+        assert!(!root.path().join(d::ACTIVE_ENGINE_NAME).exists());
+    }
+
+    #[test]
+    fn busy_reply_requires_verified_broker_before_reading() {
+        let (_root, owner) = super::dispatcher_test_support::owned_dispatcher();
+        let mut broker = owner.lock().unwrap().layout.broker.clone();
+        let identity = ClientIdentity {
+            uid: unsafe { libc::geteuid() },
+            process_path: broker.executable.clone(),
+        };
+        broker.sha256 = "0".repeat(64);
+        let mut stream = io::Cursor::new(Vec::<u8>::new());
+
+        let error = reply_dispatcher_busy(&mut stream, &identity, &broker).unwrap_err();
+        assert_eq!(error.code(), "unauthorized_client");
+        assert_eq!(
+            error,
+            ServiceError::BrokerRejected(d::BrokerDenial::ExecutableDigestMismatch),
+        );
+        assert!(stream.into_inner().is_empty());
+    }
+
+    #[test]
     fn dispatcher_still_rejects_a_request_while_mutation_owns_state() {
         let (_root, owner) = super::dispatcher_test_support::owned_dispatcher();
         let guard = owner.lock().unwrap();
@@ -736,8 +972,8 @@ mod dispatcher_response_tests {
             .unwrap(),
         );
         assert_eq!(
-            serve_dispatcher_stream(&mut stream, &peer, &owner, false, _root.path()),
-            Err(ServiceError::Backend("dispatcher_busy".into()))
+            serve_dispatcher_stream(&mut stream, &peer, &owner, true, _root.path()),
+            Err(ServiceError::DispatcherBusy)
         );
         assert_eq!(
             stream.position(),

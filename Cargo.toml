@@ -28,3 +28,25 @@ rust-version = "1.88"
 # Keep checks/assertions enabled; do not alter shipping release profiles.
 [profile.test]
 debug = 0
+
+# The real Windows factory reauthenticates signed installed bytes inside its
+# unchanged 30s native call budget. Use the shipping arithmetic optimization
+# for signature verification; test assertions and every reread stay enabled.
+[profile.test.package.curve25519-dalek]
+opt-level = 3
+
+# Match shipping optimization for the complete signature/hash path and native
+# runtime/record checks. Nested full-absence reads still execute every sample,
+# original-owner check and reauthentication within the same 30s Calling budget.
+# Test assertions/debug assertions and the release profiles stay unchanged.
+[profile.test.package.ed25519-dalek]
+opt-level = 3
+
+[profile.test.package.sha2]
+opt-level = 3
+
+[profile.test.package.nelomai-contracts]
+opt-level = 3
+
+[profile.test.package.nelomai-windows-service]
+opt-level = 3

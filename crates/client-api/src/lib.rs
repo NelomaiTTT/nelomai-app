@@ -1,3 +1,4 @@
+mod blocking;
 mod panel_dns;
 pub use panel_dns::{
     execute_panel_request, panel_backup_url, panel_http_client_builder, resolve_panel_addresses,
@@ -30,6 +31,11 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod control_transport;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub use control_transport::UpdateTransport;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseHistoryEntry {
@@ -589,16 +595,69 @@ impl ClientApi {
         .await
     }
 
+    /// Only native updater requests can borrow the physical connector. URLs are
+    /// constrained to the configured panel's update routes and exact origins.
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub fn update_transport(
+        &self,
+        url: &Url,
+    ) -> Result<control_transport::UpdateTransport, ClientApiError> {
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !(url.path().starts_with("/api/client/v1/updates/manifest/")
+                || url.path().starts_with("/api/client/v1/updates/artifacts/"))
+        {
+            return Err(ClientApiError::InvalidPayload {
+                code: "invalid_update_endpoint",
+            });
+        }
+        self.http
+            .control
+            .as_ref()
+            .ok_or(ClientApiError::ControlTransportUnavailable)?
+            .update_transport(url)
+    }
+
+    /// Best-effort desktop dial failure diagnostics: allowlisted codes and
+    /// elapsed time only, with no request data or authentication material.
+    /// Runs outside async workers; events may be dropped if log jobs saturate.
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub fn with_control_diagnostics(
+        self,
+        observe: impl Fn(&'static str, u64) + Send + Sync + 'static,
+    ) -> Self {
+        if let Some(control) = &self.http.control {
+            control.set_observer(Arc::new(observe));
+        }
+        self
+    }
     pub async fn refresh_recoverable(
         &self,
         request: &RecoverableRefreshRequest,
     ) -> Result<TokenResponse, ClientApiError> {
-        self.send_json(
-            self.http
-                .post(self.endpoint("auth/refresh-recoverable")?)
-                .json(request),
-        )
-        .await
+        let response = self
+            .send_request(
+                self.http
+                    .post(self.endpoint("auth/refresh-recoverable")?)
+                    .json(request),
+            )
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            // The refresh broker only needs the status and retry delay.
+            // Reading the error body could exhaust the IPC deadline.
+            let retry_after_seconds =
+                parse_retry_after_seconds(response.headers().get(RETRY_AFTER));
+            if retry_after_seconds.is_some() {
+                return Err(ClientApiError::InvalidErrorResponse {
+                    status,
+                    retry_after_seconds,
+                });
+            }
+        }
+        Self::json_response(response).await
     }
 }
 
@@ -820,6 +879,8 @@ pub enum ClientApiError {
     InvalidBaseUrl(String),
     #[error("request failed: {0}")]
     Transport(#[from] reqwest::Error),
+    #[error("physical control transport unavailable")]
+    ControlTransportUnavailable,
     #[error("invalid application version header")]
     InvalidAppVersion(#[from] InvalidHeaderValue),
     #[error("{code}: {message}")]
@@ -831,7 +892,10 @@ pub enum ClientApiError {
         retry_after_seconds: Option<u64>,
     },
     #[error("panel returned an invalid error response ({status})")]
-    InvalidErrorResponse { status: StatusCode },
+    InvalidErrorResponse {
+        status: StatusCode,
+        retry_after_seconds: Option<u64>,
+    },
     #[error("{code}")]
     InvalidPayload { code: &'static str },
     #[error("{code}: payload exceeds the {limit_bytes}-byte limit")]
@@ -839,6 +903,67 @@ pub enum ClientApiError {
         code: &'static str,
         limit_bytes: usize,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateBootstrapFailure {
+    Temporary,
+    Definite,
+}
+
+impl UpdateBootstrapFailure {
+    fn classify(error: ClientApiError) -> Self {
+        let temporary = match error {
+            ClientApiError::Transport(error) => {
+                error.is_timeout() || is_transient_http_io_failure(&error)
+            }
+            ClientApiError::ControlTransportUnavailable => true,
+            ClientApiError::Api { status, .. }
+            | ClientApiError::InvalidErrorResponse { status, .. } => status.is_server_error(),
+            _ => false,
+        };
+        if temporary {
+            Self::Temporary
+        } else {
+            Self::Definite
+        }
+    }
+}
+
+/// Identifies an interrupted HTTP exchange or unavailable network path.
+/// An interruption does not prove that the request is safe to replay.
+pub fn is_transient_http_io_failure(error: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::{Error, ErrorKind};
+
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        let io_error = error.downcast_ref::<Error>();
+        if error
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(hyper::Error::is_incomplete_message)
+            || io_error.is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    ErrorKind::ConnectionRefused
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::HostUnreachable
+                        | ErrorKind::NetworkUnreachable
+                        | ErrorKind::BrokenPipe
+                        | ErrorKind::UnexpectedEof
+                )
+            })
+        {
+            return true;
+        }
+        // Some connectors wrap the concrete I/O error in ErrorKind::Other.
+        // io::Error::source can skip the wrapper's inner I/O error itself.
+        cause = io_error
+            .and_then(Error::get_ref)
+            .map(|inner| inner as &(dyn std::error::Error + 'static))
+            .or_else(|| error.source());
+    }
+    false
 }
 
 /// Definitive password-login refusals: the panel issued no session for this
@@ -893,6 +1018,10 @@ impl ClientApiError {
             Self::Api {
                 retry_after_seconds,
                 ..
+            }
+            | Self::InvalidErrorResponse {
+                retry_after_seconds,
+                ..
             } => *retry_after_seconds,
             _ => None,
         }
@@ -901,7 +1030,7 @@ impl ClientApiError {
     pub fn disables_new_connection_intent_operations(&self) -> bool {
         matches!(
             self,
-            Self::Api { status, .. } | Self::InvalidErrorResponse { status }
+            Self::Api { status, .. } | Self::InvalidErrorResponse { status, .. }
                 if *status == StatusCode::NOT_FOUND
         ) || matches!(
             self.stable_code(),
@@ -922,13 +1051,38 @@ pub struct ClientApi {
 #[derive(Clone)]
 struct ResettableHttpClient {
     current: Arc<RwLock<HttpClient>>,
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    control: Option<Arc<control_transport::Slot>>,
 }
 
 impl ResettableHttpClient {
     fn new() -> Result<Self, ClientApiError> {
         Ok(Self {
             current: Arc::new(RwLock::new(Self::build()?)),
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            control: None,
         })
+    }
+
+    fn for_panel(origin: &Url) -> Result<Self, ClientApiError> {
+        let client = Self::new()?;
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        let client = {
+            let mut client = client;
+            // Shipping API origins require HTTPS. Debug HTTP fixtures retain
+            // their local transport; Android keeps its existing VpnService
+            // package exclusion and never creates a desktop relay.
+            if origin.scheme() == "https" {
+                client.control = Some(Arc::new(control_transport::Slot::new(
+                    origin.clone(),
+                    Arc::new(control_transport::SystemDialer),
+                )));
+            }
+            client
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        let _ = origin;
+        Ok(client)
     }
 
     fn build() -> Result<HttpClient, ClientApiError> {
@@ -945,7 +1099,27 @@ impl ResettableHttpClient {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *current = replacement;
+        drop(current);
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        if let Some(control) = &self.control {
+            control.reset();
+        }
         Ok(())
+    }
+
+    async fn execute(
+        &self,
+        request: reqwest::Request,
+        primary_temporary: Option<&mut bool>,
+    ) -> Result<Response, ClientApiError> {
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        if let Some(control) = &self.control {
+            return control
+                .execute_with_primary(request, primary_temporary)
+                .await;
+        }
+        let _ = primary_temporary;
+        Ok(execute_panel_request(&self.client(), request, HTTP_REQUEST_TIMEOUT).await?)
     }
 
     fn client(&self) -> HttpClient {
@@ -990,7 +1164,7 @@ impl ClientApi {
             .map_err(|error| ClientApiError::InvalidBaseUrl(error.to_string()))?;
         Ok(Self {
             // Reqwest has no cookie jar unless its optional `cookies` feature is enabled.
-            http: ResettableHttpClient::new()?,
+            http: ResettableHttpClient::for_panel(&base)?,
             api_base,
             app_version: None,
             runtime_identity: None,
@@ -1000,6 +1174,16 @@ impl ClientApi {
 
     pub fn reset_transport(&self) -> Result<(), ClientApiError> {
         self.http.reset()
+    }
+
+    /// A bounded check of the desktop control path, without reading auth or
+    /// using the tunnel's data-plane probe client.
+    #[cfg(any(target_os = "macos", all(test, any(target_os = "linux", windows))))]
+    pub async fn probe_wake_control_network(&self) -> bool {
+        let Some(control) = &self.http.control else {
+            return false;
+        };
+        control.probe_wake_health().await
     }
 
     /// Public release metadata is independent of login, refresh and runtime admission.
@@ -1340,6 +1524,63 @@ impl ClientApi {
         .await
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    pub async fn upload_support_diagnostics(
+        &self,
+        report_bytes: &[u8],
+        support_code: Option<&str>,
+    ) -> Result<DiagnosticUploadResponse, ClientApiError> {
+        const REQUEST_LIMIT: usize = 384 * 1024;
+        if report_bytes.is_empty() {
+            return Err(ClientApiError::InvalidPayload {
+                code: "support_report_invalid",
+            });
+        }
+        if report_bytes.len() > REQUEST_LIMIT {
+            return Err(ClientApiError::PayloadTooLarge {
+                code: "support_report_too_large",
+                limit_bytes: REQUEST_LIMIT,
+            });
+        }
+
+        let mut request = self
+            .http
+            .post(self.endpoint("diagnostics/support")?)
+            .header(CONTENT_TYPE, "application/json")
+            .body(report_bytes.to_vec());
+        if let Some(code) = support_code {
+            let valid = code.strip_prefix("nld_").is_some_and(|suffix| {
+                suffix.len() == 43
+                    && suffix
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            });
+            let mut header = HeaderValue::from_str(code).ok().filter(|_| valid).ok_or(
+                ClientApiError::InvalidPayload {
+                    code: "support_code_invalid",
+                },
+            )?;
+            header.set_sensitive(true);
+            request = request.header("X-Nelomai-Diagnostics-Code", header);
+        }
+
+        let response = self.send_request(request).await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ClientApiError::InvalidErrorResponse {
+                status,
+                retry_after_seconds: parse_retry_after_seconds(response.headers().get(RETRY_AFTER)),
+            });
+        }
+        Self::read_limited_json(
+            response,
+            16 * 1024,
+            "support_receipt_too_large",
+            "support_receipt_invalid",
+        )
+        .await
+    }
+
     pub async fn split_tunnel_revision(
         &self,
         access_token: &str,
@@ -1481,6 +1722,29 @@ impl ClientApi {
 
     pub async fn bootstrap(&self, access_token: &str) -> Result<Bootstrap, ClientApiError> {
         self.send_json(self.bootstrap_request(access_token)?).await
+    }
+
+    pub async fn bootstrap_for_update(
+        &self,
+        access_token: &str,
+    ) -> Result<Bootstrap, UpdateBootstrapFailure> {
+        let mut primary_temporary = true;
+        let result = async {
+            let request = self.scoped_request(self.bootstrap_request(access_token)?)?;
+            let response = self
+                .http
+                .execute(request, Some(&mut primary_temporary))
+                .await?;
+            Self::json_response(response).await
+        }
+        .await;
+        result.map_err(|error| {
+            if primary_temporary {
+                UpdateBootstrapFailure::classify(error)
+            } else {
+                UpdateBootstrapFailure::Definite
+            }
+        })
     }
 
     /// Owner-only legacy observation. This deliberately strips every app and
@@ -2075,7 +2339,7 @@ impl ClientApi {
         })
     }
 
-    async fn send_request(&self, builder: RequestBuilder) -> Result<Response, ClientApiError> {
+    fn scoped_request(&self, builder: RequestBuilder) -> Result<reqwest::Request, ClientApiError> {
         let mut request = builder.build()?;
         if let Some(token) = request
             .headers()
@@ -2130,14 +2394,23 @@ impl ClientApi {
                 }
             }
         }
-        Ok(execute_panel_request(&self.http.client(), request, HTTP_REQUEST_TIMEOUT).await?)
+        Ok(request)
+    }
+
+    async fn send_request(&self, builder: RequestBuilder) -> Result<Response, ClientApiError> {
+        self.http.execute(self.scoped_request(builder)?, None).await
     }
 
     async fn send_json<T: for<'de> Deserialize<'de>>(
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<T, ClientApiError> {
-        let response = self.send_request(request).await?;
+        Self::json_response(self.send_request(request).await?).await
+    }
+
+    async fn json_response<T: for<'de> Deserialize<'de>>(
+        response: Response,
+    ) -> Result<T, ClientApiError> {
         let status = response.status();
         if status.is_success() {
             return Ok(response.json().await?);
@@ -2200,11 +2473,7 @@ impl ClientApi {
 
     async fn api_error(response: Response, status: StatusCode) -> ClientApiError {
         let retry_after_seconds = parse_retry_after_seconds(response.headers().get(RETRY_AFTER));
-        let payload = response
-            .json::<ErrorPayload>()
-            .await
-            .map_err(|_| ClientApiError::InvalidErrorResponse { status });
-        match payload {
+        match response.json::<ErrorPayload>().await {
             Ok(payload) => ClientApiError::Api {
                 status,
                 request_id: payload.request_id,
@@ -2212,7 +2481,10 @@ impl ClientApi {
                 message: payload.message,
                 retry_after_seconds,
             },
-            Err(error) => error,
+            Err(_) => ClientApiError::InvalidErrorResponse {
+                status,
+                retry_after_seconds,
+            },
         }
     }
 }
@@ -2509,6 +2781,7 @@ mod tests {
 
         let malformed_missing = ClientApiError::InvalidErrorResponse {
             status: StatusCode::NOT_FOUND,
+            retry_after_seconds: None,
         };
         assert!(malformed_missing.disables_new_connection_intent_operations());
 

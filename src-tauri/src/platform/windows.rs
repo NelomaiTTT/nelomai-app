@@ -137,7 +137,9 @@ async fn verify_service_version() -> Result<(), TunnelError> {
                 contract_version: 1,
             })
             .map_err(|_| tunnel_error("service_unavailable"))?;
-        if response.ok
+        // An authenticated manager can still own unfinished engine cleanup.
+        // It is the installed helper, so let native requests retry the cleanup.
+        if (response.ok || response.is_recovery_pending())
             && response.contract_version == 1
             && response.identity.as_ref().is_some_and(|actual| {
                 actual.manifest_sha256 == expected.manifest_sha256
@@ -220,25 +222,9 @@ async fn defender_status_cached(
             return Ok(status.clone());
         }
     }
-    let status = tunnel
-        .defender_status()
-        .await
-        .unwrap_or_else(|_| local_defender_status());
+    let status = tunnel.defender_status().await?;
     *cached = Some(status.clone());
     Ok(status)
-}
-
-fn local_defender_status() -> DefenderStatus {
-    let dll_present = std::env::current_exe()
-        .map(|path| path.with_file_name("amneziawg-tunnel.dll").is_file())
-        .unwrap_or(false);
-    DefenderStatus {
-        state: nelomai_windows_service::DefenderExclusionState::Unavailable,
-        dll_present,
-        detail_code: Some("service_status_unavailable".to_string()),
-        antivirus_products: Vec::new(),
-        antivirus_detail_code: Some("service_status_unavailable".to_string()),
-    }
 }
 
 fn tunnel_error(code: &str) -> TunnelError {

@@ -6,7 +6,10 @@ use crate::{
     StoredPendingCompensationStop, StoredPendingStalledStop, StoredPendingStart,
     StoredSplitTunnelState, SystemSecretStore,
 };
-use nelomai_contracts::{RuntimeIdentity, RuntimeSlot};
+use nelomai_contracts::{
+    Connection, RedundancySession, RedundantStandbyAcquireRequest, RedundantStandbyAcquireResponse,
+    RuntimeIdentity, RuntimeSlot,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -107,6 +110,10 @@ pub struct RuntimeStateV1 {
     /// Absent scope is quarantine, never inferred from the currently logged-in user.
     #[serde(default)]
     pub auth_scope: Option<RuntimeAuthScope>,
+    /// Protected, runtime-scoped pair recovery input. Never an offline Start
+    /// template; after a process restart it also fences cleanup of both members.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_redundancy: Option<StoredDesktopRedundancy>,
     pub saved_connection: Option<StoredConnection>,
     pub pinned_connection: Option<StoredConnection>,
     pub pending_start: Option<StoredPendingStart>,
@@ -114,6 +121,46 @@ pub struct RuntimeStateV1 {
     pub pending_compensation_stop: Option<StoredPendingCompensationStop>,
     pub compatibility: Option<StoredCompatibility>,
     pub applied_split_tunnel: StoredSplitTunnelState,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredDesktopRedundancy {
+    #[serde(default)]
+    pub primary_reported: bool,
+    pub runtime_generation: u64,
+    pub connection_generation: u64,
+    pub start_operation_id: String,
+    pub request_fingerprint: String,
+    pub connection: Connection,
+    pub session: RedundancySession,
+    pub pending_acquire: Option<RedundantStandbyAcquireRequest>,
+    pub candidate: Option<RedundantStandbyAcquireResponse>,
+    pub stop: Option<StoredDesktopRedundantStop>,
+}
+
+impl fmt::Debug for StoredDesktopRedundancy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredDesktopRedundancy")
+            .field("payload", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Frozen helper role, not the possibly stale primary displayed by the GUI.
+/// Retention is negotiated and fixed before the first Stop request is sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredDesktopRedundantStop {
+    #[serde(default)]
+    pub background_cleanup: bool,
+    pub operation_id: String,
+    pub active_lease_id: String,
+    pub role_generation: u64,
+    pub membership_generation: u64,
+    pub committed_leases: [Option<String>; 2],
+    pub retain_active_peer: bool,
+    pub role_confirmed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +178,8 @@ pub struct RuntimeCleanupSnapshotV1 {
     pub runtime_version: String,
     pub auth_scope: Option<RuntimeAuthScope>,
     pub lease_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redundant_session_ids: Vec<String>,
     pub operations: Vec<RuntimeCleanupOperationV1>,
     pub cleanup_only: bool,
 }
@@ -145,6 +194,9 @@ impl fmt::Debug for RuntimeStateV1 {
     }
 }
 impl RuntimeStateV1 {
+    pub fn cleanup_snapshot(&self) -> RuntimeCleanupSnapshotV1 {
+        cleanup_snapshot(self)
+    }
     pub fn empty(paths: &RuntimePaths, cleanup_only: bool) -> Self {
         Self {
             schema_version: 1,
@@ -152,6 +204,7 @@ impl RuntimeStateV1 {
             runtime_version: paths.version.clone(),
             cleanup_only,
             auth_scope: None,
+            desktop_redundancy: None,
             saved_connection: None,
             pinned_connection: None,
             pending_start: None,
@@ -173,6 +226,7 @@ impl RuntimeStateV1 {
             runtime_version: paths.version.clone(),
             cleanup_only: true,
             auth_scope: None,
+            desktop_redundancy: None,
             saved_connection: auth.saved_connection.clone(),
             pinned_connection: auth.pinned_connection.clone(),
             pending_start: auth.pending_start.clone(),
@@ -185,8 +239,33 @@ impl RuntimeStateV1 {
     pub fn start_or_recovery_allowed(&self) -> bool {
         !self.cleanup_only
     }
+    pub fn normalize_pinned_connection(&mut self) -> bool {
+        if self.pinned_connection.is_none()
+            && self
+                .saved_connection
+                .as_ref()
+                .is_some_and(|connection| connection.kind == crate::StoredConnectionKind::Pinned)
+        {
+            self.pinned_connection = self.saved_connection.take();
+            return true;
+        }
+        false
+    }
+    fn verify_operational_identity(&self, expected: &Self) -> Result<(), StorageError> {
+        if self.schema_version != expected.schema_version
+            || self.auth_scope != expected.auth_scope
+            || self.slot != expected.slot
+            || self.runtime_version != expected.runtime_version
+        {
+            return Err(StorageError::RecoveryRequired(
+                "runtime schema or exact version mismatch",
+            ));
+        }
+        Ok(())
+    }
     pub fn operationally_empty(&self) -> bool {
-        self.saved_connection.is_none()
+        self.desktop_redundancy.is_none()
+            && self.saved_connection.is_none()
             && self.pinned_connection.is_none()
             && self.pending_start.is_none()
             && self.pending_stalled_stop.is_none()
@@ -196,6 +275,7 @@ impl RuntimeStateV1 {
     }
     /// Called by the broker only after server/local cleanup acknowledgement.
     pub fn complete_legacy_cleanup(&mut self) {
+        self.desktop_redundancy = None;
         self.saved_connection = None;
         self.pinned_connection = None;
         self.pending_start = None;
@@ -231,6 +311,28 @@ impl RuntimeStateV1 {
 
 fn cleanup_snapshot(state: &RuntimeStateV1) -> RuntimeCleanupSnapshotV1 {
     let mut lease_ids = Vec::new();
+    let mut redundant_session_ids = Vec::new();
+    if let Some(pair) = &state.desktop_redundancy {
+        redundant_session_ids.push(pair.session.session_id.clone());
+        lease_ids.push(pair.connection.lease_id.clone());
+        if let Some(member) = &pair.session.standby {
+            lease_ids.push(member.connection.lease_id.clone());
+        }
+        if let Some(candidate) = &pair.candidate {
+            if !lease_ids.contains(&candidate.candidate_lease_id) {
+                lease_ids.push(candidate.candidate_lease_id.clone());
+            }
+        }
+    }
+    if let Some(session_id) = state
+        .pending_compensation_stop
+        .as_ref()
+        .and_then(|stop| stop.redundant_session_id.as_ref())
+    {
+        if !redundant_session_ids.contains(session_id) {
+            redundant_session_ids.push(session_id.clone());
+        }
+    }
     for lease_id in state
         .saved_connection
         .as_ref()
@@ -293,11 +395,22 @@ fn cleanup_snapshot(state: &RuntimeStateV1) -> RuntimeCleanupSnapshotV1 {
     if let Some(pending) = &state.pending_compensation_stop {
         push(&pending.operation_id, None, None);
     }
+    if let Some(pair) = &state.desktop_redundancy {
+        push(
+            &pair.start_operation_id,
+            Some(pair.request_fingerprint.clone()),
+            Some(2),
+        );
+        if let Some(stop) = &pair.stop {
+            push(&stop.operation_id, None, None);
+        }
+    }
     RuntimeCleanupSnapshotV1 {
         slot: state.slot,
         runtime_version: state.runtime_version.clone(),
         auth_scope: state.auth_scope.clone(),
         lease_ids,
+        redundant_session_ids,
         operations,
         cleanup_only: state.cleanup_only,
     }
@@ -306,6 +419,64 @@ pub trait RuntimeStateStore: Send + Sync {
     fn paths(&self) -> &RuntimePaths;
     fn load(&self) -> Result<Option<RuntimeStateV1>, StorageError>;
     fn save(&self, value: &RuntimeStateV1) -> Result<(), StorageError>;
+
+    /// Publish only bootstrap metadata against the latest record. Shared
+    /// runtime records use the operational view, which serializes the update.
+    fn save_bootstrap(
+        &self,
+        expected: &RuntimeStateV1,
+        compatibility: StoredCompatibility,
+        connection: Option<&Connection>,
+    ) -> Result<RuntimeStateV1, StorageError> {
+        let mut current = self
+            .load()?
+            .ok_or(StorageError::RecoveryRequired("missing runtime record"))?;
+        current.verify_operational_identity(expected)?;
+        if !current.start_or_recovery_allowed() {
+            return Err(StorageError::RecoveryRequired("runtime requires cleanup"));
+        }
+        current.normalize_pinned_connection();
+        current.compatibility = Some(compatibility);
+        if let Some(connection) = connection {
+            let saved = if connection.pinned {
+                &mut current.pinned_connection
+            } else {
+                &mut current.saved_connection
+            };
+            if saved
+                .as_ref()
+                .is_some_and(|saved| saved.lease_id != connection.lease_id)
+            {
+                *saved = None;
+            }
+        }
+        self.save(&current)?;
+        Ok(current)
+    }
+
+    /// Persist coordinator changes only if the pair still matches the observed
+    /// predecessor. Bootstrap metadata can advance while the helper replies.
+    fn save_desktop_redundancy(
+        &self,
+        expected: &RuntimeStateV1,
+        pair: &StoredDesktopRedundancy,
+    ) -> Result<RuntimeStateV1, StorageError> {
+        let mut current = self
+            .load()?
+            .ok_or(StorageError::RecoveryRequired("missing runtime record"))?;
+        current.verify_operational_identity(expected)?;
+        if !current.start_or_recovery_allowed()
+            || current.pending_compensation_stop.is_some()
+            || current.desktop_redundancy != expected.desktop_redundancy
+        {
+            return Err(StorageError::RecoveryRequired(
+                "desktop redundancy state changed before save",
+            ));
+        }
+        current.desktop_redundancy = Some(pair.clone());
+        self.save(&current)?;
+        Ok(current)
+    }
 }
 
 /// Sole live-process owner of one exact runtime record. Startup migration and
@@ -533,22 +704,44 @@ impl<S: RuntimeStateStore> RuntimeStateStore for RuntimeOperationalStore<S> {
             .lock()
             .map_err(|_| StorageError::RecoveryRequired("runtime owner lock poisoned"))?;
         let mut current = self.owner.load_required()?;
-        if value.schema_version != current.schema_version
-            || value.auth_scope != current.auth_scope
-            || value.slot != current.slot
-            || value.runtime_version != current.runtime_version
-        {
-            return Err(StorageError::RecoveryRequired(
-                "runtime schema or exact version mismatch",
-            ));
-        }
+        current.verify_operational_identity(value)?;
         current.saved_connection = value.saved_connection.clone();
         current.pinned_connection = value.pinned_connection.clone();
         current.pending_start = value.pending_start.clone();
         current.pending_stalled_stop = value.pending_stalled_stop.clone();
         current.pending_compensation_stop = value.pending_compensation_stop.clone();
+        current.desktop_redundancy = value.desktop_redundancy.clone();
         current.compatibility = value.compatibility.clone();
         self.owner.backend.save(&current)
+    }
+
+    fn save_bootstrap(
+        &self,
+        expected: &RuntimeStateV1,
+        compatibility: StoredCompatibility,
+        connection: Option<&Connection>,
+    ) -> Result<RuntimeStateV1, StorageError> {
+        let _guard = self
+            .owner
+            .gate
+            .lock()
+            .map_err(|_| StorageError::RecoveryRequired("runtime owner lock poisoned"))?;
+        self.owner
+            .backend
+            .save_bootstrap(expected, compatibility, connection)
+    }
+
+    fn save_desktop_redundancy(
+        &self,
+        expected: &RuntimeStateV1,
+        pair: &StoredDesktopRedundancy,
+    ) -> Result<RuntimeStateV1, StorageError> {
+        let _guard = self
+            .owner
+            .gate
+            .lock()
+            .map_err(|_| StorageError::RecoveryRequired("runtime owner lock poisoned"))?;
+        self.owner.backend.save_desktop_redundancy(expected, pair)
     }
 }
 

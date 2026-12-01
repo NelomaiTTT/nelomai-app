@@ -11,7 +11,7 @@ use nelomai_client_application::{ApplicationError, LoginParameters};
 use nelomai_client_container::RuntimeSwitchStatusV1;
 use nelomai_client_core::{
     split_tunnel_active, ConnectOptions, CoreApiError, CoreError, CoreState, Phase,
-    SplitTunnelContext,
+    SavedSplitTunnelAddressRules, SplitTunnelContext,
 };
 use nelomai_client_tunnel::{TunnelCapabilities, TunnelPlatform};
 #[cfg(any(target_os = "android", test))]
@@ -19,8 +19,9 @@ use nelomai_contracts::ConnectionIntentCapability;
 use nelomai_contracts::{
     AppNotificationList, AppNotificationReadResponse, BindPeerRequest, Bootstrap, Connection,
     EgressMode, Layer, PeerBinding, PeerBindingResponse, PeerOptions, Platform, ProbeResults,
-    RouteMode, RuntimeSlot, SplitTunnelAddressRuleScope, SplitTunnelAddressRuleUpdate,
-    SplitTunnelMode, SplitTunnelSelectedPackage, SplitTunnelSettingsUpdate, TicConnectionMode,
+    RouteMode, RuntimeSlot, SplitTunnelAddressRule, SplitTunnelAddressRuleScope,
+    SplitTunnelAddressRuleUpdate, SplitTunnelMode, SplitTunnelPolicy, SplitTunnelSelectedPackage,
+    SplitTunnelSettingsUpdate, TicConnectionMode,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "android")]
@@ -824,49 +825,70 @@ async fn bootstrap_application_for_startup(
     diagnostics: &AppDiagnostics,
     now_unix: i64,
 ) -> Result<Bootstrap, CommandError> {
-    #[cfg(target_os = "android")]
-    {
-        let owner = app.state::<Arc<nelomai_client_container::ipc::PrivateRuntimeAuthClient>>();
-        app.state::<Arc<crate::runtime_startup::RuntimeStartup>>()
-            .ensure_ready(crate::runtime_startup::request_ready(&owner, diagnostics))
-            .await
-            .map_err(runtime_readiness_error)?;
-        let first_error = match application.bootstrap_without_refresh(now_unix).await {
-            Ok(response) => return Ok(response),
-            Err(error) => {
-                diagnostics.record_named(
-                    "startup.bootstrap_without_refresh.failed",
-                    None,
-                    None,
-                    Some(application_error_diagnostic_code(&error)),
-                );
-                error
-            }
-        };
-        let recovery = owner.background(nelomai_client_container::ipc::BackgroundAction::Recover);
-        // Only a known-not-issued recovery clears its own ticket. A genuinely
-        // lost refresh/recovery stays fenced, so this cannot retry its old proof.
-        route_android_startup_recovery(
-            first_error,
-            async {
-                diagnostics.record_named("startup.auth_recovery.begin", None, None, None);
-                observe_private_auth_result(recovery.await, diagnostics, SupportAuthStage::Recover)
+    let owner = app.state::<Arc<nelomai_client_container::ipc::PrivateRuntimeAuthClient>>();
+    let startup = app.state::<Arc<crate::runtime_startup::RuntimeStartup>>();
+    route_runtime_bootstrap(&owner, &startup, diagnostics, async {
+        #[cfg(target_os = "android")]
+        {
+            let first_error = match application.bootstrap_without_refresh(now_unix).await {
+                Ok(response) => return Ok(response),
+                Err(error) => {
+                    diagnostics.record_named(
+                        "startup.bootstrap_without_refresh.failed",
+                        None,
+                        None,
+                        Some(application_error_diagnostic_code(&error)),
+                    );
+                    error
+                }
+            };
+            // Eligibility comes from the owner and exact runtime admission, not the
+            // presentation error. No error callback clears native protected state.
+            let owner = app.state::<Arc<nelomai_client_container::ipc::PrivateRuntimeAuthClient>>();
+            let recovery =
+                owner.background(nelomai_client_container::ipc::BackgroundAction::Recover);
+            // Only a known-not-issued recovery clears its own ticket. A genuinely
+            // lost refresh/recovery stays fenced, so this cannot retry its old proof.
+            route_android_startup_recovery(
+                first_error,
+                async {
+                    diagnostics.record_named("startup.auth_recovery.begin", None, None, None);
+                    observe_private_auth_result(
+                        recovery.await,
+                        diagnostics,
+                        SupportAuthStage::Recover,
+                    )
                     .map(|_| ())
-            },
-            application.bootstrap(now_unix),
-        )
-        .await
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let startup = app.state::<Arc<crate::runtime_startup::RuntimeStartup>>();
-        let owner = app.state::<Arc<nelomai_client_container::ipc::PrivateRuntimeAuthClient>>();
-        startup
-            .ensure_ready(crate::runtime_startup::request_ready(&owner, diagnostics))
+                },
+                application.bootstrap(now_unix),
+            )
             .await
-            .map_err(runtime_readiness_error)?;
-        application.bootstrap(now_unix).await.map_err(Into::into)
-    }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            application.bootstrap(now_unix).await.map_err(Into::into)
+        }
+    })
+    .await
+}
+
+async fn route_runtime_bootstrap<T>(
+    owner: &nelomai_client_container::ipc::PrivateRuntimeAuthClient,
+    startup: &crate::runtime_startup::RuntimeStartup,
+    diagnostics: &AppDiagnostics,
+    bootstrap: impl std::future::Future<Output = Result<T, CommandError>>,
+) -> Result<T, CommandError> {
+    runtime_state_if_channel_open(
+        || nelomai_client_core::RuntimeAuthProvider::is_channel_closed(owner),
+        async {
+            startup
+                .ensure_ready(crate::runtime_startup::request_ready(owner, diagnostics))
+                .await
+                .map_err(runtime_readiness_error)?;
+            bootstrap.await
+        },
+    )
+    .await
 }
 
 fn runtime_readiness_error(error: nelomai_client_container::ipc::PrivateError) -> CommandError {
@@ -1039,13 +1061,18 @@ fn application_error_diagnostic_code(error: &ApplicationError) -> &'static str {
     }
 }
 
-fn diagnose_sign_in_failure(error: ApplicationError, diagnostics: &AppDiagnostics) -> CommandError {
+fn record_sign_in_failure(error: &ApplicationError, diagnostics: &AppDiagnostics) {
     diagnostics.record_named(
         "native.sign_in.login_failed",
         None,
         None,
-        Some(application_error_diagnostic_code(&error)),
+        Some(application_error_diagnostic_code(error)),
     );
+}
+
+#[cfg(test)]
+fn diagnose_sign_in_failure(error: ApplicationError, diagnostics: &AppDiagnostics) -> CommandError {
+    record_sign_in_failure(&error, diagnostics);
     CommandError::from(error)
 }
 
@@ -1137,6 +1164,7 @@ impl CommandError {
         match error {
             CoreError::AuthenticationOutcomeUnknown => Self::new("authentication_outcome_unknown", "Исход входа неизвестен; требуется явный повторный вход"),
             CoreError::AuthRecoveryRequired => Self::new("auth_recovery_required", "Требуется восстановление авторизации и безопасное завершение старого подключения"),
+            CoreError::AuthRefreshPending => Self::new("auth_refresh_pending", "Завершаем обновление авторизации"),
             CoreError::SignedOut => Self::new("signed_out", "Нужно снова войти в приложение"),
             CoreError::AccessExpired => Self::new("access_expired", "Срок доступа уже истёк"),
             CoreError::UpdateRequired => Self::new(
@@ -1150,6 +1178,10 @@ impl CommandError {
             CoreError::StartCancelled => {
                 Self::new("connection_intent_cancelled", "Подключение отменено")
             }
+            CoreError::RecoveryDeferred => Self::new(
+                "recovery_power_deferred",
+                "Автоматическое восстановление ждёт готовности сети",
+            ),
             CoreError::Storage => Self::new(
                 "storage_unavailable",
                 "Защищённое хранилище временно недоступно",
@@ -1159,6 +1191,9 @@ impl CommandError {
                 "tunnel_start_cancelled" => {
                     Self::new("connection_intent_cancelled", "Подключение отменено")
                 }
+                "split_tunnel_refresh_unconfirmed" => Self::new(
+                    code, "Служба VPN не подтвердила применение новых правил.",
+                ),
                 "tunnel_start_timeout" => Self::new(
                     "tunnel_start_timeout",
                     "Подключение не успело запуститься. Проверьте сеть и повторите запуск",
@@ -1166,6 +1201,10 @@ impl CommandError {
                 "tunnel_handshake_timeout" => Self::new(
                     "tunnel_handshake_timeout",
                     "Stray-сервер не ответил через текущую сеть",
+                ),
+                nelomai_contracts::dispatcher::DISPATCHER_RECOVERY_PENDING => Self::new(
+                    code,
+                    "Служба VPN ещё завершает предыдущее подключение",
                 ),
                 code if tunnel_service_error(code) => Self::new(
                     "tunnel_service_unavailable",
@@ -1184,9 +1223,23 @@ impl CommandError {
                     "split_tunnel_empty_include_selection",
                     "Выберите хотя бы одно приложение для подключения через VPN",
                 ),
+                "split_tunnel_domain_resolution_unavailable" => Self::new(
+                    code, "Не удалось определить адрес домена. Проверьте сеть и повторите синхронизацию.",
+                ),
+                "split_tunnel_policy_deferred" | "split_tunnel_saved_connection_unavailable" => Self::new(
+                    code, "Правила применятся при следующем подключении.",
+                ),
+                "split_tunnel_apply_deferred" => Self::new(
+                    "split_tunnel_apply_deferred",
+                    "Настройки сохранены. Приложение повторит их применение, когда подключение будет готово",
+                ),
                 "split_tunnel_apply_failed" => Self::new(
                     "split_tunnel_apply_failed",
                     "Не удалось применить новые настройки. Предыдущее подключение восстановлено",
+                ),
+                "split_tunnel_default_routes_restored" => Self::new(
+                    "split_tunnel_default_routes_restored",
+                    "Новые правила не применились. VPN снова подключён без пользовательских исключений",
                 ),
                 "split_tunnel_stop_failed" => Self::new(
                     "split_tunnel_stop_failed",
@@ -1200,10 +1253,12 @@ impl CommandError {
                     "split_tunnel_address_rule_invalid",
                     "Укажите корректный IPv4-адрес, домен или HTTP(S)-ссылку",
                 ),
-                _ => Self::new(
-                    "split_tunnel_policy_unavailable",
-                    "Настройки split-tunnel временно недоступны",
-                ),
+                _ => Self::from_route_error(&code).unwrap_or_else(|| {
+                    Self::new(
+                        "split_tunnel_policy_unavailable",
+                        "Настройки split-tunnel временно недоступны",
+                    )
+                }),
             },
         }
     }
@@ -1408,18 +1463,26 @@ async fn stop_connection(
         let runtime_cancelled = cancel_desktop_connection_intent(app).await;
         let pending_cancelled = application.signal_start_cancellation();
         let intent_cancelled = runtime_cancelled || pending_cancelled;
-        let result = match application.stop().await {
-            Ok(connection) => Ok(Some(connection)),
-            Err(ApplicationError::Core(CoreError::SavedConnectionUnavailable))
-                if intent_cancelled =>
-            {
-                Ok(None)
-            }
+        let stopped = match application.stop().await {
             Err(error) if repairable_stop_error(&error) => {
                 crate::platform::prepare_tunnel_for_stop(app.clone())
                     .await
                     .map_err(CommandError::from_tunnel)?;
-                application.stop().await.map(Some).map_err(Into::into)
+                application.stop().await
+            }
+            stopped => stopped,
+        };
+        let result = match stopped {
+            Ok(connection) => Ok(Some(connection)),
+            Err(ApplicationError::Core(CoreError::Tunnel(code)))
+                if code == "redundancy_stop_pending" =>
+            {
+                return Ok(Box::pin(application.state()).await.connection);
+            }
+            Err(ApplicationError::Core(CoreError::SavedConnectionUnavailable))
+                if intent_cancelled =>
+            {
+                Ok(None)
             }
             Err(error) => Err(error.into()),
         };
@@ -1474,8 +1537,7 @@ pub(crate) async fn stop_for_shutdown(
     let runtime_cancelled = cancel_desktop_connection_intent(app).await;
     let pending_cancelled = application.signal_start_cancellation();
     let intent_cancelled = runtime_cancelled || pending_cancelled;
-    let state = application.state().await;
-    if !shutdown_requires_stop(&state, intent_cancelled) {
+    if !shutdown_checks_application(application.state(), intent_cancelled).await {
         return Ok(());
     }
 
@@ -1503,7 +1565,16 @@ pub(crate) async fn stop_for_shutdown(
     result
 }
 
-fn shutdown_requires_stop(state: &CoreState, intent_cancelled: bool) -> bool {
+async fn shutdown_checks_application(
+    state: impl std::future::Future<Output = CoreState>,
+    intent_cancelled: bool,
+) -> bool {
+    // On desktop only Application can check both journals under the lifecycle
+    // writer. A quiet projection cannot rule out durable cleanup.
+    if cfg!(desktop) {
+        return true;
+    }
+    let state = state.await;
     intent_cancelled
         || state.connection.is_some()
         || matches!(
@@ -1634,11 +1705,6 @@ async fn prepare_desktop_logout(
                 );
             }
             queue_desktop_tunnel_stopped(app).await;
-            let _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                crate::upload_latest_automatic_diagnostics_for_logout(application, diagnostics),
-            )
-            .await;
         }
         Err(error) => diagnostics.record_named(
             "diagnostics.logout_tunnel_stop_failed",
@@ -1660,6 +1726,10 @@ pub struct AppStateResponse {
     warning: Option<String>,
     metrics: Option<ConnectionMetricsResponse>,
     reserve_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desktop_active_slot: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desktop_tunnel_backend: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -1851,7 +1921,19 @@ impl AppStateResponse {
             warning,
             metrics,
             reserve_state,
+            desktop_active_slot: None,
+            desktop_tunnel_backend: None,
         }
+    }
+
+    fn with_desktop_active_slot(mut self, slot: Option<&'static str>) -> Self {
+        self.desktop_active_slot = slot;
+        self
+    }
+
+    fn with_desktop_tunnel_backend(mut self, backend: Option<&'static str>) -> Self {
+        self.desktop_tunnel_backend = backend;
+        self
     }
 
     fn with_local_stop_pending_cleanup(mut self, confirmed: bool) -> Self {
@@ -1914,6 +1996,140 @@ async fn current_connection_metrics(
 }
 
 #[cfg(not(target_os = "android"))]
+fn desktop_pair_presentation(
+    query: Result<Option<&nelomai_client_tunnel::redundancy::protocol::Snapshot>, ()>,
+) -> (Option<String>, Option<&'static str>, Option<&'static str>) {
+    use nelomai_client_tunnel::redundancy::{session::SessionPhase, Slot};
+    // A failed query is unknown, not proof of an ordinary DLL connection.
+    let snapshot = match query {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => return (None, None, Some("legacy")),
+        Err(()) => return (None, None, None),
+    };
+    if matches!(
+        snapshot.session.phase,
+        SessionPhase::Stopping | SessionPhase::Stopped
+    ) {
+        return (None, None, Some("worker"));
+    }
+    let active = match snapshot.session.active {
+        Slot::A => "A",
+        Slot::B => "B",
+    };
+    let inactive = if snapshot.session.active == Slot::A {
+        1
+    } else {
+        0
+    };
+    let reserve = if snapshot.cleanup_pending
+        || snapshot.retirement_pending
+        || snapshot.standby_failed
+        || !snapshot.session.role_confirmed
+    {
+        "degraded"
+    } else if !snapshot.primary_ready || snapshot.session.phase == SessionPhase::Starting {
+        "warming"
+    } else if !snapshot.session.installed[inactive] {
+        "degraded"
+    } else if snapshot.standby_ready && snapshot.session.committed[inactive] {
+        "ready"
+    } else {
+        "warming"
+    };
+    (
+        Some(reserve.into()),
+        (snapshot.session.phase == SessionPhase::Running).then_some(active),
+        Some("worker"),
+    )
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+#[test]
+fn desktop_pair_ui_uses_exact_active_and_committed_readiness_without_private_payloads() {
+    use nelomai_client_tunnel::redundancy::{
+        protocol::Snapshot, session::SessionState, SessionScope, Slot,
+    };
+    let scope = SessionScope {
+        runtime: nelomai_contracts::RuntimeSlot::Latest,
+        runtime_generation: 1,
+        connection_generation: 1,
+        session_id: "11111111-1111-4111-8111-111111111111".into(),
+    };
+    let mut state = SessionState::new(scope.clone(), Slot::A, 0, 0).unwrap();
+    state.primary_started(&scope).unwrap();
+    let mut snapshot = Snapshot {
+        session: state.snapshot(),
+        leases: [Some("a".into()), None],
+        current_leases: [Some("a".into()), None],
+        standby_failed: false,
+        stalled: false,
+        primary_ready: true,
+        standby_ready: false,
+        cleanup_pending: false,
+        retirement_pending: false,
+        warm_stop_v1: false,
+    };
+    assert_eq!(
+        desktop_pair_presentation(Ok(Some(&snapshot))),
+        (Some("degraded".into()), Some("A"), Some("worker"))
+    );
+    snapshot.session.installed[1] = true;
+    snapshot.session.committed[1] = true;
+    assert_eq!(
+        desktop_pair_presentation(Ok(Some(&snapshot))).0.as_deref(),
+        Some("warming")
+    );
+    snapshot.standby_ready = true;
+    assert_eq!(
+        desktop_pair_presentation(Ok(Some(&snapshot))).0.as_deref(),
+        Some("ready")
+    );
+    snapshot.session.active = Slot::B;
+    assert_eq!(desktop_pair_presentation(Ok(Some(&snapshot))).1, Some("B"));
+    snapshot.session.role_confirmed = false;
+    assert_eq!(
+        desktop_pair_presentation(Ok(Some(&snapshot))).0.as_deref(),
+        Some("degraded")
+    );
+    snapshot.session.phase = nelomai_client_tunnel::redundancy::session::SessionPhase::Stopped;
+    assert_eq!(
+        desktop_pair_presentation(Ok(Some(&snapshot))),
+        (None, None, Some("worker"))
+    );
+    assert_eq!(
+        desktop_pair_presentation(Ok(None)),
+        (None, None, Some("legacy"))
+    );
+    assert_eq!(desktop_pair_presentation(Err(())), (None, None, None));
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+#[test]
+fn desktop_pair_backend_wire_omits_unknown_and_distinguishes_legacy_from_worker() {
+    for backend in [None, Some("legacy"), Some("worker")] {
+        let response = AppStateResponse::new(
+            CoreState {
+                phase: Phase::Connected,
+                connection: None,
+            },
+            None,
+            None,
+            nelomai_client_core::ConnectionIntentStatus::None,
+            None,
+            None,
+        )
+        .with_desktop_tunnel_backend(backend);
+        let json = serde_json::to_value(response).unwrap();
+        assert_eq!(
+            json.get("desktopTunnelBackend")
+                .and_then(|value| value.as_str()),
+            backend
+        );
+        assert!(backend.is_some() || json.get("desktopTunnelBackend").is_none());
+    }
+}
+
+#[cfg(not(target_os = "android"))]
 async fn current_connection_intent(
     app: &AppHandle,
     _status_unavailable_fallback: nelomai_client_core::ConnectionIntentStatus,
@@ -1922,13 +2138,57 @@ async fn current_connection_intent(
     Option<i64>,
     Option<String>,
 ) {
-    use tauri::Manager;
+    let (status, retry, reserve, _, _) =
+        current_connection_projection(app, _status_unavailable_fallback).await;
+    (status, retry, reserve)
+}
 
-    let snapshot = app
-        .state::<Arc<crate::connection_intent::DesktopConnectionIntent>>()
-        .snapshot()
+async fn current_connection_projection(
+    app: &AppHandle,
+    fallback: nelomai_client_core::ConnectionIntentStatus,
+) -> (
+    nelomai_client_core::ConnectionIntentStatus,
+    Option<i64>,
+    Option<String>,
+    Option<&'static str>,
+    Option<&'static str>,
+) {
+    #[cfg(target_os = "android")]
+    {
+        let (status, retry, reserve) = current_connection_intent(app, fallback).await;
+        (status, retry, reserve, None, None)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = fallback;
+        use tauri::Manager;
+
+        let snapshot = app
+            .state::<Arc<crate::connection_intent::DesktopConnectionIntent>>()
+            .snapshot()
+            .await;
+        let application = app.state::<Arc<NativeApplication>>();
+        let pair = tokio::time::timeout(
+            Duration::from_secs(2),
+            application.desktop_redundancy_status(),
+        )
         .await;
-    (snapshot.status, snapshot.next_retry_at_unix, None)
+        let pair = pair
+            .map_err(|_| ())
+            .and_then(|result| result.map_err(|_| ()));
+        let (reserve, active, backend) = desktop_pair_presentation(
+            pair.as_ref()
+                .map(|snapshot| snapshot.as_ref())
+                .map_err(|_| ()),
+        );
+        (
+            snapshot.status,
+            snapshot.next_retry_at_unix,
+            reserve,
+            active,
+            backend,
+        )
+    }
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -2202,8 +2462,13 @@ pub async fn app_state(
                 let current_metrics =
                     current_connection_metrics(&metrics, metrics_context.as_ref()).await;
                 let status_unavailable_fallback = android_status_unavailable_fallback();
-                let (intent_status, next_retry_at_unix, reserve_state) =
-                    current_connection_intent(&app, status_unavailable_fallback).await;
+                let (
+                    intent_status,
+                    next_retry_at_unix,
+                    reserve_state,
+                    desktop_active_slot,
+                    desktop_backend,
+                ) = current_connection_projection(&app, status_unavailable_fallback).await;
                 let local_cleanup = application.local_stop_pending_cleanup().await;
                 Ok(AppStateResponse::new(
                     state,
@@ -2213,6 +2478,8 @@ pub async fn app_state(
                     next_retry_at_unix,
                     reserve_state,
                 )
+                .with_desktop_active_slot(desktop_active_slot)
+                .with_desktop_tunnel_backend(desktop_backend)
                 .with_local_stop_pending_cleanup(local_cleanup))
             }
         }),
@@ -2803,8 +3070,8 @@ pub(crate) async fn quick_toggle(
     let metrics = app.state::<Arc<ConnectionMetricsTracker>>();
     let metrics_context = application.connection_metrics_context().await;
     let current_metrics = current_connection_metrics(&metrics, metrics_context.as_ref()).await;
-    let (intent_status, next_retry_at_unix, reserve_state) =
-        current_connection_intent(app, nelomai_client_core::ConnectionIntentStatus::Recovering)
+    let (intent_status, next_retry_at_unix, reserve_state, desktop_active_slot, desktop_backend) =
+        current_connection_projection(app, nelomai_client_core::ConnectionIntentStatus::Recovering)
             .await;
     #[cfg(not(target_os = "android"))]
     let local_cleanup = application.local_stop_pending_cleanup().await;
@@ -2821,6 +3088,8 @@ pub(crate) async fn quick_toggle(
         next_retry_at_unix,
         reserve_state,
     )
+    .with_desktop_active_slot(desktop_active_slot)
+    .with_desktop_tunnel_backend(desktop_backend)
     .with_local_stop_pending_cleanup(local_cleanup))
 }
 
@@ -2834,12 +3103,10 @@ pub async fn app_login(
     updater: State<'_, Arc<NativeUpdater>>,
     request: LoginCommandRequest,
 ) -> Result<Bootstrap, CommandError> {
-    // First Login has no bootstrap binding for state polling to report EOF.
-    // Preserve auth fencing; only retire the result when the owner channel closes.
-    runtime_state_if_channel_open(
+    let response = route_runtime_login(
         || application.runtime_channel_closed(),
         Box::pin(async {
-            let response = application
+            application
                 .login(
                     LoginParameters {
                         login: request.login,
@@ -2849,68 +3116,94 @@ pub async fn app_login(
                     now_unix(),
                 )
                 .await
-                .map_err(|error| diagnose_sign_in_failure(error, &diagnostics))?;
-            #[cfg(target_os = "android")]
+                .inspect_err(|error| record_sign_in_failure(error, &diagnostics))
+        }),
+        async {
+            #[cfg(any(target_os = "android", desktop))]
             {
                 let owner =
                     app.state::<Arc<nelomai_client_container::ipc::PrivateRuntimeAuthClient>>();
+                let ready = app
+                    .state::<Arc<crate::runtime_startup::RuntimeStartup>>()
+                    .ensure_ready(crate::runtime_startup::request_ready(&owner, &diagnostics))
+                    .await;
+                #[cfg(target_os = "android")]
                 observe_private_auth_result(
-                    app.state::<Arc<crate::runtime_startup::RuntimeStartup>>()
-                        .ensure_ready(crate::runtime_startup::request_ready(&owner, &diagnostics))
-                        .await,
+                    ready,
                     &diagnostics,
                     SupportAuthStage::SignInRuntimeReady,
-                )
-                .map_err(|_| CommandError::from_core(CoreError::AuthRecoveryRequired))?;
+                )?;
+                #[cfg(not(target_os = "android"))]
+                ready?;
             }
-            #[cfg(desktop)]
-            diagnostics.set_automatic_device(&response.device.id);
-            #[cfg(not(target_os = "android"))]
-            let _ = app.tunnel_android().clear_background();
-            #[cfg(target_os = "android")]
-            let (quick_clear_ticket, quick_plan_result) = ANDROID_UI_START_STOP_COORDINATOR
-                .dispatch_projected_clear(|| app.tunnel_android().clear_quick_plan());
-            #[cfg(not(target_os = "android"))]
-            let quick_plan_result = app.tunnel_android().clear_quick_plan();
-            #[cfg(target_os = "android")]
-            if quick_plan_result.is_ok() {
-                ANDROID_UI_START_STOP_COORDINATOR.commit_projected_action(
-                    quick_clear_ticket,
-                    &ANDROID_DESIRED_ACTIVE_PROJECTION,
-                    false,
-                );
-            } else {
-                ANDROID_UI_START_STOP_COORDINATOR.finish_projected_action(quick_clear_ticket);
-            }
-            #[cfg(not(target_os = "android"))]
-            let _ = quick_plan_result;
-            Box::pin(provision_android_background_resilient(
-                app.clone(),
-                application.inner().clone(),
-                diagnostics.inner().clone(),
-                response.clone(),
-            ))
-            .await;
-            schedule_startup_split_tunnel_refresh(
-                app.clone(),
-                application.inner().clone(),
-                diagnostics.inner().clone(),
-                split_tunnel_scheduler.inner().clone(),
-                response.clone(),
-            );
-            observe_and_schedule_update(
-                application.inner().clone(),
-                updater.inner().clone(),
-                &response,
-            );
-            schedule_push_registration(
-                app,
-                application.inner().clone(),
-                push_registration_scheduler.inner().clone(),
-            );
-            Ok(response)
-        }),
+            Ok(())
+        },
     )
+    .await?;
+    #[cfg(desktop)]
+    diagnostics.set_automatic_device(&response.device.id);
+    #[cfg(not(target_os = "android"))]
+    let _ = app.tunnel_android().clear_background();
+    #[cfg(target_os = "android")]
+    let (quick_clear_ticket, quick_plan_result) = ANDROID_UI_START_STOP_COORDINATOR
+        .dispatch_projected_clear(|| app.tunnel_android().clear_quick_plan());
+    #[cfg(not(target_os = "android"))]
+    let quick_plan_result = app.tunnel_android().clear_quick_plan();
+    #[cfg(target_os = "android")]
+    if quick_plan_result.is_ok() {
+        ANDROID_UI_START_STOP_COORDINATOR.commit_projected_action(
+            quick_clear_ticket,
+            &ANDROID_DESIRED_ACTIVE_PROJECTION,
+            false,
+        );
+    } else {
+        ANDROID_UI_START_STOP_COORDINATOR.finish_projected_action(quick_clear_ticket);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = quick_plan_result;
+    Box::pin(provision_android_background_resilient(
+        app.clone(),
+        application.inner().clone(),
+        diagnostics.inner().clone(),
+        response.clone(),
+    ))
+    .await;
+    Box::pin(schedule_startup_split_tunnel_refresh(
+        app.clone(),
+        application.inner().clone(),
+        diagnostics.inner().clone(),
+        split_tunnel_scheduler.inner().clone(),
+        response.clone(),
+    ))
+    .await;
+    observe_and_schedule_update(
+        application.inner().clone(),
+        updater.inner().clone(),
+        &response,
+    );
+    schedule_push_registration(
+        app,
+        application.inner().clone(),
+        push_registration_scheduler.inner().clone(),
+    );
+    if application.runtime_channel_closed() {
+        return Err(runtime_channel_closed_error());
+    }
+    Ok(response)
+}
+
+async fn route_runtime_login<T>(
+    is_closed: impl Fn() -> bool,
+    login: impl std::future::Future<Output = Result<T, ApplicationError>>,
+    ready: impl std::future::Future<Output = Result<(), nelomai_client_container::ipc::PrivateError>>,
+) -> Result<T, CommandError> {
+    runtime_state_if_channel_open(is_closed, async {
+        let response = login.await.map_err(CommandError::from)?;
+        ready
+            .await
+            .map_err(|_| CommandError::from_core(CoreError::AuthRecoveryRequired))?;
+        Ok(response)
+    })
     .await
 }
 
@@ -2965,13 +3258,14 @@ pub async fn app_bootstrap(
     );
     #[cfg(desktop)]
     diagnostics.set_automatic_device(&response.device.id);
-    schedule_startup_split_tunnel_refresh(
+    Box::pin(schedule_startup_split_tunnel_refresh(
         app.clone(),
         application.inner().clone(),
         diagnostics.inner().clone(),
         split_tunnel_scheduler.inner().clone(),
         response.clone(),
-    );
+    ))
+    .await;
     schedule_android_background_provision(
         app.clone(),
         application.inner().clone(),
@@ -3238,6 +3532,8 @@ pub async fn app_unbind_peer(
         .unbind_peer()
         .await
         .map_err(CommandError::from)?;
+    #[cfg(not(target_os = "android"))]
+    cancel_desktop_connection_intent(&app).await;
     #[cfg(target_os = "android")]
     let (quick_clear_ticket, quick_plan_result) = ANDROID_UI_START_STOP_COORDINATOR
         .dispatch_projected_clear(|| app.tunnel_android().clear_quick_plan());
@@ -3874,7 +4170,7 @@ pub async fn app_wake_connection_intent(app: AppHandle) -> Result<(), CommandErr
 pub async fn app_pin_stray(
     application: State<'_, Arc<NativeApplication>>,
 ) -> Result<Connection, CommandError> {
-    application.pin_stray().await.map_err(Into::into)
+    Box::pin(application.pin_stray()).await.map_err(Into::into)
 }
 
 #[tauri::command]
@@ -3882,8 +4178,7 @@ pub async fn app_unpin_stray(
     application: State<'_, Arc<NativeApplication>>,
     request: LeaseCommandRequest,
 ) -> Result<Connection, CommandError> {
-    application
-        .unpin_stray(&request.lease_id, now_unix())
+    Box::pin(application.unpin_stray(&request.lease_id, now_unix()))
         .await
         .map_err(Into::into)
 }
@@ -3931,6 +4226,7 @@ pub async fn app_send_diagnostics(
                 "Не удалось подготовить диагностический отчёт",
             )
         })?;
+    let upload_started = Instant::now();
     match application.upload_diagnostics(&report).await {
         Ok(response) => {
             diagnostics.record_named(
@@ -3942,15 +4238,85 @@ pub async fn app_send_diagnostics(
             Ok(response)
         }
         Err(error) => {
-            diagnostics.record_named(
-                "diagnostics.upload_failed",
-                None,
-                None,
-                Some("upload_failed"),
+            record_manual_diagnostics_failure(
+                &diagnostics,
+                &error,
+                upload_started.elapsed().as_millis().min(u64::MAX as u128) as u64,
             );
             Err(error.into())
         }
     }
+}
+
+fn record_manual_diagnostics_failure(
+    diagnostics: &AppDiagnostics,
+    error: &ApplicationError,
+    duration_ms: u64,
+) {
+    let candidate = match error {
+        ApplicationError::Api(CoreApiError::Rejected { code, .. })
+        | ApplicationError::Core(CoreError::Api(CoreApiError::Rejected { code, .. })) => {
+            Some(code.as_str())
+        }
+        ApplicationError::Api(CoreApiError::Unauthorized)
+        | ApplicationError::Core(CoreError::SignedOut) => Some("signed_out"),
+        ApplicationError::Api(CoreApiError::AccessExpired)
+        | ApplicationError::Core(CoreError::AccessExpired) => Some("access_expired"),
+        _ => None,
+    };
+    // Application-level failures may carry server strings: admit exact local
+    // diagnostic codes and a bounded HTTP status, never arbitrary error text.
+    let code = candidate
+        .filter(|code| {
+            matches!(
+                *code,
+                "signed_out"
+                    | "access_expired"
+                    | "diagnostics_timeout"
+                    | "diagnostics_connect_failed"
+                    | "diagnostics_response_decode_failed"
+                    | "diagnostics_body_failed"
+                    | "diagnostics_transport_failed"
+                    | "diagnostics_invalid_request"
+            ) || code.strip_prefix("diagnostics_http_").is_some_and(|s| {
+                s.len() == 3
+                    && s.bytes().all(|c| c.is_ascii_digit())
+                    && s.parse::<u16>()
+                        .is_ok_and(|status| (100..=599).contains(&status))
+            })
+        })
+        .unwrap_or("diagnostics_upload_failed");
+    diagnostics.record_timed_named(
+        "diagnostics.upload_failed",
+        None,
+        None,
+        Some(code),
+        Duration::from_millis(duration_ms),
+    );
+}
+#[test]
+fn manual_diagnostics_failure_keeps_safe_reason_and_duration_without_private_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let diagnostics = AppDiagnostics::new(
+        dir.path().into(),
+        crate::resource_usage::ResourceSnapshot::capture_for_test(),
+    )
+    .unwrap();
+    let error = ApplicationError::Api(CoreApiError::Rejected {
+        code: "diagnostics_connect_failed".into(),
+        message: "https://user:secret@private/diagnostics bearer-private".into(),
+        retry_after_seconds: None,
+    });
+    record_manual_diagnostics_failure(&diagnostics, &error, 7004);
+    let text = std::fs::read_to_string(dir.path().join("application.jsonl")).unwrap();
+    let event = text
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|e| e["kind"] == "diagnostics.upload_failed")
+        .unwrap();
+    assert_eq!(event["code"], "diagnostics_connect_failed");
+    assert_eq!(event["duration_ms"], 7004);
+    assert!(!text.contains("secret") && !text.contains("bearer-private"));
 }
 
 fn stable_diagnostics_connection_lease(
@@ -4207,18 +4573,25 @@ pub struct SplitTunnelStateResponse {
     mandatory_excluded_packages: Vec<String>,
     suggested_name_fragments: Vec<String>,
     selected_packages: Vec<String>,
-    address_rules: Vec<SplitTunnelAddressRuleResponse>,
+    address_rules: Vec<SplitTunnelAddressRule>,
     warning: Option<String>,
     capabilities: SplitTunnelCapabilitiesResponse,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SplitTunnelAddressRuleResponse {
-    id: i64,
-    scope: &'static str,
-    kind: &'static str,
-    value: String,
+pub struct SavedAddressRulesResponse {
+    state: SplitTunnelStateResponse,
+    apply_issue: Option<CommandError>,
+}
+
+impl SavedAddressRulesResponse {
+    fn new(saved: SavedSplitTunnelAddressRules, capabilities: TunnelCapabilities) -> Self {
+        Self {
+            state: split_tunnel_state_response(Some(saved.policy), capabilities, saved.warning),
+            apply_issue: saved.apply_issue.map(CommandError::from_core),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -4281,10 +4654,19 @@ pub async fn app_split_tunnel_state(
     application: State<'_, Arc<NativeApplication>>,
     split_tunnel_scheduler: State<'_, Arc<SplitTunnelScheduler>>,
 ) -> Result<SplitTunnelStateResponse, CommandError> {
-    let _ = split_tunnel_scheduler
-        .synchronize(&application, false)
-        .await;
-    split_tunnel_state(&application).await
+    runtime_state_if_channel_open(|| application.runtime_channel_closed(), async {
+        if cfg!(windows) {
+            let epoch = application.start_cancellation_epoch();
+            split_tunnel_scheduler.wait_for_startup_sync().await;
+            application.check_start_cancellation(epoch)?;
+        }
+        #[cfg(target_os = "android")]
+        let _ = split_tunnel_scheduler
+            .synchronize(&application, false)
+            .await;
+        split_tunnel_state(&application).await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -4341,18 +4723,20 @@ pub async fn app_split_tunnel_refresh(
 pub async fn app_split_tunnel_add_address_rule(
     application: State<'_, Arc<NativeApplication>>,
     request: SplitTunnelAddressRuleRequest,
-) -> Result<SplitTunnelStateResponse, CommandError> {
-    application
-        .add_split_tunnel_address_rule(
-            &SplitTunnelAddressRuleUpdate {
-                value: request.value,
-                scope: request.scope,
-            },
-            now_unix(),
-        )
-        .await
-        .map_err(CommandError::from)?;
-    split_tunnel_state(&application).await
+) -> Result<SavedAddressRulesResponse, CommandError> {
+    let request = SplitTunnelAddressRuleUpdate {
+        value: request.value,
+        scope: request.scope,
+    };
+    runtime_state_if_channel_open(|| application.runtime_channel_closed(), async {
+        let capabilities = application.split_tunnel_capabilities().await?;
+        application
+            .add_split_tunnel_address_rule(&request, now_unix())
+            .await
+            .map(|saved| SavedAddressRulesResponse::new(saved, capabilities))
+            .map_err(Into::into)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -4360,12 +4744,16 @@ pub async fn app_split_tunnel_remove_address_rule(
     application: State<'_, Arc<NativeApplication>>,
     rule_id: i64,
     scope: SplitTunnelAddressRuleScope,
-) -> Result<SplitTunnelStateResponse, CommandError> {
-    application
-        .remove_split_tunnel_address_rule(rule_id, scope, now_unix())
-        .await
-        .map_err(CommandError::from)?;
-    split_tunnel_state(&application).await
+) -> Result<SavedAddressRulesResponse, CommandError> {
+    runtime_state_if_channel_open(|| application.runtime_channel_closed(), async {
+        let capabilities = application.split_tunnel_capabilities().await?;
+        application
+            .remove_split_tunnel_address_rule(rule_id, scope, now_unix())
+            .await
+            .map(|saved| SavedAddressRulesResponse::new(saved, capabilities))
+            .map_err(Into::into)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -4530,15 +4918,26 @@ fn schedule_push_registration(
 async fn split_tunnel_state(
     application: &NativeApplication,
 ) -> Result<SplitTunnelStateResponse, CommandError> {
+    let epoch = application.start_cancellation_epoch();
     let capabilities = application
         .split_tunnel_capabilities()
         .await
         .map_err(CommandError::from)?;
     let warning = application.split_tunnel_warning().await;
     let policy = application
-        .cached_split_tunnel_policy()
+        .saved_split_tunnel_policy()
+        .await
         .map_err(CommandError::from)?;
-    Ok(match policy {
+    application.check_start_cancellation(epoch)?;
+    Ok(split_tunnel_state_response(policy, capabilities, warning))
+}
+
+fn split_tunnel_state_response(
+    policy: Option<SplitTunnelPolicy>,
+    capabilities: TunnelCapabilities,
+    warning: Option<String>,
+) -> SplitTunnelStateResponse {
+    match policy {
         Some(policy) => SplitTunnelStateResponse {
             available: true,
             enabled: policy.enabled,
@@ -4547,22 +4946,7 @@ async fn split_tunnel_state(
             mandatory_excluded_packages: policy.mandatory_excluded_packages,
             suggested_name_fragments: policy.suggested_name_fragments,
             selected_packages: policy.selected_packages,
-            address_rules: policy
-                .address_rules
-                .into_iter()
-                .map(|rule| SplitTunnelAddressRuleResponse {
-                    id: rule.id,
-                    scope: match rule.scope {
-                        SplitTunnelAddressRuleScope::ThisDevice => "this_device",
-                        SplitTunnelAddressRuleScope::AllDevices => "all_devices",
-                    },
-                    kind: match rule.kind {
-                        nelomai_contracts::SplitTunnelAddressRuleKind::Ipv4 => "ipv4",
-                        nelomai_contracts::SplitTunnelAddressRuleKind::Domain => "domain",
-                    },
-                    value: rule.value,
-                })
-                .collect(),
+            address_rules: policy.address_rules,
             warning,
             capabilities: capabilities.into(),
         },
@@ -4578,7 +4962,7 @@ async fn split_tunnel_state(
             warning,
             capabilities: capabilities.into(),
         },
-    })
+    }
 }
 
 impl From<TunnelCapabilities> for SplitTunnelCapabilitiesResponse {
@@ -4629,14 +5013,33 @@ fn refresh_installed_applications(
         .collect())
 }
 
-fn schedule_startup_split_tunnel_refresh(
+#[cfg(target_os = "macos")]
+async fn schedule_startup_split_tunnel_refresh(
+    _: AppHandle,
+    _: Arc<NativeApplication>,
+    _: Arc<AppDiagnostics>,
+    scheduler: Arc<SplitTunnelScheduler>,
+    _: Bootstrap,
+) {
+    // The background worker uses the same wake and native admission for a
+    // bootstrap refresh as for a periodic refresh, including its wake retry.
+    scheduler.startup_refresh.notify_one();
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn schedule_startup_split_tunnel_refresh(
     app: AppHandle,
     application: Arc<NativeApplication>,
     diagnostics: Arc<AppDiagnostics>,
     scheduler: Arc<SplitTunnelScheduler>,
     bootstrap: Bootstrap,
 ) {
-    tauri::async_runtime::spawn(async move {
+    let wait_for_initial_policy = cfg!(windows)
+        && application
+            .cached_split_tunnel_policy()
+            .is_ok_and(|policy| policy.is_none());
+    let sync_scheduler = scheduler.clone();
+    let sync = async move {
         #[cfg(target_os = "android")]
         {
             diagnostics.record_named("startup.application_inventory.scheduled", None, None, None);
@@ -4687,7 +5090,7 @@ fn schedule_startup_split_tunnel_refresh(
         }
         #[cfg(not(target_os = "android"))]
         let _ = (&app, &diagnostics, &bootstrap);
-        let synchronized = scheduler.synchronize(&application, false).await;
+        let synchronized = sync_scheduler.synchronize(&application, false).await;
         #[cfg(target_os = "android")]
         if synchronized.is_ok() {
             // A first login may have prepared a fallback before policy and
@@ -4704,7 +5107,10 @@ fn schedule_startup_split_tunnel_refresh(
         }
         #[cfg(not(target_os = "android"))]
         let _ = synchronized;
-    });
+    };
+    scheduler
+        .schedule_startup_sync(wait_for_initial_policy, sync)
+        .await;
 }
 
 pub(crate) async fn refresh_installed_applications_before_start(
@@ -4713,6 +5119,13 @@ pub(crate) async fn refresh_installed_applications_before_start(
     layer: Layer,
     route_mode: RouteMode,
 ) -> Result<(), ApplicationError> {
+    if cfg!(windows) {
+        let epoch = application.start_cancellation_epoch();
+        app.state::<Arc<SplitTunnelScheduler>>()
+            .wait_for_startup_sync()
+            .await;
+        application.check_start_cancellation(epoch)?;
+    }
     let capabilities = application.split_tunnel_capabilities().await?;
     let policy = application.cached_split_tunnel_policy()?;
     let inventory_required = capabilities.application_split_tunnel
@@ -5240,6 +5653,244 @@ mod tests {
     }
     use super::*;
     use nelomai_contracts::{ApiVersion, LeaseStatus, PeerBinding};
+
+    #[tokio::test]
+    async fn login_owner_eof_is_not_an_account_recovery_request() {
+        use nelomai_client_container::{host::HostRequestV1, ipc::PrivateError};
+        use nelomai_client_core::RuntimeAuthProvider;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+        // Closed before dispatch, EOF during password Login, EOF at the
+        // subsequent ready admission. Both IPC waits use the real client.
+        for stage in 0..3 {
+            let (owner, mut peer) = crate::runtime_control::tests::private_peer();
+            let disconnect = tokio::spawn(async move {
+                if stage != 0 {
+                    peer.read_u8().await.unwrap();
+                }
+                drop(peer);
+            });
+            if stage == 0 {
+                tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                    while !owner.is_channel_closed() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            let logins = AtomicUsize::new(0);
+            let admissions = AtomicUsize::new(0);
+            let result = route_runtime_login(
+                || owner.is_channel_closed(),
+                async {
+                    logins.fetch_add(1, Ordering::SeqCst);
+                    if stage == 2 {
+                        return Ok(42);
+                    } // Isolate EOF in post-login admission.
+                    owner
+                        .login(nelomai_client_api::RuntimeLogin {
+                            login: "synthetic".into(),
+                            password: "synthetic".into(),
+                            device_name: "synthetic".into(),
+                        })
+                        .await
+                        .map(|_| 42)
+                        .map_err(ApplicationError::Core)
+                },
+                async {
+                    admissions.fetch_add(1, Ordering::SeqCst);
+                    match owner.owner_request(HostRequestV1::RuntimeReady).await? {
+                        nelomai_client_container::host::HostResponseV1::Done => Ok(()),
+                        _ => Err(PrivateError::Protocol),
+                    }
+                },
+            )
+            .await;
+            disconnect.await.unwrap();
+            assert_eq!(
+                result.unwrap_err().code(),
+                "runtime_channel_closed",
+                "stage {stage}"
+            );
+            assert_eq!(logins.load(Ordering::SeqCst), usize::from(stage != 0));
+            assert_eq!(admissions.load(Ordering::SeqCst), usize::from(stage == 2));
+        }
+    }
+
+    #[tokio::test]
+    async fn login_account_rejection_keeps_its_code_and_does_not_run_ready_admission() {
+        use nelomai_client_container::ipc::{
+            read_frame, write_frame, AuthRequestV1, AuthResponseV1, FrameV1, MessageV1,
+        };
+        use nelomai_client_core::RuntimeAuthProvider;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (owner, mut peer) = crate::runtime_control::tests::private_peer();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let shutdown = release.clone();
+        let server = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+            let state = read_frame(&mut peer, deadline).await.unwrap();
+            assert!(matches!(
+                state.message,
+                MessageV1::Request(AuthRequestV1::State)
+            ));
+            write_frame(
+                &mut peer,
+                FrameV1::new(
+                    state.id,
+                    MessageV1::Response(AuthResponseV1::State {
+                        stamp: serde_json::from_value(
+                            serde_json::json!({"epoch":1,"family":"synthetic","identity":null}),
+                        )
+                        .unwrap(),
+                        state: nelomai_client_api::RuntimeAuthState::LoggedOut,
+                    }),
+                ),
+                deadline,
+            )
+            .await
+            .unwrap();
+            let login = read_frame(&mut peer, deadline).await.unwrap();
+            assert!(matches!(
+                login.message,
+                MessageV1::Request(AuthRequestV1::Login {
+                    supports_login_rejection: true,
+                    ..
+                })
+            ));
+            write_frame(
+                &mut peer,
+                FrameV1::new(
+                    login.id,
+                    MessageV1::Response(AuthResponseV1::LoginRejected {
+                        reason: nelomai_client_api::LoginRejection::InvalidCredentials,
+                    }),
+                ),
+                deadline,
+            )
+            .await
+            .unwrap();
+            shutdown.notified().await;
+        });
+        let admitted = AtomicBool::new(false);
+        let result = route_runtime_login(
+            || owner.is_channel_closed(),
+            async {
+                owner
+                    .login(nelomai_client_api::RuntimeLogin {
+                        login: "synthetic".into(),
+                        password: "synthetic".into(),
+                        device_name: "synthetic".into(),
+                    })
+                    .await
+                    .map_err(ApplicationError::Core)
+            },
+            async {
+                admitted.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().code(), "invalid_credentials");
+        assert!(!owner.is_channel_closed());
+        assert!(!admitted.load(Ordering::SeqCst));
+        release.notify_one();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bootstrap_owner_eof_is_not_an_account_recovery_request() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncReadExt;
+        let (owner, mut peer) = crate::runtime_control::tests::private_peer();
+        let directory = tempfile::tempdir().unwrap();
+        let diagnostics = AppDiagnostics::new(
+            directory.path().join("diagnostics"),
+            crate::resource_usage::ResourceSnapshot::capture_for_test(),
+        )
+        .unwrap();
+        let launched = Arc::new(AtomicBool::new(false));
+        let count = launched.clone();
+        let startup = crate::runtime_startup::RuntimeStartup::new(move || {
+            count.store(true, Ordering::SeqCst);
+        });
+        let disconnect = tokio::spawn(async move {
+            peer.read_u8().await.unwrap();
+            drop(peer);
+        });
+        let polled = AtomicBool::new(false);
+        let result = route_runtime_bootstrap(&owner, &startup, &diagnostics, async {
+            polled.store(true, Ordering::SeqCst);
+            Ok::<_, CommandError>(42)
+        })
+        .await;
+        disconnect.await.unwrap();
+        assert_eq!(result.unwrap_err().code, "runtime_channel_closed");
+        assert!(!launched.load(Ordering::SeqCst));
+        assert!(!polled.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_preserves_account_errors_only_while_owner_channel_is_open() {
+        use nelomai_client_container::ipc::{
+            read_frame, write_frame, AuthResponseV1, FrameV1, MessageV1,
+        };
+        use nelomai_client_core::RuntimeAuthProvider;
+        for close_after_ready in [false, true] {
+            let (owner, mut peer) = crate::runtime_control::tests::private_peer();
+            let directory = tempfile::tempdir().unwrap();
+            let diagnostics = AppDiagnostics::new(
+                directory.path().join("diagnostics"),
+                crate::resource_usage::ResourceSnapshot::capture_for_test(),
+            )
+            .unwrap();
+            let release = Arc::new(tokio::sync::Notify::new());
+            let shutdown = release.clone();
+            let server = tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+                let request = read_frame(&mut peer, deadline).await.unwrap();
+                write_frame(
+                    &mut peer,
+                    FrameV1::new(
+                        request.id,
+                        MessageV1::Response(AuthResponseV1::Owner {
+                            response: nelomai_client_container::host::HostResponseV1::Done,
+                        }),
+                    ),
+                    deadline,
+                )
+                .await
+                .unwrap();
+                shutdown.notified().await;
+            });
+            let startup = crate::runtime_startup::RuntimeStartup::new(|| {});
+            let result = route_runtime_bootstrap(&owner, &startup, &diagnostics, async {
+                if close_after_ready {
+                    release.notify_one();
+                    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                        while !owner.is_channel_closed() {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                }
+                Err::<(), _>(CommandError::from_core(CoreError::AuthRecoveryRequired))
+            })
+            .await;
+            assert_eq!(
+                result.unwrap_err().code,
+                if close_after_ready {
+                    "runtime_channel_closed"
+                } else {
+                    "auth_recovery_required"
+                }
+            );
+            release.notify_one();
+            server.await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn nlm071_state_command_rejects_closed_owner_before_and_after_polling() {
@@ -5926,15 +6577,30 @@ mod tests {
         assert_eq!(value["nextRetryAtUnix"], 42);
     }
 
-    #[test]
-    fn shutdown_stops_a_blocked_connection_even_after_core_enters_error() {
-        assert!(shutdown_requires_stop(
-            &CoreState {
+    #[tokio::test]
+    async fn shutdown_stops_a_blocked_connection_even_after_core_enters_error() {
+        let state = async {
+            CoreState {
                 phase: Phase::Error,
                 connection: None,
-            },
-            true,
-        ));
+            }
+        };
+        assert!(shutdown_checks_application(state, true).await);
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn desktop_shutdown_checks_durable_work_without_a_visible_connection() {
+        let mut state_polled = false;
+        let state = async {
+            state_polled = true;
+            CoreState {
+                phase: Phase::Ready,
+                connection: None,
+            }
+        };
+        assert!(shutdown_checks_application(state, false).await);
+        assert!(!state_polled);
     }
 
     #[test]
@@ -6024,6 +6690,16 @@ mod tests {
         }
         let route_error = ApplicationError::Core(CoreError::Tunnel("route_conflict".to_string()));
         assert!(!repairable_stop_error(&route_error));
+    }
+
+    #[test]
+    fn dispatcher_cleanup_pending_keeps_its_error_without_repair() {
+        let error = ApplicationError::Core(CoreError::Tunnel("dispatcher_recovery_pending".into()));
+        assert!(!repairable_stop_error(&error));
+        assert_eq!(
+            CommandError::from(error).code(),
+            "dispatcher_recovery_pending"
+        );
     }
 
     #[test]
@@ -7323,6 +7999,7 @@ mod tests {
         Connection {
             lease_id: lease_id.to_string(),
             session_id: None,
+            async_stop_v1: false,
             pool_id: None,
             layer: Layer::Stray,
             transport_protocol: Default::default(),
@@ -7563,3 +8240,36 @@ mod tests {
 #[cfg(any(test, target_os = "android"))]
 #[path = "ipc_stack_budget.rs"]
 mod ipc_stack_budget;
+
+#[test]
+fn manual_diagnostics_failure_never_logs_unrecognised_server_codes() {
+    for code in [
+        "bearer-private",
+        "diagnostics_http_500\nsecret",
+        "diagnostics_http_999",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let diagnostics = AppDiagnostics::new(
+            dir.path().into(),
+            crate::resource_usage::ResourceSnapshot::capture_for_test(),
+        )
+        .unwrap();
+        record_manual_diagnostics_failure(
+            &diagnostics,
+            &ApplicationError::Api(CoreApiError::Rejected {
+                code: code.into(),
+                message: "secret".into(),
+                retry_after_seconds: None,
+            }),
+            42,
+        );
+        let text = std::fs::read_to_string(dir.path().join("application.jsonl")).unwrap();
+        assert!(!text.contains("secret") && !text.contains("bearer-private"));
+        let event = text
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|e| e["kind"] == "diagnostics.upload_failed")
+            .unwrap();
+        assert_eq!(event["code"], "diagnostics_upload_failed");
+    }
+}

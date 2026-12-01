@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 
+import yaml
+
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 
@@ -25,6 +27,506 @@ def assert_amneziawg_go_workflow_revision(workflow: str, label: str) -> None:
     checked_revision = re.search(r"[a-f0-9]{40}", workflow.split(marker, 1)[1][:256])
     if checked_revision is None or checked_revision.group(0) != AMNEZIAWG_GO_REVISION:
         raise RuntimeError(f"{label} uses another AmneziaWG Go revision")
+
+
+def assert_windows_defender_preflight_routing(intent: str, commands: str) -> None:
+    """Structural wiring check; native execution remains a separate VM gate."""
+    intent = re.sub(r"\s+", "", re.sub(r"//[^\n]*", "", intent))
+    commands = re.sub(r"\s+", "", re.sub(r"//[^\n]*", "", commands))
+    attempt = intent.split("asyncfnrun_attempt(", 1)[1].split("asyncfnresolve_initial_desktop_start(", 1)[0]
+    preflight = intent.split("asyncfnrun_initial_desktop_preflight(", 1)[1].split("asyncfnabandon_initial_intent_for_legacy(", 1)[0]
+    saved = commands.split("pubasyncfnapp_start_saved_stray(", 1)[1].split("#[tauri::command]", 1)[0]
+    if not (
+        "state.initial_preflight.clone(),state.reserve_requested," in attempt
+        and ".run_initial_desktop_preflight(&options,&initial_preflight,reserve_requested,"
+            "start_admission,)" in attempt
+        and "preflight:&InitialDesktopPreflight,reserve_requested:bool," in preflight
+        and preflight.count("ensure_defender_ready_for_awg(") == 1
+        and "#[cfg(windows)]ifoptions.layer==nelomai_contracts::Layer::Stray"
+            "&&!desktop_reserve_eligible(options,reserve_requested){"
+            "crate::commands::ensure_defender_ready_for_awg(&self.diagnostics).await?;}" in preflight
+        and "#[cfg(windows)]ensure_defender_ready_for_awg(&diagnostics).await?;" in saved
+    ):
+        raise RuntimeError("Windows Defender preflight must follow captured reserve routing and retain saved-Stray guard")
+
+
+def assert_windows_manual_member_file_gate(workflow: dict) -> None:
+    """Keep ordinary failure and explicit native execution authoritative."""
+    def execution_job(value):
+        # Display labels are not execution identity. Keep IDs and nested
+        # with.name (artifact identity), commands, shells and all other fields.
+        result = {key: item for key, item in value.items() if key != "name"}
+        if "steps" in result:
+            result["steps"] = [{key: item for key, item in step.items() if key != "name"}
+                               for step in result["steps"]]
+        return result
+
+    # No inherited shell/environment or parallel unaudited producer may
+    # bypass the manual native checks or reintroduce an installer producer.
+    top_keys = {"on" if key is True else key for key in workflow}
+    if (top_keys - {"name"} != {"on", "permissions", "jobs"}
+            or set(workflow.get("jobs", {})) != {"startup-diagnostic", "download-diagnostics", "build"}):
+        raise RuntimeError("Manual Windows workflow must retain its closed graph without inherited execution overrides")
+    expected_control = {'name': 'Windows checks and diagnostics',
+     'on': {'workflow_dispatch': {'inputs': {'startup_diagnostics': {'description': 'Диагностический '
+                                                                                    'Windows-установщик с '
+                                                                                    'журналом запуска, без '
+                                                                                    'публикации',
+                                                                     'type': 'boolean',
+                                                                     'default': False},
+                                             'download_diagnostics_only': {'description': 'Только сравнить '
+                                                                                          'загрузку '
+                                                                                          'закреплённого '
+                                                                                          'архива, без '
+                                                                                          'сборки и '
+                                                                                          'секретов',
+                                                                           'type': 'boolean',
+                                                                           'default': False}}}},
+     'permissions': {'contents': 'read'}}
+    if {"on": workflow.get("on", workflow.get(True)), "permissions": workflow.get("permissions")} != {
+            key: value for key, value in expected_control.items() if key != "name"}:
+        raise RuntimeError("Manual Windows workflow must preserve dispatch-only modes, inputs and readonly authorization")
+    expected_diagnostics = {'startup-diagnostic': {'if': 'inputs.startup_diagnostics && !inputs.download_diagnostics_only',
+                            'runs-on': 'windows-2022',
+                            'timeout-minutes': 45,
+                            'permissions': {'contents': 'read', 'actions': 'read'},
+                            'env': {'NELOMAI_RELEASE_MANIFEST_PUBLIC_KEY_B64': '${{ '
+                                                                               'vars.NELOMAI_RELEASE_MANIFEST_PUBLIC_KEY_B64 '
+                                                                               '}}'},
+                            'steps': [{'uses': 'actions/checkout@v4',
+                                       'with': {'submodules': 'recursive', 'persist-credentials': False}},
+                                      {'uses': './.github/actions/release-native-host',
+                                       'with': {'platform': 'windows', 'target': 'x86_64-pc-windows-msvc'}},
+                                      {'uses': 'actions/download-artifact@v4',
+                                       'with': {'artifact-ids': '10073502643',
+                                                'path': 'signed',
+                                                'run-id': 34267783952,
+                                                'merge-multiple': True,
+                                                'github-token': '${{ github.token }}'}},
+                                      {'name': 'Проверить диагностический журнал',
+                                       'run': 'python -m unittest '
+                                              'scripts/tests/test_startup_diagnostics.py'},
+                                      {'name': 'Собрать только диагностический управляющий слой',
+                                       'run': 'python scripts/windows/build-startup-diagnostic.py'},
+                                      {'uses': 'actions/upload-artifact@v4',
+                                       'with': {'name': 'nelomai-windows-startup-diagnostic',
+                                                'path': 'startup-diagnostic/delivery/',
+                                                'if-no-files-found': 'error',
+                                                'retention-days': 7}}]},
+     'download-diagnostics': {'if': 'inputs.download_diagnostics_only && !inputs.startup_diagnostics',
+                              'runs-on': 'windows-2022',
+                              'timeout-minutes': 5,
+                              'steps': [{'uses': 'actions/checkout@v4'},
+                                        {'name': 'Проверить TLS и SHA-256 двумя curl',
+                                         'shell': 'pwsh',
+                                         'run': './scripts/windows/check-toolchain-download.ps1'}]}}
+    if {name: execution_job(job) for name, job in workflow["jobs"].items() if name != "build"} != {
+            name: execution_job(job) for name, job in expected_diagnostics.items()}:
+        raise RuntimeError("Manual Windows workflow must preserve the exact diagnostic jobs")
+    job = workflow.get("jobs", {}).get("build", {})
+    expected = [
+        "./scripts/windows/test-member-file-operations.ps1",
+        "cargo test --target x86_64-pc-windows-msvc -p nelomai-windows-service",
+        "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }",
+    ]
+    steps = [step for step in job.get("steps", [])
+             if step.get("run", "").strip().splitlines() == expected]
+    if ("continue-on-error" in job or len(steps) != 1
+            or set(steps[0]) - {"name"} != {"run"}
+            or steps[0]["run"].strip().splitlines() != expected):
+        raise RuntimeError("Manual Windows workflow must run the native gate first and preserve ordinary service test failure")
+    index = next(i for i, step in enumerate(job["steps"]) if step is steps[0])
+    suffix = job["steps"][index + 1:]
+    expected_suffix = [{
+        "shell": "pwsh",
+        "run": "Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "
+               "'Установщик Windows собирается через release.yml. "
+               "Для подписанного кандидата без публикации выберите sign_candidate.'",
+    }]
+    # Keep the setup prefix closed too, so no alternate signing step can run.
+    expected_prefix = [{'uses': 'actions/checkout@v4', 'with': {'submodules': 'recursive'}},
+     {'uses': 'actions/setup-node@v4', 'with': {'node-version-file': '.nvmrc', 'cache': 'npm'}},
+     {'name': 'Update Rustup trust before toolchain downloads',
+      'shell': 'bash',
+      'run': 'if command -v rustup >/dev/null; then if [[ "$RUNNER_OS" == macOS ]] && brew list --versions '
+             'rustup >/dev/null 2>&1; then brew update; brew upgrade rustup; echo "$(brew --prefix '
+             'rustup)/bin" >> "$GITHUB_PATH"; else rustup self update; fi; fi'},
+     {'uses': 'dtolnay/rust-toolchain@master',
+      'with': {'toolchain': '1.88.0', 'targets': 'x86_64-pc-windows-msvc'}},
+     {'uses': 'actions/setup-go@v5', 'with': {'go-version': '1.26.10'}},
+     {'run': 'npm ci'},
+     {'name': 'Проверить интерфейс приложения', 'run': 'npm test'}]
+    expected_build_mode = {'if': '${{ !inputs.download_diagnostics_only && !inputs.startup_diagnostics }}',
+     'name': 'Windows x86_64 checks',
+     'runs-on': 'windows-2022'}
+    if (set(job) - {"name"} != {"if", "runs-on", "steps"}
+            or {key: value for key, value in job.items() if key not in {"steps", "name"}} != {
+                key: value for key, value in expected_build_mode.items() if key != "name"}
+            or execution_job({"steps": job["steps"][:index]}) != execution_job({"steps": expected_prefix})
+            or execution_job({"steps": suffix}) != execution_job({"steps": expected_suffix})):
+        raise RuntimeError("Manual Windows checks must retain the native gate and leave packaging to release.yml")
+
+
+def assert_windows_release_member_file_gate(workflow: dict) -> None:
+    jobs = workflow["jobs"]
+    draft = jobs["native_drafts"]
+    sign = jobs["sign"]
+    # Allow only the reviewed draft steps. An earlier producer need not use
+    # our packaging script, so matching that script's name is insufficient.
+    expected = yaml.safe_load(r'''
+-
+  uses: "actions/checkout@v7.0.1"
+  with:
+    ref: "${{ inputs.source_sha }}"
+    fetch-depth: 0
+    submodules: "recursive"
+    persist-credentials: false
+- name: "Exact release source before local code"
+  run: |
+    set -euo pipefail
+    test "$GITHUB_EVENT_NAME" = workflow_dispatch
+    test "$GITHUB_REPOSITORY" = NelomaiTTT/nelomai-app
+    test "$GITHUB_REF" = refs/heads/main
+    [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+    test "$SOURCE_SHA" = "$GITHUB_SHA"
+    test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+    test -z "$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none)"
+    case "$RELEASE_SCOPE:$RELEASE_VERSION" in
+      android:0.3.*|all:0.3.*|desktop:0.4.*) ;;
+      *) echo "Release scope does not match the release version" >&2; exit 1 ;;
+    esac
+    python - <<'PY'
+    import os
+    lines = [line.strip() for line in os.environ["RELEASE_NOTES"].splitlines() if line.strip()]
+    if os.environ["RELEASE_SCOPE"] == "desktop" and (not lines or any(not line.startswith("- ") or not line[2:].strip() for line in lines)):
+        raise SystemExit("release_notes: required nonempty bullet list (- пункт)")
+    PY
+-
+  uses: "./.github/actions/release-native-host"
+  with:
+    node24: "true"
+    platform: "${{ matrix.platform }}"
+    target: "${{ matrix.rust_target }}"
+-
+  name: "Exact source before generated inputs"
+  run: |
+    test "$GITHUB_SHA" = "$SOURCE_SHA"
+    test "$RELEASE_VERSION" = "$(python scripts/set-release-version.py --check)"
+    python scripts/release-candidate-gates.py source --source-sha "$SOURCE_SHA" --version "$RELEASE_VERSION" --mode "$RELEASE_MODE"
+- name: "macOS runtime and Keychain rollback regressions"
+  if: "matrix.platform == 'macos'"
+  run: "python3 scripts/test-macos-rollback.py"
+-
+  run: "python scripts/prepare-release-trust.py --mode \"$RELEASE_MODE\" --public-key \"$RUNNER_TEMP/runtime-public.raw\""
+-
+  name: "Native final payloads; ephemeral draft signatures only"
+  if: "matrix.platform != 'windows'"
+  run: |
+    extra=()
+    if [ "$PLATFORM" = android ]; then
+      extra+=(--ndk "$NDK_HOME" --go-archive "$NELOMAI_GO_ARCHIVE")
+    fi
+    python scripts/build-release-platform.py --mode "$RELEASE_MODE" --source-sha "$SOURCE_SHA" \
+      --platform "$PLATFORM" --architecture "$ARCHITECTURE" --public-key "$RUNNER_TEMP/runtime-public.raw" \
+      --output "$RUNNER_TEMP/draft/$PLATFORM" --work "$RUNNER_TEMP/native-work" "${extra[@]}"
+- name: "Windows elevated member file operation tests"
+  if: "matrix.platform == 'windows'"
+  shell: "pwsh"
+  run: ./scripts/windows/test-member-file-operations.ps1
+-
+  name: "Windows native final payloads; ephemeral draft signatures only"
+  if: "matrix.platform == 'windows'"
+  shell: "pwsh"
+  run: |
+    python scripts/build-release-platform.py --mode "$env:RELEASE_MODE" --source-sha "$env:SOURCE_SHA" `
+      --platform "$env:PLATFORM" --architecture "$env:ARCHITECTURE" --public-key "$env:RUNNER_TEMP/runtime-public.raw" `
+      --output "$env:RUNNER_TEMP/draft/$env:PLATFORM" --work "$env:RUNNER_TEMP/native-work"
+-
+  uses: "actions/upload-artifact@v4"
+  with:
+    name: "draft-${{ matrix.platform }}"
+    path: "${{ runner.temp }}/draft/"
+    if-no-files-found: "error"
+    overwrite: true
+    retention-days: 14''')
+    source_guard = ("github.repository == 'NelomaiTTT/nelomai-app' && "
+                    "github.ref == 'refs/heads/main' && "
+                    "github.event_name == 'workflow_dispatch' && github.sha == inputs.source_sha")
+    steps = [{key: value for key, value in step.items() if key != "name"}
+             for step in draft["steps"]]
+    expected_steps = [{key: value for key, value in step.items() if key != "name"}
+                      for step in expected]
+    if (steps != expected_steps or "continue-on-error" in draft or "defaults" in draft
+            or workflow.get("defaults", {}).get("run") != {"shell": "bash"}
+            or sign.get("if") != source_guard
+            or set(sign.get("needs", [])) != {"verify", "native_drafts"}):
+        raise RuntimeError("Windows release drafts must pass the elevated member file gate before signing")
+
+
+def assert_windows_factory_jobs(workflow: dict, factory_test: str) -> None:
+    """Require the actual producer/consumer graph and its critical programs."""
+    def require(condition, message):
+        if not condition:
+            raise RuntimeError(message)
+
+    def program(step):
+        return "\n".join(line.strip() for line in step.get("run", "").splitlines()
+                         if line.strip() and not line.strip().startswith("#"))
+
+    jobs = workflow["jobs"]
+    require(set(jobs) == {"linux-package-diagnostic", "frontend", "rust", "android-plugin",
+                          "windows-build", "windows-native", "windows-worker-native", "windows", "macos", "macos-development", "contracts-python"},
+            "Checks must retain all six required checks and the isolated Windows graph")
+    require("defaults" not in workflow, "Checks cannot override critical command shells")
+    build, native, aggregate = (jobs[name] for name in ("windows-build", "windows-native", "windows"))
+    # Validate the failure-only evidence aperture exactly, then apply every
+    # existing strict producer guard to the unchanged sequence of build gates.
+    require(len(build["steps"]) == 18 and build["steps"][9].get("id") == "updater_tests",
+            "Windows updater gate must retain its identity and failure diagnostics")
+    require(build["steps"][10:12] == [
+        {"name": "Collect updater loader diagnostics",
+         "if": "${{ failure() && steps.updater_tests.outcome == 'failure' }}",
+         "timeout-minutes": 2,
+         "run": 'python scripts/windows/collect-loader-diagnostics.py --output "$env:RUNNER_TEMP/updater-loader"'},
+        {"name": "Retain updater loader diagnostics",
+         "if": "${{ always() && steps.updater_tests.outcome == 'failure' }}",
+         "uses": "actions/upload-artifact@v4",
+         "with": {"name": "windows-updater-loader-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}",
+                  "path": "${{ runner.temp }}/updater-loader/", "if-no-files-found": "warn", "retention-days": 1}},
+    ], "Loader evidence must be failure-only, bounded and separate from successful factory/shipping artifacts")
+    build = {**build, "steps": build["steps"][:10] + build["steps"][12:]}
+    for name, job in (("windows-build", build), ("windows-native", native), ("windows", aggregate)):
+        require(set(job) <= {"if", "name", "runs-on", "env", "steps", "outputs", "needs", "strategy"},
+                f"{name} cannot mask or replace its execution/status gates")
+        for step in job["steps"]:
+            allowed = {"name", "uses", "with", "run", "id", "env", "timeout-minutes"}
+            if name == "windows-native" and step is job["steps"][-1] and step.get("uses") == "actions/upload-artifact@v4":
+                allowed.add("if")
+            if name == "windows-build" and step is job["steps"][1]:
+                allowed.add("shell")  # Exact bootstrap command/shell is checked below.
+            require(set(step) <= allowed,
+                    f"{name} steps must execute unconditionally and fail normally")
+    for name in ("frontend", "rust", "android-plugin", "contracts-python"):
+        require(jobs[name].get("if") == "github.event_name != 'workflow_dispatch'",
+                f"{name} cannot skip normal checks")
+    desktop_push = "github.repository == 'NelomaiTTT/nelomai-app' && github.ref == 'refs/heads/Future/desktop-0.4.0' && github.event_name == 'push'"
+    require(jobs["macos-development"].get("if") == desktop_push,
+            "Full macOS checks must run only on the trusted desktop branch push")
+    require(jobs["macos"].get("if") == f"github.event_name != 'workflow_dispatch' && !({desktop_push})",
+            "Legacy macOS checks must remain unchanged outside the desktop branch push")
+    require(build.get("if") == "github.event_name != 'workflow_dispatch' || (github.repository == 'NelomaiTTT/nelomai-app' && github.ref == 'refs/heads/Future/desktop-0.4.0' && inputs.windows_worker_native)",
+            "Windows build must run for normal checks or the trusted optional worker diagnostic")
+    dispatch = workflow.get("on", workflow.get(True))["workflow_dispatch"]
+    require(dispatch.get("inputs", {}).get("windows_worker_native") == {
+        "description": "Run the optional Windows worker VM diagnostic instead of Linux packaging",
+        "type": "boolean", "default": False}
+        and jobs["linux-package-diagnostic"].get("if") == "github.event_name == 'workflow_dispatch' && !inputs.windows_worker_native",
+            "Worker diagnostic must be opt-in and exclude Linux packaging")
+    require(native.get("if") == "github.event_name != 'workflow_dispatch' && !(github.event_name == 'push' && github.ref == 'refs/heads/Future/desktop-0.4.0')",
+            "Legacy compatibility must be explicitly skipped only on the unified 0.4 push; main/PR remain required")
+    contracts = jobs["contracts-python"]
+    require("env" not in contracts and "RUSTUP_HOME" not in workflow.get("env", {})
+        and all("RUSTUP_HOME" not in step.get("env", {}) for step in contracts["steps"]),
+            "Contracts Python cannot override its isolated Rustup home through workflow/job/step env")
+    require(len(contracts["steps"]) == 10 and contracts["steps"][4] == {
+        "name": "Isolated contracts Rustup home",
+        "run": 'echo "RUSTUP_HOME=$RUNNER_TEMP/nelomai-contracts-rustup" >> "$GITHUB_ENV"'}
+        and contracts["steps"][6] == {"uses": "dtolnay/rust-toolchain@master", "with": {"toolchain": "1.88.0"}},
+            "Contracts Python must export its runner-temp Rustup home before installing the unchanged toolchain")
+    require(build["runs-on"] == "windows-latest" and native["runs-on"] == "windows-2022",
+            "Windows builds require GitHub-hosted runners; legacy native cases require fresh Windows 2022 runners")
+    require("strategy" not in build and "needs" not in build, "Windows common build must execute only once")
+    require(native.get("needs") == ["windows-build"], "Native execution must require the successful common build")
+    require(build.get("env") == {"SOURCE_SHA": "${{ github.sha }}"}, "Build must pin the current source")
+    require(build.get("outputs") == {
+        "manifest_sha256": "${{ steps.artifact.outputs.manifest_sha256 }}",
+        "artifact_name": "${{ steps.artifact.outputs.artifact_name }}"}, "Build must expose its original artifact name and digest")
+    require(native.get("env") == {
+        "SOURCE_SHA": "${{ github.sha }}",
+        "MANIFEST_SHA256": "${{ needs.windows-build.outputs.manifest_sha256 }}",
+        "ARTIFACT_NAME": "${{ needs.windows-build.outputs.artifact_name }}"}, "Consumer must bind the successful build outputs")
+    inventory = re.search(r"(?:for case in|let cases =)\s*\[([^]]+)\]", factory_test)
+    require(inventory is not None, "Missing actual factory case inventory")
+    cases = re.findall(r'"([a-z-]+)"', inventory.group(1))
+    parent_count = re.search(r"let expected = match selected\.as_deref\(\) \{(.*?)\};\s*assert_eq!\(completed, expected\);", factory_test, re.DOTALL)
+    require(parent_count is not None and " ".join(parent_count.group(1).split()) ==
+            'Some("resolver-reference-error" | "resolver-reference-unwind") => 3, Some(_) => 1, None => cases.len() + 4,',
+            "Actual native parent must require exact resolver/adapter/pre-create and ordinary child completion counts")
+    harness = (ROOT / "scripts/windows/test-carrier-factory-system.ps1").read_text()
+    completion = re.search(r"^ *\$expectedCompleted =.*?^ *\}", harness, re.MULTILINE | re.DOTALL)
+    require(completion is not None and "\n".join(line.strip() for line in completion.group(0).splitlines()) == r"""$expectedCompleted = if ($Case -in @('resolver-reference-error', 'resolver-reference-unwind')) { 3 } else { 1 }
+if ($output -notmatch ('(?m)^actual native factory coverage case=' + [regex]::Escape($Case) + ' completed=' + $expectedCompleted + '\r?$')) {
+throw 'Missing exact selected factory case completion; no partial-matrix PASS'
+}""", "SYSTEM harness must reject incomplete selected child coverage")
+    strategy = native["strategy"]
+    selected = strategy.get("matrix", {}).get("case", [])
+    require(set(strategy) == {"fail-fast", "matrix"} and strategy["fail-fast"] is False
+            and set(strategy["matrix"]) == {"case"}, "Native matrix cannot suppress remaining cases")
+    require(len(cases) == len(set(cases)) == len(selected) == len(set(selected)) == 23
+            and set(selected) == set(cases), "Native matrix must cover every actual factory case exactly once")
+    checkout = {"uses": "actions/checkout@v4", "with": {"ref": "${{ github.sha }}", "submodules": "recursive"}}
+    require(build["steps"][0] == native["steps"][0] == checkout, "Producer and consumer checkouts must use exact current SHA")
+    require(build["steps"][1] == {"name": "Update Rustup trust before toolchain downloads",
+        "shell": "bash", "run": 'if command -v rustup >/dev/null; then if [[ "$RUNNER_OS" == macOS ]] && brew list --versions rustup >/dev/null 2>&1; then brew update; brew upgrade rustup; echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"; else rustup self update; fi; fi'},
+        "Rustup trust must be updated before downloading the compiler")
+    require(build["steps"][2] == {"uses": "dtolnay/rust-toolchain@master", "with": {
+        "toolchain": "1.88.0", "components": "rustfmt, clippy"}}, "Common build must retain the audited toolchain")
+    require(build["steps"][3] == {"uses": "actions/setup-go@v5", "with": {
+        "go-version": "1.26.10", "cache-dependency-path": "workers/windows-go/go.sum"}},
+        "Worker build must retain pinned Go and checksum-locked module cache")
+    build_programs = [
+        'cargo check -p nelomai-windows-service --all-targets',
+        'cargo clippy --locked -p nelomai-windows-service --all-targets -- -D warnings',
+        'cargo check -p nelomai-app',
+        'cargo test -p nelomai-client-updater',
+        'cargo test --locked -p nelomai-client-api',
+        """$record = "$env:RUNNER_TEMP/updater-loader/prepared-manifest.json"
+python scripts/windows/prepare-lib-test-manifest.py configure --record $record --config "$env:RUNNER_TEMP/updater-loader/runner.toml"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+cargo test --locked --config "$env:RUNNER_TEMP/updater-loader/runner.toml" -p nelomai-app --lib -- platform::updater:: connection_intent::recovery_integration::
+$testExit = $LASTEXITCODE
+python scripts/windows/prepare-lib-test-manifest.py verify --record $record
+if ($testExit -ne 0) { exit $testExit }
+exit $LASTEXITCODE""",
+        """cargo test -p nelomai-windows-service -- --skip windows::member_carrier_factory::actual_execution::carrier_factory_selects_new_path_for_supported_pair
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+./scripts/windows/test-member-file-operations.ps1""",
+        """$tests = & cargo test --locked -p nelomai-windows-service --lib native_security_buffer_sizes_readonly_descriptor_without_capacity_padding -- --list
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$selected = @($tests | Where-Object { $_ -match 'native_security_buffer_sizes_readonly_descriptor_without_capacity_padding: test$' })
+if ($selected.Count -ne 1) { throw 'Expected exactly one readonly security-size gate; no empty-filter PASS' }
+cargo test --locked -p nelomai-windows-service --lib native_security_buffer_sizes_readonly_descriptor_without_capacity_padding -- --nocapture --test-threads=1""",
+        """$tests = & cargo test --locked -p nelomai-windows-service --lib txr_transient_enlist_isolated_gate -- --ignored --list
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$selected = @($tests | Where-Object { $_ -match 'txr_transient_enlist_isolated_gate: test$' })
+if ($selected.Count -ne 1) { throw 'Expected exactly one isolated TxR gate; no empty-filter PASS' }
+cargo test --locked -p nelomai-windows-service --lib txr_transient_enlist_isolated_gate -- --ignored --nocapture --test-threads=1""",
+        """cargo build --locked -p nelomai-windows-service --bin nelomai-windows-service --release
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$engine = (Resolve-Path -LiteralPath 'target/release/nelomai-windows-service.exe').Path
+Write-Output "Actual factory release engine bytes=$((Get-Item -LiteralPath $engine).Length)"
+$runtime = Join-Path $env:RUNNER_TEMP 'factory-runtime'
+$peer = Join-Path $env:RUNNER_TEMP 'worker-peers.exe'
+./scripts/windows/prepare-runtime.ps1 -OutputDirectory $runtime -ServiceExecutable $engine -PeerTestExecutable $peer
+if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $runtime 'wintun.dll')).Hash.ToLowerInvariant() -ne 'e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce') {
+throw 'Audited factory Wintun input hash mismatch'
+}
+if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $runtime 'wireguard.dll')).Hash.ToLowerInvariant() -ne 'b1b85e072c45d81358be29d94c599dc76652f912be8c0f0a41e2d5d89a6461d3') {
+throw 'Audited factory WireGuard DLL hash mismatch'
+}
+"NELOMAI_FACTORY_RUNTIME_DIRECTORY=$runtime" | Out-File -FilePath $env:GITHUB_ENV -Append
+"NELOMAI_FACTORY_PEER_EXECUTABLE=$peer" | Out-File -FilePath $env:GITHUB_ENV -Append""",
+        """$build = @(& cargo test --release --locked -p nelomai-windows-service --lib --no-run --message-format=json)
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$tests = @($build | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+$_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'nelomai_windows_service' -and $_.profile.test -and $_.executable
+})
+if ($tests.Count -ne 1) { throw 'Expected exactly one service library test executable' }
+python scripts/windows/carrier-factory-artifact.py create `
+--test-executable $tests[0].executable --runtime-directory $env:NELOMAI_FACTORY_RUNTIME_DIRECTORY `
+--peer-executable $env:NELOMAI_FACTORY_PEER_EXECUTABLE `
+--output "$env:RUNNER_TEMP/factory-artifact" --source-sha $env:SOURCE_SHA --artifact-name $env:ARTIFACT_NAME
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }""",
+    ]
+    require(len(build["steps"]) == 16 and [program(step) for step in build["steps"][4:-1]] == build_programs,
+            "Common build must run ordinary/security/TxR gates before factory runtime preparation and retain all strict gates before artifact assembly")
+    require(all("env" not in step for step in build["steps"][:14]), "Common gates cannot override their source/runtime environment")
+    require(build["steps"][11].get("timeout-minutes") == build["steps"][12].get("timeout-minutes") == 2,
+            "Native readonly and isolated TxR gate budgets must remain unchanged")
+    artifact = build["steps"][-2]
+    require(artifact.get("id") == "artifact" and artifact.get("env") == {
+        "ARTIFACT_NAME": "windows-factory-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}"},
+        "Artifact name must identify its build run, attempt and source")
+    require(build["steps"][-1] == {"uses": "actions/upload-artifact@v4", "with": {
+        "name": "${{ steps.artifact.outputs.artifact_name }}", "path": "${{ runner.temp }}/factory-artifact/",
+        "if-no-files-found": "error", "retention-days": 1}}, "Upload only the exact successful build artifact for one day")
+    require(len(native["steps"]) == 6, "Native cases must only download/verify, execute and retain diagnostics, never rebuild or fall back")
+    native_programs = [
+        """if ([string]::IsNullOrWhiteSpace($env:ARTIFACT_NAME) -or $env:MANIFEST_SHA256 -notmatch '^[a-f0-9]{64}$') {
+throw 'Missing successful build artifact outputs; no fallback'
+}""",
+        """python scripts/windows/carrier-factory-artifact.py verify `
+--directory "$env:RUNNER_TEMP/factory-artifact" --source-sha $env:SOURCE_SHA --manifest-sha256 $env:MANIFEST_SHA256
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }""",
+        """./scripts/windows/test-carrier-factory-system.ps1 -TestExecutable "$env:RUNNER_TEMP/factory-artifact/factory-tests.exe" `
+-RuntimeDirectory "$env:RUNNER_TEMP/factory-artifact/runtime" `
+-OutputDirectory $env:RUNNER_TEMP -Case ${{ matrix.case }}""",
+    ]
+    require([program(step) for step in native["steps"] if "run" in step] == native_programs,
+            "Native artifact outputs/manifest must be checked before the unchanged explicit-case SYSTEM harness")
+    require(native["steps"][2] == {"uses": "actions/download-artifact@v4", "with": {
+        "name": "${{ needs.windows-build.outputs.artifact_name }}", "path": "${{ runner.temp }}/factory-artifact/"}},
+        "Native case must download only this successful build, without previous-run or cache fallback")
+    require(all("env" not in step for step in native["steps"]), "Native steps cannot override pinned build outputs")
+    require(native["steps"][4].get("timeout-minutes") == 55, "SYSTEM factory aperture must remain unchanged")
+    require(native["steps"][-1] == {
+        "name": "Retain actual factory diagnostics", "if": "always()", "uses": "actions/upload-artifact@v4",
+        "with": {
+            "name": "windows-native-result-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}-${{ matrix.case }}",
+            "path": "${{ runner.temp }}/carrier-factory-system-*/factory.log\n"
+                    "${{ runner.temp }}/carrier-factory-system-*/factory.log.stdout\n"
+                    "${{ runner.temp }}/carrier-factory-system-*/factory.log.stderr\n"
+                    "${{ runner.temp }}/carrier-factory-system-*/result.json\n"
+                    "${{ runner.temp }}/carrier-factory-system-*/etw-*\n",
+            "if-no-files-found": "warn", "retention-days": 1}},
+        "Every native case must retain only actual SYSTEM outputs even on failure, uniquely bound to source/run/attempt/case for one day")
+    require(aggregate.get("if") == "${{ always() && github.event_name != 'workflow_dispatch' }}"
+            and aggregate.get("needs") == ["windows-build", "windows-native"]
+            and aggregate["runs-on"] == "ubuntu-latest" and len(aggregate["steps"]) == 1,
+            "Required Windows check must observe both producer and every native case even on failure")
+    require(aggregate["steps"][0].get("env") == {'BUILD_RESULT': '${{ needs.windows-build.result }}',
+ 'NATIVE_RESULT': '${{ needs.windows-native.result }}',
+ 'UNIFIED_PUSH': "${{ github.event_name == 'push' && github.ref == 'refs/heads/Future/desktop-0.4.0' }}"}
+        and program(aggregate["steps"][0]) == 'test "$BUILD_RESULT" = success\nif [ "$UNIFIED_PUSH" = true ]; then\ntest "$NATIVE_RESULT" = skipped\nelse\ntest "$NATIVE_RESULT" = success\nfi',
+        "Required Windows check must reject cancelled/skipped/failed producer or matrix")
+
+    require(jobs["windows-worker-native"] == {'if': "github.event_name == 'workflow_dispatch' && github.repository == 'NelomaiTTT/nelomai-app' && github.ref == 'refs/heads/Future/desktop-0.4.0' && inputs.windows_worker_native",
+ 'needs': ['windows-build'],
+ 'runs-on': ['self-hosted', 'Windows', 'x64', 'nelomai-040-worker-host'],
+ 'timeout-minutes': 15,
+ 'concurrency': {'group': 'nelomai-040-worker-vm', 'cancel-in-progress': False},
+ 'env': {'SOURCE_SHA': '${{ github.sha }}',
+         'MANIFEST_SHA256': '${{ needs.windows-build.outputs.manifest_sha256 }}',
+         'NELOMAI_WORKER_HOST': '${{ vars.NELOMAI_WORKER_HOST }}',
+         'NELOMAI_WORKER_VM_ID': '${{ vars.NELOMAI_WORKER_VM_ID }}',
+         'NELOMAI_WORKER_VM_NAME': '${{ vars.NELOMAI_WORKER_VM_NAME }}',
+         'NELOMAI_WORKER_SNAPSHOT_ID': '${{ vars.NELOMAI_WORKER_SNAPSHOT_ID }}',
+         'NELOMAI_WORKER_SNAPSHOT_NAME': '${{ vars.NELOMAI_WORKER_SNAPSHOT_NAME }}',
+         'NELOMAI_WORKER_CREDENTIAL_FILE': '${{ vars.NELOMAI_WORKER_CREDENTIAL_FILE }}'},
+ 'steps': [{'uses': 'actions/checkout@v4',
+            'with': {'ref': '${{ github.sha }}', 'submodules': 'recursive', 'persist-credentials': False}},
+           {'uses': 'actions/download-artifact@v4',
+            'with': {'name': '${{ needs.windows-build.outputs.artifact_name }}',
+                     'path': '${{ runner.temp }}/factory-artifact/'}},
+           {'name': 'Actual worker promotion in clean VM with external host peers',
+            'run': "$required = @('NELOMAI_WORKER_HOST', 'NELOMAI_WORKER_VM_ID', 'NELOMAI_WORKER_VM_NAME', "
+                   "'NELOMAI_WORKER_SNAPSHOT_ID', 'NELOMAI_WORKER_SNAPSHOT_NAME', "
+                   "'NELOMAI_WORKER_CREDENTIAL_FILE')\n"
+                   'foreach ($name in $required) {\n'
+                   '  if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) { '
+                   'throw "Missing explicit worker host boundary: $name" }\n'
+                   '}\n'
+                   "$peerAddresses = @(Get-NetIPAddress -InterfaceAlias 'vEthernet (Default Switch)' "
+                   "-AddressFamily IPv4 -ErrorAction Stop)\n"
+                   "if ($peerAddresses.Count -ne 1) { throw 'Expected exactly one IPv4 address on the Hyper-V Default Switch' }\n"
+                   './scripts/windows/test-worker-factory-vm.ps1 `\n'
+                   '  -ArtifactDirectory "$env:RUNNER_TEMP/factory-artifact" -SourceSha $env:SOURCE_SHA '
+                   '-ManifestSha256 $env:MANIFEST_SHA256 `\n'
+                   '  -HostName $env:NELOMAI_WORKER_HOST -VmId ([Guid]$env:NELOMAI_WORKER_VM_ID) -VmName '
+                   '$env:NELOMAI_WORKER_VM_NAME `\n'
+                   '  -SnapshotId ([Guid]$env:NELOMAI_WORKER_SNAPSHOT_ID) -SnapshotName '
+                   '$env:NELOMAI_WORKER_SNAPSHOT_NAME `\n'
+                   '  -CredentialFile $env:NELOMAI_WORKER_CREDENTIAL_FILE -PeerAddress '
+                   '$peerAddresses[0].IPAddress -OutputDirectory $env:RUNNER_TEMP\n'},
+           {'name': 'Retain exact worker VM and peer evidence',
+            'if': 'always()',
+            'uses': 'actions/upload-artifact@v4',
+            'with': {'name': 'windows-worker-native-${{ github.run_id }}-${{ github.run_attempt }}-${{ '
+                             'github.sha }}',
+                     'path': '${{ runner.temp }}/worker-factory-vm-*/',
+                     'if-no-files-found': 'warn',
+                     'retention-days': 1}}]},
+            "Optional worker diagnostic must retain exact trusted repository/branch, host labels, serial VM and source/cleanup obligations")
 
 
 def run() -> None:
@@ -57,6 +559,12 @@ def run() -> None:
     ).read_text(encoding="utf-8")
     assert_amneziawg_go_workflow_revision(workflow, "release workflow")
     assert_amneziawg_go_workflow_revision(checks_workflow, "checks workflow")
+    # Parsed topology and exact critical programs; a token in a comment cannot
+    # stand in for an executing build, digest comparison or failure gate.
+    factory_test = (ROOT / "crates/windows-service/src/windows/member_carrier_factory_native_tests.rs").read_text()
+    assert_windows_factory_jobs(yaml.safe_load(checks_workflow), factory_test)
+    assert_windows_manual_member_file_gate(yaml.safe_load(windows_workflow))
+    assert_windows_release_member_file_gate(yaml.safe_load(workflow))
     submodule_entry = subprocess.run(
         ["git", "-C", str(ROOT), "ls-files", "--stage", "vendor/amneziawg-go"],
         check=True,
@@ -80,7 +588,7 @@ def run() -> None:
         raise RuntimeError("Android diagnostics use another AmneziaWG Go revision")
     # Authorization is checked as a parsed job graph, not old inline build
     # command tokens that no longer describe the native phase consumers.
-    subprocess.run([sys.executable, "-m", "unittest", "scripts.tests.test_release_workflow"],
+    subprocess.run([sys.executable, "-m", "unittest", "scripts.tests.test_release_workflow", "scripts.tests.test_desktop_release"],
                    cwd=ROOT, check=True)
     consumers = "\n".join((ROOT / name).read_text(encoding="utf-8") for name in (
         "scripts/build-release-platform.py", "scripts/package-release-platform.py",
@@ -119,8 +627,8 @@ def run() -> None:
         "workflow_dispatch:",
         "windows-2022",
         "cargo test --target x86_64-pc-windows-msvc",
-        "prepare-runtime.ps1",
-        "bundle.windows.conf.json",
+        "release.yml",
+        "sign_candidate",
         "actions/upload-artifact@v4",
     ):
         if token not in windows_workflow:
@@ -322,6 +830,8 @@ def run() -> None:
     ):
         if token not in windows_commands:
             raise RuntimeError(f"Windows Defender app integration misses {token}")
+    assert_windows_defender_preflight_routing(
+        (ROOT / "src-tauri/src/connection_intent.rs").read_text(encoding="utf-8"), windows_commands)
     for command in ("app_windows_defender_status", "app_windows_defender_repair"):
         if command not in app_entrypoint:
             raise RuntimeError(f"Windows Defender command is not registered: {command}")
@@ -358,7 +868,12 @@ def run() -> None:
     ).read_text(encoding="utf-8")
     if "CapabilityBoundingSet=CAP_CHOWN CAP_NET_ADMIN CAP_NET_RAW" not in linux_installer:
         raise RuntimeError("Linux helper cannot assign its socket to the app user")
-    for token in ("Environment=PATH=$INSTALL_DIR:", "install-layout", "--dispatcher"):
+    for token in (
+        "Environment=PATH=$INSTALL_DIR:",
+        "install-layout",
+        "--dispatcher",
+        "RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6 AF_PACKET",
+    ):
         if token not in linux_installer:
             raise RuntimeError(f"Linux helper DNS integration misses {token}")
     unix_prepare = (ROOT / "scripts/unix/prepare-runtime.sh").read_text(encoding="utf-8")

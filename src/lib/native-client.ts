@@ -25,6 +25,7 @@ import type {
   SplitTunnelSaveResult,
   SplitTunnelSettingsUpdate,
   SplitTunnelAddressRule,
+  SavedSplitTunnelAddressRules,
   SplitTunnelState,
 } from "./split-tunnel";
 
@@ -84,6 +85,14 @@ export interface SafePeerBindingResponse {
   apiVersion: "1";
   requestId: string;
   binding: PeerBinding | null;
+}
+
+export interface SupportReportSummary {
+  reportId: string;
+  bytes: number;
+  logSources: number;
+  incompleteSources: number;
+  serviceAvailable: boolean;
 }
 
 export interface DiagnosticUploadResponse {
@@ -188,6 +197,12 @@ export function createNativeClient(
       }) as Promise<Connection>,
     sendDiagnostics: () =>
       invoke("app_send_diagnostics") as Promise<DiagnosticUploadResponse>,
+    collectSupportDiagnostics: () =>
+      invoke("app_collect_support_diagnostics") as Promise<SupportReportSummary>,
+    saveSupportDiagnostics: (reportId: string) =>
+      invoke("app_save_support_diagnostics", { reportId }) as Promise<boolean>,
+    sendSupportDiagnostics: (reportId: string, supportCode: string | null) =>
+      invoke("app_send_support_diagnostics", { reportId, supportCode }) as Promise<string>,
     recordStartupStage: (stage: StartupStage) =>
       invoke("app_record_startup_stage", { stage }) as Promise<void>,
     notifications: (cursor: number | null = null) =>
@@ -240,7 +255,7 @@ export function createNativeClient(
     ) =>
       invoke("app_split_tunnel_add_address_rule", {
         request: { value, scope },
-      }) as Promise<SplitTunnelState>,
+      }) as Promise<SavedSplitTunnelAddressRules>,
     removeSplitTunnelAddressRule: (
       ruleId: number,
       scope: SplitTunnelAddressRule["scope"],
@@ -248,7 +263,7 @@ export function createNativeClient(
       invoke("app_split_tunnel_remove_address_rule", {
         ruleId,
         scope,
-      }) as Promise<SplitTunnelState>,
+      }) as Promise<SavedSplitTunnelAddressRules>,
     logout: () => invoke("app_logout") as Promise<void>,
   };
 }
@@ -309,7 +324,7 @@ function nativeErrorMessage(error: unknown): string | null {
 function unavailableMessage(context: UserErrorContext): string {
   switch (context) {
     case "login":
-      return "Панель Nelomai не отвечает. Проверьте интернет и попробуйте войти снова.";
+      return "Не удалось войти. Проверьте интернет и попробуйте войти снова.";
     case "startup":
       return "Панель Nelomai не отвечает. Проверьте интернет и нажмите «Повторить».";
     case "start":
@@ -333,7 +348,7 @@ function unavailableMessage(context: UserErrorContext): string {
     case "unbind_peer":
       return "Не удалось сменить пир. Проверьте интернет и повторите действие.";
     case "logout":
-      return "Не удалось выйти из аккаунта. Проверьте интернет и нажмите «Выйти» ещё раз.";
+      return "Не удалось выйти из аккаунта. Проверьте интернет и повторите выход.";
     default:
       return "Панель Nelomai не отвечает. Проверьте интернет и повторите действие.";
   }

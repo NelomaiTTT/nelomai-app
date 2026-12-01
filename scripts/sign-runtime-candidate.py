@@ -25,7 +25,7 @@ gates = verifier.load_script("release-candidate-gates.py")
 
 def sign(drafts, output, source, signing_key, public_key, *, version="0.2.20",
          confirmed_stable=None, stable_public_key=None, scope="all"):
-    targets = gates.release_targets(scope)
+    targets = gates.release_targets(scope, version)
     gates.full_source(source)
     if version not in ("0.2.20", gates.VERSION):
         raise ValueError("unsupported candidate version")
@@ -131,7 +131,7 @@ def main():
     parser.add_argument("--confirmed-stable", type=Path)
     parser.add_argument("--stable-public-key", type=Path)
     parser.add_argument("--mode", choices=("build_only", "sign_candidate"), default="build_only")
-    parser.add_argument("--scope", choices=("all", "android"), default="all")
+    parser.add_argument("--scope", choices=("all", "android", "desktop"), default="all")
     args = parser.parse_args()
     gates.require_operation(args.mode, "test_sign" if args.mode == "build_only" else "release_sign")
     print(sign(args.drafts, args.output, args.source_sha, args.signing_key, args.public_key,

@@ -77,6 +77,39 @@ impl Fixture {
 }
 
 #[test]
+fn retained_manifest_distinguishes_signed_same_version_builds_not_mutable_disk_contents() {
+    let fixture = Fixture::new();
+    let original = fixture.open(RuntimeSlot::Latest).unwrap();
+    let identical = fixture.open(RuntimeSlot::Latest).unwrap();
+    assert_eq!(
+        original.manifest().manifest(),
+        identical.manifest().manifest()
+    );
+
+    fixture.replace_executable(b"different authenticated runtime");
+    let replacement = fixture.open(RuntimeSlot::Latest).unwrap();
+    assert_eq!(
+        original.container_version(),
+        replacement.container_version()
+    );
+    assert_ne!(
+        original.manifest().manifest(),
+        replacement.manifest().manifest()
+    );
+    assert_eq!(
+        original.manifest().manifest(),
+        identical.manifest().manifest()
+    );
+
+    fs::write(fixture.executable(), b"untrusted replacement").unwrap();
+    assert!(fixture.open(RuntimeSlot::Latest).is_err());
+    assert_ne!(
+        original.manifest().manifest(),
+        replacement.manifest().manifest()
+    );
+}
+
+#[test]
 #[cfg(target_os = "macos")]
 fn macos_admits_product_named_runtime_and_rejects_modified_bytes() {
     for name in ["Nelomai", "Nelomai.app/Contents/MacOS/Nelomai"] {
@@ -147,12 +180,16 @@ fn actual_spawn_verifies_kernel_path_and_does_not_inherit_secrets_or_unrelated_f
                 Ok(())
             });
         }
+        #[cfg(target_os = "linux")]
+        command.env("XAUTHORITY", "/tmp/nelomai-runtime-fixture.Xauthority");
         assert!(command
             .args([
                 "--exact",
                 "actual_spawn_verifies_kernel_path_and_does_not_inherit_secrets_or_unrelated_fds"
             ])
             .env("NELOMAI_TASK9_LAUNCHER_FIXTURE", "1")
+            // The common host must set its own protocol, never inherit a stale one.
+            .env("NELOMAI_UPDATE_PROTOCOL", "1")
             .env(
                 "NELOMAI_TEST_REFRESH_SECRET",
                 "synthetic-not-a-real-refresh"

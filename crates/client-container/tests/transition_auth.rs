@@ -11,10 +11,10 @@ use nelomai_client_api::{
     AccessSnapshot, LoginRequest, RuntimeSwitchReconcileRequest, RuntimeSwitchState, RuntimeTarget,
 };
 use nelomai_client_container::{
-    AuthBroker, BrokerError, CleanupEngineRoleV1, FrozenReconcileRequest, LocalAuthStop,
-    LocalStopReceiptV1, ResumeArguments, RuntimeCleanupHandoff, RuntimeRecordSwitchControl,
-    RuntimeSwitchControl, SlotSelectionV1, SwitchCoordinator, SwitchPhase, SwitchProgress,
-    UnavailableRuntimeForceStop,
+    AuthBroker, BrokerAuthState, BrokerError, CleanupEngineRoleV1, FrozenReconcileRequest,
+    LocalAuthStop, LocalStopReceiptV1, ResumeArguments, RuntimeCleanupHandoff,
+    RuntimeRecordSwitchControl, RuntimeSwitchControl, SlotSelectionV1, SwitchCoordinator,
+    SwitchPhase, SwitchProgress, UnavailableRuntimeForceStop,
 };
 use nelomai_client_core::{CoreLocalStop, RuntimeWriterGates};
 use nelomai_client_storage::{
@@ -284,6 +284,8 @@ impl TunnelController for SwitchTunnel {
 struct SwitchControl {
     handoffs: AtomicUsize,
     stops: AtomicUsize,
+    reject_stop: AtomicUsize,
+    force_attempts: AtomicUsize,
     completions: AtomicUsize,
     writer_gates: Arc<RuntimeWriterGates>,
     race_writer: AtomicUsize,
@@ -310,6 +312,7 @@ impl RuntimeSwitchControl for SwitchControl {
                     identity: identity.clone(),
                 });
         let snapshot = RuntimeCleanupSnapshotV1 {
+            redundant_session_ids: Vec::new(),
             slot: source
                 .identity()
                 .map_or(RuntimeSlot::Latest, |identity| identity.slot),
@@ -344,6 +347,9 @@ impl RuntimeSwitchControl for SwitchControl {
     ) -> Result<(), BrokerError> {
         assert_eq!(self.writer_acquired.load(Ordering::SeqCst), 0);
         self.stops.fetch_add(1, Ordering::SeqCst);
+        if self.reject_stop.load(Ordering::SeqCst) == 1 {
+            return Err(BrokerError::RecoveryRequired);
+        }
         Ok(())
     }
     async fn force_stop(
@@ -351,6 +357,10 @@ impl RuntimeSwitchControl for SwitchControl {
         _operation_id: &str,
         _snapshot: &RuntimeCleanupSnapshotV1,
     ) -> Result<(), BrokerError> {
+        self.force_attempts.fetch_add(1, Ordering::SeqCst);
+        if self.reject_stop.load(Ordering::SeqCst) == 1 {
+            return Err(BrokerError::RecoveryRequired);
+        }
         panic!("graceful stop must not force")
     }
     async fn complete_cleanup_and_admit(
@@ -434,6 +444,7 @@ struct Panel {
     reject_bootstrap_access: AtomicUsize,
     fail_bootstrap: AtomicUsize,
     fail_refresh: AtomicUsize,
+    reject_refresh: AtomicUsize,
     bound_refresh: AtomicUsize,
     bound_recovery_bodies: Mutex<Vec<Value>>,
     hold_refresh: AtomicUsize,
@@ -481,14 +492,20 @@ async fn bootstrap(
 async fn refresh(
     State(state): State<Arc<Panel>>,
     Json(_): Json<Value>,
-) -> Result<Json<Value>, StatusCode> {
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     state.refresh_calls.fetch_add(1, Ordering::SeqCst);
     if state.hold_refresh.load(Ordering::SeqCst) == 1 {
         state.refresh_entered.notify_one();
         state.refresh_release.notified().await;
     }
     if state.fail_refresh.load(Ordering::SeqCst) == 1 {
-        return Err(StatusCode::BAD_GATEWAY);
+        return Err((StatusCode::BAD_GATEWAY, Json(Value::Null)));
+    }
+    if state.reject_refresh.load(Ordering::SeqCst) == 1 {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"request_id":"r","code":"refresh_token_reused","message":"revoked"})),
+        ));
     }
     Ok(Json(
         json!({"api_version":"1","request_id":"r","token_type":"Bearer",
@@ -944,7 +961,9 @@ async fn panel(state: Arc<Panel>) -> (nelomai_client_api::ClientApi, tokio::task
             "/api/client/v1/auth/refresh-recoverable",
             post(
                 |state: State<Arc<Panel>>, Json(body): Json<Value>| async move {
-                    let Json(mut reply) = refresh(state, Json(body.clone())).await?;
+                    let Json(mut reply) = refresh(state, Json(body.clone()))
+                        .await
+                        .map_err(|(status, _)| status)?;
                     let mut device = body["source_identity"].clone();
                     device["id"] = body["device_id"].clone();
                     device["name"] = json!("synthetic");
@@ -1360,6 +1379,70 @@ fn stage_interrupted_bound_refresh(
     meta.pending_request = Some(ticket.clone());
     store.save(&auth).unwrap();
     ticket
+}
+
+#[tokio::test]
+async fn rejected_transition_refresh_remains_actionable_after_restart() {
+    for bound in [false, true] {
+        let state = Arc::new(Panel::default());
+        state.reject_reconcile_access.store(1, Ordering::SeqCst);
+        if bound {
+            state.reject_recovery.store(1, Ordering::SeqCst);
+        } else {
+            state.reject_refresh.store(1, Ordering::SeqCst);
+        }
+        let (api, server) = panel(state.clone()).await;
+        let store = if bound {
+            enrolled_store()
+        } else {
+            legacy_store()
+        };
+        let broker = AuthBroker::new(api.clone(), store.clone(), Arc::new(Stop)).unwrap();
+        let source = broker.transition_source().await.unwrap();
+        let frozen = FrozenReconcileRequest::new(reconcile_request(&source), &source).unwrap();
+        assert!(matches!(
+            broker.reconcile_transition(frozen.clone()).await,
+            Err(BrokerError::RefreshRejected)
+        ));
+        drop(broker);
+
+        let saved = store.load().unwrap().unwrap();
+        let meta = saved.broker.as_ref().unwrap();
+        assert!(meta.pending_request.is_none());
+        assert_eq!(meta.transition_authorities.len(), 1);
+        let broker = AuthBroker::new(api, store.clone(), Arc::new(Stop)).unwrap();
+        broker.recover_pending_refresh().await.unwrap();
+        assert!(matches!(
+            broker.reconcile_transition(frozen).await,
+            Err(BrokerError::RefreshRejected)
+        ));
+        assert_eq!(
+            state.refresh_calls.load(Ordering::SeqCst),
+            usize::from(!bound)
+        );
+        assert_eq!(
+            state.reconcile_calls.load(Ordering::SeqCst),
+            1 + usize::from(bound)
+        );
+        if bound {
+            let requests = state.reconcile_bodies.lock().unwrap();
+            assert_eq!(requests[0], requests[1]);
+            let headers = state.headers.lock().unwrap();
+            assert!(headers[1]["authorization"]
+                .to_str()
+                .unwrap()
+                .starts_with("Refresh "));
+        }
+        assert_eq!(store.load().unwrap().unwrap(), saved);
+        let (stamp, observation) = broker.observe_stamped().await.unwrap();
+        assert_eq!(observation.state, BrokerAuthState::RecoveryRequired);
+        assert!(observation.access.is_none());
+        broker.logout_fenced(&stamp, || {}).await.unwrap();
+        let receipt = broker.completed_runtime_logout().await.unwrap().unwrap();
+        assert_eq!(receipt.source.identity, saved.confirmed_identity);
+        assert_eq!(receipt.source.device_id, source.device_id());
+        server.abort();
+    }
 }
 
 #[tokio::test]
@@ -1869,6 +1952,10 @@ async fn unknown_transition_legacy_refresh_never_resends_the_rejected_bearer() {
     drop(broker);
 
     let reopened = AuthBroker::new(api, store, Arc::new(Stop)).unwrap();
+    assert!(matches!(
+        reopened.recover_pending_refresh().await,
+        Err(BrokerError::AuthenticationOutcomeUnknown)
+    ));
     assert!(matches!(
         reopened.reconcile_transition(frozen).await,
         Err(BrokerError::RecoveryRequired)
@@ -2966,7 +3053,7 @@ async fn logout_cleanup_replays_after_journal_retirement_before_receipt_consumpt
 }
 
 #[tokio::test]
-async fn old_logout_cleanup_cannot_stop_new_login_or_retire_barrier_with_unrelated_ack() {
+async fn unrelated_logout_preserves_pending_and_completed_switch_journals() {
     exercise_logout_switch_cleanup(true, false, false).await;
 }
 
@@ -3020,8 +3107,9 @@ async fn exercise_logout_switch_cleanup(
     let local = CoreLocalStop::new(tunnel.clone());
     let broker = Arc::new(AuthBroker::new(api.clone(), store.clone(), local.clone()).unwrap());
     let root = tempfile::tempdir().unwrap();
+    let runtime_record = Record::default();
     let backend = ProtectedRuntimeStore::new(
-        Record::default(),
+        runtime_record.clone(),
         RuntimePaths::new(root.path(), RuntimeSlot::Latest, "0.2.16").unwrap(),
     );
     let auth = store.load().unwrap().unwrap();
@@ -3099,8 +3187,24 @@ async fn exercise_logout_switch_cleanup(
         )
         .await
         .unwrap();
-        broker.logout().await.unwrap();
+        let epoch = store.load().unwrap().unwrap().auth_epoch;
+        let logout = {
+            let broker = broker.clone();
+            tokio::spawn(async move { broker.logout().await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while store.load().unwrap().unwrap().auth_epoch == epoch {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("durable cancellation must not queue behind local cleanup");
+        assert!(
+            !logout.is_finished(),
+            "local cleanup acknowledgement must wait for the earlier stop"
+        );
         tunnel.stop_release.notify_one();
+        logout.await.unwrap().unwrap();
         assert!(
             login.await.unwrap().is_err(),
             "logout must cancel a login already waiting for cleanup"
@@ -3149,6 +3253,42 @@ async fn exercise_logout_switch_cleanup(
             .unwrap()
             .completed_runtime_logout
             .is_some());
+
+        // An older runtime could accept B's login without binding its empty
+        // record. B's receipt is exact for that record, but A's switch remains.
+        let backend = ProtectedRuntimeStore::new(runtime_record, record.paths().clone());
+        let fenced = RuntimeStateV1::empty(backend.paths(), true);
+        backend.save(&fenced).unwrap();
+        let receipt = broker.completed_runtime_logout().await.unwrap().unwrap();
+        assert!(port.recover_logout_cleanup().await.is_err());
+        assert_eq!(backend.load().unwrap(), Some(fenced));
+        assert_eq!(coordinator.snapshot().unwrap(), pending);
+        assert_eq!(
+            broker.completed_runtime_logout().await.unwrap(),
+            Some(receipt)
+        );
+
+        // A terminal journal from the previous installation is retained for
+        // provenance but cannot require another transition after this logout.
+        let mut terminal = serde_json::to_value(pending.unwrap()).unwrap();
+        terminal["phase"] = json!("complete");
+        let path = root.path().join("common/runtime-switch-v1.json");
+        let bytes = serde_json::to_vec(&terminal).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        write_test_selection(root.path(), "0.2.17");
+        let reopened = Arc::new(
+            SwitchCoordinator::open(owner, manifest_for("0.2.17", "0.2.16"))
+                .unwrap()
+                .attach(broker.clone(), control)
+                .require_initial_transition(RuntimeSlot::Latest),
+        );
+        make_port(reopened.clone())
+            .recover_logout_cleanup()
+            .await
+            .unwrap();
+        reopened.before_tunnel_start().await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert!(broker.completed_runtime_logout().await.unwrap().is_none());
         server.abort();
         return;
     }
@@ -3416,6 +3556,67 @@ async fn unknown_legacy_refresh_is_durable_and_never_automatically_resent() {
 }
 
 #[tokio::test]
+async fn inherited_forced_switch_retries_cleanup_without_stopping_the_new_runtime() {
+    let state = Arc::new(Panel::default());
+    state.return_retry.store(1, Ordering::SeqCst);
+    let (api, server) = panel(state.clone()).await;
+    let broker = Arc::new(AuthBroker::new(api, legacy_store(), Arc::new(Stop)).unwrap());
+    let root = tempfile::tempdir().unwrap();
+    let owner = Arc::new(ContainerOwnerLock::try_acquire(root.path()).unwrap());
+    write_test_selection(root.path(), "0.2.16");
+    let manifest = manifest_with_optional_stable("0.2.16", "0.2.16", true);
+    let latest =
+        RuntimeTarget::from_identity(&manifest.identity(RuntimeSlot::Latest, None).unwrap());
+    let stable =
+        RuntimeTarget::from_identity(&manifest.identity(RuntimeSlot::Stable, None).unwrap());
+    let control = Arc::new(SwitchControl::default());
+    let coordinator = SwitchCoordinator::open(owner.clone(), manifest.clone())
+        .unwrap()
+        .preserve_startup_runtime()
+        .unwrap()
+        .attach(broker.clone(), control.clone());
+    control.reject_stop.store(1, Ordering::SeqCst);
+    assert!(coordinator.request(RuntimeSlot::Stable).await.is_err());
+    let retained = coordinator.snapshot().unwrap().unwrap();
+    assert_eq!(retained.phase(), SwitchPhase::RuntimeStopping);
+    assert_eq!(control.force_attempts.load(Ordering::SeqCst), 1);
+    assert!(!coordinator.status().unwrap().local_stop_confirmed());
+    drop(coordinator);
+
+    // The new Common can launch the same slot/version as the old one. It
+    // still cannot use the prior incarnation's journal to kill this child.
+    let successor = SwitchCoordinator::open(owner, manifest)
+        .unwrap()
+        .preserve_startup_runtime()
+        .unwrap()
+        .attach(broker, control.clone());
+    assert_eq!(
+        successor.startup_engine_source(&stable).unwrap(),
+        Some(latest.clone())
+    );
+    assert_eq!(successor.startup_engine_source(&latest).unwrap(), None);
+    assert!(successor.recover().await.is_err());
+    assert_eq!(successor.snapshot().unwrap().unwrap(), retained);
+    assert_eq!(control.force_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(state.reconcile_calls.load(Ordering::SeqCst), 0);
+
+    control.reject_stop.store(0, Ordering::SeqCst);
+    assert!(matches!(
+        successor.recover().await.unwrap(),
+        SwitchProgress::Pending { .. }
+    ));
+    assert!(successor.status().unwrap().local_stop_confirmed());
+    assert_eq!(
+        successor.startup_engine_source(&stable).unwrap(),
+        Some(latest)
+    );
+    assert_eq!(control.stops.load(Ordering::SeqCst), 3);
+    assert_eq!(control.force_attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(state.reconcile_calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
 async fn restart_after_durable_local_stop_does_not_wait_for_server_cleanup() {
     let state = Arc::new(Panel::default());
     state.return_retry.store(1, Ordering::SeqCst);
@@ -3427,6 +3628,8 @@ async fn restart_after_durable_local_stop_does_not_wait_for_server_cleanup() {
     let manifest = manifest_with_optional_stable("0.2.16", "0.2.16", true);
     let active =
         RuntimeTarget::from_identity(&manifest.identity(RuntimeSlot::Latest, None).unwrap());
+    let stable =
+        RuntimeTarget::from_identity(&manifest.identity(RuntimeSlot::Stable, None).unwrap());
     let control = Arc::new(SwitchControl::default());
     let coordinator = SwitchCoordinator::open(owner.clone(), manifest.clone())
         .unwrap()
@@ -3471,6 +3674,14 @@ async fn restart_after_durable_local_stop_does_not_wait_for_server_cleanup() {
     assert!(nelomai_client_core::RuntimeStartPreflight::check_start_barrier(&successor).is_err());
     state.hold_reconcile.store(0, Ordering::SeqCst);
     assert_eq!(successor.recover().await.unwrap(), SwitchProgress::Ready);
+    assert_eq!(
+        successor.snapshot().unwrap().unwrap().phase(),
+        SwitchPhase::Complete
+    );
+    assert_eq!(
+        successor.startup_engine_source(&stable).unwrap(),
+        Some(active)
+    );
     assert!(nelomai_client_core::RuntimeStartPreflight::check_start_barrier(&successor).is_ok());
     server.abort();
 }
