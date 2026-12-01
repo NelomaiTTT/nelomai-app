@@ -52,10 +52,16 @@ fn create_batch(
     // collision, before any rules are appended to a preexisting table.
     let mut batch = format!(
         "create table inet {TABLE} {{ comment \"{owner}\"; }}\n\
-         add chain inet {TABLE} output {{ type filter hook output priority filter; policy accept; }}\n"
+         add chain inet {TABLE} output {{ type filter hook output priority filter; policy accept; comment \"{owner}\"; }}\n"
     );
+    let mut position = 0;
     let mut rule = |expression: std::fmt::Arguments<'_>| {
-        writeln!(&mut batch, "add rule inet {TABLE} output {expression}").unwrap();
+        writeln!(
+            &mut batch,
+            "add rule inet {TABLE} output {expression} comment \"{owner}:{position}\""
+        )
+        .unwrap();
+        position += 1;
     };
 
     rule(format_args!("oifname \"lo\" accept"));
@@ -102,6 +108,11 @@ mod tests {
         batch
             .lines()
             .filter_map(|line| line.strip_prefix(CHAIN))
+            .enumerate()
+            .map(|(position, rule)| {
+                rule.strip_suffix(&format!(" comment \"{OWNER}:{position}\""))
+                    .unwrap()
+            })
             .collect()
     }
 
@@ -115,7 +126,7 @@ mod tests {
         );
         assert_eq!(
             lines.next().unwrap(),
-            "add chain inet nelomai_killswitch output { type filter hook output priority filter; policy accept; }"
+            format!("add chain inet nelomai_killswitch output {{ type filter hook output priority filter; policy accept; comment \"{OWNER}\"; }}")
         );
         assert!(lines.all(|line| line.starts_with(CHAIN)));
     }
@@ -222,3 +233,5 @@ mod tests {
         );
     }
 }
+
+mod owner;

@@ -10,6 +10,14 @@ use std::time::{Duration, Instant};
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) fn output_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+    output_with_limit(command, timeout, None)
+}
+
+pub(crate) fn output_with_limit(
+    command: &mut Command,
+    timeout: Duration,
+    limit: Option<usize>,
+) -> io::Result<Output> {
     command
         .process_group(0)
         .stdout(Stdio::piped())
@@ -24,8 +32,8 @@ pub(crate) fn output_with_timeout(command: &mut Command, timeout: Duration) -> i
         .stderr
         .take()
         .ok_or_else(|| io::Error::other("child stderr unavailable"))?;
-    let stdout_reader = thread::spawn(move || read_all(stdout));
-    let stderr_reader = thread::spawn(move || read_all(stderr));
+    let stdout_reader = thread::spawn(move || read_all(stdout, limit));
+    let stderr_reader = thread::spawn(move || read_all(stderr, limit));
     let deadline = Instant::now() + timeout;
     let status = match wait_for_child_exit(&mut child, deadline) {
         Ok(Some(status)) => {
@@ -254,9 +262,21 @@ fn poll_child_exit(
     }
 }
 
-fn read_all(mut reader: impl Read) -> io::Result<Vec<u8>> {
+fn read_all(mut reader: impl Read, limit: Option<usize>) -> io::Result<Vec<u8>> {
     let mut output = Vec::new();
-    reader.read_to_end(&mut output)?;
+    if let Some(limit) = limit {
+        reader
+            .by_ref()
+            .take((limit as u64).saturating_add(1))
+            .read_to_end(&mut output)?;
+        if output.len() > limit {
+            return Err(io::Error::other(
+                "helper output exceeds the configured limit",
+            ));
+        }
+    } else {
+        reader.read_to_end(&mut output)?;
+    }
     Ok(output)
 }
 
@@ -269,6 +289,27 @@ fn join_reader(reader: thread::JoinHandle<io::Result<Vec<u8>>>) -> io::Result<Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_runner_rejects_overflow_of_either_stream() {
+        for script in ["printf 12345", "printf 12345 >&2"] {
+            let error = output_with_limit(
+                Command::new("/bin/sh").args(["-c", script]),
+                Duration::from_secs(2),
+                Some(4),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("exceeds"));
+        }
+        let output = output_with_limit(
+            Command::new("/bin/sh").args(["-c", "printf 1234; printf 5678 >&2"]),
+            Duration::from_secs(2),
+            Some(4),
+        )
+        .unwrap();
+        assert_eq!(output.stdout, b"1234");
+        assert_eq!(output.stderr, b"5678");
+    }
 
     struct TestRunner(std::process::Child);
 

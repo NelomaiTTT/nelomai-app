@@ -171,7 +171,15 @@ local Stop and runtime transition before attaching any firewall removal to it.
   killswitch the protected destinations before route subtraction and the explicit
   split exceptions only. The pair's physical policy also contains transport
   endpoints and existing routes, which require separate treatment. The renderer
-  runs in tests until native ownership, updates and recovery exceptions are wired.
+  and nftables owner run in tests until recovery exceptions and application
+  lifecycle are wired. The owner journals the initial batch before applying it,
+  verifies the table handle and child ownership, and retries explicit local
+  teardown after a lost acknowledgement. It retains rules when dropped.
+  Live policy replacement and narrow control traffic remain open.
+  A privileged test in a fresh Linux network namespace verifies the same
+  native adapter with nftables. It covers IPv4 and IPv6, both allowed
+  interfaces, same-boot reopen, loss of both interfaces, reuse of a detached
+  interface name, repeated teardown and preservation of a foreign table.
 - Windows already has a native WFP carrier guard for a specific pair. Review its
   base-filter and dynamic-permit lifetimes and BFE loss before reusing its
   ownership primitives for protection that must outlive a pair.
