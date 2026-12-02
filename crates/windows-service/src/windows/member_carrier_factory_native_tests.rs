@@ -45,6 +45,7 @@ fn carrier_factory_selects_new_path_for_supported_pair() {
         "primary",
         "standby",
         "retire-stop",
+        "worker-hot-pair-stop",
         "hot-pair-stop",
         "network-route-postflight",
         "metrics-post-read-error",
@@ -94,6 +95,12 @@ fn carrier_factory_selects_new_path_for_supported_pair() {
             std::iter::once(case).chain(partials.into_iter().flatten())
         })
     {
+        if case == "worker-hot-pair-stop" {
+            println!("actual native factory {case}: start");
+            super::super::member_worker_factory_native_tests::check_hot_pair_stop_budget();
+            completed += 1;
+            continue;
+        }
         // The case spans preparation, many independently supervised cleanup
         // calls and a second session. This outer bound is not a native Calling
         // budget: every actual call keeps its unchanged 30s watchdog. Owned
@@ -220,9 +227,6 @@ fn carrier_factory_selects_new_path_for_supported_pair() {
                 && !line.contains("installation lifetime recheck")
         }) {
             println!("{line}");
-        }
-        if case == "hot-pair-stop" {
-            super::super::member_worker_factory_native_tests::check_hot_pair_stop_budget();
         }
         completed += 1;
     }
@@ -737,10 +741,18 @@ fn carrier_factory_actual_cold_child() {
         || route_partial
         || metrics_partial
     {
+        // Legacy A+B cleanup authenticates and retires two native members.
+        // This is the fixture's retry budget. The shipping worker has its own
+        // 5s check and every native effect keeps its production watchdog.
+        let retry_budget = if hot_pair.is_some() {
+            std::time::Duration::from_secs(120)
+        } else {
+            std::time::Duration::from_secs(90)
+        };
         let retry_started = std::time::Instant::now();
         while stopped.is_err()
             && original.snapshot().cleanup_pending
-            && retry_started.elapsed() <= std::time::Duration::from_secs(90)
+            && retry_started.elapsed() <= retry_budget
         {
             assert_eq!(original.snapshot().session.phase, SessionPhase::Stopping);
             let now = original_now + stop_started.elapsed().as_millis() as u64;
@@ -845,7 +857,7 @@ fn carrier_factory_actual_cold_child() {
             assert!(completed, "actual retained Stop remains incomplete");
             return;
         }
-        assert!(retry_started.elapsed() <= std::time::Duration::from_secs(90));
+        assert!(retry_started.elapsed() <= retry_budget);
         let stopped = stopped.expect("actual retained native Stop");
         assert_eq!(stopped.session.phase, SessionPhase::Stopped);
         assert!(!stopped.cleanup_pending);

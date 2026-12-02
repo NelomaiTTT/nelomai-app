@@ -301,7 +301,8 @@ class ReleaseWorkflowTest(unittest.TestCase):
         checker = module("release-workflow-check")
         workflow = yaml.safe_load((ROOT / ".github/workflows/checks.yml").read_text())
         factory = (ROOT / "crates/windows-service/src/windows/member_carrier_factory_native_tests.rs").read_text()
-        cases = ["primary", "standby", "retire-stop", "hot-pair-stop", "network-route-postflight",
+        cases = ["primary", "standby", "retire-stop", "worker-hot-pair-stop", "hot-pair-stop",
+                 "network-route-postflight",
                  "metrics-post-read-error", "module-load-read-error", "module-load-read-unwind",
                  "resolver-reference-error", "resolver-reference-unwind", "carrier-ack", "carrier-unwind",
                  "member-ack", "member-unwind", "running-ack", "running-unwind", "cold", "primary-data-denial",
