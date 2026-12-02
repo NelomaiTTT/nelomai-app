@@ -384,7 +384,7 @@ class MacosCandidateWorkflowTest(unittest.TestCase):
                                 step['env']['NELOMAI_MACOS_ROLLBACK_RELEASE_VM'], mode=mode,
                                 context={'inputs': SimpleNamespace(mode=mode, macos_local_vm=flag)}),
                                 'true' if mode == 'sign_candidate' and flag else 'false')
-                    for scope, expected in (('android', []), ('desktop', ['macos-26']), ('all', ['macos-26'])):
+                    for scope, expected in (('android', []), ('desktop', ['macos-latest']), ('all', ['macos-latest'])):
                         matrix = ReleaseWorkflowTest().expression(
                             job['strategy']['matrix']['include'], mode='sign_candidate',
                             context={'inputs': SimpleNamespace(release_scope=scope)})

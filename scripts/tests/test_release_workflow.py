@@ -515,7 +515,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
         jobs = self.workflow()["jobs"]
         self.assertIn("macos_common_sign", jobs, "missing isolated macOS signing phase")
         job = jobs["macos_common_sign"]
-        self.assertEqual(self.expression(job["runs-on"], mode="sign_candidate"), "macos-26")
+        self.assertEqual(self.expression(job["runs-on"], mode="sign_candidate"), "macos-latest")
         self.assertEqual(job["environment"], "release-candidate-finalization")
         self.assertEqual(set(job["needs"]), {"native_packages", "sign"})
         for mode, enabled in (("publish_approved_candidate", False), ("build_only", True),
@@ -545,12 +545,12 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertEqual(inputs["macos_local_vm"]["type"], "boolean")
         self.assertFalse(inputs["macos_local_vm"]["default"])
         jobs = workflow["jobs"]
-        targets = {"macos": "macos-26", "linux": "ubuntu-22.04", "windows": "windows-2022",
+        targets = {"macos": "macos-latest", "linux": "ubuntu-22.04", "windows": "windows-2022",
                    "android": "ubuntu-22.04"}
         for mode in ("sign_candidate", "build_only", "build_and_publish", "publish_approved_candidate"):
             for local_vm in (False, True):
                 context = {"inputs": SimpleNamespace(mode=mode, macos_local_vm=local_vm)}
-                selected_macos = "nelomai-macos-release-vm" if local_vm and mode == "sign_candidate" else "macos-26"
+                selected_macos = "nelomai-macos-release-vm" if local_vm and mode == "sign_candidate" else "macos-latest"
                 self.assertEqual(self.expression(jobs["macos_common_sign"]["runs-on"], mode=mode,
                                                  context=context), selected_macos)
                 for name in ("native_drafts", "native_packages"):
@@ -926,7 +926,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
             for scope in (targets, full):
                 macos = next(row for row in scope if row["platform"] == "macos")
                 self.assertEqual((macos["runner"], macos["rust_target"]),
-                                 ("macos-26", "aarch64-apple-darwin"))
+                                 ("macos-latest", "aarch64-apple-darwin"))
         checks = yaml.safe_load((ROOT / ".github/workflows/checks.yml").read_text())
         draft_windows = next(row for row in matrices["native_drafts"]
                              if row["platform"] == "windows")
@@ -990,7 +990,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
                                          ["python", script, *expected])
         self.assertEqual(jobs["sign"]["runs-on"], "ubuntu-22.04")
         self.assertEqual(jobs["finalize"]["runs-on"], "ubuntu-22.04")
-        self.assertEqual(self.expression(jobs["macos_common_sign"]["runs-on"], mode="sign_candidate"), "macos-26")
+        self.assertEqual(self.expression(jobs["macos_common_sign"]["runs-on"], mode="sign_candidate"), "macos-latest")
         self.assertEqual(jobs["sign"]["environment"], "release-candidate-signing")
         self.assertEqual(jobs["finalize"]["environment"], "release-candidate-finalization")
         for name in ("native_drafts", "native_packages"):
