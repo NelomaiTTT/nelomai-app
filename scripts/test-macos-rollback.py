@@ -60,10 +60,27 @@ def default_keychain():
     raise RuntimeError("cannot identify the runner's original default Keychain")
 
 
+def require_disposable_runner():
+    env = os.environ
+    error = "rollback Keychain setup requires a disposable macOS runner"
+    if sys.platform != "darwin" or env.get("GITHUB_ACTIONS") != "true":
+        raise RuntimeError(error)
+    if env.get("RUNNER_ENVIRONMENT") == "github-hosted":
+        return
+    # Only the named disposable VM is opted into the native release rollback tests.
+    if (env.get("RUNNER_ENVIRONMENT") == "self-hosted"
+            and env.get("NELOMAI_MACOS_ROLLBACK_RELEASE_VM") == "true"
+            and env.get("RUNNER_NAME") == "nelomai-macos-release-vm"
+            and env.get("RUNNER_ARCH") == "ARM64"
+            and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+            and env.get("GITHUB_WORKFLOW_REF") == "NelomaiTTT/nelomai-app/.github/workflows/release.yml@refs/heads/main"
+            and subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.hv_vmm_present"], text=True).strip() == "1"):
+        return
+    raise RuntimeError(error)
+
+
 def main():
-    if (sys.platform != "darwin" or os.environ.get("GITHUB_ACTIONS") != "true"
-            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"):
-        raise RuntimeError("rollback Keychain setup requires a disposable hosted macOS runner")
+    require_disposable_runner()
 
     cargo = [
         "cargo", "test", "--locked", "--target", "aarch64-apple-darwin",

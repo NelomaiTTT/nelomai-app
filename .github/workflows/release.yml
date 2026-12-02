@@ -49,6 +49,10 @@ on:
         type: "boolean"
         required: true
         default: false
+      macos_local_vm:
+        description: "Запустить macOS-задачи подписанного кандидата на локальной ВМ"
+        type: "boolean"
+        default: false
 permissions:
   contents: "read"
   actions: "read"
@@ -141,7 +145,7 @@ jobs:
       fail-fast: false
       matrix:
         include: "${{ fromJSON(inputs.release_scope == 'android' && '[{\"platform\":\"android\",\"architecture\":\"aarch64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"aarch64-linux-android\"}]' || inputs.release_scope == 'desktop' && '[{\"platform\":\"linux\",\"architecture\":\"x86_64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"x86_64-unknown-linux-gnu\"},{\"platform\":\"windows\",\"architecture\":\"x86_64\",\"runner\":\"windows-latest\",\"rust_target\":\"x86_64-pc-windows-msvc\"},{\"platform\":\"macos\",\"architecture\":\"aarch64\",\"runner\":\"macos-26\",\"rust_target\":\"aarch64-apple-darwin\"}]' || '[{\"platform\":\"linux\",\"architecture\":\"x86_64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"x86_64-unknown-linux-gnu\"},{\"platform\":\"windows\",\"architecture\":\"x86_64\",\"runner\":\"windows-latest\",\"rust_target\":\"x86_64-pc-windows-msvc\"},{\"platform\":\"macos\",\"architecture\":\"aarch64\",\"runner\":\"macos-26\",\"rust_target\":\"aarch64-apple-darwin\"},{\"platform\":\"android\",\"architecture\":\"aarch64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"aarch64-linux-android\"}]') }}"
-    runs-on: "${{ matrix.runner }}"
+    runs-on: "${{ matrix.platform == 'macos' && inputs.mode == 'sign_candidate' && inputs.macos_local_vm && 'nelomai-macos-release-vm' || matrix.runner }}"
     env:
       PLATFORM: "${{ matrix.platform }}"
       ARCHITECTURE: "${{ matrix.architecture }}"
@@ -187,6 +191,8 @@ jobs:
           python scripts/release-candidate-gates.py source --source-sha "$SOURCE_SHA" --version "$RELEASE_VERSION" --mode "$RELEASE_MODE"
       - name: "macOS runtime and Keychain rollback regressions"
         if: "matrix.platform == 'macos'"
+        env:
+          NELOMAI_MACOS_ROLLBACK_RELEASE_VM: "${{ inputs.mode == 'sign_candidate' && inputs.macos_local_vm && 'true' || 'false' }}"
         run: "python3 scripts/test-macos-rollback.py"
       -
         run: "python scripts/prepare-release-trust.py --mode \"$RELEASE_MODE\" --public-key \"$RUNNER_TEMP/runtime-public.raw\""
@@ -319,7 +325,7 @@ jobs:
       fail-fast: false
       matrix:
         include: "${{ fromJSON(inputs.release_scope == 'android' && '[{\"platform\":\"android\",\"architecture\":\"aarch64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"aarch64-linux-android\"}]' || inputs.release_scope == 'desktop' && '[{\"platform\":\"linux\",\"architecture\":\"x86_64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"x86_64-unknown-linux-gnu\"},{\"platform\":\"windows\",\"architecture\":\"x86_64\",\"runner\":\"windows-2022\",\"rust_target\":\"x86_64-pc-windows-msvc\"},{\"platform\":\"macos\",\"architecture\":\"aarch64\",\"runner\":\"macos-26\",\"rust_target\":\"aarch64-apple-darwin\"}]' || '[{\"platform\":\"linux\",\"architecture\":\"x86_64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"x86_64-unknown-linux-gnu\"},{\"platform\":\"windows\",\"architecture\":\"x86_64\",\"runner\":\"windows-2022\",\"rust_target\":\"x86_64-pc-windows-msvc\"},{\"platform\":\"macos\",\"architecture\":\"aarch64\",\"runner\":\"macos-26\",\"rust_target\":\"aarch64-apple-darwin\"},{\"platform\":\"android\",\"architecture\":\"aarch64\",\"runner\":\"ubuntu-22.04\",\"rust_target\":\"aarch64-linux-android\"}]') }}"
-    runs-on: "${{ matrix.runner }}"
+    runs-on: "${{ matrix.platform == 'macos' && inputs.mode == 'sign_candidate' && inputs.macos_local_vm && 'nelomai-macos-release-vm' || matrix.runner }}"
     env:
       ROOT_SHA256: "${{ needs.sign.outputs.root_sha256 }}"
       PLATFORM: "${{ matrix.platform }}"
@@ -417,7 +423,7 @@ jobs:
       - "native_packages"
       - "sign"
     environment: "release-candidate-finalization"
-    runs-on: "macos-26"
+    runs-on: "${{ inputs.mode == 'sign_candidate' && inputs.macos_local_vm && 'nelomai-macos-release-vm' || 'macos-26' }}"
     env:
       ROOT_SHA256: "${{ needs.sign.outputs.root_sha256 }}"
       NELOMAI_MACOS_SIGNER_SHA1: "${{ vars.NELOMAI_MACOS_SIGNER_SHA1 }}"

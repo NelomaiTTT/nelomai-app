@@ -337,6 +337,32 @@ class MacosCandidateWorkflowTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "cannot identify"):
                 runner.default_keychain()
 
+    def test_rollback_allows_only_the_opted_in_release_vm(self):
+        runner = module('test-macos-rollback')
+        env = {
+            'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'self-hosted',
+            'RUNNER_NAME': 'nelomai-macos-release-vm', 'RUNNER_ARCH': 'ARM64',
+            'GITHUB_EVENT_NAME': 'workflow_dispatch',
+            'GITHUB_WORKFLOW_REF': 'NelomaiTTT/nelomai-app/.github/workflows/release.yml@refs/heads/main',
+            'NELOMAI_MACOS_ROLLBACK_RELEASE_VM': 'true',
+        }
+        with patch.object(runner.sys, 'platform', 'darwin'):
+            for replaced in ({}, {'RUNNER_NAME': 'different-vm'}, {'RUNNER_ARCH': 'X64'},
+                             {'GITHUB_EVENT_NAME': 'pull_request'}, {'GITHUB_WORKFLOW_REF': 'different'},
+                             {'NELOMAI_MACOS_ROLLBACK_RELEASE_VM': 'false'}):
+                with (self.subTest(replaced=replaced), patch.dict(os.environ, {**env, **replaced}, clear=True),
+                      patch.object(runner.subprocess, 'check_output', return_value='1\n') as sysctl):
+                    if replaced:
+                        with self.assertRaisesRegex(RuntimeError, 'disposable'):
+                            runner.require_disposable_runner()
+                        sysctl.assert_not_called()
+                    else:
+                        runner.require_disposable_runner()
+            with (patch.dict(os.environ, env, clear=True),
+                  patch.object(runner.subprocess, 'check_output', return_value='0\n')):
+                with self.assertRaisesRegex(RuntimeError, 'disposable'):
+                    runner.require_disposable_runner()
+
     def test_rollback_regressions_run_on_native_macos_jobs(self):
         for workflow_file, job_name in (('checks.yml', 'macos-development'),
                                         ('macos-candidate.yml', 'build'),
@@ -352,6 +378,12 @@ class MacosCandidateWorkflowTest(unittest.TestCase):
                     self.assertEqual(step['if'], "matrix.platform == 'macos'")
                     from scripts.tests.test_release_workflow import ReleaseWorkflowTest
                     from types import SimpleNamespace
+                    for mode in ('sign_candidate', 'build_and_publish'):
+                        for flag in (True, False):
+                            self.assertEqual(ReleaseWorkflowTest().expression(
+                                step['env']['NELOMAI_MACOS_ROLLBACK_RELEASE_VM'], mode=mode,
+                                context={'inputs': SimpleNamespace(mode=mode, macos_local_vm=flag)}),
+                                'true' if mode == 'sign_candidate' and flag else 'false')
                     for scope, expected in (('android', []), ('desktop', ['macos-26']), ('all', ['macos-26'])):
                         matrix = ReleaseWorkflowTest().expression(
                             job['strategy']['matrix']['include'], mode='sign_candidate',

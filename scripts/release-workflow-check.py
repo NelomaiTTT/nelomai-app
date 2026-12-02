@@ -215,6 +215,8 @@ def assert_windows_release_member_file_gate(workflow: dict) -> None:
     python scripts/release-candidate-gates.py source --source-sha "$SOURCE_SHA" --version "$RELEASE_VERSION" --mode "$RELEASE_MODE"
 - name: "macOS runtime and Keychain rollback regressions"
   if: "matrix.platform == 'macos'"
+  env:
+    NELOMAI_MACOS_ROLLBACK_RELEASE_VM: "${{ inputs.mode == 'sign_candidate' && inputs.macos_local_vm && 'true' || 'false' }}"
   run: "python3 scripts/test-macos-rollback.py"
 -
   run: "python scripts/prepare-release-trust.py --mode \"$RELEASE_MODE\" --public-key \"$RUNNER_TEMP/runtime-public.raw\""

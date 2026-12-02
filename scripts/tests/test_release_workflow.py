@@ -481,7 +481,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
         expression = re.sub(r"!(?!=)", " not ", expression)
         return eval(expression.strip(), {"__builtins__": {}}, {
             "inputs": SimpleNamespace(mode=mode, candidate_run_id="42", version="0.4.6",
-                                      release_scope="desktop", source_sha="a" * 40),
+                                      release_scope="desktop", source_sha="a" * 40, macos_local_vm=False),
             "github": SimpleNamespace(run_id="99", repository="NelomaiTTT/nelomai-app", ref="refs/heads/main", event_name="workflow_dispatch", sha="a" * 40),
             "needs": SimpleNamespace(finalize=SimpleNamespace(result=result, outputs=SimpleNamespace(
                 artifact_id="123", inventory_sha256="a" * 64))),
@@ -515,7 +515,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
         jobs = self.workflow()["jobs"]
         self.assertIn("macos_common_sign", jobs, "missing isolated macOS signing phase")
         job = jobs["macos_common_sign"]
-        self.assertEqual(job["runs-on"], "macos-26")
+        self.assertEqual(self.expression(job["runs-on"], mode="sign_candidate"), "macos-26")
         self.assertEqual(job["environment"], "release-candidate-finalization")
         self.assertEqual(set(job["needs"]), {"native_packages", "sign"})
         for mode, enabled in (("publish_approved_candidate", False), ("build_only", True),
@@ -537,6 +537,29 @@ class ReleaseWorkflowTest(unittest.TestCase):
             self.assertNotIn(name, self.workflow().get("env", {}))
         downloads = [s["with"]["name"] for s in job["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
         self.assertEqual(downloads, ["packages-macos"])
+
+    def test_only_opted_in_signed_candidate_routes_macos_to_local_vm(self):
+        workflow = self.workflow()
+        inputs = workflow[True]["workflow_dispatch"]["inputs"]
+        self.assertIn("macos_local_vm", inputs)
+        self.assertEqual(inputs["macos_local_vm"]["type"], "boolean")
+        self.assertFalse(inputs["macos_local_vm"]["default"])
+        jobs = workflow["jobs"]
+        targets = {"macos": "macos-26", "linux": "ubuntu-22.04", "windows": "windows-2022",
+                   "android": "ubuntu-22.04"}
+        for mode in ("sign_candidate", "build_only", "build_and_publish", "publish_approved_candidate"):
+            for local_vm in (False, True):
+                context = {"inputs": SimpleNamespace(mode=mode, macos_local_vm=local_vm)}
+                selected_macos = "nelomai-macos-release-vm" if local_vm and mode == "sign_candidate" else "macos-26"
+                self.assertEqual(self.expression(jobs["macos_common_sign"]["runs-on"], mode=mode,
+                                                 context=context), selected_macos)
+                for name in ("native_drafts", "native_packages"):
+                    for platform, hosted in targets.items():
+                        with self.subTest(mode=mode, local_vm=local_vm, job=name, platform=platform):
+                            matrix = SimpleNamespace(platform=platform, runner=hosted)
+                            selected = self.expression(jobs[name]["runs-on"], mode=mode,
+                                                       context={**context, "matrix": matrix})
+                            self.assertEqual(selected, selected_macos if platform == "macos" else hosted)
 
     def test_finalization_consumes_only_common_signed_macos_artifact(self):
         jobs = self.workflow()["jobs"]
@@ -916,7 +939,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
         package_windows = next(row for row in matrices["native_packages"]
                                if row["platform"] == "windows")
         self.assertEqual(package_windows["runner"], "windows-2022")
-        # Native release builds use their hosted matrix runner in every mode.
+        # Native release builds default to the hosted matrix runner in every mode.
         for name in ("native_drafts", "native_packages"):
             for row in matrices[name]:
                 for mode in ("build_only", "sign_candidate", "build_and_publish", "publish_approved_candidate"):
@@ -932,7 +955,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
                     ):
                         with self.subTest(job=name, platform=row["platform"], mode=mode, event=event, ref=ref, sha=sha):
                             selected = self.expression(jobs[name]["runs-on"], mode=mode, context={
-                                "inputs": SimpleNamespace(mode=mode, source_sha="a" * 40),
+                                "inputs": SimpleNamespace(mode=mode, source_sha="a" * 40, macos_local_vm=False),
                                 "github": SimpleNamespace(event_name=event, ref=ref, sha=sha),
                                 "matrix": SimpleNamespace(**row),
                             })
@@ -967,7 +990,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
                                          ["python", script, *expected])
         self.assertEqual(jobs["sign"]["runs-on"], "ubuntu-22.04")
         self.assertEqual(jobs["finalize"]["runs-on"], "ubuntu-22.04")
-        self.assertEqual(jobs["macos_common_sign"]["runs-on"], "macos-26")
+        self.assertEqual(self.expression(jobs["macos_common_sign"]["runs-on"], mode="sign_candidate"), "macos-26")
         self.assertEqual(jobs["sign"]["environment"], "release-candidate-signing")
         self.assertEqual(jobs["finalize"]["environment"], "release-candidate-finalization")
         for name in ("native_drafts", "native_packages"):
