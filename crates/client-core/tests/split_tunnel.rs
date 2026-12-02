@@ -2869,7 +2869,11 @@ async fn address_rule_edits_return_saved_list_even_when_live_application_fails()
         if code == "split_tunnel_domain_resolution_unavailable")
     );
     assert_eq!(
-        fixture.core.saved_split_tunnel_policy().await.unwrap(),
+        fixture
+            .core
+            .saved_split_tunnel_policy(TunnelPlatform::Android)
+            .await
+            .unwrap(),
         Some(policy.clone())
     );
     assert_eq!(fixture.tunnel.stops.load(Ordering::SeqCst), 0);
@@ -2892,7 +2896,11 @@ async fn address_rule_edits_return_saved_list_even_when_live_application_fails()
         if code == "split_tunnel_stop_failed")
     );
     assert_eq!(
-        fixture.core.saved_split_tunnel_policy().await.unwrap(),
+        fixture
+            .core
+            .saved_split_tunnel_policy(TunnelPlatform::Android)
+            .await
+            .unwrap(),
         Some(policy)
     );
     assert_eq!(fixture.tunnel.stops.load(Ordering::SeqCst), 1);
@@ -2940,7 +2948,7 @@ async fn first_desktop_address_edit_persists_the_panel_revision_without_polling(
         assert_eq!(fixture.api.revision_calls.load(Ordering::SeqCst), 0);
         fixture.core.sign_out().await.unwrap();
         assert!(matches!(
-            fixture.core.saved_split_tunnel_policy().await,
+            fixture.core.saved_split_tunnel_policy(platform).await,
             Err(CoreError::SignedOut)
         ));
     }

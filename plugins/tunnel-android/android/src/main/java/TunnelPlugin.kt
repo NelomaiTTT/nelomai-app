@@ -1283,6 +1283,7 @@ internal object TunnelRuntime {
         context: Context,
         onSuccess: (SessionState, Long) -> Unit,
         onError: (String) -> Unit,
+        expectedQuickStart: AndroidPendingQuickStart? = null,
         ownerCurrent: () -> Boolean = { true },
     ) {
         val applicationContext = context.applicationContext
@@ -1320,6 +1321,7 @@ internal object TunnelRuntime {
             SessionState.STARTING,
             desiredActive = true,
             ownerCurrent = ownerCurrent,
+            expectedQuickStart = expectedQuickStart,
         )) {
             backgroundOperationGate.complete()
             onError("quick_state_persist_failed")

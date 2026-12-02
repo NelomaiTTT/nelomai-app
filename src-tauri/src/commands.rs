@@ -4952,7 +4952,7 @@ async fn split_tunnel_state(
         .map_err(CommandError::from)?;
     let warning = application.split_tunnel_warning().await;
     let policy = application
-        .saved_split_tunnel_policy()
+        .saved_split_tunnel_policy(capabilities.platform)
         .await
         .map_err(CommandError::from)?;
     application.check_start_cancellation(epoch)?;

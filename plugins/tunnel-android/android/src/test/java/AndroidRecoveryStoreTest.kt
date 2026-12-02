@@ -72,6 +72,62 @@ class AndroidRecoveryStoreTest {
     }
 
     @Test
+    fun queuedCapabilitiesRetryIsClaimedOnceAcrossReopensAndCannotCommitAfterExpiry() {
+        val backend = FakeEncryptedRecordBackend()
+        val boot = FakeBootIdentityProvider(7)
+        val now = 2_000L
+        var elapsed = 10_000L
+        val first = AndroidRecoveryStore(backend, boot, elapsedMillis = { elapsed }, nowMillis = { now })
+        val tap = AndroidPendingQuickStart(now, "runtime")
+        val queued = first.queueQuickStart(tap, 0, null, null).success()
+        val dispatched = tap.copy(dispatchDeadlineElapsedMillis = elapsed + 90_000L)
+        val deferred = first.advanceQuickStartCapabilityRetry(dispatched, elapsed, 2_000L).success()
+        val scheduled = requireNotNull(deferred.pendingQuickStart)
+        val reopened = AndroidRecoveryStore(backend, boot, elapsedMillis = { elapsed }, nowMillis = { now })
+        assertEquals(deferred, reopened.queueQuickStart(tap, queued.intent.generation, null, null).success())
+        reopened.advanceQuickStartCapabilityRetry(scheduled, 11_999L, 2_000L).failure()
+
+        val claimed = reopened.advanceQuickStartCapabilityRetry(scheduled, 12_000L, 2_000L).success()
+        val afterProcessDeath = AndroidRecoveryStore(backend, boot, elapsedMillis = { elapsed }, nowMillis = { now })
+        assertEquals(claimed, afterProcessDeath.read().success())
+        val claimedTap = requireNotNull(claimed.pendingQuickStart)
+        afterProcessDeath.advanceQuickStartCapabilityRetry(claimedTap, 12_000L, 2_000L).failure()
+        assertEquals(claimed, afterProcessDeath.clearPendingQuickStart(tap, matchRetryState = true).success())
+        elapsed += 90_000L
+        afterProcessDeath.beginStart(0, template(), replay(), claimedTap).failure()
+        assertEquals(claimed, afterProcessDeath.read().success())
+        assertNull(afterProcessDeath.clearPendingQuickStart(tap).success().pendingQuickStart)
+    }
+
+    @Test
+    fun clockRollbackCannotReviveAnExpiredTileTapAfterReopen() {
+        val backend = FakeEncryptedRecordBackend()
+        val boot = FakeBootIdentityProvider(7)
+        var wall = 2_000L
+        val first = AndroidRecoveryStore(backend, boot, nowMillis = { wall })
+        val tap = AndroidPendingQuickStart(wall, "runtime", requestedAtElapsedMillis = 10_000L)
+        first.queueQuickStart(tap, 0, null, null).success()
+        val dispatched = tap.copy(dispatchDeadlineElapsedMillis = 100_000L)
+        val scheduled = requireNotNull(first.advanceQuickStartCapabilityRetry(dispatched, 10_000L, 2_000L)
+            .success().pendingQuickStart)
+
+        // After ninety elapsed seconds, a wall-clock correction makes this tap look ten seconds old.
+        wall += 10_000L
+        val reopened = AndroidRecoveryStore(backend, boot, nowMillis = { wall })
+        assertEquals("connection_intent_generation_conflict",
+            reopened.advanceQuickStartCapabilityRetry(scheduled, 100_000L, 2_000L).failure().code)
+        assertEquals(scheduled, reopened.read().success().pendingQuickStart)
+    }
+
+    @Test
+    fun wallTimeCatchingUpToTheTapDoesNotRestoreStopHistoryOrdering() {
+        val tap = AndroidPendingQuickStart(2_000L, "runtime", requestedAtElapsedMillis = 10_000L)
+        assertTrue(tap.stopHistoryClockRewound(12_000L, 35_000L))
+        assertFalse(tap.stopHistoryClockRewound(27_000L, 35_000L))
+        assertFalse(tap.stopHistoryClockRewound(26_999L, 35_000L))
+    }
+
+    @Test
     fun userStopDuringPreparedRecoveryCancelsRestartWithoutLosingCleanup() {
         for (deferred in listOf(false, true)) for (cancel in 0..2) {
             val backend = FakeEncryptedRecordBackend()

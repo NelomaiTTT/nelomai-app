@@ -916,6 +916,8 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
     @Volatile private var pendingQuickStart: AndroidPendingQuickStart? = null
     // A refused tap can still be present on a read-only store. Retry its removal only.
     private val pendingQuickStartToClear = AtomicReference<AndroidPendingQuickStart?>()
+    private val quickStartCapabilityRetry = Runnable { stopIfIdle() }
+    private val quickStartWallMillis: () -> Long = System::currentTimeMillis
     @Volatile
     private var failedLocalRestartAuthority: FailedLocalRestartAuthority? = null
     private val connectionIntentAdmission = AndroidConnectionIntentAdmission()
@@ -1204,8 +1206,12 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
                         stopIfIdle()
                         return START_NOT_STICKY
                     }
-                    val request = AndroidPendingQuickStart(requestedAt,
-                        tappedOwner ?: ru.nelomai.client.RuntimeSelectionStore.encodeVpnRecoveryOwner(owner))
+                    val request = AndroidPendingQuickStart(
+                        requestedAt,
+                        tappedOwner ?: ru.nelomai.client.RuntimeSelectionStore.encodeVpnRecoveryOwner(owner),
+                        requestedAtElapsedMillis = intent.getLongExtra(EXTRA_QUICK_START_REQUESTED_AT_ELAPSED, -1L)
+                            .takeIf { it >= 0L },
+                    )
                     val lastStop = try {
                         VpnTaskRemovalLiveness.lastSystemStopMillis(applicationContext)
                     } catch (error: RuntimeException) {
@@ -4523,6 +4529,7 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
         idleStopDebouncer.cancel()
         cancelRestoreRetry()
         restoreHandler.removeCallbacks(logoutRetry)
+        restoreHandler.removeCallbacks(quickStartCapabilityRetry)
         cancelUnreadableRecoveryRetry()
         redundantTotalLossRetry.cancel()
         restoreHandler.removeCallbacks(redundantHealthTick)
@@ -4730,11 +4737,15 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
                     } catch (_: Throwable) {
                         null
                     }
+                    val retryingCapabilities = queuedRequest?.capabilityRetryAtElapsedMillis ==
+                        AndroidPendingQuickStart.CAPABILITY_RETRY_CLAIMED
                     when (val accepted = executeDispatchedQuickStart(
                         dispatch = connectionIntentDispatch,
                         start = dispatch,
                         selectPolicy = {
-                            if (quickTemplate == null) {
+                            if (retryingCapabilities) {
+                                AndroidQuickStartPolicy.RECOVERY
+                            } else if (quickTemplate == null) {
                                 AndroidQuickStartPolicy.LEGACY
                             } else if (queuedRequest != null && quickTemplate.reserveEnabled != null) {
                                 // This explicit v2 plan cannot run on the legacy path.
@@ -4753,13 +4764,14 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
                             }
                         },
                         recoveryStart = {
-                            if (quickTemplate == null) {
+                            if (quickTemplate == null || (retryingCapabilities && quickTemplate.reserveEnabled == null)) {
                                 AndroidCoordinatorResult.Failure("connection_intent_invalid")
                             } else {
                                 beginExplicitConnectionIntent(
                                     quickTemplate,
                                     dispatch.ticket,
                                     admissionTicket,
+                                    queuedRequest,
                                 )
                             }
                         },
@@ -4794,7 +4806,18 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
                         }
                         AndroidQuickStartExecution.LegacyStarted -> Unit
                         is AndroidQuickStartExecution.Failure -> {
-                            if (queuedRequest != null && !discardPendingQuickStart(queuedRequest)) {
+                            if (!serviceCallbackGate.isOpen()) return@dispatchStartMutation
+                            if (queuedRequest != null && quickTemplate?.reserveEnabled != null &&
+                                queuedRequest.capabilityRetryAtElapsedMillis == null &&
+                                accepted.code == "background_transport_unavailable" &&
+                                recoveryStore.advanceQuickStartCapabilityRetry(
+                                    queuedRequest, android.os.SystemClock.elapsedRealtime(), QUICK_START_RETRY_DELAY_MILLIS,
+                                ) is RecoveryStoreResult.Success
+                            ) {
+                                TunnelLog.warning("quick_start.capability_retry_scheduled", accepted.code)
+                                return@dispatchStartMutation
+                            }
+                            if (queuedRequest != null && !discardPendingQuickStart(queuedRequest, matchRetryState = true)) {
                                 receiver.sendError("recovery_record_write_failed")
                                 return@dispatchStartMutation
                             }
@@ -4883,7 +4906,7 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
     ) {
         val operation = boundary ?: LegacyBackgroundStartServiceBoundary(
             start = { onSuccess, onError ->
-                TunnelRuntime.backgroundStart(applicationContext, onSuccess, onError, ownerCurrent)
+                TunnelRuntime.backgroundStart(applicationContext, onSuccess, onError, queuedRequest, ownerCurrent)
             },
             runtimeState = TunnelRuntime::state,
             durableDesiredActive = {
@@ -5014,11 +5037,14 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
     }
 
     private fun wasRejectedQuickStart(request: AndroidPendingQuickStart): Boolean =
-        request == pendingQuickStartToClear.get() || QuickTunnelController.wasRejectedTap(applicationContext, request)
+        request.isSameTap(pendingQuickStartToClear.get()) || QuickTunnelController.wasRejectedTap(applicationContext, request)
 
-    private fun discardPendingQuickStart(request: AndroidPendingQuickStart? = pendingQuickStart): Boolean {
+    private fun discardPendingQuickStart(
+        request: AndroidPendingQuickStart? = pendingQuickStart,
+        matchRetryState: Boolean = false,
+    ): Boolean {
         if (request == null) return true
-        return when (val saved = recoveryStore.clearPendingQuickStart(request)) {
+        return when (val saved = recoveryStore.clearPendingQuickStart(request, matchRetryState)) {
             // The main looper refreshes the hint from the journal on completion.
             // This worker's snapshot could already predate a new explicit tap.
             is RecoveryStoreResult.Success -> true
@@ -5044,8 +5070,15 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
         val request = envelope.pendingQuickStart
         pendingQuickStart = request
         if (request == null) return false
-        if (request == pendingQuickStartToClear.get()) return true
+        if (request.isSameTap(pendingQuickStartToClear.get())) return true
         if (QuickTunnelController.wasRejectedTap(applicationContext, request)) {
+            discardPendingQuickStart(request)
+            return pendingQuickStartToClear.get() == request
+        }
+        val checkedAtElapsed = android.os.SystemClock.elapsedRealtime()
+        val checkedAtWall = quickStartWallMillis()
+        if (request.stopHistoryClockRewound(checkedAtWall, checkedAtElapsed) ||
+            request.dispatchExpired(checkedAtElapsed)) {
             discardPendingQuickStart(request)
             return pendingQuickStartToClear.get() == request
         }
@@ -5084,9 +5117,32 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
         if (resumeInterruptedRedundantStop(envelope)) return true
         if (hasDurableConnectionIntentWork(envelope)) return false
         if (connectionIntentDispatch.hasPendingWork()) return true
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        val retryAt = request.capabilityRetryAtElapsedMillis
+        val dispatchedRequest = when {
+            // Start the capability budget only after Stop/history is ready.
+            retryAt == null -> request.copy(dispatchDeadlineElapsedMillis = nowElapsed + QUICK_START_DISPATCH_TIMEOUT_MILLIS)
+            retryAt == AndroidPendingQuickStart.CAPABILITY_RETRY_CLAIMED -> {
+                discardPendingQuickStart(request, matchRetryState = true)
+                return request.isSameTap(pendingQuickStartToClear.get())
+            }
+            retryAt > nowElapsed -> {
+                restoreHandler.removeCallbacks(quickStartCapabilityRetry)
+                restoreHandler.postDelayed(quickStartCapabilityRetry, retryAt - nowElapsed)
+                return true
+            }
+            else -> {
+                val claimed = recoveryStore.advanceQuickStartCapabilityRetry(request, nowElapsed, QUICK_START_RETRY_DELAY_MILLIS)
+                if (claimed !is RecoveryStoreResult.Success) {
+                    if (!unreadableRecoveryRetriesExhausted) scheduleUnreadableRecoveryRetry()
+                    return true
+                }
+                checkNotNull(claimed.value.pendingQuickStart)
+            }
+        }
         TunnelLog.info("quick_start.after_interrupted_stop_ready")
         val ticket = connectionIntentDispatch.start(envelope.intent.generation)
-        applyBackgroundToggleResult(RecoveryStoreResult.Success(AndroidQuickToggleDispatch.Start(ticket)), null, request)
+        applyBackgroundToggleResult(RecoveryStoreResult.Success(AndroidQuickToggleDispatch.Start(ticket)), null, dispatchedRequest)
         return true
     }
 
@@ -5839,6 +5895,7 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
         template: AndroidIntentTemplate,
         ticket: AndroidConnectionIntentDispatchTicket,
         admissionTicket: Long,
+        expectedQuickStart: AndroidPendingQuickStart? = null,
     ): AndroidCoordinatorResult = beginObservedConnectionIntent(
         coordinator = connectionIntentCoordinator,
         template = template,
@@ -5848,6 +5905,7 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
                 AndroidLanModePreference(applicationContext).automatic()
         },
         expectedGeneration = ticket.expectedGeneration,
+        expectedQuickStart = expectedQuickStart,
         canCommitNewIntent = {
             vpnAuthorityCurrent() && connectionIntentDispatch.isCurrent(ticket) &&
                 connectionIntentAdmission.isCurrent(admissionTicket) &&
@@ -6128,6 +6186,7 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
         internal const val EXTRA_START_AFTER_INTERRUPTED_STOP = "start_after_interrupted_stop"
         private const val EXTRA_QUICK_START_LAST_STOP = "quick_start_last_stop"
         private const val EXTRA_QUICK_START_REQUESTED_AT = "quick_start_requested_at"
+        private const val EXTRA_QUICK_START_REQUESTED_AT_ELAPSED = "quick_start_requested_at_elapsed"
         internal const val ACTION_TASK_REMOVAL_LIVENESS =
             "ru.nelomai.tunnel.TASK_REMOVAL_LIVENESS"
         internal const val ACTION_CLIENT_START = "ru.nelomai.tunnel.CLIENT_START"
@@ -6180,6 +6239,8 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
             60_000L,
             300_000L,
         )
+        private const val QUICK_START_RETRY_DELAY_MILLIS = 2_000L
+        private const val QUICK_START_DISPATCH_TIMEOUT_MILLIS = 90_000L
         private const val IDLE_PROCESS_RECYCLE_DELAY_MILLIS = 10_000L
         private val VPN_PROCESS_SERVICE_GENERATION =
             java.util.concurrent.atomic.AtomicLong(0)
@@ -6228,6 +6289,7 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
                 .putExtra(EXTRA_CLIENT_OPERATION_ID, envelope.quickStartScopeOperationId.orEmpty())
                 .putExtra(EXTRA_QUICK_START_LAST_STOP, VpnTaskRemovalLiveness.lastSystemStopMillis(context) ?: 0L)
                 .putExtra(EXTRA_QUICK_START_REQUESTED_AT, System.currentTimeMillis())
+                .putExtra(EXTRA_QUICK_START_REQUESTED_AT_ELAPSED, android.os.SystemClock.elapsedRealtime())
 
         private fun dispatchTileCommand(context: Context, intent: Intent) {
             if (requiresVpnStartAdmission(context, intent)) {
@@ -6512,6 +6574,7 @@ internal fun beginObservedConnectionIntent(
     canCommitNewIntent: () -> Boolean = { true },
     ownerCurrent: () -> Boolean = { true },
     automaticLan: (() -> Boolean)? = null,
+    expectedQuickStart: AndroidPendingQuickStart? = null,
     onStarted: (Long) -> Unit,
 ): AndroidCoordinatorResult = (if (expectedGeneration == null) {
     coordinator.begin(template, validateNewIntent)
@@ -6523,6 +6586,7 @@ internal fun beginObservedConnectionIntent(
         ownerCurrent = ownerCurrent,
         validateNewIntent = validateNewIntent,
         automaticLan = automaticLan,
+        expectedQuickStart = expectedQuickStart,
     )
 }).also { result ->
     if (result is AndroidCoordinatorResult.Accepted) {
@@ -7523,6 +7587,7 @@ internal class AndroidConnectionIntentCoordinator(
         ownerCurrent: () -> Boolean = { true },
         validateNewIntent: (AndroidIntentTemplate) -> Unit = {},
         automaticLan: (() -> Boolean)? = null,
+        expectedQuickStart: AndroidPendingQuickStart? = null,
     ): AndroidCoordinatorResult = beginInternal(
         template,
         validateNewIntent,
@@ -7530,6 +7595,7 @@ internal class AndroidConnectionIntentCoordinator(
         canCommitNewIntent,
         ownerCurrent,
         automaticLan,
+        expectedQuickStart,
     )
 
     private fun beginInternal(
@@ -7539,6 +7605,7 @@ internal class AndroidConnectionIntentCoordinator(
         canCommitNewIntent: () -> Boolean,
         ownerCurrent: () -> Boolean,
         automaticLan: (() -> Boolean)? = null,
+        expectedQuickStart: AndroidPendingQuickStart? = null,
     ): AndroidCoordinatorResult {
         if (!canCommitNewIntent()) {
             return AndroidCoordinatorResult.Failure("connection_intent_generation_conflict")
@@ -7546,6 +7613,9 @@ internal class AndroidConnectionIntentCoordinator(
         val current = when (val result = store.read()) {
             is RecoveryStoreResult.Success -> result.value
             is RecoveryStoreResult.Failure -> return AndroidCoordinatorResult.Failure(result.code)
+        }
+        if (expectedQuickStart != null && !expectedQuickStart.matchesJournalEntry(current.pendingQuickStart)) {
+            return AndroidCoordinatorResult.Failure("connection_intent_generation_conflict")
         }
         if (current.redundantTransaction != null) {
             return AndroidCoordinatorResult.Failure("connection_recovery_v2_owned")
@@ -7601,9 +7671,9 @@ internal class AndroidConnectionIntentCoordinator(
             ),
         )
         val saved = if (current.isTerminalConnectionIntent()) {
-            store.restartTerminal(current.intent.generation, newTemplate, replay, operationId(), ownerCurrent)
+            store.restartTerminal(current.intent.generation, newTemplate, replay, operationId(), expectedQuickStart, ownerCurrent)
         } else {
-            store.beginStart(current.intent.generation, newTemplate, replay, ownerCurrent)
+            store.beginStart(current.intent.generation, newTemplate, replay, expectedQuickStart, ownerCurrent)
         }
         return when (saved) {
             is RecoveryStoreResult.Success -> {

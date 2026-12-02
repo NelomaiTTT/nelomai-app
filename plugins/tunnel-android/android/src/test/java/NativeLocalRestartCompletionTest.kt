@@ -1275,6 +1275,82 @@ class NativeLocalRestartCompletionTest {
         assertEquals("one live authorization for this explicit Hot Standby start", 1, requests)
     }
 
+    @Test fun interruptedStopTileRetriesUnavailableCapabilitiesWithoutAnotherTap() = withTileRuntime { f ->
+        val old = f.preparePendingHotStandbyStop()
+        val command = f.offTileStartCommand(SessionState.STOPPED)
+        f.completeOldStop(old)
+        f.prepareQuick().quickConnection!!.reserveEnabled = true
+        var requests = 0
+        CompletionPanel.onCapabilities = {
+            if (++requests == 1) throw BackgroundConnectionException("background_transport_unavailable")
+            BackgroundCapabilitySnapshot(2, true, Long.MAX_VALUE, reserveEnabled = true)
+        }
+        f.service.onStartCommand(command, 0, 1)
+        f.drainImmediateWork()
+        assertEquals(1, requests)
+        assertNotNull("the exact tap must remain queued", f.envelope().pendingQuickStart)
+        assertFalse(f.envelope().intent.desiredActive)
+        assertNull(f.envelope().leaseTransaction)
+
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2))
+        f.drainImmediateWork()
+        assertEquals(2, requests)
+        assertTrue(f.envelope().intent.desiredActive)
+        assertNull(f.envelope().pendingQuickStart)
+        assertEquals(2, f.envelope().leaseTransaction?.replay?.contractVersion)
+    }
+
+    @Test fun clearedQuickTapCannotCommitAfterRetriedCapabilities() = withTileRuntime { f ->
+        val old = f.preparePendingHotStandbyStop()
+        val command = f.offTileStartCommand(SessionState.STOPPED)
+        f.completeOldStop(old)
+        f.prepareQuick().quickConnection!!.reserveEnabled = true
+        var requests = 0
+        CompletionPanel.onCapabilities = {
+            if (++requests == 1) throw BackgroundConnectionException("background_transport_unavailable")
+            val before = f.envelope()
+            val cleared = f.store.clearPendingQuickStart(requireNotNull(before.pendingQuickStart))
+                as RecoveryStoreResult.Success
+            assertEquals(before.intent.generation, cleared.value.intent.generation)
+            BackgroundCapabilitySnapshot(2, true, Long.MAX_VALUE, reserveEnabled = true)
+        }
+        f.service.onStartCommand(command, 0, 1)
+        f.drainImmediateWork()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2))
+        f.drainImmediateWork()
+        assertEquals(2, requests)
+        assertNull(f.envelope().pendingQuickStart)
+        assertFalse(f.envelope().intent.desiredActive)
+        assertNull(f.envelope().leaseTransaction)
+    }
+
+    @Test fun expiredQuickTapCannotArmLegacyStartAfterCapabilityCheck() = withTileRuntime { f ->
+        val old = f.preparePendingHotStandbyStop()
+        val command = f.offTileStartCommand(SessionState.STOPPED)
+        f.completeOldStop(old)
+        val plan = f.prepareQuick()
+        plan.quickConnection!!.reserveEnabled = null
+        var requests = 0
+        var starts = 0
+        CompletionPanel.onCapabilities = {
+            requests++
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(90))
+            CompletionPanel.capability
+        }
+        CompletionPanel.onStart = {
+            starts++
+            BackgroundStartResult(plan.configuration, plan.quickConnection!!, plan.options)
+        }
+
+        f.service.onStartCommand(command, 0, 1)
+        f.drainImmediateWork()
+
+        assertEquals(1, requests)
+        assertEquals(0, starts)
+        assertNull(f.envelope().pendingQuickStart)
+        assertFalse(f.envelope().intent.desiredActive)
+    }
+
     @Test fun freshTapDuringRejectedTapCompletionStartsOnce() = withTileRuntime { f ->
         val old = f.preparePendingHotStandbyStop()
         val first = f.offTileStartCommand(SessionState.STOPPED)
@@ -1415,6 +1491,11 @@ class NativeLocalRestartCompletionTest {
             field(AndroidRecoveryStores, "instance", store)
             field(AndroidBackgroundCredentialStores, "instance", BackgroundCredentialStore(credentialRecord))
             field(service, "recoveryStore", store)
+            // Advance the paired wall sample when the paused looper advances elapsed time.
+            val initialElapsed = android.os.SystemClock.elapsedRealtime()
+            field(service, "quickStartWallMillis", {
+                System.currentTimeMillis() + (android.os.SystemClock.elapsedRealtime() - initialElapsed)
+            })
             field(service, "connectionIntentCoordinator", coordinator)
             field(service, "connectionIntentLifecycle", ConnectionIntentServiceLifecycle(coordinator, schedule = {}))
             field(service, "connectionIntentAttemptDispatcher", AndroidConnectionIntentAttemptDispatcher(

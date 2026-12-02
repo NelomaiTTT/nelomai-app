@@ -5,7 +5,7 @@ use crate::{
     StalledDataPlaneRecoveryOutcome, StalledDataPlaneRestartOutcome, StartCancellationEpoch,
 };
 use futures::{stream, StreamExt};
-use nelomai_client_api::AccessSnapshot;
+use nelomai_client_api::{AccessSnapshot, RuntimeAuthState};
 use nelomai_client_storage::{
     RuntimeStateStore, StoredSplitTunnelDomainResolution, StoredSplitTunnelState,
 };
@@ -1178,17 +1178,42 @@ where
         self.cached_policy_for_start()
     }
 
-    pub async fn saved_split_tunnel_policy(&self) -> Result<Option<SplitTunnelPolicy>, CoreError> {
+    pub async fn saved_split_tunnel_policy(
+        &self,
+        platform: TunnelPlatform,
+    ) -> Result<Option<SplitTunnelPolicy>, CoreError> {
         let epoch = self.start_cancellation_epoch();
-        let _guard = self.split_tunnel_gate.lock().await;
-        if self.auth.state().await? != nelomai_client_api::RuntimeAuthState::Active {
-            return Err(CoreError::SignedOut);
+        let mut guard = self.split_tunnel_gate.lock().await;
+        self.ensure_start_not_cancelled(epoch)?;
+        let mut auth = self.auth.state().await?;
+        if platform == TunnelPlatform::Android && auth == RuntimeAuthState::RecoveryRequired {
+            // Legacy Stop needs this gate. Wait for Provision without it, then
+            // recheck current admission before touching the saved policy.
+            drop(guard);
+            auth = self.auth.state_after_issuance().await?;
+            guard = self.split_tunnel_gate.lock().await;
+            self.ensure_start_not_cancelled(epoch)?;
+            if auth == RuntimeAuthState::Active {
+                auth = self.auth.state().await?;
+            }
+        }
+        match auth {
+            RuntimeAuthState::Active => {}
+            _ if platform != TunnelPlatform::Android => return Err(CoreError::SignedOut),
+            RuntimeAuthState::RecoveryRequired => return Err(CoreError::AuthRecoveryRequired),
+            RuntimeAuthState::LogoutPending => return Err(CoreError::StartCancelled),
+            RuntimeAuthState::LoggedOut => return Err(CoreError::SignedOut),
+            RuntimeAuthState::AuthenticationOutcomeUnknown => {
+                return Err(CoreError::AuthenticationOutcomeUnknown);
+            }
         }
         self.ensure_start_not_cancelled(epoch)?;
         let state = self
             .split_tunnel_store
             .load()
             .map_err(|_| CoreError::Storage)?;
+        self.ensure_start_not_cancelled(epoch)?;
+        drop(guard);
         Ok(state
             .cached_policy
             .as_ref()
@@ -2063,7 +2088,6 @@ where
         }
         let eligible = self.stalled_restart_is_current(lease_id).await;
         let status = if eligible && !self.runtime_channel_closed() {
-            use nelomai_client_api::RuntimeAuthState;
             match self.auth.state().await? {
                 RuntimeAuthState::RecoveryRequired => return Ok(Some(Busy)),
                 RuntimeAuthState::Active => {
