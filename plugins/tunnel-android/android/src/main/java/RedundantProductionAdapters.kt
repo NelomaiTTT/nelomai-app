@@ -344,7 +344,8 @@ internal class ServiceRedundantConnectionNative(
         // even if admission fails after the old shared TUN has closed.
         val members = slots.values.sortedBy { if (it.slot == active) 0 else 1 }
         val prepared = mutableListOf<Pair<SlotRuntime, PreparedRedundantConfiguration>>()
-        var replacementStarted = false
+        var replacementEstablished = false
+        var pendingTunFd: Int? = null
         try {
             for (member in members) {
                 if (closedForStop) return@synchronized RedundantPolicyReplacement.FAILED
@@ -355,18 +356,19 @@ internal class ServiceRedundantConnectionNative(
             }
             if (closedForStop) return@synchronized RedundantPolicyReplacement.FAILED
             if (shouldCancel()) return@synchronized earlyCancellation
-            replacementStarted = true
+            // Android can transfer routing to the replacement without dropping the VPN
+            // if the old TUN is still open when establish() runs.
+            val fd = establishTun(prepared.first().second.config)
+                ?: return@synchronized RedundantPolicyReplacement.FAILED
+            pendingTunFd = fd
+            replacementEstablished = true
+            if (closedForStop || shouldCancel()) return@synchronized RedundantPolicyReplacement.FAILED
             session?.let(backend::close)
             session = null
             members.forEach { cancelProbeLocked(it) }
             clearStandbyCheckLocked()
             if (closedForStop || shouldCancel()) return@synchronized RedundantPolicyReplacement.FAILED
-            val fd = establishTun(prepared.first().second.config)
-                ?: return@synchronized RedundantPolicyReplacement.FAILED
-            if (closedForStop || shouldCancel()) {
-                runCatching { closeTunFd(fd) }
-                return@synchronized RedundantPolicyReplacement.FAILED
-            }
+            pendingTunFd = null // The backend owns the descriptor even if start fails.
             val newSession = backend.start(fd, active.index, prepared.first().second.userspace)
                 ?: return@synchronized RedundantPolicyReplacement.FAILED
             session = newSession
@@ -388,11 +390,12 @@ internal class ServiceRedundantConnectionNative(
         } catch (_: Throwable) {
             RedundantPolicyReplacement.FAILED
         } finally {
+            pendingTunFd?.let { runCatching { closeTunFd(it) } }
             prepared.forEach { (_, config) ->
                 config.userspace.fill(0)
                 config.baseConfiguration?.fill(0)
             }
-            if (closedForStop || ((replacementStarted || !keepTunOnEarlyCancellation) && shouldCancel())) {
+            if (closedForStop || ((replacementEstablished || !keepTunOnEarlyCancellation) && shouldCancel())) {
                 closeForStop()
             }
         }

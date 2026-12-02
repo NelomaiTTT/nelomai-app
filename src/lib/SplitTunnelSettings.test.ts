@@ -53,6 +53,23 @@ describe("SplitTunnelSettings", () => {
     expect(body).toContain("Browser");
   });
 
+  it("shows local-device choice independently of the policy value", () => {
+    const { body } = render(SplitTunnelSettings, {
+      props: {
+        state: state(35),
+        applications,
+        busy: false,
+        androidLanAutomatic: false,
+        onclose: () => {},
+        onsave: async () => true,
+        onrefresh: async () => {},
+      },
+    });
+
+    expect(body).toContain("Локальные адреса остаются в VPN");
+    expect(body).toContain("Применится при следующем подключении");
+  });
+
   it("labels mandatory packages as always outside the VPN in include-only mode", () => {
     const includeOnly = state(35);
     includeOnly.mode = "include_selected";

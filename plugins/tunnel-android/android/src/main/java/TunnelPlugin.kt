@@ -119,6 +119,9 @@ class OwnedRedundantPolicyArgs {
 class CancelOwnedRedundantPolicyArgs { lateinit var operationId: String }
 
 @InvokeArg
+class AndroidLanModeArgs { var automatic: Boolean? = null }
+
+@InvokeArg
 class ReservePreferenceArgs { var enabled: Boolean? = null }
 
 @InvokeArg
@@ -762,6 +765,9 @@ internal object TunnelRuntime {
 
     fun activeLeaseId(): String? = activeSession?.connectionLeaseId
 
+    fun activeLanMode(leaseId: String): Boolean? =
+        activeSession?.takeIf { it.connectionLeaseId == leaseId }?.options?.excludeLocalNetworks
+
     fun start(
         context: Context,
         args: StartTunnelArgs,
@@ -925,7 +931,7 @@ internal object TunnelRuntime {
                 }
                 val monitor = PhysicalNetworks(context)
                 val physicalState = monitor.snapshotState()
-                val localRoutes = if (options.splitSupported && options.excludeLocalNetworks) {
+                val localRoutes = if (options.excludeLocalNetworks) {
                     physicalState.localRoutes
                 } else {
                     emptyList()
@@ -1326,11 +1332,13 @@ internal object TunnelRuntime {
             )
             try {
                 if (!ownerCurrent()) throw TunnelOperationException("tunnel_start_cancelled")
+                val automaticLan = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    AndroidLanModePreference(applicationContext).automatic()
                 val result = BackgroundConnectionClient.start(
                     applicationContext,
                     credential,
                     template,
-                )
+                ).also { it.options.excludeLocalNetworks = automaticLan }
                 val args = StartTunnelArgs().apply {
                     apiVersion = TUNNEL_API_VERSION
                     startSource = "background"
@@ -1941,7 +1949,7 @@ internal object TunnelRuntime {
                 return@execute
             }
             val localRoutes = if (
-                session.options.splitSupported && session.options.excludeLocalNetworks
+                session.options.excludeLocalNetworks
             ) {
                 physicalState.localRoutes
             } else {
@@ -3358,6 +3366,19 @@ class TunnelPlugin(private val activity: Activity) : Plugin(activity) {
         catch (_: Throwable) { invoke.reject("invalid_tunnel_request"); return }
         TunnelServiceClient.cancelOwnedRedundantPolicy(activity.applicationContext, args.operationId)
         invoke.resolve()
+    }
+
+    @Command
+    fun androidLanMode(invoke: Invoke) {
+        try {
+            check(Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
+            val requested = invoke.parseArgs(AndroidLanModeArgs::class.java).automatic
+            val preference = AndroidLanModePreference(activity.applicationContext)
+            if (requested != null) preference.save(requested)
+            invoke.resolve(JSObject().apply { put("automatic", requested ?: preference.automatic()) })
+        } catch (_: Exception) {
+            invoke.reject("android_lan_mode_unavailable")
+        }
     }
 
     @Command

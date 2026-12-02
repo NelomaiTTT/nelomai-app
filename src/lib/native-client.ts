@@ -161,6 +161,8 @@ export function createNativeClient(
       egressMode: EgressMode,
     ) =>
       invoke("app_set_tic_egress_mode", { connectionMode, egressMode }) as Promise<AppPreferences>,
+    androidLanMode: (automatic: boolean | null = null) =>
+      invoke("app_android_lan_mode", { automatic }) as Promise<boolean>,
     setUseReserveConnection: (enabled: boolean) =>
       invoke("app_set_use_reserve_connection", { enabled }) as Promise<AppPreferences>,
     login: (request: LoginRequest) =>

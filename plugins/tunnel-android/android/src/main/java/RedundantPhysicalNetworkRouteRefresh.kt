@@ -8,7 +8,7 @@ internal fun redundantVpnRouteBaseline(
     options: EffectiveAndroidTunnelOptions,
     localRoutes: List<Ipv4Prefix>,
 ): RedundantVpnRouteBaseline? {
-    if (!options.splitSupported || !options.excludeLocalNetworks) return null
+    if (!options.excludeLocalNetworks) return null
     return RedundantVpnRouteBaseline(
         AndroidSplitTunnel.mergeExcludedRoutes(options.excludedRoutes, localRoutes)
             .map(Ipv4Prefix::canonical),

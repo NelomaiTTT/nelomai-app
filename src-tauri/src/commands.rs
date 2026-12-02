@@ -2864,6 +2864,33 @@ pub fn app_set_tic_egress_mode(
 }
 
 #[tauri::command]
+pub async fn app_android_lan_mode(
+    app: AppHandle,
+    automatic: Option<bool>,
+) -> Result<bool, CommandError> {
+    #[cfg(target_os = "android")]
+    {
+        app.tunnel_android()
+            .android_lan_mode(automatic)
+            .await
+            .map_err(|_| {
+                CommandError::new(
+                    "android_lan_mode_unavailable",
+                    "Не удалось изменить настройку локальной сети",
+                )
+            })
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, automatic);
+        Err(CommandError::new(
+            "android_lan_mode_unavailable",
+            "Настройка локальной сети доступна на Android 13 и новее",
+        ))
+    }
+}
+
+#[tauri::command]
 pub async fn app_set_use_reserve_connection(
     app: AppHandle,
     preferences: State<'_, Arc<AppPreferenceStore>>,

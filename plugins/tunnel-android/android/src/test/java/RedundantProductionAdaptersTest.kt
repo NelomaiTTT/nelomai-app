@@ -2466,6 +2466,7 @@ internal class RecordingSessionBackend(
     val rebindFailures = mutableSetOf<Int>()
     var beforeRebind: () -> Unit = {}
     var beforeSwitchActive: (Int) -> Unit = {}
+    var afterClose: () -> Unit = {}
     var failedActivationSlot: Int? = null
     val reboundSlots = mutableListOf<Int>()
     var latestProbeToken: Long? = null
@@ -2556,6 +2557,7 @@ internal class RecordingSessionBackend(
 
     override fun close(session: NativeSession) {
         admitted.clear()
+        afterClose()
     }
 
     fun setUdpPackets(sent: Long, received: Long) {

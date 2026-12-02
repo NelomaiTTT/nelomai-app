@@ -140,7 +140,11 @@ internal object AndroidSplitTunnel {
                 .endpointIpv4s.map { canonicalIpv4Prefix("$it/32") }
         }.getOrDefault(emptyList()) else emptyList()
         if (androidApiLevel < 33 || !args.splitActive) {
-            return EffectiveAndroidTunnelOptions(dnsServers = dnsServers, dns46DotRoutes = dotRoutes)
+            return EffectiveAndroidTunnelOptions(
+                excludeLocalNetworks = androidApiLevel >= 33 && args.excludeLocalNetworks,
+                dnsServers = dnsServers,
+                dns46DotRoutes = dotRoutes,
+            )
         }
         if (args.excludedPackages.isNotEmpty() && args.includedPackages.isNotEmpty()) {
             throw AndroidSplitTunnelException("conflicting_application_rules")

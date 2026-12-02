@@ -189,6 +189,7 @@
   const startupRetry = new StartupRetry();
   let runtimeStateSync = $state(initialRuntimeStateSync());
   let splitTunnelState = $state<SplitTunnelState | null>(null);
+  let androidLanAutomatic = $state<boolean | null>(null);
   let splitTunnelApplications = $state<InstalledApplication[]>([]);
   let splitTunnelOpen = $state(false);
   let splitTunnelBusy = $state(false);
@@ -1585,7 +1586,21 @@
     if (runtimeChannelClosed) return;
     await loadSplitTunnel(false);
     if (runtimeChannelClosed) return;
-    if (splitTunnelState) showOverlay("split_tunnel");
+    if (!splitTunnelState) return;
+    const observed = bootstrap;
+    const { capabilities } = splitTunnelState;
+    if (capabilities.platform === "android" && (capabilities.androidApiLevel ?? 0) >= 33) {
+      const mode = await nativeClient.androidLanMode().catch(() => null);
+      if (runtimeChannelClosed || bootstrap !== observed) return;
+      androidLanAutomatic = mode;
+    }
+    showOverlay("split_tunnel");
+  }
+
+  async function saveAndroidLanMode(automatic: boolean): Promise<void> {
+    const observed = bootstrap;
+    const saved = await nativeClient.androidLanMode(automatic);
+    if (!runtimeChannelClosed && bootstrap === observed) androidLanAutomatic = saved;
   }
 
   async function saveSplitTunnel(
@@ -2380,6 +2395,8 @@
     ondiagnostics={supportAvailable ? openSupportDiagnostics : undefined}
     onclose={() => closeOverlay("split_tunnel")}
     onsave={saveSplitTunnel}
+    {androidLanAutomatic}
+    onandroidlanmode={saveAndroidLanMode}
     onrefresh={() => loadSplitTunnel(true)}
     onaddaddressrule={addSplitTunnelAddressRule}
     onremoveaddressrule={removeSplitTunnelAddressRule}

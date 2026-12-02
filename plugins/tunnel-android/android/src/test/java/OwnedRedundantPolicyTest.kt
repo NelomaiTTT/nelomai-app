@@ -6,10 +6,58 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class OwnedRedundantPolicyTest {
-    @Test fun failedRouteRefreshClosesTheNativePairAndLeavesRecoveryAvailable() {
+    @Test fun livePolicyUpdatesKeepTheLanModeOfTheCurrentConnection() {
+        for (automatic in listOf(false, true)) {
+            val f = Fixture(automaticLan = automatic)
+            try {
+                assertEquals(OwnedRedundantPolicyOutcome.APPLIED,
+                    f.apply(f.policy.copy(excludeLocalNetworks = !automatic)))
+                val saved = (f.coldStore().read() as RecoveryStoreResult.Success).value
+                assertEquals(automatic, saved.intent.template!!.options.excludeLocalNetworks)
+                assertEquals(automatic, saved.redundantTransaction!!.template.options.excludeLocalNetworks)
+                assertTrue(f.preparedPolicies.isNotEmpty())
+                assertTrue(f.preparedPolicies.all { it.excludeLocalNetworks == automatic })
+            } finally { f.native.closeForStop() }
+        }
+    }
+
+    @Test fun routeRefreshKeepsBothOldSlotsUntilAndroidEstablishesTheNewTun() {
+        val f = Fixture(active = "lease-b")
+        val before = f.store.read()
+        var oldSlotCount: Int? = null
+        f.duringEstablish = {
+            oldSlotCount = f.native.healthObservations().count { !it.hardFailure }
+        }
+
+        assertTrue(f.coordinator.refreshLocalRoutes(true) { false })
+
+        assertEquals(2, oldSlotCount)
+        assertEquals(listOf(1, 1), f.backend.primarySlots)
+        assertEquals(listOf(0, 0), f.backend.additionalSlots)
+        assertEquals(1, f.backend.activeSlots.last())
+        assertEquals(before, f.store.read())
+        assertEquals(0, f.panelCalls)
+    }
+
+    @Test fun routeRefreshWithoutVpnPermissionClosesTheNativePairAndLeavesRecoveryAvailable() {
         val f = Fixture()
         val before = f.store.read()
         f.failTunStarts = setOf(2)
+
+        assertFalse(f.coordinator.refreshLocalRoutes(true, onDeferred = { fail("VPN permission lost") }) { false })
+
+        assertEquals(2, f.tunStarts)
+        assertEquals(listOf(0), f.backend.primarySlots)
+        assertFalse(f.native.isUsable("lease-a"))
+        assertFalse(f.native.isUsable("lease-b"))
+        assertEquals(before, f.store.read())
+        assertEquals(0, f.panelCalls)
+    }
+
+    @Test fun failedActivationAfterTunEstablishClosesTheNativePairAndLeavesRecoveryAvailable() {
+        val f = Fixture()
+        val before = f.store.read()
+        f.backend.failedActivationSlot = 0
 
         assertFalse(f.coordinator.refreshLocalRoutes(true) { false })
 
@@ -17,6 +65,19 @@ class OwnedRedundantPolicyTest {
         assertEquals(before, f.store.read())
         assertFalse(f.native.isUsable("lease-a"))
         assertFalse(f.native.isUsable("lease-b"))
+        assertEquals(0, f.panelCalls)
+    }
+
+    @Test fun routeRefreshCancelledWhileRetiringTheOldTunClosesTheNewDescriptorWithoutStartingIt() {
+        val f = Fixture()
+        f.backend.afterClose = { f.cancelled = true }
+
+        assertFalse(f.coordinator.refreshLocalRoutes(true) { f.cancelled })
+
+        assertEquals(2, f.tunStarts)
+        assertEquals(listOf(42), f.closedTunFds)
+        assertEquals(listOf(0), f.backend.primarySlots)
+        assertFalse(f.coordinator.isRunning())
         assertEquals(0, f.panelCalls)
     }
 
@@ -211,6 +272,7 @@ class OwnedRedundantPolicyTest {
         assertEquals(OwnedRedundantPolicyOutcome.FAILED, f.apply())
         assertEquals(2, f.tunStarts)
         assertEquals("Stop must prohibit even transient backend resurrection", 1, f.backend.primarySlots.size)
+        assertEquals(listOf(42), f.closedTunFds)
         assertFalse(f.native.isUsable("lease-a"))
         assertFalse(f.coordinator.isRunning())
         assertEquals(AndroidTunnelOptions(), f.coordinator.status()!!.template.options)
@@ -355,6 +417,7 @@ class OwnedRedundantPolicyTest {
         monotonicMs: () -> Long = { System.nanoTime() / 1_000_000L },
         startupNetworkUpdatePending: () -> Boolean = { false },
         onPrimaryFailed: () -> Unit = {},
+        automaticLan: Boolean = false,
     ) {
         val record = PolicyRecord()
         fun coldStore() = AndroidRecoveryStore(record, object : BootIdentityProvider {
@@ -365,6 +428,7 @@ class OwnedRedundantPolicyTest {
         var tunStarts = 0
         var failTunStarts = emptySet<Int>()
         var duringEstablish: () -> Unit = {}
+        val closedTunFds = mutableListOf<Int>()
         var cancelled = false
         var panelCalls = 0
         val preparedPolicies = mutableListOf<AndroidTunnelOptions>()
@@ -376,14 +440,14 @@ class OwnedRedundantPolicyTest {
         val native = ServiceRedundantConnectionNative(backend, establishTun = {
             tunStarts += 1
             duringEstablish()
-            if (tunStarts in failTunStarts) null else 41
+            if (tunStarts in failTunStarts) null else 40 + tunStarts
         }, prepare = ::prepare, probeSourceIpv4 = "10.200.0.2/32", preparePolicy = { bytes, options ->
             preparedPolicies += options
             prepare(bytes)
         }, equivalentPolicy = { old, new ->
             AndroidSplitTunnel.resolveOptions(36, old.toTunnelOptionsArgs(), egressMode) ==
                 AndroidSplitTunnel.resolveOptions(36, new.toTunnelOptionsArgs(), egressMode)
-        })
+        }, closeTunFd = { closedTunFds += it })
         fun prepare(bytes: ByteArray): PreparedRedundantConfiguration {
             assertTrue(bytes.any { it != 0.toByte() })
             consumedBytes += bytes
@@ -407,7 +471,8 @@ class OwnedRedundantPolicyTest {
         init {
             record.write(AndroidRecoveryEnvelopeCodec.encode(AndroidRecoveryEnvelope.empty(1)))
             val tx = AndroidRedundantTransaction(true,
-                AndroidIntentTemplate("11111111-1111-4111-8111-111111111111", "account", "stray", "dynamic", "standalone", egressMode, true),
+                AndroidIntentTemplate("11111111-1111-4111-8111-111111111111", "account", "stray", "dynamic", "standalone", egressMode, true,
+                    options = AndroidTunnelOptions(excludeLocalNetworks = automaticLan)),
                 "22222222-2222-4222-8222-222222222222", "lease-a", "lease-b", active, true, 4, 7, "operation", "fingerprint")
             assertTrue("start failed: ${store.read()}", coordinator.start(tx,
                 mapOf("lease-a" to initialBytes[0], "lease-b" to initialBytes[1]), initialHealthProbes,

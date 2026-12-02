@@ -1383,6 +1383,18 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
             schedulePendingRedundantStopRetry()
             return
         }
+        val localRestart = args.startSource == "local_restart"
+        if (!localRestart) {
+            try {
+                args.options.excludeLocalNetworks = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    AndroidLanModePreference(applicationContext).automatic()
+            } catch (_: java.io.IOException) {
+                args.clearSensitiveConfigurations()
+                receiver.sendError("android_lan_mode_unavailable")
+                stopIfIdle()
+                return
+            }
+        }
         if (args.redundancy != null && !redundantStartOperation.begin(
                 requireNotNull(args.clientOperationId),
                 onCancelled = {
@@ -1398,7 +1410,6 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
             stopIfIdle()
             return
         }
-        val localRestart = args.startSource == "local_restart"
         if (localRestart && (args.redundancy != null || args.cacheQuickAction ||
                 args.quickConnection == null || args.quickConnection?.allowAlternate != false)
         ) {
@@ -1427,6 +1438,13 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
             TunnelRuntime.activeLeaseId(), nativeOwnerPending(),
             failedRestart = failedLocalRestartAuthority, admissionTicket = restartAdmission,
         ) else null
+        if (authority != null) {
+            val leaseId = requireNotNull(args.quickConnection).leaseId
+            args.options.excludeLocalNetworks = TunnelRuntime.activeLanMode(leaseId)
+                ?: authority.intent.template?.options?.excludeLocalNetworks
+                ?: failedLocalRestartAuthority?.automaticLan
+                ?: args.options.excludeLocalNetworks
+        }
         val ownerCurrent = {
             vpnAuthorityCurrent() && connectionIntentAdmission.isCurrent(restartAdmission) &&
                 (!localRestart || (authority != null && !serviceDestroyed &&
@@ -1499,6 +1517,7 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
                                 failedLocalRestartAuthority = FailedLocalRestartAuthority(
                                     requireNotNull(args.quickConnection).leaseId,
                                     requireNotNull(authority), restartAdmission,
+                                    args.options.excludeLocalNetworks,
                                 )
                             }
                             releaseRestart()
@@ -1747,7 +1766,7 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
             transaction.template.egressMode,
             privateDnsHostname = AndroidSplitTunnel.privateDnsHostname(applicationContext),
         )
-        val localRoutes = if (options.splitSupported && options.excludeLocalNetworks) {
+        val localRoutes = if (options.excludeLocalNetworks) {
             physicalState.localRoutes
         } else {
             emptyList()
@@ -1768,7 +1787,7 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
                 val effective = AndroidSplitTunnel.resolveConfigurationOptions(Build.VERSION.SDK_INT,
                     preparingOptions.toTunnelOptionsArgs(), transaction.template.egressMode, config,
                     AndroidSplitTunnel.privateDnsHostname(applicationContext))
-                val physicalForTun = if (effective.splitSupported && effective.excludeLocalNetworks) {
+                val physicalForTun = if (effective.excludeLocalNetworks) {
                     PhysicalNetworks(applicationContext).snapshotState()
                 } else null
                 val routes = physicalForTun?.localRoutes.orEmpty()
@@ -5824,6 +5843,10 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
         coordinator = connectionIntentCoordinator,
         template = template,
         validateNewIntent = ::validateNewIntentCapability,
+        automaticLan = {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                AndroidLanModePreference(applicationContext).automatic()
+        },
         expectedGeneration = ticket.expectedGeneration,
         canCommitNewIntent = {
             vpnAuthorityCurrent() && connectionIntentDispatch.isCurrent(ticket) &&
@@ -6488,6 +6511,7 @@ internal fun beginObservedConnectionIntent(
     expectedGeneration: Long? = null,
     canCommitNewIntent: () -> Boolean = { true },
     ownerCurrent: () -> Boolean = { true },
+    automaticLan: (() -> Boolean)? = null,
     onStarted: (Long) -> Unit,
 ): AndroidCoordinatorResult = (if (expectedGeneration == null) {
     coordinator.begin(template, validateNewIntent)
@@ -6498,6 +6522,7 @@ internal fun beginObservedConnectionIntent(
         canCommitNewIntent = canCommitNewIntent,
         ownerCurrent = ownerCurrent,
         validateNewIntent = validateNewIntent,
+        automaticLan = automaticLan,
     )
 }).also { result ->
     if (result is AndroidCoordinatorResult.Accepted) {
@@ -7497,12 +7522,14 @@ internal class AndroidConnectionIntentCoordinator(
         canCommitNewIntent: () -> Boolean,
         ownerCurrent: () -> Boolean = { true },
         validateNewIntent: (AndroidIntentTemplate) -> Unit = {},
+        automaticLan: (() -> Boolean)? = null,
     ): AndroidCoordinatorResult = beginInternal(
         template,
         validateNewIntent,
         expectedGeneration,
         canCommitNewIntent,
         ownerCurrent,
+        automaticLan,
     )
 
     private fun beginInternal(
@@ -7511,6 +7538,7 @@ internal class AndroidConnectionIntentCoordinator(
         expectedGeneration: Long?,
         canCommitNewIntent: () -> Boolean,
         ownerCurrent: () -> Boolean,
+        automaticLan: (() -> Boolean)? = null,
     ): AndroidCoordinatorResult {
         if (!canCommitNewIntent()) {
             return AndroidCoordinatorResult.Failure("connection_intent_generation_conflict")
@@ -7525,7 +7553,11 @@ internal class AndroidConnectionIntentCoordinator(
         if (expectedGeneration != null && current.intent.generation != expectedGeneration) {
             return AndroidCoordinatorResult.Failure("connection_intent_generation_conflict")
         }
-        if (current.intent.desiredActive && current.intent.template == template &&
+        val existing = current.intent.template
+        val retryTemplate = if (automaticLan != null && existing != null) {
+            template.copy(options = template.options.copy(excludeLocalNetworks = existing.options.excludeLocalNetworks))
+        } else template
+        if (current.intent.desiredActive && existing == retryTemplate &&
             !current.isTerminalConnectionIntent()
         ) {
             return AndroidCoordinatorResult.Accepted(current)
@@ -7533,8 +7565,14 @@ internal class AndroidConnectionIntentCoordinator(
         if (current.leaseTransaction != null && !current.isTerminalConnectionIntent()) {
             return AndroidCoordinatorResult.Failure("connection_cleanup_pending")
         }
+        val newTemplate = if (automaticLan != null) {
+            val excluded = try { automaticLan() } catch (_: java.io.IOException) {
+                return AndroidCoordinatorResult.Failure("android_lan_mode_unavailable")
+            }
+            template.copy(options = template.options.copy(excludeLocalNetworks = excluded))
+        } else template
         try {
-            validateNewIntent(template)
+            validateNewIntent(newTemplate)
         } catch (error: BackgroundConnectionException) {
             return AndroidCoordinatorResult.Failure(error.code)
         } catch (_: Throwable) {
@@ -7551,21 +7589,21 @@ internal class AndroidConnectionIntentCoordinator(
             return AndroidCoordinatorResult.Failure("connection_intent_generation_conflict")
         }
         val measured = requiresMeasuredCandidateSelection(
-            template.layer,
-            template.ticConnectionMode,
-            template.allowAlternate,
+            newTemplate.layer,
+            newTemplate.ticConnectionMode,
+            newTemplate.allowAlternate,
         )
         val replay = AndroidStartReplay(
             startOperationId = operationId(),
-            contractVersion = if (template.reserveEnabled == null) 1 else 2,
+            contractVersion = if (newTemplate.reserveEnabled == null) 1 else 2,
             requestFingerprint = androidConnectionIntentFingerprint(
-                template, measured, template.reserveEnabled,
+                newTemplate, measured, newTemplate.reserveEnabled,
             ),
         )
         val saved = if (current.isTerminalConnectionIntent()) {
-            store.restartTerminal(current.intent.generation, template, replay, operationId(), ownerCurrent)
+            store.restartTerminal(current.intent.generation, newTemplate, replay, operationId(), ownerCurrent)
         } else {
-            store.beginStart(current.intent.generation, template, replay, ownerCurrent)
+            store.beginStart(current.intent.generation, newTemplate, replay, ownerCurrent)
         }
         return when (saved) {
             is RecoveryStoreResult.Success -> {

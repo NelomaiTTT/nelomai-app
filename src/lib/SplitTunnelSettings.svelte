@@ -20,6 +20,8 @@
     ondiagnostics,
     onsave,
     onrefresh,
+    androidLanAutomatic = null,
+    onandroidlanmode,
     onaddaddressrule = undefined,
     onremoveaddressrule = undefined,
   }: {
@@ -30,6 +32,8 @@
     ondiagnostics?: () => void;
     onsave: (request: SplitTunnelSettingsUpdate) => Promise<boolean>;
     onrefresh: () => Promise<void>;
+    androidLanAutomatic?: boolean | null;
+    onandroidlanmode?: (automatic: boolean) => Promise<void>;
     onaddaddressrule?: (
       value: string,
       scope: SplitTunnelAddressRule["scope"],
@@ -41,7 +45,6 @@
   } = $props();
 
   let mode = $state<SplitTunnelMode>(initialMode());
-  let excludeLocalNetworks = $state(initialLocalNetworks());
   let selected = $state(initialSelected());
   let search = $state("");
   let showSystem = $state(false);
@@ -54,7 +57,6 @@
       {
         ...settings,
         mode,
-        excludeLocalNetworks,
         selectedPackages: [...selected],
       },
       applications,
@@ -85,16 +87,11 @@
 
   $effect(() => {
     mode = settings.mode;
-    excludeLocalNetworks = settings.excludeLocalNetworks;
     selected = new Set(settings.selectedPackages);
   });
 
   function initialMode(): SplitTunnelMode {
     return settings.mode;
-  }
-
-  function initialLocalNetworks(): boolean {
-    return settings.excludeLocalNetworks;
   }
 
   function initialSelected(): Set<string> {
@@ -116,13 +113,29 @@
       const saved = await onsave(
         settingsUpdate(
           mode,
-          excludeLocalNetworks,
+          settings.excludeLocalNetworks,
           selected,
           applications,
           settings.mandatoryExcludedPackages,
         ),
       );
       if (saved) onclose();
+    } catch (reason) {
+      localFeedback = { kind: "error", message: commandMessage(reason, "split_tunnel") };
+    } finally {
+      localBusy = false;
+    }
+  }
+
+  async function changeLanMode(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const automatic = input.checked;
+    input.checked = androidLanAutomatic === true;
+    if (busy || localBusy || !onandroidlanmode || androidLanAutomatic === null) return;
+    localBusy = true;
+    localFeedback = null;
+    try {
+      await onandroidlanmode(automatic);
     } catch (reason) {
       localFeedback = { kind: "error", message: commandMessage(reason, "split_tunnel") };
     } finally {
@@ -248,19 +261,28 @@
       <span>
         <strong>Исключить локальные адреса</strong>
         <small>
-          {desktopLocalNetworksForced
-            ? "На компьютере локальная сеть всегда доступна напрямую"
-            : "Принтеры, роутеры и устройства в текущей сети"}
+          {#if desktopLocalNetworksForced}
+            На компьютере локальная сеть всегда доступна напрямую
+          {:else if localNetworksEditable}
+            {#if androidLanAutomatic === null}
+              Не удалось прочитать режим локальной сети.
+            {:else if androidLanAutomatic}
+              Локальные устройства доступны напрямую. При смене сети VPN может кратковременно переподключиться.
+            {:else}
+              Локальные адреса остаются в VPN, если для них нет отдельных исключений.
+            {/if}
+            Применится при следующем подключении.
+          {:else}
+            Принтеры, роутеры и устройства в текущей сети
+          {/if}
         </small>
       </span>
       <input
         type="checkbox"
-        checked={desktopLocalNetworksForced || excludeLocalNetworks}
-        onchange={(event) =>
-          (excludeLocalNetworks = (
-            event.currentTarget as HTMLInputElement
-          ).checked)}
-        disabled={localBusy || busy || !localNetworksEditable}
+        checked={desktopLocalNetworksForced ||
+          (localNetworksEditable ? androidLanAutomatic === true : settings.excludeLocalNetworks)}
+        onchange={changeLanMode}
+        disabled={localBusy || busy || !localNetworksEditable || androidLanAutomatic === null}
       />
     </label>
 

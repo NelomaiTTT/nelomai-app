@@ -40,6 +40,14 @@ class RedundantPhysicalNetworkRouteRefreshTest {
     }
 
     @Test
+    fun automaticLanRefreshesRoutesWithoutASplitApplicationPolicy() {
+        val options = EffectiveAndroidTunnelOptions(excludeLocalNetworks = true)
+        val baseline = redundantVpnRouteBaseline(options, listOf(LAN_ROUTE))
+
+        assertTrue(redundantLocalRouteRefreshRequired(baseline, options, listOf(REPLACEMENT_LAN_ROUTE)))
+    }
+
+    @Test
     fun excludedLocalDisabledNeverCreatesOrRefreshesRouteBaseline() {
         val options = splitOptions(
             panelRoutes = listOf(PANEL_ROUTE),

@@ -2251,6 +2251,27 @@ class NelomaiVpnServiceTest {
     }
 
     @Test
+    fun retryOfAdmittedStartKeepsItsLanModeAfterPreferenceChanges() {
+        val store = recoveryStore(ServiceRecoveryBackend())
+        val coordinator = coordinator(store)
+        val requested = template()
+        var automatic = true
+        var reads = 0
+        fun start() = coordinator.beginDispatched(
+            template = requested,
+            expectedGeneration = store.load().intent.generation,
+            canCommitNewIntent = { true },
+            automaticLan = { reads += 1; automatic },
+        ) as AndroidCoordinatorResult.Accepted
+
+        val first = start().envelope
+        assertTrue(first.intent.template!!.options.excludeLocalNetworks)
+        automatic = false
+        assertEquals(first, start().envelope)
+        assertEquals(1, reads)
+    }
+
+    @Test
     fun queuedStartInvalidatedBeforeExecutionDoesNotRefreshOrPersist() {
         val store = recoveryStore(ServiceRecoveryBackend())
         val coordinator = coordinator(store)
