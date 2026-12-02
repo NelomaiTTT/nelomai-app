@@ -1816,9 +1816,6 @@
       diagnosticsOpen={supportOpen} ondiagnostics={supportAvailable ? openSupportDiagnostics : undefined}
     />
   {/if}
-  {#if updateDialogId && updateStatus && updateDialogId===updateStatus.offerId}
-    <UpdatePrompt status={updateStatus} visible={updateUiVisible} busy={updateBusy} onconfirm={installUpdate} onlater={deferUpdate} onpresented={markUpdatePresented}/>
-  {/if}
   {#if updateStatus && updateStatus.phase !== "idle" && view !== "sign_in"}
     <section class="update-banner" aria-live="polite">
       <div><p class="eyebrow">Обновление</p><strong>{updateStatus.version ? `Nelomai ${updateStatus.version}` : "Проверка версии"}</strong>
@@ -2246,8 +2243,6 @@
                 onchange={setAutomaticUpdates}
               />
             </label>
-            <button class="secondary-button" type="button" onclick={()=>refreshUpdateOffer("manual")} disabled={updateStatus.phase==="checking"}>Проверить обновления</button>
-            {#if manualUpdateResult}<p aria-live="polite">{manualUpdateResult}</p>{/if}
           {/if}
           {#if updateStatus?.supported || (updateStatus === null && manualUpdateResult !== null)}
             <button class="secondary-button" type="button" onclick={()=>refreshUpdateOffer("manual")} disabled={updateStatus?.phase==="checking"}>Проверить обновления</button>
