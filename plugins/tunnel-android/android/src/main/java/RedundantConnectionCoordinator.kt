@@ -445,7 +445,7 @@ internal class RedundantConnectionCoordinator(
 
     private fun applyOwnedPolicyLocked(
         scope: OwnedRedundantPolicyScope,
-        options: AndroidTunnelOptions,
+        requestedOptions: AndroidTunnelOptions,
         recovery: RecoveryStoreResult<AndroidRecoveryEnvelope>,
         routeRefreshNetworkAvailable: Boolean? = null,
         onRouteRefreshDeferred: ((publishNetwork: Boolean) -> Unit)? = null,
@@ -456,6 +456,7 @@ internal class RedundantConnectionCoordinator(
         val expected = ownedTransactionLocked(recovery)
             ?: throw BackgroundConnectionException("redundant_policy_preflight_rejected")
         val template = expected.template
+        val options = requestedOptions.copy(excludeLocalNetworks = template.options.excludeLocalNetworks)
         val waitForPrimary = pendingPrimaryReadiness != null && onRouteRefreshDeferred != null
         if (!envelope.intent.desiredActive || envelope.intent.template == null || envelope.leaseTransaction != null ||
             !expected.desiredActive || expected.stopOperationId != null ||

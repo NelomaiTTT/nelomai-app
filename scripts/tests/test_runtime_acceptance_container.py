@@ -2,6 +2,7 @@
 import hashlib
 import json
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
@@ -37,11 +38,20 @@ class AcceptanceContainerTest(ArtifactFixture):
                 if Path(command[0]).name == "test.AppImage":
                     shutil.copytree(self.root / "staged", destination / "usr/lib/Nelomai")
                     (destination / "usr/lib/Nelomai/runtime/engines/latest/0.2.21/nelomai-runtime").write_bytes(b"patched")
+                    destination.chmod(0o700)
+                    (destination / "usr/lib/Nelomai").chmod(0o700)
+                    launcher = destination / "AppRun.wrapped"
+                    launcher.write_text("#!/bin/sh\n")
+                    launcher.chmod(0o770)
                 else:
                     shutil.copytree(output / "linuxdeploy-extracted/squashfs-root", destination)
             else:
                 self.assertEqual(command[1:3], ["--appimage-extract-and-run", "--appdir"])
-                builder.verify_packaged_tree(Path(command[3]), self.root / "staged", self.public, "linux", "x86_64")
+                app_dir = Path(command[3])
+                self.assertEqual(stat.S_IMODE(app_dir.stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE((app_dir / "usr/lib/Nelomai").stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE((app_dir / "AppRun.wrapped").stat().st_mode), 0o775)
+                builder.verify_packaged_tree(app_dir, self.root / "staged", self.public, "linux", "x86_64")
                 Path(kwargs["env"]["OUTPUT"]).write_bytes(b"final AppImage")
             return subprocess.CompletedProcess(command, 0)
         with patch.object(builder.subprocess, "run", side_effect=native_tool):

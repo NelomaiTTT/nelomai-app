@@ -4282,6 +4282,130 @@ async fn stalled_provision_preserves_ipc_auth_and_allows_retry() {
     );
 }
 
+#[derive(Default)]
+struct HeldProvision {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl PrivateBackgroundDispatcher for HeldProvision {
+    async fn prepare_revocation(&self, _: u64) -> Result<(), crate::BrokerError> {
+        Ok(())
+    }
+
+    async fn dispatch(
+        &self,
+        _: crate::NativeAuthRequest,
+        action: BackgroundAction,
+    ) -> Result<Option<nelomai_client_api::TokenResponse>, crate::NativeAuthFailure> {
+        assert!(matches!(action, BackgroundAction::Provision));
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn android_split_policy_read_waits_for_inflight_provision_without_losing_login() {
+    check_android_split_policy_read(false).await;
+}
+
+#[tokio::test]
+async fn android_split_policy_read_cannot_outlive_logout_during_provision() {
+    check_android_split_policy_read(true).await;
+}
+
+async fn check_android_split_policy_read(logout_during_provision: bool) {
+    use nelomai_client_core::{ClientCore, CoreError, NoopLogger};
+    use nelomai_client_tunnel::TunnelPlatform;
+
+    let (api, logout_calls, server) = logout_panel().await;
+    let provision = Arc::new(HeldProvision::default());
+    let fixture = Fixture::with_background(api.clone(), true, Some(provision.clone()));
+    let mut initial = fixture.auth.load().unwrap().unwrap();
+    initial.broker.as_mut().unwrap().confirmed_device_id = Some("device".into());
+    fixture.auth.save(&initial).unwrap();
+    fixture
+        .parent
+        .admit_empty_current(&fixture.broker)
+        .await
+        .unwrap();
+    let before = fixture.client.access(None).await.unwrap();
+    let policy = serde_json::from_str(include_str!(
+        "../../../../contracts/fixtures/valid/split-tunnel-policy.json"
+    ))
+    .unwrap();
+    let split = Arc::new(fixture.record.split());
+    let saved = StoredSplitTunnelState {
+        cached_policy: Some(policy),
+        ..StoredSplitTunnelState::default()
+    };
+    split.save(&saved).unwrap();
+    let core = ClientCore::with_split_tunnel_store(
+        Arc::new(api),
+        Arc::new(fixture.record.operational()),
+        split.clone(),
+        fixture.client.clone(),
+        fixture.local.clone(),
+        Arc::new(NoopLogger),
+    );
+
+    let pending = fixture.client.background(BackgroundAction::Provision);
+    tokio::pin!(pending);
+    tokio::select! {
+        result = &mut pending => panic!("provision completed before release: {result:?}"),
+        _ = provision.entered.notified() => {},
+    }
+    assert_eq!(
+        fixture.client.state().await.unwrap(),
+        RuntimeAuthState::RecoveryRequired
+    );
+
+    let read = core.saved_split_tunnel_policy(TunnelPlatform::Android);
+    tokio::pin!(read);
+    tokio::select! {
+        result = &mut read => panic!("Split-tunnel returned during provision: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(100)) => {},
+    }
+    let writers = fixture.local.runtime_writer_gates();
+    let quiescence = tokio::time::timeout(Duration::from_millis(200), writers.quiesce())
+        .await
+        .expect("a waiting policy read must leave the Stop writer gates free");
+    drop(quiescence);
+    if logout_during_provision {
+        core.sign_out().await.unwrap();
+        assert!(matches!(pending.await, Err(PrivateError::Cancelled)));
+        assert!(matches!(
+            read.await,
+            Err(CoreError::StartCancelled | CoreError::SignedOut)
+        ));
+    } else {
+        provision.release.notify_one();
+        pending.await.unwrap();
+        assert_eq!(read.await.unwrap(), saved.cached_policy);
+        assert_eq!(split.load().unwrap(), saved);
+        assert_eq!(fixture.client.access(None).await.unwrap(), before);
+
+        fixture.broker.begin_background_recovery().await.unwrap();
+        let unresolved = fixture.auth.load().unwrap();
+        assert!(matches!(
+            core.saved_split_tunnel_policy(TunnelPlatform::Android)
+                .await,
+            Err(CoreError::AuthRecoveryRequired)
+        ));
+        assert_eq!(fixture.auth.load().unwrap(), unresolved);
+        core.sign_out().await.unwrap();
+    }
+    assert_eq!(logout_calls.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        core.saved_split_tunnel_policy(TunnelPlatform::Android)
+            .await,
+        Err(CoreError::SignedOut)
+    ));
+    server.abort();
+}
+
 async fn logout_panel() -> (ClientApi, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let incoming = calls.clone();

@@ -4,6 +4,7 @@ internal data class FailedLocalRestartAuthority(
     val leaseId: String,
     val envelope: AndroidRecoveryEnvelope,
     val admissionTicket: Long,
+    val automaticLan: Boolean? = null,
 )
 
 internal fun dispatchLegacyClientStart(admit: () -> Boolean, start: () -> Unit): Boolean {

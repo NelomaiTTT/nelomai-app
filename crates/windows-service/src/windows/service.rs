@@ -8,16 +8,18 @@ use crate::{
     MAX_FRAME_SIZE,
 };
 use std::ffi::OsString;
+use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use windows_service::define_windows_service;
 use windows_service::service::{
-    ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
+    ServiceAccess, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_dispatcher;
+use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
@@ -30,6 +32,47 @@ mod engine_channel;
 define_windows_service!(manager_service_main, manager_service_entry);
 
 const REQUEST_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(40);
+
+/// Call only after authenticating the removal and its outstanding interface.
+/// A start request is not evidence that Windows retired the interface.
+pub(super) fn wake_network_setup() -> io::Result<()> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(io::Error::other)?;
+    let service = manager
+        .open_service(
+            "NetSetupSvc",
+            ServiceAccess::START | ServiceAccess::QUERY_STATUS,
+        )
+        .map_err(io::Error::other)?;
+    match service
+        .query_status()
+        .map_err(io::Error::other)?
+        .current_state
+    {
+        ServiceState::Running | ServiceState::StartPending => Ok(()),
+        ServiceState::Stopped => match service.start::<&str>(&[]) {
+            Ok(()) => {
+                #[cfg(test)]
+                super::member_carrier_factory_test_os::trace_step(
+                    "NetSetupSvc started for an exact retired interface",
+                );
+                Ok(())
+            }
+            Err(windows_service::Error::Winapi(error))
+                if error.raw_os_error()
+                    == Some(
+                        windows_sys::Win32::Foundation::ERROR_SERVICE_ALREADY_RUNNING as i32,
+                    ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(io::Error::other(error)),
+        },
+        _ => Err(io::Error::other(
+            "network setup service is not ready to start",
+        )),
+    }
+}
 
 pub(crate) struct RequestWatchdog {
     completed: Arc<(Mutex<bool>, Condvar)>,

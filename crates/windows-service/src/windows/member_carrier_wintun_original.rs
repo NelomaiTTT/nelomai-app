@@ -942,8 +942,38 @@ unsafe impl creators::NativeUniverse<OriginalWintun> for OriginalUniverse {
 }
 
 // SAFETY: fresh full native PnP/MIB absence reads bracketed by independent actual
-// runtime/original source/SAME serialized lease. No registry recursion or effect.
+// runtime/original source/SAME serialized lease. The separate rundown hook is
+// used only with the certified original close and never asserts absence itself.
 unsafe impl creators::NativeAbsence for OriginalUniverse {
+    fn advance_closed_rundown(
+        &mut self,
+        scope: &creators::Scope,
+        original: &creators::Identity,
+    ) -> creators::Result<()> {
+        self.verify(&scope.context)?;
+        if original.guid != scope.binding.guid || original.name != scope.binding.name {
+            return Err(creators::Error::Conflict);
+        }
+        let expected = member_carrier_provider::Expected {
+            guid: original.guid,
+            luid: original.luid,
+            index: original.index,
+            name: original.name.clone(),
+            description: original.description.clone(),
+            if_type: original.if_type,
+            tunnel_type: original.tunnel_type,
+        };
+        let interfaces = member_carrier_provider::native::table().map_err(original_error)?;
+        if member_carrier_provider::exact_retired_mapping_exists(&expected, &interfaces)
+            .map_err(original_error)?
+        {
+            self.verify(&scope.context)?;
+            crate::windows::service::wake_network_setup().map_err(original_error)?;
+            self.verify(&scope.context)?;
+        }
+        Ok(())
+    }
+
     fn inspect_absence(
         &mut self,
         scope: &creators::Scope,

@@ -3562,33 +3562,7 @@ impl NativePair for Control {
             if absent(original.requested, original.interface.get())? {
                 return Ok(());
             }
-            use windows_service::service::{ServiceAccess, ServiceState};
-            use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
-            let manager = checked(ServiceManager::local_computer(
-                None::<&str>,
-                ServiceManagerAccess::CONNECT,
-            ))?;
-            let service = checked(manager.open_service(
-                "NetSetupSvc",
-                ServiceAccess::START | ServiceAccess::QUERY_STATUS,
-            ))?;
-            match checked(service.query_status())?.current_state {
-                ServiceState::Running | ServiceState::StartPending => Ok(()),
-                ServiceState::Stopped => match service.start::<&str>(&[]) {
-                    Ok(()) => Ok(()),
-                    Err(windows_service::Error::Winapi(error))
-                        if error.raw_os_error()
-                            == Some(
-                                windows_sys::Win32::Foundation::ERROR_SERVICE_ALREADY_RUNNING
-                                    as i32,
-                            ) =>
-                    {
-                        Ok(())
-                    }
-                    Err(_) => Err(failed()),
-                },
-                _ => Err(failed()),
-            }
+            checked(super::service::wake_network_setup())
         };
         self.ready = false;
         self.fenced = true;

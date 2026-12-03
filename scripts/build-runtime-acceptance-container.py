@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -204,6 +205,10 @@ def verify_packaged_tree(extracted, staged, public_key, platform, architecture):
             raise ValueError(f"packaged runtime bytes changed: {name}")
         actual_mode = (runtime / name).stat().st_mode & 0o777
         expected_mode = (expected / name).stat().st_mode & 0o777
+        if platform == "macos" and name in ("container-manifest-v1.json", "container-manifest-v1.sig"):
+            # Staging copies these files under the caller's umask. They must be
+            # readable from the installed bundle after it becomes root-owned.
+            expected_mode = 0o644
         if platform != "windows" and actual_mode != expected_mode:
             raise ValueError(f"packaged runtime mode changed: {name}: expected {expected_mode:04o}, actual {actual_mode:04o}")
     manifest = verifier.authenticated("container", runtime / "container-manifest-v1.json",
@@ -261,6 +266,15 @@ def restore_linux_signed_payload(extracted, staged, public_key, architecture):
         shutil.copy2(expected / name, runtime / name)
     shutil.copy2(staged / "dispatcher/1/nelomai-unix-service", dispatcher)
     verify_packaged_tree(extracted, staged, public_key, "linux", architecture)
+
+
+def macos_bundle_member(member):
+    # The installer transfers the bundle to root. Its entries must remain usable
+    # by ordinary users regardless of the native builder's umask.
+    if member.mode & 0o7000 or not (member.isdir() or member.isfile()):
+        raise ValueError("unsafe macOS bundle entry: " + member.name)
+    member.mode = 0o755 if member.isdir() or member.mode & stat.S_IXUSR else 0o644
+    return member
 
 
 def package_desktop(staged, output, public_key, platform, architecture, *, root=ROOT, environment=None,
@@ -347,7 +361,7 @@ def package_desktop(staged, output, public_key, platform, architecture, *, root=
         subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", str(matches[0])], check=True)
         package = output / (name + ".app.tar.gz")
         with tarfile.open(package, "w:gz") as archive:
-            archive.add(matches[0], arcname=matches[0].name)
+            archive.add(matches[0], arcname=matches[0].name, filter=macos_bundle_member)
         with tarfile.open(package) as archive:
             archive.extractall(extracted, filter="data")
         subprocess.run(["/usr/bin/codesign", "--verify", "--strict", str(extracted / matches[0].name)], check=True)
@@ -357,12 +371,22 @@ def package_desktop(staged, output, public_key, platform, architecture, *, root=
         intermediate.mkdir()
         subprocess.run([str(matches[0]), "--appimage-extract"], cwd=intermediate, check=True, stdout=subprocess.DEVNULL)
         restore_linux_signed_payload(intermediate, staged, public_key, architecture)
+        app_dir = intermediate / "squashfs-root"
+        # Extraction can leave the AppDir accessible only to the build user.
+        # Make it traversable without changing modes of the signed payload files.
+        for directory, _, _ in os.walk(app_dir):
+            path = Path(directory)
+            path.chmod(stat.S_IMODE(path.stat().st_mode) | 0o555)
+        for name in ("AppRun", "AppRun.wrapped"):
+            launcher = app_dir / name
+            if not launcher.is_symlink() and launcher.is_file():
+                launcher.chmod(stat.S_IMODE(launcher.stat().st_mode) | 0o555)
         plugin = output / "tools-cache/tauri/linuxdeploy-plugin-appimage.AppImage"
         if not plugin.is_file():
             raise ValueError("Tauri AppImage output plugin is unavailable for immutable payload packing")
         # Invoke only the output plugin: running linuxdeploy again would patch
         # RPATHs again. The installed launcher supplies the trusted library path.
-        subprocess.run([str(plugin), "--appimage-extract-and-run", "--appdir", str(intermediate / "squashfs-root")],
+        subprocess.run([str(plugin), "--appimage-extract-and-run", "--appdir", str(app_dir)],
             env={**environment, "APPIMAGE_EXTRACT_AND_RUN": "1", "ARCH": architecture,
                  "OUTPUT": str(package), "VERSION": manifest['container_version']}, cwd=output, check=True)
         subprocess.run([str(package), "--appimage-extract"], cwd=extracted, check=True, stdout=subprocess.DEVNULL)

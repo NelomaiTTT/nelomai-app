@@ -12,7 +12,7 @@ use nelomai_client_core::{
     StartCancellationEpoch,
 };
 use nelomai_client_storage::{MemorySplitTunnelStore, RuntimeStateStore, SplitTunnelStore};
-use nelomai_client_tunnel::TunnelController;
+use nelomai_client_tunnel::{TunnelController, TunnelPlatform};
 use nelomai_contracts::{
     AppNotificationList, AppNotificationReadResponse, BindPeerRequest, Bootstrap, Connection,
     ConnectionIntentCapabilityResponse, EgressMode, Layer, OperationReconcileRequest,
@@ -759,9 +759,10 @@ where
 
     pub async fn saved_split_tunnel_policy(
         &self,
+        platform: TunnelPlatform,
     ) -> Result<Option<SplitTunnelPolicy>, ApplicationError> {
         self.core
-            .saved_split_tunnel_policy()
+            .saved_split_tunnel_policy(platform)
             .await
             .map_err(Into::into)
     }

@@ -1,6 +1,77 @@
 use super::*;
 
 #[test]
+fn retired_mapping_requires_the_original_identity_across_all_collision_keys() {
+    let (wants, _) = mixed_fixture();
+    let original = &wants[0].identity;
+    let retired = Interface {
+        identity: original.clone(),
+        role_flags: 0,
+    };
+    let neighbor = Interface {
+        identity: wants[1].identity.clone(),
+        role_flags: 0,
+    };
+    assert_eq!(
+        exact_retired_mapping_exists(original, std::slice::from_ref(&neighbor)),
+        Ok(false)
+    );
+    let reused_numbers = Interface {
+        identity: Expected {
+            luid: original.luid,
+            index: original.index,
+            ..neighbor.identity.clone()
+        },
+        role_flags: 0,
+    };
+    assert_eq!(
+        exact_retired_mapping_exists(original, &[reused_numbers]),
+        Ok(false)
+    );
+    assert_eq!(
+        exact_retired_mapping_exists(original, &[neighbor.clone(), retired.clone()]),
+        Ok(true)
+    );
+
+    let replacements = [
+        Expected {
+            guid: neighbor.identity.guid,
+            ..original.clone()
+        },
+        Expected {
+            name: neighbor.identity.name.clone(),
+            ..original.clone()
+        },
+        Expected {
+            luid: neighbor.identity.luid,
+            ..original.clone()
+        },
+        Expected {
+            index: neighbor.identity.index,
+            ..original.clone()
+        },
+    ];
+    for replacement in replacements {
+        assert!(exact_retired_mapping_exists(
+            original,
+            &[Interface {
+                identity: replacement,
+                role_flags: 0
+            }]
+        )
+        .is_err());
+    }
+    let name_reused = Interface {
+        identity: Expected {
+            name: original.name.to_ascii_uppercase(),
+            ..neighbor.identity
+        },
+        role_flags: 0,
+    };
+    assert!(exact_retired_mapping_exists(original, &[retired, name_reused]).is_err());
+}
+
+#[test]
 fn partial_service_namespace_accepts_only_exact_sdk_facts_without_returning_a_provider() {
     for known in [false, true] {
         let (wants, mut query) = mixed_fixture();

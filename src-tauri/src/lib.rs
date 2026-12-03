@@ -341,6 +341,7 @@ pub(crate) fn run_product(
             commands::app_set_close_to_tray,
             commands::app_set_dns_provider,
             commands::app_set_tic_egress_mode,
+            commands::app_android_lan_mode,
             commands::app_set_use_reserve_connection,
             commands::app_login,
             commands::app_bootstrap,

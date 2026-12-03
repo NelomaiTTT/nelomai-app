@@ -3,6 +3,7 @@ package ru.nelomai.tunnel
 import org.amnezia.awg.config.Config
 import java.io.ByteArrayInputStream
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -38,14 +39,18 @@ class AndroidSplitTunnelTest {
     }
 
     @Test
-    fun api33DropsOptionsWhenSplitIsInactive() {
+    fun api33DropsPanelRulesButKeepsLanModeWhenSplitIsInactive() {
         val args = TunnelOptionsArgs().apply {
             excludedPackages = arrayListOf("com.example.excluded")
             splitTunnelRoutes = arrayListOf("203.0.113.0/24")
             excludeLocalNetworks = true
         }
 
-        assertTrue(AndroidSplitTunnel.resolveOptions(33, args).isEmpty())
+        val options = AndroidSplitTunnel.resolveOptions(33, args)
+        assertFalse(options.splitSupported)
+        assertTrue(options.excludedPackages.isEmpty())
+        assertTrue(options.excludedRoutes.isEmpty())
+        assertTrue(options.excludeLocalNetworks)
     }
 
     @Test

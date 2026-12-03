@@ -244,6 +244,24 @@ impl<R: Runtime> TunnelAndroid<R> {
             .map_err(Into::into)
     }
 
+    #[cfg(target_os = "android")]
+    pub async fn android_lan_mode(&self, automatic: Option<bool>) -> crate::Result<bool> {
+        #[derive(serde::Serialize)]
+        struct LanModeRequest {
+            automatic: Option<bool>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct LanMode {
+            automatic: bool,
+        }
+
+        let mode: LanMode = self
+            .run_mobile_plugin_async("androidLanMode", LanModeRequest { automatic })
+            .await?;
+        Ok(mode.automatic)
+    }
+
     pub async fn set_reserve_preference(
         &self,
         enabled: bool,

@@ -1992,6 +1992,157 @@ fn child_journal_covers_whole_plan_without_adoption() {
         assert!(compare_journal(&r, &bad, false, None).is_err());
     }
 }
+
+#[test]
+fn carrier_route_owner_publishes_the_complete_plan_and_stops_an_interrupted_start() {
+    use nelomai_client_tunnel::redundancy::network::{
+        NetworkJournalStore, NetworkOwner, NetworkSystem, ResourceKey,
+    };
+
+    #[derive(Default)]
+    struct Routes {
+        rows: Vec<NetworkValue>,
+        fail_on_write: Option<usize>,
+        writes: usize,
+    }
+    impl NetworkSystem for Routes {
+        fn read(&mut self, key: &ResourceKey) -> io::Result<Option<NetworkValue>> {
+            Ok(self.rows.iter().find(|value| &value.key() == key).cloned())
+        }
+
+        fn compare_exchange(
+            &mut self,
+            key: &ResourceKey,
+            before: Option<&NetworkValue>,
+            after: Option<&NetworkValue>,
+        ) -> io::Result<()> {
+            assert_eq!(self.read(key)?.as_ref(), before);
+            self.writes += 1;
+            if self.fail_on_write == Some(self.writes) {
+                return Err(io::Error::other("interrupted route change"));
+            }
+            self.rows.retain(|value| &value.key() != key);
+            self.rows.extend(after.cloned());
+            Ok(())
+        }
+    }
+
+    struct Journal(pair::Record, Vec<NetworkJournal>);
+    impl NetworkJournalStore for Journal {
+        fn uses_whole_windows_route_plan(&self) -> bool {
+            true
+        }
+
+        fn save(&mut self, next: &NetworkJournal) -> io::Result<()> {
+            let cleanup = self.0.phase == pair::Phase::Closing;
+            compare_journal(&self.0, next, cleanup, None)?;
+            self.1.push(next.clone());
+            Ok(())
+        }
+    }
+
+    let (_, mut record) = fixture();
+    let network = record.network.as_ref().unwrap();
+    let target: Vec<_> = network
+        .pending
+        .as_ref()
+        .unwrap()
+        .routes
+        .iter()
+        .cloned()
+        .map(NetworkValue::Route)
+        .collect();
+    let mut owner = NetworkOwner::fresh(Routes::default(), Journal(record.clone(), Vec::new()));
+    owner.select(Slot::A, target.clone()).unwrap();
+    let (routes, journal) = owner.into_parts();
+    assert_eq!(routes.rows, target);
+    assert_eq!(journal.1.len(), 2);
+
+    let mut running = record.clone();
+    running.phase = pair::Phase::Running;
+    running.active = Some(Slot::A);
+    running.operation = Some(pair::Operation::Attach(Slot::B));
+    let network = running.network.as_mut().unwrap();
+    network.current = network.pending.clone().unwrap();
+    let reserve_route = route("192.0.2.12/32", 20, 10, Some("192.0.2.1"));
+    network
+        .pending
+        .as_mut()
+        .unwrap()
+        .routes
+        .push(reserve_route.clone());
+    let mut paired_target = target.clone();
+    paired_target.push(NetworkValue::Route(reserve_route));
+    let mut owner = NetworkOwner::recover(
+        Routes {
+            rows: target.clone(),
+            ..Routes::default()
+        },
+        Journal(running.clone(), Vec::new()),
+        journal.1[1].clone(),
+    )
+    .unwrap();
+    owner.select(Slot::A, paired_target.clone()).unwrap();
+    let (routes, published) = owner.into_parts();
+    assert_eq!(routes.rows, paired_target);
+    assert_eq!(published.1.len(), 2);
+
+    // Missing acknowledged rows must abort before installing any reserve
+    // route or replacing the complete, previously published journal.
+    let surviving = target[..1].to_vec();
+    let mut owner = NetworkOwner::recover(
+        Routes {
+            rows: surviving.clone(),
+            ..Routes::default()
+        },
+        Journal(running, Vec::new()),
+        journal.1[1].clone(),
+    )
+    .unwrap();
+    assert!(owner.select(Slot::A, paired_target).is_err());
+    assert_eq!(owner.excluded_routes().len(), target.len());
+    let (routes, published) = owner.into_parts();
+    assert_eq!(routes.rows, surviving);
+    assert_eq!(routes.writes, 0);
+    assert!(published.1.is_empty());
+
+    // Two writes were attempted and later entries were never dispatched. The
+    // rollback still has to publish the complete protected plan to the gate.
+    let mut owner = NetworkOwner::fresh(
+        Routes {
+            fail_on_write: Some(2),
+            ..Routes::default()
+        },
+        Journal(record.clone(), Vec::new()),
+    );
+    assert!(owner.select(Slot::A, target.clone()).is_err());
+    assert!(
+        !owner.has_resources(),
+        "the partial Start must finish rollback"
+    );
+    let (routes, _) = owner.into_parts();
+    assert!(routes.rows.is_empty());
+
+    // Keep only the first installed route, with the original pending plan saved.
+    // Stop can observe and remove that row without recreating uninstalled rows.
+    record.phase = pair::Phase::Closing;
+    let network = record.network.as_mut().unwrap();
+    network.pending = Some(network.baseline.clone());
+    let mut owner = NetworkOwner::recover(
+        Routes {
+            rows: vec![target[0].clone()],
+            ..Routes::default()
+        },
+        Journal(record, Vec::new()),
+        journal.1[0].clone(),
+    )
+    .unwrap();
+    owner.cleanup().unwrap();
+    assert!(!owner.has_resources());
+    let (routes, _) = owner.into_parts();
+    assert!(routes.rows.is_empty());
+}
+
 // Break: treating protected before/after routes as proof that native effects succeeded.
 #[test]
 fn route_reads_require_every_present_key_ack_and_reject_extra_member_rows() {

@@ -2251,6 +2251,27 @@ class NelomaiVpnServiceTest {
     }
 
     @Test
+    fun retryOfAdmittedStartKeepsItsLanModeAfterPreferenceChanges() {
+        val store = recoveryStore(ServiceRecoveryBackend())
+        val coordinator = coordinator(store)
+        val requested = template()
+        var automatic = true
+        var reads = 0
+        fun start() = coordinator.beginDispatched(
+            template = requested,
+            expectedGeneration = store.load().intent.generation,
+            canCommitNewIntent = { true },
+            automaticLan = { reads += 1; automatic },
+        ) as AndroidCoordinatorResult.Accepted
+
+        val first = start().envelope
+        assertTrue(first.intent.template!!.options.excludeLocalNetworks)
+        automatic = false
+        assertEquals(first, start().envelope)
+        assertEquals(1, reads)
+    }
+
+    @Test
     fun queuedStartInvalidatedBeforeExecutionDoesNotRefreshOrPersist() {
         val store = recoveryStore(ServiceRecoveryBackend())
         val coordinator = coordinator(store)
@@ -4612,6 +4633,7 @@ class NelomaiVpnServiceTest {
             serviceDestroyed = true,
             step = AndroidLogoutStep.RETRY,
             scheduleRetry = { destroyedEvents += "retry" },
+            scheduleReissued = { destroyedEvents += "reissued" },
             complete = { destroyedEvents += "complete" },
             completeAfterDestroy = { destroyedEvents += "destroyed" },
         )
@@ -4622,8 +4644,9 @@ class NelomaiVpnServiceTest {
             ownerServiceGeneration = 7,
             currentServiceGeneration = 8,
             serviceDestroyed = false,
-            step = AndroidLogoutStep.RETRY,
+            step = AndroidLogoutStep.REISSUED,
             scheduleRetry = { staleEvents += "retry" },
+            scheduleReissued = { staleEvents += "reissued" },
             complete = { staleEvents += "complete" },
             completeAfterDestroy = { staleEvents += "destroyed" },
         )
@@ -4636,6 +4659,7 @@ class NelomaiVpnServiceTest {
             serviceDestroyed = false,
             step = AndroidLogoutStep.RETRY,
             scheduleRetry = { currentEvents += "retry" },
+            scheduleReissued = { currentEvents += "reissued" },
             complete = { currentEvents += "complete" },
             completeAfterDestroy = { currentEvents += "destroyed" },
         )
@@ -4648,10 +4672,24 @@ class NelomaiVpnServiceTest {
             serviceDestroyed = false,
             step = AndroidLogoutStep.COMPLETE,
             scheduleRetry = { currentEvents += "retry" },
+            scheduleReissued = { currentEvents += "reissued" },
             complete = { currentEvents += "complete" },
             completeAfterDestroy = { currentEvents += "destroyed" },
         )
         assertEquals(listOf("complete"), currentEvents)
+
+        currentEvents.clear()
+        handleBackgroundLogoutAttemptCompletion(
+            ownerServiceGeneration = 8,
+            currentServiceGeneration = 8,
+            serviceDestroyed = false,
+            step = AndroidLogoutStep.REISSUED,
+            scheduleRetry = { currentEvents += "retry" },
+            scheduleReissued = { currentEvents += "reissued" },
+            complete = { currentEvents += "complete" },
+            completeAfterDestroy = { currentEvents += "destroyed" },
+        )
+        assertEquals(listOf("reissued"), currentEvents)
     }
 
     @Test
@@ -7573,12 +7611,67 @@ class NelomaiVpnServiceTest {
         assertEquals("uncommitted cached tuple must never be sent", 1, calls)
         writable = true
         cache = disk.clone() // actual process restart restores the old rejected marker
-        assertEquals(AndroidLogoutStep.RETRY, step())
+        assertEquals(AndroidLogoutStep.REISSUED, step())
         assertEquals(AndroidLogoutStep.RETRY, step()) // server accepted, ACK lost
         cache = disk.clone() // cold restart must recover the accepted tuple
         assertEquals(AndroidLogoutStep.COMPLETE, step())
         assertEquals(sent[sent.lastIndex - 1], sent.last())
         assertEquals(BackgroundLogoutPhase.FINALIZED, BackgroundCredentialEnvelopeCodec.decode(disk).logoutState?.phase)
+    }
+
+    @Test
+    fun logoutReissuesUseBoundedShortDelayAndKeepOrdinaryBackoff() {
+        val schedule = BackgroundLogoutRetrySchedule(longArrayOf(2_000, 5_000, 15_000))
+        assertEquals(2_000L, schedule.nextDelay(reissued = false))
+        repeat(16) { assertEquals(250L, schedule.nextDelay(reissued = true)) }
+        assertEquals(5_000L, schedule.nextDelay(reissued = true))
+        assertEquals(15_000L, schedule.nextDelay(reissued = false))
+        schedule.reset()
+        assertEquals(250L, schedule.nextDelay(reissued = true))
+        assertEquals(2_000L, schedule.nextDelay(reissued = false))
+    }
+
+    @Test
+    fun durableLogoutReissueIsDistinguishedFromTransportFailureAndAcceptance() {
+        val backend = ServiceRecoveryBackend()
+        check(backend.write(BackgroundCredentialEnvelopeCodec.encode(
+            configuredCredentialStore().read().credentialSuccess(),
+        )))
+        val credentials = BackgroundCredentialStore(backend,
+            logoutGeneration = { floor, _ -> floor + 1 })
+        var operation = 180
+        val logout = AndroidLogoutCoordinator(credentials,
+            coordinator(recoveryStore(ServiceRecoveryBackend()))) {
+            "11111111-1111-4111-8111-111111111${++operation}"
+        }
+        logout.begin()
+        val firstGeneration = credentials.read().credentialSuccess().logoutState!!.installGeneration
+        val submitted = mutableListOf<Pair<Long, String>>()
+        fun step(server: (Long) -> BackgroundLogoutFinalizeResult) = logout.runOnce(
+            ServicePanelFake(), ServiceRuntimeFake(), activate = { _, _, _ -> error("no activation") },
+            finalize = { _, _, generation, id, _ ->
+                val marker = BackgroundCredentialEnvelopeCodec.decode(backend.read()!!).logoutState!!
+                assertEquals(generation, marker.installGeneration)
+                assertEquals(id, marker.operationId)
+                submitted += generation to id
+                server(generation)
+            },
+        )
+        val conflicts = 13
+        repeat(conflicts) { index ->
+            assertEquals(AndroidLogoutStep.REISSUED, step { generation ->
+                assertEquals(firstGeneration + index, generation)
+                throw BackgroundConnectionException("operation_id_conflict")
+            })
+            assertEquals(BackgroundLogoutPhase.PENDING, credentials.read().credentialSuccess().logoutState?.phase)
+        }
+        assertEquals(AndroidLogoutStep.RETRY,
+            step { throw BackgroundConnectionException("background_transport_unavailable") })
+        assertEquals(AndroidLogoutStep.COMPLETE,
+            step { BackgroundLogoutFinalizeResult("device_revoked_cleanup_accepted", 0) })
+        assertEquals(submitted[conflicts], submitted[conflicts + 1])
+        assertEquals(conflicts + 1, submitted.distinct().size)
+        assertEquals(BackgroundLogoutPhase.FINALIZED, credentials.read().credentialSuccess().logoutState?.phase)
     }
 
     @Test
@@ -7608,7 +7701,7 @@ class NelomaiVpnServiceTest {
                 if (timeout) throw BackgroundConnectionException("background_transport_unavailable")
                 BackgroundLogoutFinalizeResult("device_revoked_cleanup_accepted", 1)
             })
-        assertEquals(AndroidLogoutStep.RETRY, step())
+        assertEquals(AndroidLogoutStep.REISSUED, step())
         val repaired = credentials().read().credentialSuccess()
         assertEquals(3L, repaired.logoutState?.installGeneration)
         assertEquals("11111111-1111-4111-8111-111111111192", repaired.logoutState?.operationId)

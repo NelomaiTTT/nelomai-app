@@ -797,6 +797,24 @@ impl RemoteOwner {
         Ok(())
     }
 
+    async fn enqueue_current_state(
+        &self,
+        broker: &AuthBroker,
+        access: &AccessSnapshot,
+        frame: FrameV1,
+        deadline: Instant,
+    ) -> Result<(), PrivateError> {
+        broker
+            .with_current_access_scope(access, || {
+                self.live(deadline).map_err(|_| BrokerError::Cancelled)?;
+                self.outbox
+                    .enqueue(frame, deadline)
+                    .map_err(|_| BrokerError::Cancelled)
+            })
+            .await
+            .map_err(broker_error)
+    }
+
     pub(super) async fn request(
         &self,
         broker: &AuthBroker,
@@ -825,19 +843,35 @@ impl RemoteOwner {
                 let (stamp, observation) = broker.observe_stamped().await.map_err(broker_error)?;
                 let state = match observation.state {
                     BrokerAuthState::Active => {
-                        let access = observation.access.ok_or(PrivateError::RecoveryRequired)?;
-                        self.check_target(&access)?;
+                        let access = observation
+                            .access
+                            .as_ref()
+                            .ok_or(PrivateError::RecoveryRequired)?;
+                        self.check_target(access)?;
                         if matches!(
                             self.control(
                                 ControlV1::CheckScope {
-                                    scope: scope(&access)
+                                    scope: scope(access)
                                 },
                                 deadline
                             )
                             .await,
                             Ok(ControlAckV1::Done)
                         ) {
-                            RuntimeAuthState::Active
+                            return self
+                                .enqueue_current_state(
+                                    broker,
+                                    access,
+                                    FrameV1::new(
+                                        id,
+                                        MessageV1::Response(AuthResponseV1::State {
+                                            stamp,
+                                            state: RuntimeAuthState::Active,
+                                        }),
+                                    ),
+                                    deadline,
+                                )
+                                .await;
                         } else {
                             RuntimeAuthState::RecoveryRequired
                         }
@@ -1092,8 +1126,17 @@ impl RemoteOwner {
             }
             AuthRequestV1::BackgroundCredential { stamp, action } => {
                 let stamp = stamp.ok_or(PrivateError::Cancelled)?;
-                let (current, observation) =
-                    broker.observe_stamped().await.map_err(broker_error)?;
+                let (current, observation) = if matches!(action, BackgroundAction::Status) {
+                    timeout_at(
+                        deadline - AUTH_REPLY_MARGIN,
+                        broker.observe_access_stamped(),
+                    )
+                    .await
+                    .map_err(|_| PrivateError::RefreshPending)?
+                } else {
+                    broker.observe_stamped().await
+                }
+                .map_err(broker_error)?;
                 if current != stamp {
                     return Err(PrivateError::Cancelled);
                 }
@@ -1126,28 +1169,29 @@ impl RemoteOwner {
                     return Err(PrivateError::Protocol);
                 }
                 if matches!(action, BackgroundAction::Status) {
-                    return self.outbox.enqueue(
-                        FrameV1::new(
-                            id,
-                            MessageV1::Response(AuthResponseV1::State {
-                                stamp,
-                                state: match observation.state {
-                                    BrokerAuthState::Active => RuntimeAuthState::Active,
-                                    BrokerAuthState::LoggedOut => RuntimeAuthState::LoggedOut,
-                                    BrokerAuthState::LogoutPending => {
-                                        RuntimeAuthState::LogoutPending
-                                    }
-                                    BrokerAuthState::AuthenticationOutcomeUnknown => {
-                                        RuntimeAuthState::AuthenticationOutcomeUnknown
-                                    }
-                                    BrokerAuthState::RecoveryRequired => {
-                                        RuntimeAuthState::RecoveryRequired
-                                    }
-                                },
-                            }),
-                        ),
-                        deadline,
+                    let frame = FrameV1::new(
+                        id,
+                        MessageV1::Response(AuthResponseV1::State {
+                            stamp,
+                            state: match observation.state {
+                                BrokerAuthState::Active => RuntimeAuthState::Active,
+                                BrokerAuthState::LoggedOut => RuntimeAuthState::LoggedOut,
+                                BrokerAuthState::LogoutPending => RuntimeAuthState::LogoutPending,
+                                BrokerAuthState::AuthenticationOutcomeUnknown => {
+                                    RuntimeAuthState::AuthenticationOutcomeUnknown
+                                }
+                                BrokerAuthState::RecoveryRequired => {
+                                    RuntimeAuthState::RecoveryRequired
+                                }
+                            },
+                        }),
                     );
+                    if let Some(access) = observation.access.as_ref() {
+                        return self
+                            .enqueue_current_state(broker, access, frame, deadline)
+                            .await;
+                    }
+                    return self.outbox.enqueue(frame, deadline);
                 }
                 let native = self
                     .background
@@ -1688,6 +1732,13 @@ impl PrivateRuntimeAuthClient {
             }
             _ => None,
         };
+        let scoped_status = matches!(
+            &request,
+            AuthRequestV1::BackgroundCredential {
+                action: BackgroundAction::Status,
+                ..
+            }
+        );
         let cache_generation = self
             .stamp
             .lock()
@@ -1767,9 +1818,21 @@ impl PrivateRuntimeAuthClient {
                         AuthResponseV1::Access { access, .. } => {
                             self.child.check(&scope(access)).is_ok()
                         }
+                        AuthResponseV1::State {
+                            state: RuntimeAuthState::Active,
+                            ..
+                        } => {
+                            self.child
+                                .check(&stamp.runtime_scope().map_err(broker_error)?)?;
+                            false
+                        }
                         _ => false,
                     };
-                    if cache.logout_generation == cache_generation || live_access {
+                    // This status check borrows the caller's existing scope.
+                    // Its delayed response must not replace the cached stamp.
+                    if !scoped_status
+                        && (cache.logout_generation == cache_generation || live_access)
+                    {
                         cache.value = Some(stamp.clone());
                     }
                 }
@@ -1812,6 +1875,16 @@ impl PrivateRuntimeAuthClient {
             .value
             .clone())
     }
+
+    fn check_auth_state_response(
+        &self,
+        response: AuthResponseV1,
+    ) -> Result<RuntimeAuthState, CoreError> {
+        let AuthResponseV1::State { state, .. } = response else {
+            return Err(core_error(PrivateError::Protocol));
+        };
+        Ok(state)
+    }
 }
 #[async_trait]
 impl nelomai_client_core::RuntimeStartPreflight for PrivateRuntimeAuthClient {
@@ -1848,14 +1921,18 @@ impl RuntimeAuthProvider for PrivateRuntimeAuthClient {
     }
 
     async fn state(&self) -> Result<RuntimeAuthState, CoreError> {
-        match self
+        let response = self
             .request(AuthRequestV1::State, Instant::now() + REQUEST_BUDGET)
             .await
-            .map_err(core_error)?
-        {
-            AuthResponseV1::State { state, .. } => Ok(state),
-            _ => Err(core_error(PrivateError::Protocol)),
-        }
+            .map_err(core_error)?;
+        self.check_auth_state_response(response)
+    }
+    async fn state_after_issuance(&self) -> Result<RuntimeAuthState, CoreError> {
+        let response = self
+            .background(BackgroundAction::Status)
+            .await
+            .map_err(core_error)?;
+        self.check_auth_state_response(response)
     }
     async fn login(&self, request: RuntimeLogin) -> Result<AccessSnapshot, CoreError> {
         #[cfg(any(target_os = "android", test))]

@@ -342,6 +342,7 @@ jobs:
           - primary
           - standby
           - retire-stop
+          - worker-hot-pair-stop
           - hot-pair-stop
           - network-route-postflight
           - metrics-post-read-error

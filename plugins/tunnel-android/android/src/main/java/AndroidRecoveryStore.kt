@@ -267,7 +267,37 @@ internal data class AcceptedStopCleanup(
     val credential: BackgroundCredential,
 )
 
-internal data class AndroidPendingQuickStart(val requestedAtMillis: Long, val runtime: String)
+internal data class AndroidPendingQuickStart(
+    val requestedAtMillis: Long,
+    val runtime: String,
+    val capabilityRetryAtElapsedMillis: Long? = null,
+    val requestedAtElapsedMillis: Long? = null,
+    val dispatchDeadlineElapsedMillis: Long? = null,
+) {
+    fun isSameTap(other: AndroidPendingQuickStart?): Boolean =
+        other != null && other.requestedAtMillis == requestedAtMillis && other.runtime == runtime
+
+    // The first capability check carries an in-memory deadline. Only a scheduled
+    // retry needs to persist it so that a recreated process cannot extend it.
+    fun matchesJournalEntry(pending: AndroidPendingQuickStart?): Boolean =
+        this == pending || (pending?.dispatchDeadlineElapsedMillis == null &&
+            copy(dispatchDeadlineElapsedMillis = null) == pending)
+
+    fun dispatchExpired(elapsedMillis: Long): Boolean =
+        dispatchDeadlineElapsedMillis?.let { elapsedMillis >= it } == true
+
+    fun stopHistoryClockRewound(nowMillis: Long, nowElapsedMillis: Long): Boolean {
+        val wallAge = nowMillis - requestedAtMillis
+        // Wall samples enclose the elapsed samples. Allow the millisecond rounding
+        // error, then fail closed if exit history can no longer order a later Stop.
+        return wallAge < 0L || requestedAtElapsedMillis?.let { nowElapsedMillis - it > wallAge + 1L } == true
+    }
+
+    companion object {
+        // A claimed retry must not be sent again by a recreated service.
+        const val CAPABILITY_RETRY_CLAIMED = 0L
+    }
+}
 
 internal data class AndroidRecoveryEnvelope(
     val formatVersion: Int,
@@ -314,8 +344,13 @@ internal object AndroidRecoveryEnvelopeCodec {
             envelope.armedAtMillis?.let { put("armedAtMillis", it) }
             envelope.systemStoppedFromGeneration?.let { put("systemStoppedFromGeneration", it) }
             envelope.pendingQuickStart?.let { start ->
-                put("pendingQuickStart", JSONObject().put("requestedAtMillis", start.requestedAtMillis)
-                    .put("runtime", start.runtime))
+                put("pendingQuickStart", JSONObject().apply {
+                    put("requestedAtMillis", start.requestedAtMillis)
+                    put("runtime", start.runtime)
+                    start.capabilityRetryAtElapsedMillis?.let { put("capabilityRetryAtElapsedMillis", it) }
+                    start.requestedAtElapsedMillis?.let { put("requestedAtElapsedMillis", it) }
+                    start.dispatchDeadlineElapsedMillis?.let { put("dispatchDeadlineElapsedMillis", it) }
+                })
             }
             envelope.leaseTransaction?.let { put("leaseTransaction", leaseToJson(it)) }
             envelope.redundantTransaction?.let { put("redundantTransaction", redundantToJson(it)) }
@@ -363,7 +398,13 @@ internal object AndroidRecoveryEnvelopeCodec {
             armedAtMillis = payload.optionalLong("armedAtMillis"),
             systemStoppedFromGeneration = payload.optionalLong("systemStoppedFromGeneration"),
             pendingQuickStart = payload.optionalObject("pendingQuickStart")?.let {
-                AndroidPendingQuickStart(it.getLong("requestedAtMillis"), it.getString("runtime"))
+                AndroidPendingQuickStart(
+                    it.getLong("requestedAtMillis"),
+                    it.getString("runtime"),
+                    it.optionalLong("capabilityRetryAtElapsedMillis"),
+                    it.optionalLong("requestedAtElapsedMillis"),
+                    it.optionalLong("dispatchDeadlineElapsedMillis"),
+                )
             },
             acceptedStops = payload.optJSONArray("acceptedStops")?.let { entries ->
                 require(entries.length() <= 8) { "accepted_stop_capacity_exceeded" }
@@ -685,7 +726,12 @@ internal object AndroidRecoveryEnvelopeCodec {
         envelope.lastCompletedStartOperationId?.let(::validateSafeValue)
         envelope.systemStoppedFromGeneration?.let { require(it >= 0) }
         envelope.armedAtMillis?.let { require(it > 0) }
-        envelope.pendingQuickStart?.let { require(it.requestedAtMillis > 0 && it.runtime.length in 1..4096) }
+        envelope.pendingQuickStart?.let {
+            require(it.requestedAtMillis > 0 && it.runtime.length in 1..4096)
+            require((it.capabilityRetryAtElapsedMillis ?: 0L) >= 0L)
+            require((it.requestedAtElapsedMillis ?: 0L) >= 0L)
+            require((it.dispatchDeadlineElapsedMillis ?: 1L) > 0L)
+        }
 
         require(envelope.formatVersion == ANDROID_RECOVERY_FORMAT)
         require(envelope.acceptedStops.size <= MAX_ACCEPTED_STOP_CLEANUPS)
@@ -953,6 +999,7 @@ internal object AndroidRecoveryEnvelopeCodec {
 internal class AndroidRecoveryStore(
     private val backend: EncryptedRecordBackend,
     private val bootIdentity: BootIdentityProvider,
+    private val elapsedMillis: () -> Long = android.os.SystemClock::elapsedRealtime,
     private val nowMillis: () -> Long = System::currentTimeMillis,
 ) {
     private val gate = Any()
@@ -1321,14 +1368,46 @@ internal class AndroidRecoveryStore(
         }
     }
 
-    fun clearPendingQuickStart(expected: AndroidPendingQuickStart? = null): RecoveryStoreResult<AndroidRecoveryEnvelope> =
-        synchronized(gate) {
-            val result = readLocked()
-            if (result is RecoveryStoreResult.Failure) return@synchronized result
-            val current = (result as RecoveryStoreResult.Success).value
-            if (current.pendingQuickStart == null || (expected != null && current.pendingQuickStart != expected)) result
-            else persist(current.copy(pendingQuickStart = null))
+    fun clearPendingQuickStart(
+        expected: AndroidPendingQuickStart? = null,
+        matchRetryState: Boolean = false,
+    ): RecoveryStoreResult<AndroidRecoveryEnvelope> = synchronized(gate) {
+        val result = readLocked()
+        if (result is RecoveryStoreResult.Failure) return@synchronized result
+        val current = (result as RecoveryStoreResult.Success).value
+        val pending = current.pendingQuickStart
+        if (pending == null || (expected != null && !expected.isSameTap(pending))) return@synchronized result
+        if (matchRetryState && expected?.matchesJournalEntry(pending) != true) return@synchronized result
+        persist(current.copy(pendingQuickStart = null))
+    }
+
+    fun advanceQuickStartCapabilityRetry(
+        expected: AndroidPendingQuickStart,
+        nowElapsedMillis: Long,
+        delayMillis: Long,
+    ): RecoveryStoreResult<AndroidRecoveryEnvelope> = synchronized(gate) {
+        val result = readLocked()
+        if (result is RecoveryStoreResult.Failure) return@synchronized result
+        val current = (result as RecoveryStoreResult.Success).value
+        if (!expected.matchesJournalEntry(current.pendingQuickStart) || expected.dispatchDeadlineElapsedMillis == null ||
+            expected.dispatchExpired(nowElapsedMillis)) {
+            return@synchronized generationConflict()
         }
+        val retryAt = expected.capabilityRetryAtElapsedMillis
+        val next = when {
+            retryAt == null && !expected.dispatchExpired(nowElapsedMillis + delayMillis) ->
+                nowElapsedMillis + delayMillis
+            retryAt != null && retryAt in 1L..nowElapsedMillis -> AndroidPendingQuickStart.CAPABILITY_RETRY_CLAIMED
+            else -> return@synchronized generationConflict()
+        }
+        persist(current.copy(pendingQuickStart = expected.copy(capabilityRetryAtElapsedMillis = next)))
+    }
+
+    private fun permitsQuickStart(current: AndroidRecoveryEnvelope, expected: AndroidPendingQuickStart): Boolean =
+        expected.matchesJournalEntry(current.pendingQuickStart) && expected.dispatchDeadlineElapsedMillis != null &&
+            !expected.dispatchExpired(elapsedMillis()) &&
+            (expected.capabilityRetryAtElapsedMillis == null ||
+                expected.capabilityRetryAtElapsedMillis == AndroidPendingQuickStart.CAPABILITY_RETRY_CLAIMED)
 
     private fun fenceRedundantStop(
         current: AndroidRecoveryEnvelope,
@@ -1380,6 +1459,7 @@ internal class AndroidRecoveryStore(
         expectedGeneration: Long,
         template: AndroidIntentTemplate,
         replay: AndroidStartReplay,
+        expectedQuickStart: AndroidPendingQuickStart? = null,
         ownerCurrent: () -> Boolean = { true },
     ): RecoveryStoreResult<AndroidRecoveryEnvelope> = synchronized(gate) {
         val currentResult = readLocked()
@@ -1390,6 +1470,10 @@ internal class AndroidRecoveryStore(
             return@synchronized RecoveryStoreResult.Failure("connection_recovery_v2_owned")
         }
         if (current.intent.generation != expectedGeneration) return@synchronized generationConflict()
+        if (expectedQuickStart != null &&
+            !permitsQuickStart(current, expectedQuickStart)) {
+            return@synchronized generationConflict()
+        }
         if (current.leaseTransaction != null) {
             return@synchronized RecoveryStoreResult.Failure("connection_cleanup_pending")
         }
@@ -1438,12 +1522,17 @@ internal class AndroidRecoveryStore(
     fun setDesiredActive(
         expectedGeneration: Long,
         desiredActive: Boolean,
+        expectedQuickStart: AndroidPendingQuickStart? = null,
         ownerCurrent: () -> Boolean = { true },
     ): RecoveryStoreResult<AndroidRecoveryEnvelope> = synchronized(gate) {
         val currentResult = readLocked()
         if (currentResult is RecoveryStoreResult.Failure) return@synchronized currentResult
         val current = (currentResult as RecoveryStoreResult.Success).value
         if (current.intent.generation != expectedGeneration) return@synchronized generationConflict()
+        if (expectedQuickStart != null &&
+            !permitsQuickStart(current, expectedQuickStart)) {
+            return@synchronized generationConflict()
+        }
         if (!ownerCurrent()) return@synchronized generationConflict()
         setDesiredActiveLocked(current.copy(pendingQuickStart = null), desiredActive)
     }
@@ -1585,6 +1674,7 @@ internal class AndroidRecoveryStore(
         template: AndroidIntentTemplate,
         replay: AndroidStartReplay,
         stopOperationId: String,
+        expectedQuickStart: AndroidPendingQuickStart? = null,
         ownerCurrent: () -> Boolean = { true },
     ): RecoveryStoreResult<AndroidRecoveryEnvelope> = synchronized(gate) {
         val currentResult = readLocked()
@@ -1594,6 +1684,10 @@ internal class AndroidRecoveryStore(
             return@synchronized RecoveryStoreResult.Failure("connection_recovery_v2_owned")
         }
         if (current.intent.generation != expectedGeneration) return@synchronized generationConflict()
+        if (expectedQuickStart != null &&
+            !permitsQuickStart(current, expectedQuickStart)) {
+            return@synchronized generationConflict()
+        }
         if (!current.intent.desiredActive || current.intent.retry.lastErrorCode == null ||
             current.intent.retry.nextRetryAtUnix != null
         ) {
@@ -1640,6 +1734,7 @@ internal class AndroidRecoveryStore(
         if (!ownerCurrent()) return@synchronized generationConflict()
         persist(
             current.copy(
+                pendingQuickStart = if (expectedQuickStart == null) current.pendingQuickStart else null,
                 intent = current.intent.copy(
                     generation = nextGeneration,
                     diagnosticsEpisodeId = nextDiagnosticsEpisodeId,

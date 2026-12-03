@@ -215,6 +215,8 @@ def assert_windows_release_member_file_gate(workflow: dict) -> None:
     python scripts/release-candidate-gates.py source --source-sha "$SOURCE_SHA" --version "$RELEASE_VERSION" --mode "$RELEASE_MODE"
 - name: "macOS runtime and Keychain rollback regressions"
   if: "matrix.platform == 'macos'"
+  env:
+    NELOMAI_MACOS_ROLLBACK_RELEASE_VM: "${{ inputs.mode == 'sign_candidate' && inputs.macos_local_vm && 'true' || 'false' }}"
   run: "python3 scripts/test-macos-rollback.py"
 -
   run: "python scripts/prepare-release-trust.py --mode \"$RELEASE_MODE\" --public-key \"$RUNNER_TEMP/runtime-public.raw\""
@@ -366,7 +368,7 @@ throw 'Missing exact selected factory case completion; no partial-matrix PASS'
     selected = strategy.get("matrix", {}).get("case", [])
     require(set(strategy) == {"fail-fast", "matrix"} and strategy["fail-fast"] is False
             and set(strategy["matrix"]) == {"case"}, "Native matrix cannot suppress remaining cases")
-    require(len(cases) == len(set(cases)) == len(selected) == len(set(selected)) == 23
+    require(len(cases) == len(set(cases)) == len(selected) == len(set(selected)) == 24
             and set(selected) == set(cases), "Native matrix must cover every actual factory case exactly once")
     checkout = {"uses": "actions/checkout@v4", "with": {"ref": "${{ github.sha }}", "submodules": "recursive"}}
     require(build["steps"][0] == native["steps"][0] == checkout, "Producer and consumer checkouts must use exact current SHA")

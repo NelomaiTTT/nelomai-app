@@ -24,12 +24,13 @@ internal object QuickDesiredActiveProjection {
         desiredActive: Boolean,
         ownerCurrent: () -> Boolean = { true },
         expectedGeneration: Long? = null,
+        expectedQuickStart: AndroidPendingQuickStart? = null,
     ): RecoveryStoreResult<AndroidConnectionIntent> {
         val generation = expectedGeneration ?: when (val current = read(store)) {
             is RecoveryStoreResult.Failure -> return current
             is RecoveryStoreResult.Success -> current.value.generation
         }
-        return when (val result = store.setDesiredActive(generation, desiredActive, ownerCurrent)) {
+        return when (val result = store.setDesiredActive(generation, desiredActive, expectedQuickStart, ownerCurrent)) {
             is RecoveryStoreResult.Success -> RecoveryStoreResult.Success(result.value.intent)
             is RecoveryStoreResult.Failure -> result
         }
@@ -143,6 +144,7 @@ object QuickTunnelController {
         changed: Boolean = false,
         ownerCurrent: () -> Boolean = { true },
         expectedGeneration: Long? = null,
+        expectedQuickStart: AndroidPendingQuickStart? = null,
         onDesiredActiveSaved: (Long) -> Unit = {},
     ): Boolean {
         val preferences = preferences(context)
@@ -153,6 +155,7 @@ object QuickTunnelController {
                 desiredActive,
                 ownerCurrent,
                 expectedGeneration,
+                expectedQuickStart,
             )
             when (recoveryResult) {
                 is RecoveryStoreResult.Failure -> {

@@ -69,6 +69,10 @@ pub trait RuntimeAuthProvider: Send + Sync {
         false
     }
     async fn state(&self) -> Result<RuntimeAuthState, CoreError>;
+    /// Wait for any in-flight issuance, then check admission without issuing credentials.
+    async fn state_after_issuance(&self) -> Result<RuntimeAuthState, CoreError> {
+        self.state().await
+    }
     async fn login(&self, request: RuntimeLogin) -> Result<AccessSnapshot, CoreError>;
     async fn access(&self, stale: Option<&AccessSnapshot>) -> Result<AccessSnapshot, CoreError>;
     async fn logout(&self) -> Result<(), CoreError>;

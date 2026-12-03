@@ -37,6 +37,10 @@ runs:
       run: |
         python -m pip install "pip @ https://files.pythonhosted.org/packages/3f/06/3e4420302363fbb71be3c7f35ce042f54bfca330e3e66b3a2e3c4cca579f/pip-26.2.2-py3-none-any.whl#sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70"
         python -m pip install "certifi==2026.10.19"
+    - name: Isolated release Rustup home
+      if: runner.os == 'Linux'
+      shell: bash
+      run: echo "RUSTUP_HOME=$RUNNER_TEMP/nelomai-release-rustup" >> "$GITHUB_ENV"
     - name: Update Rustup trust before toolchain downloads
       shell: bash
       run: if command -v rustup >/dev/null; then if [[ "$RUNNER_OS" == macOS ]] && brew list --versions rustup >/dev/null 2>&1; then brew update; brew upgrade rustup; echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"; else rustup self update; fi; fi
