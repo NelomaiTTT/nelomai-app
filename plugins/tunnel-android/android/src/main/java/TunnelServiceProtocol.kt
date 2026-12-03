@@ -58,6 +58,7 @@ internal const val EXTRA_CAPABILITY_ENABLED = "capability_enabled"
 internal const val EXTRA_CAPABILITY_EXPIRES_AT = "capability_expires_at"
 internal const val EXTRA_MUTATION_READY = "mutation_ready"
 internal const val EXTRA_MUTATION_PENDING = "mutation_pending"
+internal const val EXTRA_LOGOUT_PENDING = "logout_pending"
 internal const val EXTRA_CHANGED = "changed"
 internal const val EXTRA_STATE_CHANGE_REVISION = "state_change_revision"
 internal const val EXTRA_DNS_SERVERS = "dns_servers"
@@ -419,11 +420,16 @@ internal object TunnelServiceClient {
         context: Context,
         onSuccess: (Boolean, Long, Boolean, Boolean, Long, Boolean, Long?, String?, Long?) -> Unit,
         onError: (String) -> Unit,
+        onLogoutPending: (() -> Unit)? = null,
     ) = requestBundle(
         context,
         ru.nelomai.runtime.v1.RuntimeServiceIntents.vpn(context)
             .setAction(NelomaiVpnService.ACTION_BACKGROUND_STATUS),
         {
+            if (it.getBoolean(EXTRA_LOGOUT_PENDING) && onLogoutPending != null) {
+                onLogoutPending()
+                return@requestBundle
+            }
             val configured = it.getBoolean(EXTRA_CONFIGURED)
             onSuccess(
                 configured,

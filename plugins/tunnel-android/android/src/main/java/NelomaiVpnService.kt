@@ -815,7 +815,7 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
         cancel = restoreHandler::removeCallbacks,
     )
     private var restoreRetryAttempt = 0
-    private var logoutRetryAttempt = 0
+    private val logoutRetrySchedule = BackgroundLogoutRetrySchedule(RESTORE_RETRY_DELAYS_MILLIS)
     @Volatile private var logoutRetryAtMillis = 0L
     private val logoutAttemptInFlight = AtomicBoolean(false)
     private var systemStopChecked = false
@@ -1060,7 +1060,7 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
             canRunLogout = {
                 !logoutAttemptInFlight.get() && SystemClock.elapsedRealtime() >= logoutRetryAtMillis
             },
-            scheduleRetry = ::scheduleNextBackgroundLogoutRetry,
+            scheduleRetry = { scheduleNextBackgroundLogoutRetry() },
             stopIfIdle = ::stopIfIdle,
         )
         redundantTotalLossLifecycle = RedundantTotalLossLifecycle(
@@ -3997,11 +3997,13 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
             }
         }
         val credential = envelope.active
+        val logoutPending = envelope.logoutState?.phase == BackgroundLogoutPhase.PENDING
         intent.resultReceiver()?.send(
             SERVICE_RESULT_OK,
             Bundle().apply {
                 putBoolean(EXTRA_CONFIGURED, hasRecoverableBackgroundCredential(envelope))
                 putLong(EXTRA_CREDENTIAL_REVISION, envelope.revision)
+                putBoolean(EXTRA_LOGOUT_PENDING, logoutPending)
                 putBoolean(
                     EXTRA_MUTATION_READY,
                     envelope.installSecret != null && envelope.capability != null,
@@ -4022,7 +4024,7 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
                 }
             },
         )
-        if (envelope.logoutState?.phase == BackgroundLogoutPhase.PENDING) {
+        if (logoutPending) {
             promoteToForeground()
             resumeDurableWorkAfterRedundantBarrier()
         } else {
@@ -5424,9 +5426,10 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
                     currentServiceGeneration = VPN_PROCESS_SERVICE_GENERATION.get(),
                     serviceDestroyed = serviceDestroyed,
                     step = step,
-                    scheduleRetry = ::scheduleNextBackgroundLogoutRetry,
+                    scheduleRetry = { scheduleNextBackgroundLogoutRetry() },
+                    scheduleReissued = { scheduleNextBackgroundLogoutRetry(reissued = true) },
                     complete = {
-                        logoutRetryAttempt = 0
+                        logoutRetrySchedule.reset()
                         logoutRetryAtMillis = 0L
                         stopIfIdle()
                     },
@@ -5436,18 +5439,12 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
         }) logoutAttemptInFlight.set(false)
     }
 
-    private fun scheduleNextBackgroundLogoutRetry() {
+    private fun scheduleNextBackgroundLogoutRetry(reissued: Boolean = false) {
         if (logoutRetryAtMillis > SystemClock.elapsedRealtime()) {
             scheduleLogoutAttempt()
             return
         }
-        val delay = RESTORE_RETRY_DELAYS_MILLIS[
-            logoutRetryAttempt.coerceAtMost(
-                RESTORE_RETRY_DELAYS_MILLIS.lastIndex,
-            )
-        ]
-        logoutRetryAttempt = (logoutRetryAttempt + 1).coerceAtMost(RESTORE_RETRY_DELAYS_MILLIS.lastIndex)
-        scheduleLogoutAttempt(delay)
+        scheduleLogoutAttempt(logoutRetrySchedule.nextDelay(reissued))
     }
 
     private fun backgroundLogoutState(): BackgroundLogoutReadState = when (
@@ -6844,6 +6841,29 @@ internal sealed class AndroidLogoutResult {
 internal enum class AndroidLogoutStep {
     COMPLETE,
     RETRY,
+    REISSUED,
+}
+
+internal class BackgroundLogoutRetrySchedule(private val delays: LongArray) {
+    private var backoffAttempt = 0
+    private var fastReissues = 0
+
+    fun nextDelay(reissued: Boolean): Long {
+        // An older installation can encounter several occupied receipt generations.
+        // Only a durably saved replacement is eligible for a short retry.
+        if (reissued && fastReissues < 16) {
+            fastReissues++
+            return 250L
+        }
+        val delay = delays[backoffAttempt]
+        backoffAttempt = (backoffAttempt + 1).coerceAtMost(delays.lastIndex)
+        return delay
+    }
+
+    fun reset() {
+        backoffAttempt = 0
+        fastReissues = 0
+    }
 }
 
 internal class AndroidLogoutCoordinator(
@@ -6981,7 +7001,12 @@ internal class AndroidLogoutCoordinator(
             )
         } catch (error: BackgroundConnectionException) {
             if (error.code == "operation_id_conflict") {
-                credentialStore.reissueRejectedLogout(envelope.revision, logout.operationId, operationId())
+                val replacement = credentialStore.reissueRejectedLogout(
+                    envelope.revision, logout.operationId, operationId(),
+                )
+                if (replacement is CredentialStoreResult.Success) {
+                    return AndroidLogoutStep.REISSUED
+                }
             }
             return AndroidLogoutStep.RETRY
         } catch (_: Throwable) {
@@ -7412,6 +7437,7 @@ internal fun handleBackgroundLogoutAttemptCompletion(
     serviceDestroyed: Boolean,
     step: AndroidLogoutStep,
     scheduleRetry: () -> Unit,
+    scheduleReissued: () -> Unit,
     complete: () -> Unit,
     completeAfterDestroy: () -> Unit,
 ) {
@@ -7420,7 +7446,11 @@ internal fun handleBackgroundLogoutAttemptCompletion(
         completeAfterDestroy()
         return
     }
-    if (step == AndroidLogoutStep.RETRY) scheduleRetry() else complete()
+    when (step) {
+        AndroidLogoutStep.COMPLETE -> complete()
+        AndroidLogoutStep.RETRY -> scheduleRetry()
+        AndroidLogoutStep.REISSUED -> scheduleReissued()
+    }
 }
 
 internal fun legacyStartCallbackDesiredActive(

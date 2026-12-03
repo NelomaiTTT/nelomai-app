@@ -9,9 +9,11 @@ import android.os.Looper
 import android.os.ResultReceiver
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -27,6 +29,7 @@ import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowVpnService
 import org.robolectric.util.ReflectionHelpers
 import ru.nelomai.runtime.v1.RuntimeServiceIntents
+import ru.nelomai.runtime.v1.RuntimeNativeResultV1
 import ru.nelomai.runtime.v1.RuntimeVpnHostV1
 
 @RunWith(RobolectricTestRunner::class)
@@ -75,6 +78,67 @@ class VpnPermissionCleanupDispatchTest {
         val intent = shadowOf(context).nextStartedService
         assertEquals(NelomaiVpnService.ACTION_BEGIN_BACKGROUND_LOGOUT, intent.action)
         assertFalse(intent.getBooleanExtra(RuntimeServiceIntents.EXTRA_FOREGROUND_START, false))
+    }
+
+    @Test
+    fun nativeProvisionWaitsForLogoutAndUsesOnlyTheSettledRevision() {
+        val results = mutableListOf<String>()
+        val bridge = LatestRuntimeNativeBridgeV1()
+        val looper = shadowOf(Looper.getMainLooper())
+        bridge.background(context, "provision", provisionRequest(5_000), recordingNativeResult(results))
+
+        val pending = shadowOf(context).nextStartedService
+        assertEquals(NelomaiVpnService.ACTION_BACKGROUND_STATUS, pending.action)
+        pending.resultReceiver()!!.send(SERVICE_RESULT_OK, Bundle().apply {
+            putBoolean(EXTRA_LOGOUT_PENDING, true)
+            putLong(EXTRA_CREDENTIAL_REVISION, 20L)
+        })
+        looper.idle()
+        assertNull(shadowOf(context).nextStartedService)
+        assertTrue(results.isEmpty())
+
+        looper.idleFor(500, TimeUnit.MILLISECONDS)
+        val settled = shadowOf(context).nextStartedService
+        assertEquals(NelomaiVpnService.ACTION_BACKGROUND_STATUS, settled.action)
+        settled.resultReceiver()!!.send(SERVICE_RESULT_OK, Bundle().apply {
+            putLong(EXTRA_CREDENTIAL_REVISION, 21L)
+        })
+        looper.idle()
+        val provision = shadowOf(context).nextStartedService
+        assertEquals(NelomaiVpnService.ACTION_PROVISION_BACKGROUND, provision.action)
+        assertEquals(21L, provision.getLongExtra(EXTRA_CREDENTIAL_REVISION, -1))
+        assertNull(shadowOf(context).nextStartedService)
+    }
+
+    @Test
+    fun nativeProvisionDoesNotDispatchAgainPastTheOriginalDeadline() {
+        val results = mutableListOf<String>()
+        val looper = shadowOf(Looper.getMainLooper())
+        LatestRuntimeNativeBridgeV1().background(context, "provision", provisionRequest(200),
+            recordingNativeResult(results))
+        val pending = shadowOf(context).nextStartedService
+        assertEquals(NelomaiVpnService.ACTION_BACKGROUND_STATUS, pending.action)
+        pending.resultReceiver()!!.send(SERVICE_RESULT_OK, Bundle().apply {
+            putBoolean(EXTRA_LOGOUT_PENDING, true)
+        })
+        looper.idleFor(500, TimeUnit.MILLISECONDS)
+        assertNull(shadowOf(context).nextStartedService)
+        assertEquals(listOf("background_owner_cancelled"), results)
+    }
+
+    private fun provisionRequest(remainingMillis: Long): String = JSONObject().apply {
+        put("expires_at_unix_ms", System.currentTimeMillis() + remainingMillis)
+        put("owner_operation", "synthetic-operation")
+        put("device_id", "11111111-1111-4111-8111-111111111111")
+        put("install_secret", "synthetic-install")
+        put("access_token", "synthetic-access")
+        put("capability", JSONObject().put("revision", 0).put("enabled", false)
+            .put("expires_at", "1970-01-01T00:00:01Z"))
+    }.toString()
+
+    private fun recordingNativeResult(results: MutableList<String>) = object : RuntimeNativeResultV1 {
+        override fun success(value: String) { results += value }
+        override fun failure(code: String) { results += code }
     }
 
     @Test fun quickPlanPreparationDoesNotStartVpnOrRequireVpnPermission() {
