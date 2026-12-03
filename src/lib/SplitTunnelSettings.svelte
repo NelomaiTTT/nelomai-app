@@ -16,6 +16,8 @@
     state: settings,
     applications,
     busy,
+    killSwitchEnabled = false,
+    allowCloseWhileBusy = false,
     onclose,
     ondiagnostics,
     onsave,
@@ -28,6 +30,8 @@
     state: SplitTunnelState;
     applications: InstalledApplication[];
     busy: boolean;
+    killSwitchEnabled?: boolean;
+    allowCloseWhileBusy?: boolean;
     onclose: () => void;
     ondiagnostics?: () => void;
     onsave: (request: SplitTunnelSettingsUpdate) => Promise<boolean>;
@@ -214,7 +218,7 @@
         type="button"
         aria-label="Закрыть"
         onclick={onclose}
-        disabled={localBusy || busy}
+        disabled={!allowCloseWhileBusy && (localBusy || busy)}
       >
         ×
       </button>
@@ -261,7 +265,13 @@
       <span>
         <strong>Исключить локальные адреса</strong>
         <small>
-          {#if desktopLocalNetworksForced}
+          {#if desktopLocalNetworksForced && settings.capabilities.platform === "linux" && killSwitchEnabled}
+            Для локальных IPv4-адресов при активном Kill Switch нужны отдельные исключения.
+          {:else if desktopLocalNetworksForced && settings.capabilities.platform === "windows" && killSwitchEnabled}
+            При активном Kill Switch напрямую доступны локальные адреса, для которых Windows подтверждает маршрут без шлюза.
+          {:else if desktopLocalNetworksForced && settings.capabilities.platform === "macos" && killSwitchEnabled}
+            Автоматические исключения действуют при работающем VPN и подтверждённом прямом маршруте.
+          {:else if desktopLocalNetworksForced}
             На компьютере локальная сеть всегда доступна напрямую
           {:else if localNetworksEditable}
             {#if androidLanAutomatic === null}

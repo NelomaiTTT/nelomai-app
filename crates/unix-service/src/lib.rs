@@ -146,6 +146,8 @@ pub struct Response {
     pub desktop_killswitch_v1: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub desktop_killswitch_split_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desktop_live_split_v1: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub killswitch: Option<KillSwitchState>,
     #[serde(default)]
@@ -171,6 +173,7 @@ impl Response {
             desktop_redundancy_v1: false,
             desktop_killswitch_v1: false,
             desktop_killswitch_split_v1: false,
+            desktop_live_split_v1: false,
             killswitch: None,
             physical_network_fingerprint: None,
             metrics: None,
@@ -190,6 +193,7 @@ impl Response {
             desktop_redundancy_v1: false,
             desktop_killswitch_v1: false,
             desktop_killswitch_split_v1: false,
+            desktop_live_split_v1: false,
             killswitch: None,
             physical_network_fingerprint: None,
             metrics: None,
@@ -225,6 +229,10 @@ pub enum Request {
         protocol_version: u16,
         options: DesktopTunnelOptions,
     },
+    UpdateLiveSplit {
+        protocol_version: u16,
+        options: DesktopTunnelOptions,
+    },
     Status {
         protocol_version: u16,
     },
@@ -253,6 +261,7 @@ impl Request {
             self,
             Self::Start { .. }
                 | Self::UpdateBlockedSplit { .. }
+                | Self::UpdateLiveSplit { .. }
                 | Self::StopIfUnowned { .. }
                 | Self::Redundant {
                     request: Command::Start { .. }
@@ -345,6 +354,13 @@ impl Request {
         }
     }
 
+    pub fn update_live_split(options: DesktopTunnelOptions) -> Self {
+        Self::UpdateLiveSplit {
+            protocol_version: PROTOCOL_VERSION,
+            options,
+        }
+    }
+
     pub fn protocol_version(&self) -> u16 {
         match self {
             Self::Redundant {
@@ -359,6 +375,9 @@ impl Request {
                 protocol_version, ..
             }
             | Self::UpdateBlockedSplit {
+                protocol_version, ..
+            }
+            | Self::UpdateLiveSplit {
                 protocol_version, ..
             }
             | Self::Status { protocol_version }
@@ -402,6 +421,14 @@ impl fmt::Debug for Request {
                 options,
             } => formatter
                 .debug_struct("UpdateBlockedSplit")
+                .field("protocol_version", protocol_version)
+                .field("options", options)
+                .finish(),
+            Self::UpdateLiveSplit {
+                protocol_version,
+                options,
+            } => formatter
+                .debug_struct("UpdateLiveSplit")
                 .field("protocol_version", protocol_version)
                 .field("options", options)
                 .finish(),
@@ -481,6 +508,11 @@ enum RequestRef<'a> {
         protocol_version: u16,
         options: &'a DesktopTunnelOptions,
     },
+    UpdateLiveSplit {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+        options: &'a DesktopTunnelOptions,
+    },
     Status {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
@@ -550,6 +582,13 @@ impl Serialize for Request {
                 protocol_version: *protocol_version,
                 options,
             },
+            Self::UpdateLiveSplit {
+                protocol_version,
+                options,
+            } => RequestRef::UpdateLiveSplit {
+                protocol_version: *protocol_version,
+                options,
+            },
             Self::Status { protocol_version } => RequestRef::Status {
                 protocol_version: *protocol_version,
             },
@@ -608,6 +647,11 @@ enum RequestOwned {
         action: KillSwitchAction,
     },
     UpdateBlockedSplit {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+        options: DesktopTunnelOptions,
+    },
+    UpdateLiveSplit {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
         options: DesktopTunnelOptions,
@@ -676,6 +720,13 @@ impl<'de> Deserialize<'de> for Request {
                 protocol_version,
                 options,
             } => Self::UpdateBlockedSplit {
+                protocol_version,
+                options,
+            },
+            RequestOwned::UpdateLiveSplit {
+                protocol_version,
+                options,
+            } => Self::UpdateLiveSplit {
                 protocol_version,
                 options,
             },
@@ -766,10 +817,21 @@ pub(crate) fn blocked_split_error(error: std::io::Error) -> ServiceError {
 
 fn stable_route_error_code(code: &str) -> Option<&'static str> {
     Some(match code {
+        "desktop_live_split_busy" => "desktop_live_split_busy",
+        "desktop_live_split_unsupported" => "desktop_live_split_unsupported",
+        "desktop_live_split_unconfirmed" => "desktop_live_split_unconfirmed",
         "desktop_killswitch_split_busy" => "desktop_killswitch_split_busy",
         "desktop_killswitch_unsupported" => "desktop_killswitch_unsupported",
         "desktop_killswitch_unavailable" => "desktop_killswitch_unavailable",
         "desktop_killswitch_unconfirmed" => "desktop_killswitch_unconfirmed",
+        #[cfg(target_os = "linux")]
+        nelomai_client_tunnel::LEGACY_LINUX_OIF_POLICY => {
+            nelomai_client_tunnel::LEGACY_LINUX_OIF_POLICY
+        }
+        #[cfg(target_os = "linux")]
+        nelomai_client_tunnel::LEGACY_LINUX_LAN_POLICY => {
+            nelomai_client_tunnel::LEGACY_LINUX_LAN_POLICY
+        }
         "route_plan_too_large" => "route_plan_too_large",
         "route_conflict" => "route_conflict",
         "network_route_ownership_unconfirmed" => "network_route_ownership_unconfirmed",
@@ -826,6 +888,16 @@ pub fn authorize_peer(
 }
 
 pub trait ServiceTunnelBackend {
+    fn supports_live_split_refresh(&self) -> bool {
+        false
+    }
+
+    fn refresh_live_split(&mut self, _: &DesktopTunnelOptions) -> Result<(), ServiceError> {
+        Err(ServiceError::Backend(
+            "desktop_live_split_unsupported".into(),
+        ))
+    }
+
     fn refresh_blocked_killswitch_split(
         &mut self,
         _: &DesktopTunnelOptions,
@@ -865,6 +937,18 @@ pub trait ServiceTunnelBackend {
     fn tick(&mut self, _now_ms: u64) -> Result<(), ServiceError> {
         Ok(())
     }
+    #[cfg(target_os = "macos")]
+    fn revalidate_active_killswitch_lan(&mut self) {}
+    /// Cleanup-only maintenance while a refused dispatcher Stop retains ownership.
+    fn tick_pending_shutdown(&mut self, _now_ms: u64) {}
+    #[cfg(target_os = "macos")]
+    fn pf_retirement_pending(&self) -> bool {
+        false
+    }
+    #[cfg(target_os = "macos")]
+    fn holds_utun_custody(&self) -> bool {
+        false
+    }
     /// Dispatcher process teardown only. Ordinary unscoped Stop continues to
     /// use stop(), allowing a composite backend to fence it independently.
     fn shutdown(&mut self) -> Result<(), ServiceError> {
@@ -888,6 +972,10 @@ pub trait ServiceTunnelBackend {
     /// backends and older/fake implementations do not gain this capability.
     fn member_interface_index(&self) -> Result<u32, ServiceError> {
         Err(ServiceError::Backend("member_interface_unavailable".into()))
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn verify_member_endpoint(&self, _: std::net::SocketAddr) -> Result<(), ServiceError> {
+        Err(ServiceError::Backend("member_endpoint_unconfirmed".into()))
     }
     fn member_data_counters(&self) -> Result<member_network::counters::DataCounters, ServiceError> {
         let index = self.member_interface_index()?;
@@ -948,6 +1036,9 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
 
     pub fn tick(&mut self, now_ms: u64) -> Result<(), ServiceError> {
         if self.shutdown_requested {
+            if !self.shutdown_complete {
+                self.backend.tick_pending_shutdown(now_ms);
+            }
             return Ok(());
         }
         self.backend.tick(now_ms)
@@ -1030,9 +1121,15 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
                     response.killswitch = Some(state);
                     response
                 }),
+            Request::UpdateLiveSplit { options, .. } => options
+                .validate()
+                .map_err(|_| ServiceError::InvalidRequest)
+                .and_then(|_| self.backend.refresh_live_split(&options))
+                .map(|()| Response::success(Some(ServiceTunnelState::Running))),
             Request::Status { .. } => self.backend.status().map(|state| {
                 let mut response = Response::success(Some(state));
                 response.redundancy = self.backend.current_redundancy_snapshot();
+                response.desktop_live_split_v1 = self.backend.supports_live_split_refresh();
                 response
             }),
             Request::Version { .. } => {
@@ -1042,6 +1139,7 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
                 response.desktop_killswitch_v1 = self.backend.supports_killswitch();
                 response.desktop_killswitch_split_v1 =
                     self.backend.supports_blocked_killswitch_split();
+                response.desktop_live_split_v1 = self.backend.supports_live_split_refresh();
                 Ok(response)
             }
             Request::PhysicalNetworkFingerprint { .. } => self
@@ -1120,6 +1218,19 @@ impl<B: ServiceTunnelBackend> engine_channel::Handler for TunnelRequestHandler<B
     fn shutdown(&mut self) -> std::io::Result<()> {
         TunnelRequestHandler::shutdown(self).map_err(engine_service_error)
     }
+
+    #[cfg(target_os = "macos")]
+    fn finish_shutdown(&mut self) -> std::io::Result<()> {
+        while let Err(error) = TunnelRequestHandler::shutdown(self) {
+            if !self.backend.pf_retirement_pending() {
+                return Err(engine_service_error(error));
+            }
+            // The closed channel cannot accept another Stop. The current
+            // helper still holds the utun until PF retirement is confirmed.
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        Ok(())
+    }
 }
 
 fn engine_service_error(error: ServiceError) -> std::io::Error {
@@ -1161,6 +1272,7 @@ pub struct UnixTunnelController<T> {
     transport: T,
     killswitch_supported: std::sync::atomic::AtomicBool,
     killswitch_split_supported: std::sync::atomic::AtomicBool,
+    live_split_supported: std::sync::atomic::AtomicBool,
 }
 
 impl<T: ServiceTransport> UnixTunnelController<T> {
@@ -1235,6 +1347,35 @@ impl<T: ServiceTransport> UnixTunnelController<T> {
             .killswitch
             .ok_or_else(|| TunnelError::Backend("missing_killswitch_receipt".into()))
     }
+
+    async fn exchange_live_split(
+        &self,
+        options: DesktopTunnelOptions,
+        #[cfg(target_os = "macos")] guard: Option<WakeDispatchGuard>,
+    ) -> Result<(), TunnelError> {
+        options
+            .validate()
+            .map_err(|error| TunnelError::InvalidOptions {
+                code: error.stable_code(),
+            })?;
+        if !self.desktop_live_split_supported().await? {
+            return Err(TunnelError::Backend(
+                "desktop_live_split_unsupported".into(),
+            ));
+        }
+        let request = Request::update_live_split(options);
+        #[cfg(target_os = "macos")]
+        let result = match guard {
+            Some(guard) => self.transport.exchange_wake_mutation(request, guard).await,
+            None => self.transport.exchange(request).await,
+        };
+        #[cfg(not(target_os = "macos"))]
+        let result = self.transport.exchange(request).await;
+        require_state(
+            result.map_err(to_tunnel_error)?,
+            ServiceTunnelState::Running,
+        )
+    }
 }
 
 impl<T> UnixTunnelController<T> {
@@ -1243,6 +1384,7 @@ impl<T> UnixTunnelController<T> {
             transport,
             killswitch_supported: std::sync::atomic::AtomicBool::new(false),
             killswitch_split_supported: std::sync::atomic::AtomicBool::new(false),
+            live_split_supported: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1331,6 +1473,42 @@ impl<T: ServiceTransport> UnixTunnelController<T> {
 
 #[async_trait]
 impl<T: ServiceTransport> TunnelController for UnixTunnelController<T> {
+    async fn desktop_live_split_supported(&self) -> Result<bool, TunnelError> {
+        use std::sync::atomic::Ordering;
+        if self.live_split_supported.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        // A passive capability probe must never start a helper or a tunnel.
+        let response = self
+            .transport
+            .exchange(Request::status())
+            .await
+            .map_err(to_tunnel_error)?;
+        validate_response(&response)?;
+        if response.desktop_live_split_v1 {
+            self.live_split_supported.store(true, Ordering::Release);
+        }
+        Ok(response.desktop_live_split_v1)
+    }
+
+    async fn refresh_live_split(&self, options: DesktopTunnelOptions) -> Result<(), TunnelError> {
+        self.exchange_live_split(
+            options,
+            #[cfg(target_os = "macos")]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn refresh_live_split_guarded(
+        &self,
+        options: DesktopTunnelOptions,
+        guard: WakeDispatchGuard,
+    ) -> Result<(), TunnelError> {
+        self.exchange_live_split(options, Some(guard)).await
+    }
+
     async fn desktop_killswitch_supported(&self) -> Result<bool, TunnelError> {
         use std::sync::atomic::Ordering;
         if self.killswitch_supported.load(Ordering::Acquire) {

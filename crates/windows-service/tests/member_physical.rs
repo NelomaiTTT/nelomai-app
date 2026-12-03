@@ -231,12 +231,21 @@ fn native_local_delivery_rows_are_not_turned_into_physical_bypasses() {
         .map(|(prefix, loopback)| {
             let mut row = row(prefix, 26, None, 256);
             row.flags = [*loopback, 1, 0, 0];
+            row.protocol = 2;
             row
         })
         .collect::<Vec<_>>();
     let mut expired = row("198.51.100.0/24", 26, None, 256);
     expired.valid_lifetime = 0;
+    expired.protocol = 2;
     rows.push(expired);
+    // Neither an ordinary tunnel's endpoint/bypass route nor a foreign static
+    // route proves that this adapter owns an address on that link.
+    rows.push(row("198.51.100.21/32", 26, None, 1));
+    let mut stale_subnet = row("203.0.113.0/25", 26, None, 256);
+    stale_subnet.protocol = 2;
+    rows.push(stale_subnet);
+    rows.push(row("2001:db8:26::/64", 26, None, 42_760));
     rows.push(row("203.0.113.0/24", 29, None, 0));
     let mut virtual_interface = interface(29, Family::V4, 1);
     virtual_interface.status_flags = 0;
@@ -248,10 +257,21 @@ fn native_local_delivery_rows_are_not_turned_into_physical_bypasses() {
             virtual_interface,
         ],
     );
-    let mut actual = snapshot.lan_prefixes();
+    let assigned = [
+        (26, 2600, "192.168.3.0/24"),
+        (26, 2600, "fe80::/64"),
+        (26, 2600, "192.168.3.166/32"),
+        (26, 2600, "198.51.100.0/24"),
+        (26, 2600, "2001:db8:26::/64"),
+        (26, 2599, "203.0.113.0/25"),
+        (29, 2900, "203.0.113.0/24"),
+    ]
+    .map(|(index, luid, prefix)| (index, luid, prefix.parse().unwrap()))
+    .into_iter()
+    .collect();
+    let mut actual = snapshot.connected_lan_prefixes(&assigned);
     actual.sort();
-    let mut expected = ["192.168.3.0/24", "224.0.0.0/4", "fe80::/64", "ff00::/8"]
-        .map(|p| p.parse::<ipnet::IpNet>().unwrap());
+    let mut expected = ["192.168.3.0/24", "fe80::/64"].map(|p| p.parse::<ipnet::IpNet>().unwrap());
     expected.sort();
     assert_eq!(actual, expected);
     for prefix in actual {

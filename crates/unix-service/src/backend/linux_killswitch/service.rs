@@ -1,6 +1,10 @@
 use super::{
     owner::{NativeNft, Owner},
-    RecoveryTraffic,
+    RecoveryTraffic, MAX_PREFIXES,
+};
+use crate::member_network::{
+    linux::{retain_current_ipv6_lan, SplitBypasses},
+    policy::LanBypass,
 };
 use defguard_wireguard_rs::peer::Peer;
 use ipnet::IpNet;
@@ -57,7 +61,7 @@ impl Guard {
     }
 
     pub(crate) fn status(&mut self) -> io::Result<KillSwitchState> {
-        Ok(if self.owner.applied()? {
+        Ok(if self.owner.status()? {
             KillSwitchState::Enforced
         } else if NativeNft::executable().is_none() {
             return Err(io::Error::other("desktop_killswitch_unavailable"));
@@ -67,17 +71,64 @@ impl Guard {
     }
 
     pub(crate) fn apply(&mut self, policy: &PeerPolicy, links: &[(&str, u32)]) -> io::Result<()> {
+        let replacing = self.owner.applied()?;
+        // A running pair can reuse an earlier LAN scope when arming,
+        // rebinding, or restoring its policy. Each apply needs current proof.
+        let mut lan = policy.lan.clone();
+        retain_current_ipv6_lan(&mut lan);
         let traffic = RecoveryTraffic {
             peers: &policy.peers,
             panel_uid: Some(self.broker_uid),
+            lan: &lan,
         };
-        if self.owner.applied()? {
+        if replacing {
             self.owner
                 .replace_policy(&PROTECTED, &policy.bypass, links, traffic)
         } else {
             self.owner
                 .arm_policy(&PROTECTED, &policy.bypass, links, traffic)
         }
+    }
+
+    pub(crate) fn apply_reconnect(
+        &mut self,
+        policy: &mut PeerPolicy,
+        options: &DesktopTunnelOptions,
+        tunnel_ipv6: bool,
+    ) -> io::Result<()> {
+        match resolve_reconnect_split(options, tunnel_ipv6) {
+            Ok(bypass) => {
+                policy.bypass = bypass.explicit;
+                policy.lan = bypass.lan;
+                self.apply(policy, &[])
+            }
+            Err(error) => {
+                // Only the explicit address exclusions were prepared by the
+                // caller. Remove any LAN prefix that discovery cannot verify.
+                self.apply(policy, &[])?;
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn replace_live_split(
+        &mut self,
+        policy: &PeerPolicy,
+        link: (&str, u32),
+    ) -> io::Result<()> {
+        if !self.owner.applied()? {
+            return Err(invalid());
+        }
+        self.owner.replace_policy(
+            &PROTECTED,
+            &policy.bypass,
+            &[link],
+            RecoveryTraffic {
+                peers: &policy.peers,
+                panel_uid: Some(self.broker_uid),
+                lan: &policy.lan,
+            },
+        )
     }
 
     pub(crate) fn refresh_blocked_split(
@@ -87,10 +138,9 @@ impl Guard {
         let Some(peers) = self.owner.stopped_recovery_peers()? else {
             return Ok(KillSwitchState::Off);
         };
-        use crate::member_network::linux::{LinuxNetwork, NativeLinuxCommands};
-        let bypass =
-            LinuxNetwork::new(NativeLinuxCommands::new()?, [])?.resolve_blocked_split(options)?;
-        let policy = PeerPolicy::from_endpoints(peers, bypass);
+        let bypass = resolve_blocked_split(options)?;
+        let policy =
+            PeerPolicy::from_endpoints(peers, bypass.explicit).with_lan_bypasses(bypass.lan);
         self.owner.replace_policy(
             &PROTECTED,
             &policy.bypass,
@@ -98,6 +148,7 @@ impl Guard {
             RecoveryTraffic {
                 peers: &policy.peers,
                 panel_uid: Some(self.broker_uid),
+                lan: &policy.lan,
             },
         )?;
         Ok(KillSwitchState::Enforced)
@@ -111,9 +162,31 @@ impl Guard {
     }
 }
 
+fn resolve_blocked_split(options: &DesktopTunnelOptions) -> io::Result<SplitBypasses> {
+    use crate::member_network::linux::{LinuxNetwork, NativeLinuxCommands};
+    LinuxNetwork::new(NativeLinuxCommands::new()?, [])?.resolve_blocked_split(options)
+}
+
+fn resolve_reconnect_split(
+    options: &DesktopTunnelOptions,
+    tunnel_ipv6: bool,
+) -> io::Result<SplitBypasses> {
+    use crate::member_network::linux::{optional_ipv6_lan, LinuxNetwork, NativeLinuxCommands};
+    if tunnel_ipv6 || !options.exclude_local_networks {
+        return resolve_blocked_split(options);
+    }
+    let mut bypass =
+        LinuxNetwork::new(NativeLinuxCommands::new()?, [])?.resolve_blocked_ipv4_split(options)?;
+    let remaining = MAX_PREFIXES.saturating_sub(bypass.explicit.len() + bypass.lan.len());
+    bypass.lan.extend(optional_ipv6_lan(remaining));
+    Ok(bypass)
+}
+
+#[derive(Clone)]
 pub(crate) struct PeerPolicy {
     peers: Vec<SocketAddr>,
     pub(crate) bypass: Vec<IpNet>,
+    pub(crate) lan: Vec<LanBypass>,
 }
 
 impl PeerPolicy {
@@ -122,12 +195,8 @@ impl PeerPolicy {
         peers: &[Peer],
     ) -> io::Result<Self> {
         let routes = Ipv4RoutePlan::from_options(options).map_err(|_| invalid())?;
-        let peers = peers
-            .iter()
-            .map(|peer| peer.endpoint.ok_or_else(invalid))
-            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self::from_endpoints(
-            peers,
+            Self::peer_endpoints(peers)?,
             routes
                 .excluded_networks
                 .into_iter()
@@ -136,12 +205,47 @@ impl PeerPolicy {
         ))
     }
 
+    fn peer_endpoints<'a>(
+        peers: impl IntoIterator<Item = &'a Peer>,
+    ) -> io::Result<Vec<SocketAddr>> {
+        peers
+            .into_iter()
+            .map(|peer| peer.endpoint.ok_or_else(invalid))
+            .collect()
+    }
+
+    pub(crate) fn with_current_peers<'a>(
+        self,
+        peers: impl IntoIterator<Item = &'a Peer>,
+    ) -> io::Result<Self> {
+        Ok(
+            Self::from_endpoints(Self::peer_endpoints(peers)?, self.bypass)
+                .with_lan_bypasses(self.lan),
+        )
+    }
+
+    pub(crate) fn retain_shared_peers(&mut self, previous: &Self) {
+        self.peers
+            .retain(|endpoint| previous.peers.binary_search(endpoint).is_ok());
+    }
+
     pub(crate) fn from_endpoints(mut peers: Vec<SocketAddr>, mut bypass: Vec<IpNet>) -> Self {
         peers.sort_unstable();
         peers.dedup();
         bypass.sort_unstable();
         bypass.dedup();
-        Self { peers, bypass }
+        Self {
+            peers,
+            bypass,
+            lan: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_lan_bypasses(mut self, mut lan: Vec<LanBypass>) -> Self {
+        lan.sort_unstable();
+        lan.dedup();
+        self.lan = lan;
+        self
     }
 }
 

@@ -135,11 +135,20 @@ impl Native {
         Ok(())
     }
 
-    pub(super) fn verify_enforcement(&self, reference: Option<Reference>) -> io::Result<()> {
-        let reference = reference.ok_or_else(conflict)?;
-        if !self.references()?.contains(&reference) {
-            return Err(conflict());
-        }
+    pub(super) fn verify_enforcement(
+        &self,
+        reference: &RefOwnership,
+        rules: &[String],
+    ) -> io::Result<()> {
+        verify_enforcement_with(
+            rules,
+            || self.verify_environment(),
+            || self.inspect_anchor(),
+            || self.verify_enabled_reference(reference),
+        )
+    }
+
+    pub(super) fn verify_enabled_reference(&self, owner: &RefOwnership) -> io::Result<()> {
         let status = self.run(&["-si"], None)?;
         let mut status = lines(&status).filter(|line| line.starts_with("Status:"));
         if !status
@@ -149,7 +158,9 @@ impl Native {
         {
             return Err(conflict());
         }
-        self.verify_environment()
+        self.resolve_reference(owner)?
+            .ok_or_else(conflict)
+            .map(drop)
     }
 
     pub(super) fn verify_environment(&self) -> io::Result<()> {
@@ -316,14 +327,16 @@ impl Native {
         Ok(resolved)
     }
 
-    pub(super) fn check_link_incarnations(&self, links: &[Link]) -> io::Result<()> {
+    pub(super) fn check_link_incarnations(&self, links: &[Link]) -> io::Result<bool> {
+        let mut present = false;
         for link in links {
             let current = interface_index(&link.name)?;
             if current > 0 && current != link.index {
                 return Err(conflict());
             }
+            present |= current > 0;
         }
-        Ok(())
+        Ok(present)
     }
 
     pub(super) fn check_links(&self, links: &[Link]) -> io::Result<()> {
@@ -509,6 +522,21 @@ impl Native {
             })
             .collect()
     }
+}
+
+pub(super) fn verify_enforcement_with(
+    rules: &[String],
+    verify_environment: impl FnOnce() -> io::Result<()>,
+    inspect_anchor: impl FnOnce() -> io::Result<Vec<String>>,
+    verify_enabled_reference: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    verify_environment()?;
+    if inspect_anchor()? != rules {
+        return Err(conflict());
+    }
+    // Reconcile the exact owned reference after the multi-command readback.
+    // Releasing it can disable PF while leaving the anchor rules installed.
+    verify_enabled_reference()
 }
 
 fn lines(text: &str) -> impl Iterator<Item = &str> {

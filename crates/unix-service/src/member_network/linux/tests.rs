@@ -173,6 +173,117 @@ fn physical_interfaces_are_never_written_even_for_gateway_free_static_or_legacy_
 }
 
 #[test]
+fn physical_lan_scope_retains_foreign_static_routes_without_bypassing_them() {
+    let routes = r#"[{"dst":"192.168.1.0/24","dev":"eth0","protocol":"2","scope":"link"},{"dst":"198.18.0.0/15","dev":"eth0","protocol":"4","scope":"link"}]"#;
+    let options = nelomai_client_tunnel::DesktopTunnelOptions {
+        exclude_local_networks: true,
+        ..Default::default()
+    };
+    let mut linux = adapter(&[PHYSICAL_LINKS, MAIN_RULES, routes, MAIN_RULES, "[]"]);
+    let result = linux
+        .resolve_physical_routes(&options, &["192.168.1.7".parse().unwrap()], &[])
+        .unwrap();
+    let connected = "192.168.1.0/24".parse().unwrap();
+    let foreign = "198.18.0.0/15".parse().unwrap();
+    assert!(result.split_bypasses.is_empty());
+    assert_eq!(
+        result
+            .lan_bypasses
+            .iter()
+            .map(|proof| proof.network)
+            .collect::<Vec<_>>(),
+        [connected]
+    );
+    assert!(result.existing.contains(&foreign));
+}
+
+#[test]
+fn ordinary_optional_ipv6_lan_keeps_only_proven_physical_prefixes() {
+    let routes = r#"[
+        {"dst":"default","dev":"eth0","gateway":"fe80::1","protocol":"9"},
+        {"dst":"2001:db8:10::/64","dev":"eth0","protocol":"2"},
+        {"dst":"2001:db8:1::/64","dev":"eth0","protocol":"2"},
+        {"dst":"2001:db8:20::/64","dev":"eth0","protocol":"4"},
+        {"dst":"2001:db8:30::/64","dev":"nlm-wga","protocol":"2"}
+    ]"#;
+    let mut linux = adapter(&[PHYSICAL_LINKS, MAIN_RULES, routes]);
+    assert_eq!(
+        linux
+            .optional_ipv6_lan(2)
+            .iter()
+            .map(|proof| proof.network)
+            .collect::<Vec<_>>(),
+        ["2001:db8:1::/64", "2001:db8:10::/64"].map(|prefix| prefix.parse::<IpNet>().unwrap())
+    );
+    assert!(linux.commands.calls[1..]
+        .iter()
+        .all(|args| args.iter().any(|arg| arg == "-6")));
+    assert!(adapter(&[PHYSICAL_LINKS, MAIN_RULES, routes])
+        .optional_ipv6_lan(1)
+        .is_empty());
+    assert!(adapter(&[]).optional_ipv6_lan(0).is_empty());
+}
+
+#[test]
+fn ordinary_optional_ipv6_lan_absence_or_failed_proof_does_not_weaken_required_ipv4() {
+    let v4 = r#"[{"dst":"192.168.10.0/24","dev":"eth0","protocol":"2","scope":"link"}]"#;
+    let options = nelomai_client_tunnel::DesktopTunnelOptions {
+        exclude_local_networks: true,
+        ..Default::default()
+    };
+    for (rules, routes) in [(MAIN_RULES, "[]"), ("[]", "[]"), (MAIN_RULES, "[{}]")] {
+        let mut linux = adapter(&[
+            PHYSICAL_LINKS,
+            MAIN_RULES,
+            v4,
+            PHYSICAL_LINKS,
+            rules,
+            routes,
+        ]);
+        assert_eq!(
+            linux
+                .resolve_blocked_ipv4_split(&options)
+                .unwrap()
+                .lan
+                .iter()
+                .map(|proof| proof.network)
+                .collect::<Vec<_>>(),
+            ["192.168.10.0/24".parse::<IpNet>().unwrap()]
+        );
+        assert!(linux.optional_ipv6_lan(2).is_empty());
+    }
+    assert!(adapter(&[PHYSICAL_LINKS, "[]"])
+        .resolve_blocked_ipv4_split(&options)
+        .is_err());
+}
+
+#[test]
+fn ipv6_ra_lan_requires_an_independent_assignment_on_the_same_interface() {
+    let routes = r#"[
+        {"dst":"2001:db8:10::/64","dev":"eth0","protocol":"9"},
+        {"dst":"2001:db8:20::/64","dev":"eth0","protocol":"9"},
+        {"dst":"2001:db8:30::/64","dev":"eth0","protocol":"9","gateway":"fe80::1"},
+        {"dst":"2001:db8:40::/64","dev":"eth0","protocol":"4"},
+        {"dst":"2001:db8:50::/64","dev":"eth0","protocol":"9"}
+    ]"#;
+    let addresses = r#"[{"ifname":"eth0","ifindex":5,"addr_info":[
+        {"family":"inet6","local":"2001:db8:10::1","prefixlen":64},
+        {"family":"inet6","local":"2001:db8:30::1","prefixlen":64},
+        {"family":"inet6","local":"2001:db8:40::1","prefixlen":64},
+        {"family":"inet6","local":"2001:db8:50::1","prefixlen":64,"tentative":true}
+    ]}]"#;
+    let mut linux = adapter(&[PHYSICAL_LINKS, MAIN_RULES, routes, addresses]);
+    let actual = linux.optional_ipv6_lan(10);
+    assert_eq!(actual.len(), 1);
+    assert_eq!(
+        actual[0].network,
+        "2001:db8:10::/64".parse::<IpNet>().unwrap()
+    );
+    assert_eq!(actual[0].interface, "eth0");
+    assert_eq!(actual[0].ifindex, 5);
+}
+
+#[test]
 fn foreign_vpn_route_covering_endpoint_is_rejected_even_when_physical_default_exists() {
     let text = r#"[{"dst":"default","dev":"eth0","gateway":"192.0.2.254","protocol":16},{"dst":"198.51.100.0/24","dev":"nlm-wga","protocol":4,"metric":42,"scope":253}]"#;
     let endpoint = "198.51.100.7".parse().unwrap();
@@ -348,6 +459,118 @@ fn stop_preserves_route_reinserted_after_our_delete() {
         !stop_calls.iter().any(|args| args.starts_with(&["-4".into(), "route".into(), "del".into()])),
         "Stop deleted the matching row installed by someone else after the original delete ACK: {stop_calls:?}"
     );
+}
+
+#[test]
+fn route_custody_expires_after_an_explicit_foreign_protocol_only() {
+    use crate::member_network::diagnostic::DiagnosticNetwork;
+    use nelomai_client_tunnel::redundancy::Slot;
+
+    #[derive(Default)]
+    struct Store(NetworkJournal);
+    impl NetworkJournalStore for Store {
+        fn save(&mut self, journal: &NetworkJournal) -> io::Result<()> {
+            self.0 = journal.clone();
+            Ok(())
+        }
+    }
+
+    const OWNED: &str =
+        r#"[{"dst":"198.18.0.1","dev":"nlm-wgb","protocol":4,"metric":42,"scope":253}]"#;
+    let foreign = OWNED.replace(":4,", ":16,");
+    let malformed = OWNED.replace(":4,", ":\"unknown\",");
+    let ambiguous = format!(
+        "[{},{}]",
+        &foreign[1..foreign.len() - 1],
+        &OWNED[1..OWNED.len() - 1]
+    );
+    let value = route("198.18.0.1/32", RouteScope::Global, 20);
+    for (observed, expected) in [(foreign, 0), (malformed, 1), (ambiguous, 1)] {
+        let system = DiagnosticNetwork(adapter(&["[]", "[]", "[]", "", OWNED, &observed]));
+        let mut owner = NetworkOwner::fresh(system, Store::default());
+        owner.select(Slot::A, vec![value.clone()]).unwrap();
+        assert!(owner.select_with_outcome(Slot::A, vec![]).is_err());
+        let (mut system, store) = owner.into_parts();
+        let journal = store.0.clone();
+        assert_eq!(
+            journal.read_view().unwrap().recorded_routes().count(),
+            expected
+        );
+        if expected == 0 {
+            // The identical static tuple is now a different owner's row.
+            system.0.commands.replies.push_back(OWNED.into());
+            let mut owner = NetworkOwner::recover(system, store, journal).unwrap();
+            owner.cleanup().unwrap();
+            let native = &mut owner.system_mut().0;
+            assert_eq!(native.read(&value.key()).unwrap(), Some(value.clone()));
+            assert!(native
+                .commands
+                .calls
+                .iter()
+                .all(|args| !args.contains(&"del".into())));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux with ip, CAP_SYS_ADMIN and CAP_NET_ADMIN for a fresh network namespace"]
+fn native_foreign_protocol_retires_route_custody_before_exact_recreation() {
+    use crate::member_network::diagnostic::DiagnosticNetwork;
+    use nelomai_client_tunnel::redundancy::Slot;
+
+    struct Store;
+    impl NetworkJournalStore for Store {
+        fn save(&mut self, _: &NetworkJournal) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNET) }, 0);
+    let mut commands = NativeLinuxCommands::new().unwrap();
+    commands
+        .ip(&["link", "add", "nlm-test", "type", "dummy"].map(str::to_owned))
+        .unwrap();
+    commands
+        .ip(&["link", "set", "nlm-test", "up"].map(str::to_owned))
+        .unwrap();
+    let interface = commands.interface_index("nlm-test").unwrap();
+    let member = MemberTable {
+        interface,
+        name: "nlm-test".into(),
+        table: 52000,
+        priority: 12000,
+    };
+    let system = DiagnosticNetwork(LinuxNetwork::new(commands, [member]).unwrap());
+    let value = route("198.18.0.1/32", RouteScope::Global, interface);
+    let mut owner = NetworkOwner::fresh(system, Store);
+    owner.select(Slot::A, vec![value.clone()]).unwrap();
+
+    let replace = |commands: &mut NativeLinuxCommands, protocol| {
+        commands
+            .ip(&[
+                "-4",
+                "route",
+                "replace",
+                "198.18.0.1/32",
+                "dev",
+                "nlm-test",
+                "metric",
+                "42",
+                "proto",
+                protocol,
+                "scope",
+                "link",
+            ]
+            .map(str::to_owned))
+            .unwrap();
+    };
+    replace(&mut owner.system_mut().0.commands, "16");
+    assert!(owner.select_with_outcome(Slot::A, vec![]).is_err());
+    assert!(owner.owned_route_destinations().is_empty());
+    replace(&mut owner.system_mut().0.commands, "4");
+    owner.cleanup().unwrap();
+    assert_eq!(owner.system_mut().read(&value.key()).unwrap(), Some(value));
 }
 
 fn dns_value(interface: u32) -> NetworkValue {
@@ -1137,7 +1360,9 @@ fn main_route_transition_fences_early_policy_for_ipv6_data_without_an_ipv6_endpo
         gateway: None,
         metric: 52,
     };
-    assert!(network.check_main_routes(&[], &[&route]).is_err());
+    assert!(network
+        .check_main_routes(&[], &[&route], &mut |_| {})
+        .is_err());
     assert_eq!(network.commands.calls, [["-j", "-N", "-6", "rule", "show"]]);
 }
 
@@ -1153,17 +1378,23 @@ fn main_route_transition_accepts_only_an_owned_detached_probe_rule() {
     };
     let mut detached = adapter(&[rules, "[]"]);
     detached.commands.missing_b = true;
-    detached.check_main_routes(&[], &[&target]).unwrap();
+    detached
+        .check_main_routes(&[], &[&target], &mut |_| {})
+        .unwrap();
 
     let mut foreign = adapter(&[rules]);
     assert!(
-        foreign.check_main_routes(&[], &[&target]).is_err(),
+        foreign
+            .check_main_routes(&[], &[&target], &mut |_| {})
+            .is_err(),
         "a detached rule for a live link is inconsistent"
     );
     let wrong_table = rules.replace("52001", "50001");
     let mut foreign = adapter(&[&wrong_table]);
     foreign.commands.missing_b = true;
-    assert!(foreign.check_main_routes(&[], &[&target]).is_err());
+    assert!(foreign
+        .check_main_routes(&[], &[&target], &mut |_| {})
+        .is_err());
 }
 
 #[test]
@@ -1178,10 +1409,57 @@ fn main_route_transition_rejects_a_foreign_route_between_member_priorities() {
         metric,
     };
     assert!(network
-        .check_main_routes(&[&route(52, 10)], &[&route(62, 20)])
+        .check_main_routes(&[&route(52, 10)], &[&route(62, 20)], &mut |_| {
+            panic!("the competing priority does not disprove an observed owned row")
+        })
         .is_err());
     assert_eq!(network.commands.calls.len(), 2);
     assert!(network.commands.calls[1].iter().any(|arg| arg == "route"));
+}
+
+#[test]
+fn main_fib_reports_a_missing_owned_row_even_when_the_next_family_fails() {
+    let mut network = adapter(&[MAIN_RULES, "[]", "command_failure"]);
+    let owned = |prefix: &str| RouteValue {
+        destination: prefix.parse().unwrap(),
+        scope: RouteScope::LinuxMainPriority(52),
+        interface: 10,
+        gateway: None,
+        metric: 52,
+    };
+    let ipv4 = owned("198.18.0.1/32");
+    let ipv6 = owned("2001:db8::1/128");
+    let mut lost = Vec::new();
+    let result =
+        network.check_main_routes(&[&ipv4, &ipv6], &[], &mut |route| lost.push(route.clone()));
+    assert!(result.is_err());
+    assert_eq!(lost, [ipv4]);
+}
+
+#[test]
+fn main_fib_distinguishes_foreign_protocol_from_unread_route_identity() {
+    let owned = RouteValue {
+        destination: "198.18.0.1/32".parse().unwrap(),
+        scope: RouteScope::LinuxMainPriority(52),
+        interface: 10,
+        gateway: None,
+        metric: 52,
+    };
+    let exact = r#"{"dst":"198.18.0.1","dev":"nlm-wga","metric":52,"protocol":4,"scope":253}"#;
+    let foreign = exact.replace(":4,", ":16,");
+    let malformed = exact.replace(":4,", ":\"unknown\",");
+    for (dump, proves_loss) in [
+        (format!("[{foreign}]"), true),
+        (format!("[{malformed}]"), false),
+        (format!("[{foreign},{exact}]"), false),
+    ] {
+        let mut network = adapter(&[MAIN_RULES, &dump]);
+        let mut lost = Vec::new();
+        assert!(network
+            .check_main_routes(&[&owned], &[&owned], &mut |route| lost.push(route.clone()))
+            .is_err());
+        assert_eq!(lost.len(), usize::from(proves_loss));
+    }
 }
 
 #[test]

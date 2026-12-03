@@ -80,7 +80,7 @@ export function splitTunnelWarningMessage(code: string): string {
     case "split_tunnel_apply_failed":
       return "Новые настройки не применились. Продолжаем использовать предыдущие.";
     case "split_tunnel_refresh_unconfirmed":
-      return "Настройки сохранены. Применение правил Kill Switch осталось неподтверждённым. Повторите сохранение.";
+      return "Настройки сохранены. Не удалось подтвердить применение правил split-tunnel. Повторите сохранение.";
     case "split_tunnel_default_routes_restored":
       return "Новые правила не применились. VPN снова подключён без пользовательских исключений.";
     case "split_tunnel_stop_failed":

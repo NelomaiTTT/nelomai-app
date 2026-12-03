@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -33,6 +34,7 @@ type request struct {
 	MTU           uint32   `json:"mtu,omitempty"`
 	Slot          uint32   `json:"slot,omitempty"`
 	Generation    uint64   `json:"generation,omitempty"`
+	PeerKey       string   `json:"peer_key,omitempty"`
 	Configuration string   `json:"configuration,omitempty"`
 	Physical      identity `json:"physical,omitempty"`
 	Source        string   `json:"source,omitempty"`
@@ -41,21 +43,27 @@ type request struct {
 	Probe         uint64   `json:"probe,omitempty"`
 	AwaitAbsence  *bool    `json:"await_absence,omitempty"`
 }
+type peerEndpointObservation struct {
+	Slot       uint32 `json:"slot"`
+	Generation uint64 `json:"generation"`
+	Socket     string `json:"socket"`
+}
 type response struct {
-	Closed     bool                    `json:"closed"`
-	ID         uint64                  `json:"id"`
-	Session    uint64                  `json:"session"`
-	OK         bool                    `json:"ok"`
-	Error      string                  `json:"error,omitempty"`
-	MTU        uint32                  `json:"mtu,omitempty"`
-	Identity   identity                `json:"identity"`
-	Handshakes [2]int64                `json:"handshakes"`
-	Counters   RedundantTunnelCounters `json:"counters"`
-	SlotStats  [2]RedundantSlotStats   `json:"slot_stats"`
-	Probe      uint64                  `json:"probe,omitempty"`
-	DNS        []byte                  `json:"dns,omitempty"`
-	Absent     bool                    `json:"absent"`
-	ElapsedMS  int64                   `json:"elapsed_ms"`
+	Closed       bool                     `json:"closed"`
+	ID           uint64                   `json:"id"`
+	Session      uint64                   `json:"session"`
+	OK           bool                     `json:"ok"`
+	Error        string                   `json:"error,omitempty"`
+	MTU          uint32                   `json:"mtu,omitempty"`
+	Identity     identity                 `json:"identity"`
+	Handshakes   [2]int64                 `json:"handshakes"`
+	Counters     RedundantTunnelCounters  `json:"counters"`
+	SlotStats    [2]RedundantSlotStats    `json:"slot_stats"`
+	PeerEndpoint *peerEndpointObservation `json:"peer_endpoint,omitempty"`
+	Probe        uint64                   `json:"probe,omitempty"`
+	DNS          []byte                   `json:"dns,omitempty"`
+	Absent       bool                     `json:"absent"`
+	ElapsedMS    int64                    `json:"elapsed_ms"`
 }
 type workerProbe struct {
 	token      ProbeToken
@@ -131,7 +139,7 @@ func (w *worker) bounded(req request) (response, bool) {
 	}
 	operation := req.Op
 	switch operation {
-	case "start", "attach", "detach", "switch", "sample", "probe_send", "probe_poll", "probe_cancel", "stop":
+	case "start", "attach", "detach", "switch", "sample", "peer_endpoint", "probe_send", "probe_poll", "probe_cancel", "stop":
 	default:
 		operation = "protocol"
 	}
@@ -275,6 +283,8 @@ func (w *worker) command(req request, reply *response) error {
 		return nil
 	case "sample":
 		return nil
+	case "peer_endpoint":
+		return w.observePeerEndpoint(req, reply)
 	case "probe_send":
 		return w.sendProbe(req, reply)
 	case "probe_poll":
@@ -303,6 +313,33 @@ func (w *worker) command(req request, reply *response) error {
 		return errors.New("unsupported_operation")
 	}
 }
+func (w *worker) observePeerEndpoint(req request, reply *response) error {
+	if req.Slot >= 2 || req.Generation == 0 || w.tunnel.Closed() || w.tunnel.SlotStats()[req.Slot].Generation != req.Generation {
+		return errors.New("invalid_peer_slot")
+	}
+	slot := w.slots[req.Slot]
+	if slot == nil {
+		return errors.New("missing_peer_slot")
+	}
+	select {
+	case <-slot.Wait():
+		return errors.New("closed_peer_slot")
+	default:
+	}
+	publicKey, err := base64.StdEncoding.Strict().DecodeString(req.PeerKey)
+	var key device.NoisePublicKey
+	if err != nil || len(publicKey) != len(key) {
+		return errors.New("invalid_peer_key")
+	}
+	copy(key[:], publicKey)
+	endpoint, err := netip.ParseAddrPort(slot.SinglePeerEndpoint(key))
+	if err != nil || endpoint.Port() == 0 || endpoint.Addr().IsUnspecified() || endpoint.Addr().IsMulticast() {
+		return errors.New("unconfirmed_peer_endpoint")
+	}
+	reply.PeerEndpoint = &peerEndpointObservation{Slot: req.Slot, Generation: req.Generation, Socket: endpoint.String()}
+	return nil
+}
+
 func (w *worker) stop(await bool) (bool, error) {
 	for id := range w.probes {
 		w.cancelProbe(id)

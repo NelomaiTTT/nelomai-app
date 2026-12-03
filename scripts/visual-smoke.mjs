@@ -4,6 +4,7 @@ const outputDir=process.env.VISUAL_OUTPUT ?? tmpdir();
 await mkdir(outputDir,{recursive:true});
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import assert from "node:assert/strict";
 import { chromium } from "playwright-core";
 
 const baseUrl = process.env.APP_URL ?? "http://127.0.0.1:1420";
@@ -115,7 +116,11 @@ try {
     executablePath,
     headless: true,
   });
-  if (process.env.ANDROID_STARTUP_SMOKE) {
+  if (process.env.KILLSWITCH_CONFIRMATION_SMOKE) {
+    await capture("killswitch-confirmation", { width: 1280, height: 800 }, "killswitch-confirmation");
+  } else if (process.env.KILLSWITCH_STOP_SMOKE) {
+    await captureKillSwitchRecovery();
+  } else if (process.env.ANDROID_STARTUP_SMOKE) {
     for (const scenario of ["runtime-pending-android", "signed_out", "server-unavailable"]) {
       await capture(scenario, { width: 390, height: 844 }, scenario);
     }
@@ -162,6 +167,8 @@ try {
   await capture("personal-tic-mobile", { width: 390, height: 844 }, "personal-tic");
   await capture("pinned-stray-mobile", { width: 390, height: 844 }, "pinned-stray");
   await capture("connection-desktop", { width: 1280, height: 800 }, "connection");
+  await capture("killswitch-confirmation", { width: 1280, height: 800 }, "killswitch-confirmation");
+  await captureKillSwitchRecovery();
   }
 } finally {
   try {
@@ -169,6 +176,31 @@ try {
   } finally {
     await stopChild(vite);
   }
+}
+
+async function captureKillSwitchRecovery() {
+  const scenarios = [
+    "killswitch-stop-pending-confirmation",
+    "killswitch-stop-pending-preference",
+    "killswitch-stop-pending-start",
+    "killswitch-stop-pending-status",
+    "killswitch-stop-pending-bootstrap",
+    "killswitch-disable-confirmation",
+    "killswitch-disable-healthy",
+    "killswitch-disable-stopped-recovery",
+    "killswitch-disable-restore-failed",
+    "killswitch-disable-restore-failed-unknown",
+    "killswitch-enable-stop-failed",
+    "killswitch-enable-stopped",
+    "killswitch-enable-visible-only",
+    "killswitch-enable-rejected",
+  ];
+  const results = await Promise.allSettled(scenarios.map((scenario) =>
+    capture(scenario, { width: 1280, height: 800 }, scenario)));
+  const failures = results.flatMap((result, index) => result.status === "rejected"
+    ? [new Error(scenarios[index], { cause: result.reason })]
+    : []);
+  if (failures.length) throw new AggregateError(failures, "Desktop Kill Switch smoke failed");
 }
 
 async function capture(name, viewport, scenario) {
@@ -183,13 +215,55 @@ async function capture(name, viewport, scenario) {
   page.setDefaultTimeout(30000);
   await page.addInitScript(
     ({ fixture, peerFixture, currentScenario, desktop, supportSmoke }) => {
-      if (supportSmoke) {
+      const killSwitchDesktop = currentScenario.startsWith("killswitch-");
+      if (supportSmoke || killSwitchDesktop) {
         window.isTauri = true;
         if (!desktop) Object.defineProperty(navigator, "userAgent", { value: "Android" });
       }
       let supportAttempts = 0;
-      fixture.device.platform = desktop ? "macos" : "android";
-      let connection = null;
+      const stoppedRecovery = currentScenario === "killswitch-disable-stopped-recovery";
+      const restoreFailed = currentScenario.startsWith("killswitch-disable-restore-failed");
+      const enableFailed = currentScenario === "killswitch-enable-stop-failed";
+      fixture.device.platform = stoppedRecovery ? "windows" : desktop ? "macos" : "android";
+      const connectedFixture = {
+        lease_id: "preview-lease",
+        layer: "stray",
+        tic_connection_mode: "dynamic",
+        route_mode: "standalone",
+        egress_mode: "ipv4",
+        status: "connected",
+        pinned: false,
+        stopped_at: null,
+      };
+      let connection = currentScenario === "killswitch-stop-pending-confirmation" ? connectedFixture : null;
+      let cleanupPending = false;
+      let killSwitch = { enabled: false, disclosed: false, supported: true, state: "off" };
+      if (killSwitchDesktop && currentScenario !== "killswitch-confirmation" &&
+          !currentScenario.startsWith("killswitch-enable-")) {
+        killSwitch = {
+          ...killSwitch,
+          enabled: true,
+          disclosed: true,
+          state: currentScenario === "killswitch-disable-healthy" ? "off"
+            : restoreFailed ? "armed"
+            : currentScenario === "killswitch-stop-pending-start" ? "unknown" : "blocked",
+        };
+      }
+      const confirmationRequired = {
+        code: "killswitch_disable_confirmation_required",
+        message: "Чтобы отключить Kill Switch, подтвердите остановку VPN",
+      };
+      window.__KILLSWITCH_REPLIES__ = {};
+      function holdKillSwitchReply(command) {
+        return new Promise((resolve) => {
+          window.__KILLSWITCH_REPLIES__[command] = () => {
+            delete window.__KILLSWITCH_REPLIES__[command];
+            resolve();
+          };
+        });
+      }
+      let stopAttempts = 0;
+      let enableReplies;
       let update={supported:true,automatic:true,protocol:2,phase:"downloading",version:"0.4.1",notes:null,required:false,downloaded:1024,total:2048,errorCode:null,offerId:"fixture-offer",promptPending:true,updateAvailable:true};
       if(currentScenario.startsWith("update-manual-result-"))update={...update,phase:"idle",version:null,offerId:null,promptPending:false,updateAvailable:false};
       if(currentScenario.startsWith("update-required-")){
@@ -260,6 +334,10 @@ async function capture(name, viewport, scenario) {
           }
           if (command === "app_bootstrap") {
             const attempt = window.__TAURI_CALLS__.filter((call) => call.command === "app_bootstrap").length;
+            if (currentScenario === "killswitch-stop-pending-bootstrap" && attempt === 1) {
+              await holdKillSwitchReply(command);
+              return { ...fixture, connection: connectedFixture };
+            }
             if (currentScenario === "runtime-pending-android") {
               await new Promise((resolve) => { window.__RELEASE_STARTUP__ = resolve; });
             }
@@ -325,34 +403,56 @@ async function capture(name, viewport, scenario) {
             return { api_version: "1", platform: fixture.device.platform, entries: [{ version: "0.2.18", notes: window.__RELEASE_HISTORY_NOTES__ ?? "Текст с панели\n<script>window.changelogInjected = true</script>" }] };
           }
           if (command === "app_state") {
+            if (enableReplies) await (enableReplies.state ??= holdKillSwitchReply(command));
             if (currentScenario === "runtime-pending-android" && !window.__RELEASE_STARTUP_STATE__) {
               await new Promise((resolve) => { window.__RELEASE_STARTUP_STATE__ = resolve; });
             }
-            return {
-              phase: connection ? "connected" : "ready",
+            const snapshot = {
+              phase: cleanupPending ? "stopping" : connection ? "connected" : "ready",
               connection,
               connectionIntentStatus: "none",
               nextRetryAtUnix: null,
               warning: null,
               metrics: null,
             };
+            if (window.__HOLD_KILLSWITCH_RUNTIME_STATE__) {
+              const old = window.__HOLD_KILLSWITCH_RUNTIME_STATE__ === "old";
+              window.__HOLD_KILLSWITCH_RUNTIME_STATE__ = false;
+              await holdKillSwitchReply(old ? "old_app_state" : command);
+            }
+            return snapshot;
           }
           if (command === "app_start") {
-            connection = {
-                lease_id: "preview-lease",
-                layer: "stray",
-                tic_connection_mode: "dynamic",
-                route_mode: "standalone",
-                egress_mode: "ipv4",
-                status: "connected",
-                pinned: false,
-                stopped_at: null,
-            };
+            if (currentScenario === "killswitch-stop-pending-start") {
+              await holdKillSwitchReply(command);
+            } else {
+              connection = connectedFixture;
+              if (currentScenario === "killswitch-disable-healthy" ||
+                currentScenario === "killswitch-stop-pending-bootstrap") {
+                killSwitch = { ...killSwitch, state: "armed" };
+              }
+            }
             return {
               status: "connected",
-              connection,
+              connection: connectedFixture,
               nextRetryAtUnix: null,
             };
+          }
+          if (killSwitchDesktop && command === "app_stop") {
+            stopAttempts += 1;
+            await holdKillSwitchReply(command);
+            if (stoppedRecovery) {
+              cleanupPending = true;
+              killSwitch = { ...killSwitch, state: "unknown" };
+              throw { code: "desktop_killswitch_stop_unconfirmed", message: "Очистка VPN ещё не подтверждена" };
+            }
+            if (currentScenario === "killswitch-stop-pending-confirmation" && stopAttempts === 1) {
+              window.__HOLD_KILLSWITCH_RUNTIME_STATE__ = true;
+              throw { code: "temporarily_unavailable", message: "Не удалось остановить VPN" };
+            }
+            killSwitch = { ...killSwitch, state: "off" };
+            connection = null;
+            return null;
           }
           if (command === "app_logout" && currentScenario === "runtime-pending-logout-failed") {
             await new Promise((resolve) => setTimeout(resolve, 6000));
@@ -364,6 +464,69 @@ async function capture(name, viewport, scenario) {
               closeToTray: true,
               dnsProvider: "auto",
             };
+          }
+          if (killSwitchDesktop) {
+            if (command === "app_killswitch") {
+              if (enableReplies) await (enableReplies.status ??= holdKillSwitchReply(command));
+              if ((currentScenario === "killswitch-disable-restore-failed-unknown" || enableFailed) &&
+                  connection && killSwitch.enabled && killSwitch.state === "off") {
+                await holdKillSwitchReply(command);
+                throw { code: "desktop_killswitch_unconfirmed", message: "Состояние защиты не подтверждено" };
+              }
+              const snapshot = killSwitch;
+              if (window.__HOLD_KILLSWITCH_STATUS__) {
+                window.__HOLD_KILLSWITCH_STATUS__ = false;
+                await holdKillSwitchReply(command);
+              }
+              return snapshot;
+            }
+            if (command === "app_set_killswitch") {
+              if (currentScenario === "killswitch-confirmation") {
+                if (!args.enabled || !args.confirmed) throw Error("Missing explicit first-enable consent");
+                killSwitch = { ...killSwitch, enabled: true, disclosed: true };
+                return killSwitch;
+              }
+              if (currentScenario === "killswitch-stop-pending-preference") {
+                const snapshot = { ...killSwitch, state: "armed" };
+                await holdKillSwitchReply(command);
+                return snapshot;
+              }
+              if (currentScenario === "killswitch-stop-pending-confirmation") {
+                await holdKillSwitchReply(command);
+                throw confirmationRequired;
+              }
+              if (restoreFailed || enableFailed) {
+                if (enableFailed) {
+                  if (!args.enabled || !args.confirmed) throw Error("Missing explicit first-enable consent");
+                  window.__HOLD_KILLSWITCH_RUNTIME_STATE__ = true;
+                }
+                killSwitch = { ...killSwitch, enabled: true, disclosed: true, state: "off" };
+                throw { code: "desktop_killswitch_stop_unconfirmed", message: "Не удалось подтвердить отключение VPN и блокировки" };
+              }
+              if (currentScenario.startsWith("killswitch-enable-")) {
+                if (!args.enabled || !args.confirmed) throw Error("Missing explicit first-enable consent");
+                const message = "Не удалось подтвердить состояние Kill Switch";
+                if (currentScenario === "killswitch-enable-rejected") {
+                  window.__HOLD_KILLSWITCH_STATUS__ = true;
+                  throw { code: "desktop_killswitch_unconfirmed", message };
+                }
+                // Hold every read, including foreground polls racing this response.
+                enableReplies = {};
+                killSwitch = { ...killSwitch, enabled: true, disclosed: true };
+                if (currentScenario === "killswitch-enable-visible-only") {
+                  killSwitch.state = "armed";
+                  throw { code: "killswitch_preference_not_durable", message: "Сохранение после перезагрузки не подтверждено" };
+                }
+                connection = null;
+                throw { code: "desktop_killswitch_enable_unconfirmed", message };
+              }
+              if ((currentScenario === "killswitch-disable-confirmation" || stoppedRecovery) && !args.confirmed) {
+                throw confirmationRequired;
+              }
+              if (currentScenario !== "killswitch-disable-healthy") connection = null;
+              killSwitch = { ...killSwitch, enabled: args.enabled, state: "off" };
+              return killSwitch;
+            }
           }
           if (command === "runtime_status") {
             return {
@@ -445,7 +608,62 @@ async function capture(name, viewport, scenario) {
     },
   );
 
+  let browserConfirmation = false;
+  if (scenario.startsWith("killswitch-")) {
+    page.on("dialog", (dialog) => {
+      browserConfirmation = true;
+      return dialog.dismiss();
+    });
+  }
   await page.goto(scenario === "startup-failure" ? `${baseUrl}/startup-failure.html` : baseUrl, { waitUntil: "networkidle" });
+  if (scenario === "killswitch-confirmation") {
+    const checkbox = page.getByRole("checkbox", { name: /^Kill Switch/ });
+    const dialog = page.getByRole("dialog", { name: "Включить Kill Switch?" });
+    const mutations = () => page.evaluate(() =>
+      window.__TAURI_CALLS__.filter((call) => call.command === "app_set_killswitch"));
+    await checkbox.click();
+    if (browserConfirmation) throw Error("Kill Switch asked for a JavaScript confirmation that WKWebView cancels");
+    await dialog.waitFor({ timeout: 3000 });
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    if (await checkbox.isChecked() || (await mutations()).length) throw Error("Cancelling enabled Kill Switch");
+    await checkbox.click();
+    await dialog.getByRole("button", { name: "Включить", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await page.waitForFunction(() => window.__TAURI_CALLS__.some((call) => call.command === "app_set_killswitch"));
+    const calls = await mutations();
+    if (calls.length !== 1 || !calls[0].args.confirmed || !calls[0].args.enabled || !await checkbox.isChecked()) {
+      throw Error("Explicit consent did not save Kill Switch exactly once");
+    }
+    console.log(`PASS ${name}: in-app consent, Escape cancels, one confirmed mutation`);
+    await context.close();
+    return;
+  }
+  if (scenario.startsWith("killswitch-stop-")) {
+    await verifyKillSwitchEmergencyStop(page, scenario);
+    await context.close();
+    return;
+  }
+  if (scenario === "killswitch-disable-stopped-recovery") {
+    await verifyKillSwitchRecoveryDisable(page);
+    await context.close();
+    return;
+  }
+  if (scenario.startsWith("killswitch-disable-restore-failed") || scenario === "killswitch-enable-stop-failed") {
+    await verifyKillSwitchUnconfirmedProtection(page, scenario);
+    await context.close();
+    return;
+  }
+  if (scenario.startsWith("killswitch-enable-")) {
+    await verifyKillSwitchEnableError(page, scenario);
+    await context.close();
+    return;
+  }
+  if (scenario.startsWith("killswitch-disable-")) {
+    await verifyKillSwitchDisable(page, scenario, () => browserConfirmation);
+    await context.close();
+    return;
+  }
   if (process.env.SUPPORT_DIAGNOSTICS_SMOKE) {
     await verifySupportDiagnostics(page, scenario, viewport.width >= 600);
     await context.close();
@@ -769,6 +987,281 @@ async function capture(name, viewport, scenario) {
     fullPage: true,
   });
   await context.close();
+}
+
+async function killSwitchMutations(page) {
+  return page.evaluate(() => window.__TAURI_CALLS__
+    .filter((call) => call.command === "app_set_killswitch")
+    .map((call) => call.args));
+}
+
+function waitForKillSwitchReply(page, command) {
+  return page.waitForFunction((name) => typeof window.__KILLSWITCH_REPLIES__[name] === "function", command, { timeout: 3000 });
+}
+
+function releaseKillSwitchReply(page, command) {
+  return page.evaluate(async (name) => {
+    window.__KILLSWITCH_REPLIES__[name]();
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+  }, command);
+}
+
+async function verifyKillSwitchEmergencyStop(page, scenario) {
+  const checkbox = page.getByRole("checkbox", { name: /^Kill Switch/ });
+  const stop = page.getByRole("button", { name: "Отключить VPN", exact: true });
+  const start = page.getByRole("button", { name: /^Старт/ });
+  const ready = page.getByRole("heading", { name: "Готово к запуску" });
+  const off = page.getByText("Защита включится после подключения к VPN", { exact: true });
+  const confirm = page.getByRole("dialog", { name: "Отключить Kill Switch?", exact: true });
+  const undecided = { enabled: false, confirmed: false };
+  const stopCount = () => page.evaluate(() =>
+    window.__TAURI_CALLS__.filter((call) => call.command === "app_stop").length);
+
+  const startingUp = scenario === "killswitch-stop-pending-bootstrap";
+  const retryStop = scenario === "killswitch-stop-pending-confirmation";
+  if (retryStop) await page.getByRole("heading", { name: "VPN подключён" }).waitFor();
+  else if (!startingUp) await ready.waitFor();
+  await stop.waitFor({ timeout: 3000 });
+  const pending = [];
+  if (startingUp) {
+    pending.push("app_bootstrap");
+  } else if (scenario === "killswitch-stop-pending-status") {
+    await page.evaluate(() => { window.__HOLD_KILLSWITCH_STATUS__ = true; });
+    await start.click();
+    await waitForKillSwitchReply(page, "app_killswitch");
+    await page.evaluate(() => {
+      window.__HOLD_KILLSWITCH_RUNTIME_STATE__ = true;
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    pending.push("app_state", "app_killswitch");
+  } else if (scenario === "killswitch-stop-pending-start") {
+    await start.click();
+    pending.push("app_start");
+  } else {
+    await checkbox.click();
+    pending.push("app_set_killswitch");
+    assert.deepEqual(await killSwitchMutations(page), [undecided]);
+  }
+  for (const command of pending) await waitForKillSwitchReply(page, command);
+
+  assert.equal(await stop.isEnabled(), true, `Отключить VPN is disabled while ${pending.join(" and ")} is pending`);
+  await stop.click();
+  await waitForKillSwitchReply(page, "app_stop");
+  assert.equal(await stop.isDisabled(), true, "Emergency Stop stays clickable during app_stop");
+  await stop.dispatchEvent("click");
+  assert.equal(await stopCount(), 1, "A second Stop was sent while app_stop was pending");
+  await releaseKillSwitchReply(page, "app_stop");
+
+  if (retryStop) {
+    await waitForKillSwitchReply(page, "app_state");
+    pending.push("app_state");
+    await stop.click({ timeout: 3000 });
+    await waitForKillSwitchReply(page, "app_stop");
+    assert.equal(await stopCount(), 2, "Emergency Stop did not retry after failure");
+    await releaseKillSwitchReply(page, "app_stop");
+  }
+  if (startingUp) {
+    await stop.waitFor({ state: "hidden", timeout: 3000 });
+  } else {
+    await ready.waitFor({ timeout: 3000 });
+    await off.waitFor({ timeout: 3000 });
+  }
+  if (scenario === "killswitch-stop-pending-status") {
+    assert.equal(await page.locator(".connect-button").isEnabled(), true,
+      "An older status read kept Start disabled after confirmed Stop");
+  }
+  if (pending.includes("app_set_killswitch")) {
+    // Keep an extra status refresh from concealing a stale preference result.
+    await page.evaluate(() => { window.__HOLD_KILLSWITCH_STATUS__ = true; });
+  }
+  for (const command of pending) await releaseKillSwitchReply(page, command);
+  if (startingUp) {
+    await page.getByText("Используемый пир", { exact: true }).waitFor({ timeout: 3000 });
+    await ready.waitFor({ timeout: 3000 });
+  }
+  assert.equal(await ready.isVisible(), true, "An older connection reply overwrote the stopped view");
+  assert.equal(await off.isVisible(), true, "An older Kill Switch reply overwrote the confirmed off state");
+  assert.equal(await stop.isVisible(), false, "An older reply showed the emergency Stop banner again");
+  assert.equal(await confirm.isVisible(), false, "An older preference reply reopened the confirmation dialog");
+  assert.equal(await checkbox.isChecked(), true, "Emergency Stop changed the saved Kill Switch preference");
+  assert.deepEqual(await killSwitchMutations(page), pending.includes("app_set_killswitch") ? [undecided] : []);
+  if (startingUp) {
+    await start.click({ timeout: 3000 });
+    await page.getByRole("heading", { name: "Интернет защищён" }).waitFor({ timeout: 3000 });
+  }
+  console.log(`PASS ${scenario}`);
+}
+
+async function verifyKillSwitchRecoveryDisable(page) {
+  const checkbox = page.getByRole("checkbox", { name: /^Kill Switch/ });
+  const stop = page.getByRole("button", { name: "Отключить VPN", exact: true });
+  const confirm = page.getByRole("dialog", { name: "Отключить Kill Switch?", exact: true });
+  await page.getByRole("button", { name: /^Старт/ }).click();
+  await page.getByRole("heading", { name: "VPN подключён" }).waitFor();
+  await stop.click();
+  await waitForKillSwitchReply(page, "app_stop");
+  assert.equal(await checkbox.isDisabled(), true, "Disable was available while Stop was in flight");
+  await releaseKillSwitchReply(page, "app_stop");
+  await page.getByText("Очистка VPN ещё не подтверждена", { exact: true }).waitFor();
+  assert.equal(await checkbox.isEnabled(), true, "Pending cleanup hid access to confirmed disable");
+  await checkbox.click();
+  await confirm.getByRole("button", { name: "Отключить VPN и защиту", exact: true }).click();
+  await stop.waitFor({ state: "hidden" });
+  assert.equal(await checkbox.isChecked(), false);
+  assert.equal(await checkbox.isDisabled(), true, "Pending cleanup allowed enabling a new guard");
+  assert.deepEqual(await killSwitchMutations(page), [
+    { enabled: false, confirmed: false }, { enabled: false, confirmed: true },
+  ]);
+  console.log("PASS killswitch-disable-stopped-recovery");
+}
+
+async function verifyKillSwitchUnconfirmedProtection(page, scenario) {
+  const enabling = scenario === "killswitch-enable-stop-failed";
+  const checkbox = page.getByRole("checkbox", { name: /^Kill Switch/ });
+  const stop = page.getByRole("button", { name: "Отключить VPN", exact: true });
+  await page.getByRole("button", { name: /^Старт/ }).click();
+  await page.getByRole("heading", { name: "Интернет защищён", exact: true }).waitFor();
+  await checkbox.click();
+  if (enabling) {
+    const dialog = page.getByRole("dialog", { name: "Включить Kill Switch?", exact: true });
+    await dialog.getByRole("button", { name: "Включить", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+  }
+  const unknown = enabling || scenario === "killswitch-disable-restore-failed-unknown";
+  if (unknown) {
+    await waitForKillSwitchReply(page, "app_killswitch");
+    assert.equal(await page.getByRole("heading", { name: "Интернет защищён", exact: true }).isVisible(),
+      false, "The heading claims protection while status is pending");
+    assert.equal(await stop.isVisible(), true, "A pending status read hid emergency Stop");
+    assert.equal(await checkbox.isChecked(), true, "The committed preference should be enabled");
+    if (enabling) {
+      await waitForKillSwitchReply(page, "app_state");
+      await releaseKillSwitchReply(page, "app_state");
+    }
+    await releaseKillSwitchReply(page, "app_killswitch");
+  }
+  const warning = unknown
+    ? "Состояние защиты не подтверждено"
+    : "Защита не действует. Нажмите «Отключить VPN».";
+  await page.locator(".killswitch-banner").getByText(warning, { exact: true }).waitFor();
+  assert.equal(await page.getByRole("heading", { name: "Интернет защищён", exact: true }).isVisible(),
+    false, "The heading claims protection after an unconfirmed Stop");
+  await page.getByRole("heading", { name: "VPN подключён", exact: true }).waitFor();
+  assert.equal(await checkbox.isChecked(), true, "The failed Stop changed the saved preference");
+  await stop.click();
+  await waitForKillSwitchReply(page, "app_stop");
+  await page.getByRole("heading", { name: "Завершаем подключение", exact: true }).waitFor({ timeout: 3000 });
+  await releaseKillSwitchReply(page, "app_stop");
+  await stop.waitFor({ state: "hidden" });
+  await page.getByRole("heading", { name: "Готово к запуску", exact: true }).waitFor();
+  assert.equal(await checkbox.isChecked(), true);
+  console.log(`PASS ${scenario}`);
+}
+
+async function verifyKillSwitchEnableError(page, scenario) {
+  const rejected = scenario === "killswitch-enable-rejected";
+  const stopped = scenario === "killswitch-enable-stopped";
+  const checkbox = page.getByRole("checkbox", { name: /^Kill Switch/ });
+  const stop = page.getByRole("button", { name: "Отключить VPN", exact: true });
+  const ready = page.getByRole("heading", { name: "Готово к запуску", exact: true });
+  const connected = page.getByRole("heading", { name: "Интернет защищён", exact: true });
+  await page.getByRole("button", { name: /^Старт/ }).click();
+  await connected.waitFor();
+  await checkbox.click();
+  if (stopped) {
+    await page.evaluate(() => {
+      window.__HOLD_KILLSWITCH_RUNTIME_STATE__ = "old";
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await waitForKillSwitchReply(page, "old_app_state");
+  }
+  const dialog = page.getByRole("dialog", { name: "Включить Kill Switch?", exact: true });
+  await dialog.getByRole("button", { name: "Включить", exact: true }).click();
+  await waitForKillSwitchReply(page, "app_killswitch");
+  assert.equal(await checkbox.isChecked(), !rejected, "Enable error lost the actual consent state");
+  assert.equal(await connected.isVisible(), rejected, "Protection claimed before readback");
+  assert.equal(await stop.isVisible(), !rejected, "Emergency Stop availability disagrees with consent");
+  if (!rejected) {
+    await waitForKillSwitchReply(page, "app_state");
+    assert.equal(await ready.isVisible(), false, "Stop claimed before native state readback");
+  }
+  await releaseKillSwitchReply(page, "app_killswitch");
+  if (!rejected) await releaseKillSwitchReply(page, "app_state");
+  if (stopped) {
+    await ready.waitFor({ timeout: 3000 });
+    await releaseKillSwitchReply(page, "old_app_state");
+    assert.equal(await ready.isVisible(), true, "An old snapshot overwrote confirmed Stop");
+  } else {
+    await connected.waitFor();
+  }
+  await stop.waitFor({ state: "hidden" });
+  const message = rejected || stopped
+    ? "Не удалось подтвердить состояние Kill Switch"
+    : "Сохранение после перезагрузки не подтверждено";
+  await page.getByText(message, { exact: true }).waitFor({ timeout: 3000 });
+  assert.equal(await checkbox.isChecked(), !rejected);
+  console.log(`PASS ${scenario}`);
+}
+
+async function verifyKillSwitchDisable(page, scenario, browserConfirmation) {
+  const checkbox = page.getByRole("checkbox", { name: /^Kill Switch/ });
+  const dialog = page.getByRole("dialog", { name: "Отключить Kill Switch?", exact: true });
+  const stop = page.getByRole("button", { name: "Отключить VPN", exact: true });
+  const ready = page.getByRole("heading", { name: "Готово к запуску" });
+  const needsConfirmation = scenario === "killswitch-disable-confirmation";
+  const connected = page.getByRole("heading", {
+    name: needsConfirmation ? "VPN подключён" : "Интернет защищён",
+    exact: true,
+  });
+  const undecided = { enabled: false, confirmed: false };
+  await checkbox.waitFor();
+  assert.equal(await checkbox.isChecked(), true);
+  await page.getByRole("button", { name: /^Старт/ }).click();
+  await connected.waitFor();
+  // Keep the older connected snapshot pending and suppress periodic observations.
+  await page.evaluate((holdState) => {
+    if (holdState) {
+      window.__HOLD_KILLSWITCH_RUNTIME_STATE__ = true;
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
+    Object.defineProperty(document, "visibilityState", { get: () => "hidden" });
+  }, needsConfirmation);
+
+  if (!needsConfirmation) {
+    await checkbox.click();
+    await page.getByText("Блокирует прямой доступ в интернет при потере VPN", { exact: true }).waitFor();
+    assert.deepEqual(await killSwitchMutations(page), [undecided]);
+    assert.equal(await connected.isVisible(), true, "Disabling healthy protection disconnected VPN");
+    assert.equal(await dialog.isVisible(), false, "Healthy protection asked for confirmation");
+  } else {
+    await waitForKillSwitchReply(page, "app_state");
+    for (const dismiss of [
+      () => dialog.getByRole("button", { name: "Отмена", exact: true }).click(),
+      () => page.keyboard.press("Escape"),
+    ]) {
+      await checkbox.click();
+      await dialog.waitFor({ timeout: 3000 });
+      assert.equal(await dialog.evaluate((element) => element instanceof HTMLDialogElement && element.matches(":modal")), true);
+      await dismiss();
+      await dialog.waitFor({ state: "hidden" });
+      assert.equal(await checkbox.isChecked(), true, "Dismissing the warning disabled Kill Switch");
+      assert.equal(await stop.isVisible(), true, "Dismissing the warning hid the recovery action");
+      assert.equal(await connected.isVisible(), true, "Dismissing the warning disconnected VPN");
+    }
+    assert.deepEqual(await killSwitchMutations(page), [undecided, undecided]);
+    await checkbox.click();
+    await dialog.getByRole("button", { name: "Отключить VPN и защиту", exact: true }).click({ timeout: 3000 });
+    await dialog.waitFor({ state: "hidden" });
+    await stop.waitFor({ state: "hidden" });
+    await ready.waitFor({ timeout: 3000 });
+    await releaseKillSwitchReply(page, "app_state");
+    assert.equal(await ready.isVisible(), true, "An older connection reply overwrote the confirmed disable view");
+    assert.equal(await checkbox.isChecked(), false, "Explicit confirmation did not disable Kill Switch");
+    assert.deepEqual(await killSwitchMutations(page), [undecided, undecided, undecided, { enabled: false, confirmed: true }]);
+  }
+  assert.equal(browserConfirmation(), false, "Kill Switch used a JavaScript confirmation dialog");
+  assert.equal(await lastCall(page, "app_stop"), null, "The preference flow sent a separate Stop command");
+  console.log(`PASS ${scenario}`);
 }
 
 async function verifySupportDiagnostics(page, scenario, desktop) {

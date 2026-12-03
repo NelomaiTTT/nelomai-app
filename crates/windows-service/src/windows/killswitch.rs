@@ -1,22 +1,29 @@
 //! Device-owned WFP protection. Static objects survive closing this session or
 //! restarting a Nelomai service. BFE stop and OS shutdown remove them.
 //! https://learn.microsoft.com/en-us/windows/win32/fwp/object-management
-use crate::ServiceError;
+use crate::{
+    split_bypasses::{Bypasses, LanScope},
+    ServiceError,
+};
 use ipnet::IpNet;
-use nelomai_client_tunnel::KillSwitchState;
+use nelomai_client_tunnel::{intersect_route_prefixes, KillSwitchState};
 use nelomai_contracts::{dispatcher as d, RuntimeSlot, PANEL_BACKUP_ADDRESS};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     ffi::c_void,
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr,
+    rc::Rc,
 };
 use windows_sys::{
     core::GUID,
     Win32::{
-        Foundation::*, NetworkManagement::WindowsFilteringPlatform::*,
+        Foundation::*,
+        NetworkManagement::WindowsFilteringPlatform::*,
+        Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG},
         System::Rpc::RPC_C_AUTHN_WINNT,
     },
 };
@@ -34,6 +41,7 @@ const PERMIT_WEIGHT: u64 = u64::MAX - 1;
 pub(crate) struct Images {
     control: [PathBuf; 2],
     engine: PathBuf,
+    wireguard_driver: Option<Rc<super::member_files::PinnedPayload>>,
 }
 
 impl Images {
@@ -70,30 +78,52 @@ impl Images {
             return Err(unconfirmed());
         }
         let manifest: ContainerManifestV1 = serde_json::from_slice(&bytes)?;
-        let payload = manifest
+        let slot = manifest
             .slots
             .iter()
             .find(|slot| slot.slot == layout.identity.slot)
-            .and_then(|slot| {
-                slot.manifest
-                    .files
-                    .iter()
-                    .find(|file| file.path == filename && file.role == RuntimeFileRole::Executable)
-            })
+            .ok_or_else(unconfirmed)?;
+        let payload = slot
+            .manifest
+            .files
+            .iter()
+            .find(|file| file.path == filename && file.role == RuntimeFileRole::Executable)
             .ok_or_else(unconfirmed)?;
         if std::fs::metadata(&runtime)?.len() != payload.size_bytes
             || d::file_digest(&runtime)? != payload.sha256
         {
             return Err(unconfirmed());
         }
+        let engine = layout.engine_path();
+        let wireguard_driver = slot
+            .manifest
+            .files
+            .iter()
+            .find(|file| {
+                file.path == "wireguard.dll" && file.role == RuntimeFileRole::SharedLibrary
+            })
+            .and_then(|file| {
+                super::member_files::pin_runtime_payload(
+                    &engine.with_file_name(&file.path),
+                    file.size_bytes,
+                    &file.sha256,
+                )
+                .ok()
+                .map(Rc::new)
+            });
         Ok(Self {
             control: [broker.clone(), runtime],
-            engine: layout.engine_path(),
+            engine,
+            wireguard_driver,
         })
     }
 
     pub(crate) fn engine(&self) -> &Path {
         &self.engine
+    }
+
+    pub(super) fn wireguard_driver(&self) -> Option<&super::member_files::PinnedPayload> {
+        self.wireguard_driver.as_deref()
     }
 
     #[cfg(test)]
@@ -102,6 +132,7 @@ impl Images {
         Self {
             control: [image.clone(), image.clone()],
             engine: image,
+            wireguard_driver: None,
         }
     }
 }
@@ -135,12 +166,33 @@ fn unconfirmed() -> io::Error {
 struct Generation {
     count: u32,
     weight: u16,
+    endpoint_policy: Option<u64>,
+    automatic_lan: Option<bool>,
 }
 
-pub(crate) fn present() -> io::Result<bool> {
+#[derive(Default)]
+struct ProtectionReadback {
+    installed: bool,
+    legacy_destination_permit: bool,
+}
+
+impl ProtectionReadback {
+    fn status(self) -> io::Result<KillSwitchState> {
+        if self.legacy_destination_permit {
+            return Err(unconfirmed());
+        }
+        Ok(if self.installed {
+            KillSwitchState::Enforced
+        } else {
+            KillSwitchState::Off
+        })
+    }
+}
+
+fn inspect_protection() -> io::Result<ProtectionReadback> {
     Engine::open()?.transaction(FWPM_TXN_READ_ONLY, |engine| {
         let Some(generation) = engine.read_sublayer()? else {
-            return Ok(false);
+            return Ok(ProtectionReadback::default());
         };
         // Losing a permit leaves a block. Losing or disabling any base block
         // means enforcement is unknown, even if the sublayer is still present.
@@ -148,27 +200,164 @@ pub(crate) fn present() -> io::Result<bool> {
             let rule = engine.get_filter(index as u32)?;
             validates(rule.get()?, index as u32, generation.count, layer, true)?;
         }
-        engine.verify_priorities(generation)?;
-        Ok(true)
+        let mut legacy_destination_permit = false;
+        engine.inspect_priorities(generation, |rule, _| {
+            // Legacy filters used the same destination-only shape for manual
+            // bypasses and automatic LAN, even after the LAN route changed.
+            if generation.automatic_lan.is_none() && is_destination_only_permit(rule) {
+                legacy_destination_permit = true;
+            }
+        })?;
+        Ok(ProtectionReadback {
+            installed: true,
+            legacy_destination_permit,
+        })
     })
+}
+
+pub(crate) fn present() -> io::Result<bool> {
+    inspect_protection().map(|readback| readback.installed)
 }
 
 pub(crate) fn status() -> io::Result<KillSwitchState> {
-    Ok(if present()? {
-        KillSwitchState::Enforced
-    } else {
-        KillSwitchState::Off
-    })
+    inspect_protection()?.status()
 }
 
 pub(crate) fn release() -> io::Result<KillSwitchState> {
-    Engine::open()?.transaction(0, |engine| engine.remove_policy())?;
+    Engine::open()?.transaction(0, Engine::release_policy)?;
     if present()? {
         return Err(unconfirmed());
     }
     Ok(KillSwitchState::Off)
 }
 
+fn is_destination_only_permit(rule: &FWPM_FILTER0) -> bool {
+    rule.action.r#type == FWP_ACTION_PERMIT
+        && rule.numFilterConditions == 1
+        && unsafe { rule.filterCondition.as_ref() }.is_some_and(|condition| {
+            same(condition.fieldKey, FWPM_CONDITION_IP_REMOTE_ADDRESS)
+                || same(condition.fieldKey, FWPM_CONDITION_IP_DESTINATION_ADDRESS)
+        })
+}
+
+pub(super) fn retained_peer_policy(
+    peer: SocketAddr,
+    transport: Option<&Path>,
+) -> io::Result<Option<u64>> {
+    Engine::open()?.transaction(FWPM_TXN_READ_ONLY, |engine| {
+        let Some(generation) = engine.read_sublayer()? else {
+            return Ok(None);
+        };
+        inspect_peer_policy(engine, generation, peer, transport)
+    })
+}
+
+fn inspect_peer_policy(
+    engine: &Engine,
+    generation: Generation,
+    peer: SocketAddr,
+    transport: Option<&Path>,
+) -> io::Result<Option<u64>> {
+    let images = transport
+        .map(app_id)
+        .transpose()?
+        .into_iter()
+        .collect::<Vec<_>>();
+    let conditions = [
+        Condition::Remote(peer.ip().into()),
+        Condition::Protocol(17),
+        Condition::Port(FWPM_CONDITION_IP_REMOTE_PORT, peer.port()),
+        Condition::Image(0),
+    ];
+    let (ale, _ale_backing) = encode_conditions(&conditions[..3 + images.len()], &images)?;
+    let (packet, _packet_backing) = encode_conditions(&conditions[..3], &[])?;
+    let v6 = peer.is_ipv6();
+    let layers = [Layer::Connect(v6), Layer::Receive(v6), Layer::Packet(v6)];
+    let mut matched = [false; 3];
+    let mut base_filter = 0;
+    let mut observed = 0;
+    engine.inspect_priorities(generation, |rule, index| {
+        observed += 1;
+        if index == 0 {
+            base_filter = rule.filterId;
+        }
+        if index < LAYERS.len() as u32 {
+            return;
+        }
+        if let Some(position) = layers
+            .iter()
+            .position(|layer| same(layer.native(), rule.layerKey))
+        {
+            let expected = if layers[position].ale() {
+                &ale
+            } else {
+                &packet
+            };
+            if matches_peer_conditions(rule, expected) {
+                matched[position] = true;
+            }
+        }
+    })?;
+    Ok((observed == generation.count
+        && base_filter != 0
+        && matched.into_iter().all(|matched| matched))
+    .then_some(generation.endpoint_policy.unwrap_or(base_filter)))
+}
+
+fn matches_peer_conditions(rule: &FWPM_FILTER0, expected: &[FWPM_FILTER_CONDITION0]) -> bool {
+    if rule.numFilterConditions as usize != expected.len() || rule.filterCondition.is_null() {
+        return false;
+    }
+    let actual = unsafe { std::slice::from_raw_parts(rule.filterCondition, expected.len()) };
+    expected.iter().all(|expected| {
+        actual.iter().any(|actual| {
+            let value = &actual.conditionValue;
+            let want = &expected.conditionValue;
+            if !same(actual.fieldKey, expected.fieldKey)
+                || actual.matchType != expected.matchType
+                || value.r#type != want.r#type
+            {
+                return false;
+            }
+            unsafe {
+                match value.r#type {
+                    FWP_UINT8 => value.Anonymous.uint8 == want.Anonymous.uint8,
+                    FWP_UINT16 => value.Anonymous.uint16 == want.Anonymous.uint16,
+                    FWP_V4_ADDR_MASK => value
+                        .Anonymous
+                        .v4AddrMask
+                        .as_ref()
+                        .zip(want.Anonymous.v4AddrMask.as_ref())
+                        .is_some_and(|(value, want)| {
+                            value.addr == want.addr && value.mask == want.mask
+                        }),
+                    FWP_V6_ADDR_MASK => value
+                        .Anonymous
+                        .v6AddrMask
+                        .as_ref()
+                        .zip(want.Anonymous.v6AddrMask.as_ref())
+                        .is_some_and(|(value, want)| {
+                            value.addr == want.addr && value.prefixLength == want.prefixLength
+                        }),
+                    FWP_BYTE_BLOB_TYPE => value
+                        .Anonymous
+                        .byteBlob
+                        .as_ref()
+                        .zip(want.Anonymous.byteBlob.as_ref())
+                        .is_some_and(|(value, want)| {
+                            blob(value, want.size as usize)
+                                .ok()
+                                .zip(blob(want, want.size as usize).ok())
+                                .is_some_and(|(value, want)| value == want)
+                        }),
+                    _ => false,
+                }
+            }
+        })
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn replace(
     images: &Images,
     link: Option<Link>,
@@ -176,93 +365,382 @@ pub(crate) fn replace(
     peers: &[SocketAddr],
     transport: Option<&Path>,
     arm: bool,
+    retain_endpoint_policy: Option<u64>,
+) -> io::Result<()> {
+    replace_scoped(
+        images,
+        link,
+        &Bypasses::explicit(bypasses),
+        peers,
+        transport,
+        arm,
+        retain_endpoint_policy,
+    )
+}
+
+pub(crate) fn replace_scoped(
+    images: &Images,
+    link: Option<Link>,
+    bypasses: &Bypasses,
+    peers: &[SocketAddr],
+    transport: Option<&Path>,
+    arm: bool,
+    retain_endpoint_policy: Option<u64>,
 ) -> io::Result<()> {
     let rules = Policy::new(images, link, bypasses, peers, transport)?;
     Engine::open()?.transaction(0, |engine| {
-        if !arm && engine.read_sublayer()?.is_none() {
+        let previous = engine.read_sublayer()?;
+        if !arm && previous.is_none() && retain_endpoint_policy.is_none() {
             return Ok(());
         }
+        let endpoint_policy = if let Some(retained) = retain_endpoint_policy {
+            let [peer] = peers else {
+                return Err(unconfirmed());
+            };
+            let previous = previous.ok_or_else(unconfirmed)?;
+            if arm || inspect_peer_policy(engine, previous, *peer, transport)? != Some(retained) {
+                return Err(unconfirmed());
+            }
+            retained
+        } else {
+            new_endpoint_policy()?
+        };
         engine.remove_policy()?;
-        engine.install(&rules)?;
+        engine.install(&rules, endpoint_policy, bypasses.automatic_lan)?;
         let generation = engine.read_sublayer()?.ok_or_else(unconfirmed)?;
-        if generation.count as usize != rules.rows.len() {
+        if generation.count as usize != rules.rows.len()
+            || generation.endpoint_policy != Some(endpoint_policy)
+            || generation.automatic_lan != Some(bypasses.automatic_lan)
+        {
             return Err(unconfirmed());
         }
-        engine.verify_priorities(generation)
+        engine.verify_priorities(generation)?;
+        verify_scoped_lan(bypasses)
     })
+}
+
+fn new_endpoint_policy() -> io::Result<u64> {
+    let mut bytes = [0; 8];
+    let status = unsafe {
+        BCryptGenRandom(
+            ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != STATUS_SUCCESS {
+        return Err(unconfirmed());
+    }
+    // Keep random IDs distinct from the ordinary legacy WFP filter IDs.
+    Ok(u64::from_ne_bytes(bytes) | (1 << 63))
 }
 
 pub(crate) fn update_blocked_split(
     options: &nelomai_client_tunnel::DesktopTunnelOptions,
 ) -> Result<KillSwitchState, ServiceError> {
-    let mut bypasses = nelomai_client_tunnel::Ipv4RoutePlan::from_options(options)
-        .map_err(|_| ServiceError::InvalidRequest)?
-        .excluded_networks
-        .into_iter()
-        .map(IpNet::V4)
-        .collect::<Vec<_>>();
     if !present().map_err(service_error)? {
         return Ok(KillSwitchState::Off);
     }
-    if options.exclude_local_networks {
-        bypasses.extend(
-            super::member_physical::capture(&[])
-                .map_err(service_error)?
-                .lan_prefixes(),
-        );
-    }
-    update_bypasses(&IpNet::aggregate(&bypasses)).map_err(service_error)
+    update_scoped_bypasses(&crate::split_bypasses::resolve_windows(options)?).map_err(service_error)
 }
 
+#[cfg(test)]
 fn update_bypasses(bypasses: &[IpNet]) -> io::Result<KillSwitchState> {
-    if bypasses.len() > 16_384 {
-        return Err(unconfirmed());
+    update_scoped_bypasses(&Bypasses::explicit(bypasses))
+}
+
+fn update_scoped_bypasses(bypasses: &Bypasses) -> io::Result<KillSwitchState> {
+    let revision = revise_bypasses(
+        LinkRevision::Retire,
+        |_, _, _| Ok(bypasses.clone()),
+        &mut false,
+    )?;
+    Ok(match revision {
+        Some(_) => KillSwitchState::Enforced,
+        None => KillSwitchState::Off,
+    })
+}
+
+pub(super) struct LiveBypassReceipt {
+    endpoint_policy: u64,
+    pub(super) previous: Bypasses,
+    pub(super) write_attempted: bool,
+}
+
+#[cfg(test)]
+fn stage_live_bypasses(
+    link: Link,
+    requested: &[IpNet],
+    receipt: &mut Option<LiveBypassReceipt>,
+) -> io::Result<()> {
+    stage_live_scoped_bypasses(link, &Bypasses::explicit(requested), receipt)
+}
+
+pub(super) fn stage_live_scoped_bypasses(
+    link: Link,
+    requested: &Bypasses,
+    receipt: &mut Option<LiveBypassReceipt>,
+) -> io::Result<()> {
+    let mut write_attempted = false;
+    let result = revise_bypasses(
+        LinkRevision::Verify(link),
+        |endpoint_policy, previous, _| {
+            if let Some(receipt) = receipt {
+                if receipt.endpoint_policy != endpoint_policy {
+                    return Err(unconfirmed());
+                }
+            } else {
+                // Retain the verified guard identity for the final update.
+                *receipt = Some(LiveBypassReceipt {
+                    endpoint_policy,
+                    previous: previous.clone(),
+                    write_attempted: false,
+                });
+            }
+            Ok(previous.restricted_to(requested))
+        },
+        &mut write_attempted,
+    );
+    if let Some(receipt) = receipt {
+        receipt.write_attempted |= write_attempted;
     }
-    Engine::open()?.transaction(0, |engine| {
+    result?.ok_or_else(unconfirmed)
+}
+
+#[cfg(test)]
+fn set_live_bypasses(
+    link: Link,
+    requested: &[IpNet],
+    receipt: &mut LiveBypassReceipt,
+) -> io::Result<()> {
+    set_live_scoped_bypasses(link, &Bypasses::explicit(requested), receipt)
+}
+
+pub(super) fn set_live_scoped_bypasses(
+    link: Link,
+    requested: &Bypasses,
+    receipt: &mut LiveBypassReceipt,
+) -> io::Result<()> {
+    let expected_policy = receipt.endpoint_policy;
+    revise_bypasses(
+        LinkRevision::Verify(link),
+        |endpoint_policy, _, _| {
+            if expected_policy != endpoint_policy {
+                return Err(unconfirmed());
+            }
+            Ok(requested.clone())
+        },
+        &mut receipt.write_attempted,
+    )?
+    .ok_or_else(unconfirmed)
+}
+
+pub(super) fn revalidate_automatic_lan(
+    resolve: impl FnOnce() -> io::Result<Vec<LanScope>>,
+) -> io::Result<()> {
+    let mut discovery_error = None;
+    revise_bypasses(
+        LinkRevision::Preserve,
+        |_, previous, legacy| {
+            let mut next = previous.clone();
+            if !previous.automatic_lan && previous.lan.is_empty() && legacy.is_empty() {
+                return Ok(next);
+            }
+            let current = match resolve() {
+                Ok(lan) => lan,
+                Err(error) => {
+                    discovery_error = Some(error);
+                    Vec::new()
+                }
+            };
+            next.lan = if previous.automatic_lan {
+                current
+            } else if legacy.is_empty() {
+                previous
+                    .restricted_to(&Bypasses {
+                        lan: current,
+                        ..Bypasses::default()
+                    })
+                    .lan
+            } else {
+                restricted_legacy_lan(legacy, &current)
+            };
+            if let Err(error) = validate_bypasses(&next) {
+                next.lan.clear();
+                discovery_error = Some(error);
+            }
+            Ok(next)
+        },
+        &mut false,
+    )?;
+    // Report failed discovery after committing the empty LAN projection so
+    // the caller can retry without keeping the old automatic permits open.
+    discovery_error.map_or(Ok(()), Err)
+}
+
+fn restricted_legacy_lan(legacy: &[IpNet], current: &[LanScope]) -> Vec<LanScope> {
+    let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for scope in current {
+        groups
+            .entry((scope.luid, scope.index, scope.compartment))
+            .or_default()
+            .push(scope.prefix);
+    }
+    groups
+        .into_iter()
+        .flat_map(|((luid, index, compartment), routes)| {
+            intersect_route_prefixes(legacy.iter().copied(), routes)
+                .into_iter()
+                .map(move |prefix| LanScope {
+                    prefix,
+                    luid,
+                    index,
+                    compartment,
+                })
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum LinkRevision {
+    Retire,
+    Verify(Link),
+    Preserve,
+}
+
+fn revise_bypasses(
+    link_revision: LinkRevision,
+    desired: impl FnOnce(u64, &Bypasses, &[IpNet]) -> io::Result<Bypasses>,
+    write_attempted: &mut bool,
+) -> io::Result<Option<()>> {
+    let revision = Engine::open()?.transaction(0, |engine| {
         let Some(old) = engine.read_sublayer()? else {
-            return Ok(KillSwitchState::Off);
+            return Ok(None);
         };
         let old_count = old.count;
         engine.verify_priorities(old)?;
         let mut retained = Vec::new();
-        let mut old_links = std::collections::BTreeSet::new();
+        let mut old_links = BTreeSet::new();
+        let mut layer_links = [0; LAYERS.len()];
+        let mut layer_bypasses: [BTreeSet<IpNet>; LAYERS.len()] = Default::default();
+        let mut layer_lan: [BTreeMap<LanScope, u8>; LAYERS.len()] = Default::default();
         for index in 0..old_count {
             let rule = engine.get_filter(index)?;
             let raw = rule.get()?;
             let layer = layer_for_filter(raw, index)?;
             let block = index < LAYERS.len() as u32;
             validates(raw, index, old_count, layer, block)?;
-            match cold_filter(raw, layer, block)? {
-                ColdFilter::Split => {}
-                ColdFilter::Link(luid) => {
-                    old_links.insert(luid);
+            let layer_index = LAYERS
+                .iter()
+                .position(|known| same(known.native(), raw.layerKey))
+                .ok_or_else(unconfirmed)?;
+            match filter_role(raw, layer, block)? {
+                FilterRole::Split(network) => {
+                    if !layer_bypasses[layer_index].insert(network) {
+                        return Err(unconfirmed());
+                    }
                 }
-                ColdFilter::Retain => retained.push(rule),
+                FilterRole::Lan(scope, arrival) => {
+                    let directions = layer_lan[layer_index].entry(scope).or_default();
+                    let bit = if arrival { 2 } else { 1 };
+                    if old.automatic_lan.is_none() || *directions & bit != 0 {
+                        return Err(unconfirmed());
+                    }
+                    *directions |= bit;
+                }
+                FilterRole::Link(luid, index) => match link_revision {
+                    LinkRevision::Verify(link) => {
+                        if luid != link.luid || index.is_some_and(|index| index != link.index) {
+                            return Err(unconfirmed());
+                        }
+                        layer_links[layer_index] += 1;
+                        retained.push(rule);
+                    }
+                    LinkRevision::Retire => {
+                        old_links.insert(luid);
+                    }
+                    LinkRevision::Preserve => retained.push(rule),
+                },
+                FilterRole::Retain => retained.push(rule),
             }
+        }
+        if matches!(link_revision, LinkRevision::Verify(_))
+            && layer_links != [2, 2, 1, 1, 2, 2, 1, 1]
+        {
+            return Err(unconfirmed());
         }
         // The manager/engine also checks route ownership. Here independently
         // reject live instances of the exact old WFP interface permits.
-        for luid in old_links {
+        for &luid in &old_links {
             require_absent_link(luid)?;
         }
-        let split = LAYERS
-            .into_iter()
-            .flat_map(|layer| {
-                bypasses
-                    .iter()
-                    .filter(move |net| net.addr().is_ipv6() == layer.ipv6())
-                    .map(move |&net| Rule {
-                        layer,
-                        conditions: vec![split_condition(layer, net)],
-                    })
-            })
-            .collect::<Vec<_>>();
+        if !layer_bypasses[..4]
+            .iter()
+            .all(|layer| layer == &layer_bypasses[0])
+            || !layer_bypasses[4..]
+                .iter()
+                .all(|layer| layer == &layer_bypasses[4])
+        {
+            return Err(unconfirmed());
+        }
+        for (index, directions) in layer_lan.iter().enumerate() {
+            let first = index - index % 4;
+            let expected = if LAYERS[index].ale() { 3 } else { 1 };
+            if directions.values().any(|&observed| observed != expected)
+                || !directions.keys().eq(layer_lan[first].keys())
+            {
+                return Err(unconfirmed());
+            }
+        }
+        let destination_only: Vec<_> = layer_bypasses[0]
+            .iter()
+            .chain(&layer_bypasses[4])
+            .copied()
+            .collect();
+        let (previous, legacy) = if let Some(automatic_lan) = old.automatic_lan {
+            (
+                Bypasses {
+                    explicit: destination_only,
+                    lan: layer_lan[0]
+                        .keys()
+                        .chain(layer_lan[4].keys())
+                        .copied()
+                        .collect(),
+                    automatic_lan,
+                },
+                Vec::new(),
+            )
+        } else {
+            // Legacy filters merged the explicit masks with automatic LAN.
+            // Their masks can only survive as currently verified LAN scopes.
+            (Bypasses::default(), destination_only)
+        };
+        let base_filter = retained
+            .first()
+            .and_then(|filter| filter.get().ok())
+            .map(|filter| filter.filterId)
+            .filter(|&id| id != 0)
+            .ok_or_else(unconfirmed)?;
+        let endpoint_policy = old.endpoint_policy.unwrap_or(base_filter);
+        let mut bypasses = desired(endpoint_policy, &previous, &legacy)?;
+        bypasses.explicit.sort_unstable();
+        bypasses.explicit.dedup();
+        bypasses.lan.sort_unstable();
+        bypasses.lan.dedup();
+        if old.automatic_lan.is_some() && old_links.is_empty() && bypasses == previous {
+            verify_scoped_lan(&bypasses)?;
+            return Ok(Some(()));
+        }
+        let split = bypass_rules(&bypasses)?;
         let count = u32::try_from(retained.len() + split.len()).map_err(|_| unconfirmed())?;
         if count > MAX_RULES {
             return Err(unconfirmed());
         }
+        // A failed native write or lost commit result still requires recovery.
+        *write_attempted = true;
         engine.delete_generation(old_count)?;
-        engine.create_generation(count)?;
+        engine.create_generation(count, endpoint_policy, bypasses.automatic_lan)?;
         for (index, filter) in retained.iter().enumerate() {
             engine.add_filter(index as u32, count, *filter.get()?)?;
         }
@@ -270,13 +748,25 @@ fn update_bypasses(bypasses: &[IpNet]) -> io::Result<KillSwitchState> {
             engine.add_rule((retained.len() + index) as u32, count, rule, &[])?;
         }
         let generation = engine.read_sublayer()?.ok_or_else(unconfirmed)?;
-        if generation.count != count {
+        if generation.count != count
+            || generation.endpoint_policy != Some(endpoint_policy)
+            || generation.automatic_lan != Some(bypasses.automatic_lan)
+        {
             return Err(unconfirmed());
         }
         engine.verify_generation(count)?;
         engine.verify_priorities(generation)?;
-        Ok(KillSwitchState::Enforced)
-    })
+        verify_scoped_lan(&bypasses)?;
+        Ok(Some(()))
+    })?;
+    Ok(revision)
+}
+
+fn verify_scoped_lan(bypasses: &Bypasses) -> io::Result<()> {
+    if bypasses.lan.is_empty() {
+        return Ok(());
+    }
+    crate::split_bypasses::verify_live_lan(&bypasses.lan)
 }
 
 fn require_absent_link(luid: u64) -> io::Result<()> {
@@ -305,15 +795,16 @@ fn layer_for_filter(raw: &FWPM_FILTER0, index: u32) -> io::Result<Layer> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ColdFilter {
+enum FilterRole {
     Retain,
-    Split,
-    Link(u64),
+    Split(IpNet),
+    Lan(LanScope, bool),
+    Link(u64, Option<u32>),
 }
 
-fn cold_filter(raw: &FWPM_FILTER0, layer: Layer, block: bool) -> io::Result<ColdFilter> {
+fn filter_role(raw: &FWPM_FILTER0, layer: Layer, block: bool) -> io::Result<FilterRole> {
     if block {
-        return Ok(ColdFilter::Retain);
+        return Ok(FilterRole::Retain);
     }
     if raw.numFilterConditions == 0 || raw.numFilterConditions > 4 || raw.filterCondition.is_null()
     {
@@ -332,17 +823,10 @@ fn cold_filter(raw: &FWPM_FILTER0, layer: Layer, block: bool) -> io::Result<Cold
     } else {
         FWPM_CONDITION_IP_REMOTE_ADDRESS
     };
-    if conditions.len() == 1 && match_field(remote).is_some() {
-        let condition = &conditions[0];
-        let kind = if layer.ipv6() {
-            FWP_V6_ADDR_MASK
-        } else {
-            FWP_V4_ADDR_MASK
-        };
-        if condition.matchType != FWP_MATCH_EQUAL || condition.conditionValue.r#type != kind {
-            return Err(unconfirmed());
+    if conditions.len() == 1 {
+        if let Some(condition) = match_field(remote) {
+            return Ok(FilterRole::Split(decode_network(condition, layer.ipv6())?));
         }
-        return Ok(ColdFilter::Split);
     }
     let link_fields = [
         FWPM_CONDITION_IP_LOCAL_INTERFACE,
@@ -351,6 +835,7 @@ fn cold_filter(raw: &FWPM_FILTER0, layer: Layer, block: bool) -> io::Result<Cold
         FWPM_CONDITION_IP_FORWARD_INTERFACE,
     ];
     let mut link = link_fields.into_iter().filter_map(match_field);
+    let compartment = match_field(FWPM_CONDITION_COMPARTMENT_ID);
     if let Some(condition) = link.next() {
         if link.next().is_some()
             || condition.matchType != FWP_MATCH_EQUAL
@@ -362,31 +847,95 @@ fn cold_filter(raw: &FWPM_FILTER0, layer: Layer, block: bool) -> io::Result<Cold
             .copied()
             .filter(|luid| *luid != 0)
             .ok_or_else(unconfirmed)?;
-        if matches!(layer, Layer::Packet(_)) {
-            let index = match_field(FWPM_CONDITION_INTERFACE_INDEX).ok_or_else(unconfirmed)?;
-            if conditions.len() != 2
-                || index.conditionValue.r#type != FWP_UINT32
-                || index.matchType != FWP_MATCH_EQUAL
-                || unsafe { index.conditionValue.Anonymous.uint32 } == 0
-            {
+        if let Some(address) = match_field(remote) {
+            let arrival = same(condition.fieldKey, FWPM_CONDITION_IP_ARRIVAL_INTERFACE);
+            let (luid_key, index_key) = lan_interface_fields(layer, arrival);
+            if conditions.len() != 4 || !same(condition.fieldKey, luid_key) {
                 return Err(unconfirmed());
             }
+            let index = decode_nonzero_u32(match_field(index_key).ok_or_else(unconfirmed)?)?;
+            let compartment = decode_nonzero_u32(compartment.ok_or_else(unconfirmed)?)?;
+            let prefix = decode_network(address, layer.ipv6())?;
+            if prefix.prefix_len() == 0 {
+                return Err(unconfirmed());
+            }
+            return Ok(FilterRole::Lan(
+                LanScope {
+                    prefix,
+                    luid,
+                    index,
+                    compartment,
+                },
+                arrival,
+            ));
+        }
+        let index = if matches!(layer, Layer::Packet(_)) {
+            let index = match_field(FWPM_CONDITION_INTERFACE_INDEX).ok_or_else(unconfirmed)?;
+            if conditions.len() != 2 {
+                return Err(unconfirmed());
+            }
+            Some(decode_nonzero_u32(index)?)
         } else if conditions.len() != 1 {
             return Err(unconfirmed());
-        }
-        return Ok(ColdFilter::Link(luid));
+        } else {
+            None
+        };
+        return Ok(FilterRole::Link(luid, index));
     }
-    if conditions.len() == 1
-        && !match_field(FWPM_CONDITION_FLAGS).is_some_and(|condition| {
-            condition.matchType == FWP_MATCH_FLAGS_ALL_SET
-                && condition.conditionValue.r#type == FWP_UINT32
-                && unsafe { condition.conditionValue.Anonymous.uint32 }
-                    == FWP_CONDITION_FLAG_IS_LOOPBACK
-        })
+    if compartment.is_some()
+        || (conditions.len() == 1
+            && !match_field(FWPM_CONDITION_FLAGS).is_some_and(|condition| {
+                condition.matchType == FWP_MATCH_FLAGS_ALL_SET
+                    && condition.conditionValue.r#type == FWP_UINT32
+                    && unsafe { condition.conditionValue.Anonymous.uint32 }
+                        == FWP_CONDITION_FLAG_IS_LOOPBACK
+            }))
     {
         return Err(unconfirmed());
     }
-    Ok(ColdFilter::Retain)
+    Ok(FilterRole::Retain)
+}
+
+fn decode_nonzero_u32(condition: &FWPM_FILTER_CONDITION0) -> io::Result<u32> {
+    if condition.conditionValue.r#type == FWP_UINT32 && condition.matchType == FWP_MATCH_EQUAL {
+        let value = unsafe { condition.conditionValue.Anonymous.uint32 };
+        if value != 0 {
+            return Ok(value);
+        }
+    }
+    Err(unconfirmed())
+}
+
+fn decode_network(condition: &FWPM_FILTER_CONDITION0, ipv6: bool) -> io::Result<IpNet> {
+    let kind = if ipv6 {
+        FWP_V6_ADDR_MASK
+    } else {
+        FWP_V4_ADDR_MASK
+    };
+    if condition.matchType != FWP_MATCH_EQUAL || condition.conditionValue.r#type != kind {
+        return Err(unconfirmed());
+    }
+    let network = if ipv6 {
+        let mask = unsafe { condition.conditionValue.Anonymous.v6AddrMask.as_ref() }
+            .ok_or_else(unconfirmed)?;
+        IpNet::V6(
+            ipnet::Ipv6Net::new(Ipv6Addr::from(mask.addr), mask.prefixLength)
+                .map_err(|_| unconfirmed())?,
+        )
+    } else {
+        let mask = unsafe { condition.conditionValue.Anonymous.v4AddrMask.as_ref() }
+            .ok_or_else(unconfirmed)?;
+        let network = ipnet::Ipv4Net::new(Ipv4Addr::from(mask.addr), mask.mask.count_ones() as u8)
+            .map_err(|_| unconfirmed())?;
+        if u32::from(network.netmask()) != mask.mask {
+            return Err(unconfirmed());
+        }
+        IpNet::V4(network)
+    };
+    if network != network.trunc() {
+        return Err(unconfirmed());
+    }
+    Ok(network)
 }
 
 fn split_condition(layer: Layer, net: IpNet) -> Condition {
@@ -395,6 +944,84 @@ fn split_condition(layer: Layer, net: IpNet) -> Condition {
     } else {
         Condition::Remote(net)
     }
+}
+
+fn lan_interface_fields(layer: Layer, arrival: bool) -> (GUID, GUID) {
+    match layer {
+        Layer::Connect(_) | Layer::Receive(_) if arrival => (
+            FWPM_CONDITION_IP_ARRIVAL_INTERFACE,
+            FWPM_CONDITION_ARRIVAL_INTERFACE_INDEX,
+        ),
+        Layer::Connect(_) | Layer::Receive(_) => (
+            FWPM_CONDITION_IP_NEXTHOP_INTERFACE,
+            FWPM_CONDITION_NEXTHOP_INTERFACE_INDEX,
+        ),
+        Layer::Packet(_) => (
+            FWPM_CONDITION_IP_LOCAL_INTERFACE,
+            FWPM_CONDITION_INTERFACE_INDEX,
+        ),
+        Layer::Forward(_) => (
+            FWPM_CONDITION_IP_FORWARD_INTERFACE,
+            FWPM_CONDITION_DESTINATION_INTERFACE_INDEX,
+        ),
+    }
+}
+
+fn validate_bypasses(bypasses: &Bypasses) -> io::Result<()> {
+    if bypasses.explicit.len().saturating_add(bypasses.lan.len()) > 16_384
+        || bypasses.explicit.iter().any(|net| *net != net.trunc())
+        || bypasses.lan.iter().any(|scope| {
+            scope.luid == 0
+                || scope.index == 0
+                || scope.compartment == 0
+                || scope.prefix.prefix_len() == 0
+                || scope.prefix != scope.prefix.trunc()
+        })
+    {
+        return Err(unconfirmed());
+    }
+    Ok(())
+}
+
+fn bypass_rules(bypasses: &Bypasses) -> io::Result<Vec<Rule>> {
+    validate_bypasses(bypasses)?;
+    let explicit: BTreeSet<_> = bypasses.explicit.iter().copied().collect();
+    let lan: BTreeSet<_> = bypasses.lan.iter().copied().collect();
+    let mut rules = Vec::new();
+    for layer in LAYERS {
+        for &prefix in explicit
+            .iter()
+            .filter(|net| net.addr().is_ipv6() == layer.ipv6())
+        {
+            rules.push(Rule {
+                layer,
+                conditions: vec![split_condition(layer, prefix)],
+            });
+        }
+        for scope in lan
+            .iter()
+            .filter(|scope| scope.prefix.addr().is_ipv6() == layer.ipv6())
+        {
+            let directions: &[bool] = if layer.ale() {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            for &arrival in directions {
+                let (luid_key, index_key) = lan_interface_fields(layer, arrival);
+                rules.push(Rule {
+                    layer,
+                    conditions: vec![
+                        split_condition(layer, scope.prefix),
+                        Condition::Interface(luid_key, scope.luid),
+                        Condition::Index(index_key, scope.index),
+                        Condition::Compartment(scope.compartment),
+                    ],
+                });
+            }
+        }
+    }
+    Ok(rules)
 }
 
 #[derive(Clone, Copy)]
@@ -445,7 +1072,8 @@ impl Layer {
 enum Condition {
     Flag(u32),
     Interface(GUID, u64),
-    Index(u32),
+    Index(GUID, u32),
+    Compartment(u32),
     Remote(IpNet),
     ForwardDestination(IpNet),
     Protocol(u8),
@@ -467,7 +1095,7 @@ impl Policy {
     fn new(
         images: &Images,
         link: Option<Link>,
-        bypasses: &[IpNet],
+        bypasses: &Bypasses,
         peers: &[SocketAddr],
         transport: Option<&Path>,
     ) -> io::Result<Self> {
@@ -476,7 +1104,6 @@ impl Policy {
             || peers
                 .iter()
                 .any(|peer| peer.ip().is_unspecified() || peer.port() == 0)
-            || bypasses.len() > 16_384
         {
             return Err(unconfirmed());
         }
@@ -515,12 +1142,6 @@ impl Policy {
                             link.luid,
                         )],
                     );
-                }
-                for network in bypasses
-                    .iter()
-                    .filter(|network| network.addr().is_ipv6() == layer.ipv6())
-                {
-                    policy.permit(layer, [Condition::ForwardDestination(*network)]);
                 }
                 continue;
             }
@@ -565,7 +1186,7 @@ impl Policy {
                         policy.permit(
                             layer,
                             [
-                                Condition::Index(link.index),
+                                Condition::Index(FWPM_CONDITION_INTERFACE_INDEX, link.index),
                                 Condition::Interface(FWPM_CONDITION_IP_LOCAL_INTERFACE, link.luid),
                             ],
                         );
@@ -573,12 +1194,6 @@ impl Policy {
                 }
             }
             policy.network_configuration(layer);
-            for network in bypasses
-                .iter()
-                .filter(|network| network.addr().is_ipv6() == layer.ipv6())
-            {
-                policy.permit(layer, [Condition::Remote(*network)]);
-            }
             for peer in peers.iter().filter(|peer| peer.is_ipv6() == layer.ipv6()) {
                 let image = (transport.is_some() && layer.ale()).then_some(2);
                 policy.socket(layer, *peer, 17, image);
@@ -593,6 +1208,7 @@ impl Policy {
                 }
             }
         }
+        policy.rows.extend(bypass_rules(bypasses)?);
         if policy.rows.len() > MAX_RULES as usize {
             return Err(unconfirmed());
         }
@@ -671,7 +1287,7 @@ impl Engine {
         check(unsafe {
             FwpmEngineOpen0(
                 ptr::null(),
-                RPC_C_AUTHN_WINNT as u32,
+                RPC_C_AUTHN_WINNT,
                 ptr::null(),
                 &session,
                 &mut handle,
@@ -696,6 +1312,14 @@ impl Engine {
     }
 
     fn verify_priorities(&self, generation: Generation) -> io::Result<()> {
+        self.inspect_priorities(generation, |_, _| {})
+    }
+
+    fn inspect_priorities(
+        &self,
+        generation: Generation,
+        mut owned: impl FnMut(&FWPM_FILTER0, u32),
+    ) -> io::Result<()> {
         // Match the existing worker/carrier arbitration policy. An opaque
         // callout or hard permit at our priority can make the enforcement
         // result ambiguous even if every owned filter was added successfully.
@@ -708,13 +1332,18 @@ impl Engine {
                     if index >= generation.count {
                         return Err(unconfirmed());
                     }
-                    return validates(
+                    validates(
                         filter,
                         index,
                         generation.count,
                         layer_for_filter(filter, index)?,
                         index < LAYERS.len() as u32,
-                    );
+                    )?;
+                    if generation.automatic_lan.is_some() {
+                        filter_role(filter, layer, index < LAYERS.len() as u32)?;
+                    }
+                    owned(filter, index);
+                    return Ok(());
                 }
                 if !could_precede_block(filter.action.r#type, filter.flags) {
                     return Ok(());
@@ -810,9 +1439,29 @@ impl Engine {
         {
             return Err(unconfirmed());
         }
-        let bytes = blob(&sub.providerData, 4)?;
-        let count = u32::from_be_bytes(bytes.try_into().map_err(|_| unconfirmed())?);
+        let count = u32::from_be_bytes(
+            blob(&sub.providerData, 4)?
+                .try_into()
+                .map_err(|_| unconfirmed())?,
+        );
+        let automatic_lan = read_lan_description(sub.displayData.description)?;
         if count < LAYERS.len() as u32 || count > MAX_RULES {
+            return Err(unconfirmed());
+        }
+        let endpoint_policy = if provider.providerData.size == 0 {
+            None
+        } else {
+            let bytes = blob(&provider.providerData, 16)?;
+            if bytes[..8] != CONTENT_LABEL.to_be_bytes() {
+                return Err(unconfirmed());
+            }
+            let policy = u64::from_be_bytes(bytes[8..].try_into().map_err(|_| unconfirmed())?);
+            if policy == 0 {
+                return Err(unconfirmed());
+            }
+            Some(policy)
+        };
+        if automatic_lan.is_some() && endpoint_policy.is_none() {
             return Err(unconfirmed());
         }
         // BFE may assign a different priority than the requested maximum
@@ -821,6 +1470,8 @@ impl Engine {
         Ok(Some(Generation {
             count,
             weight: sub.weight,
+            endpoint_policy,
+            automatic_lan,
         }))
     }
 
@@ -838,12 +1489,29 @@ impl Engine {
         self.delete_generation(generation.count)
     }
 
+    fn release_policy(&self) -> io::Result<()> {
+        let Some(generation) = self.read_sublayer()? else {
+            return Ok(());
+        };
+        // A missing rule provides no deletion authority. Check each surviving
+        // key in the same transaction before removing it. An unowned filter
+        // still prevents deleting the sublayer and rolls back the transaction.
+        for index in 0..generation.count {
+            let rule = match self.get_filter(index) {
+                Ok(rule) => rule,
+                Err(error) if error.raw_os_error() == Some(FWP_E_FILTER_NOT_FOUND) => continue,
+                Err(error) => return Err(error),
+            };
+            validates_generation_rule(rule.get()?, index, generation.count)?;
+            check(unsafe { FwpmFilterDeleteByKey0(self.0, &filter_key(index)) })?;
+        }
+        self.delete_policy_objects()
+    }
+
     fn verify_generation(&self, count: u32) -> io::Result<()> {
         for index in 0..count {
             let rule = self.get_filter(index)?;
-            let raw = rule.get()?;
-            let layer = layer_for_filter(raw, index)?;
-            validates(raw, index, count, layer, index < LAYERS.len() as u32)?;
+            validates_generation_rule(rule.get()?, index, count)?;
         }
         Ok(())
     }
@@ -852,32 +1520,56 @@ impl Engine {
         for index in 0..count {
             check(unsafe { FwpmFilterDeleteByKey0(self.0, &filter_key(index)) })?;
         }
+        self.delete_policy_objects()
+    }
+
+    fn delete_policy_objects(&self) -> io::Result<()> {
         check(unsafe { FwpmSubLayerDeleteByKey0(self.0, &SUBLAYER) })?;
         check(unsafe { FwpmProviderDeleteByKey0(self.0, &PROVIDER) })
     }
 
-    fn create_generation(&self, count: u32) -> io::Result<()> {
+    fn create_generation(
+        &self,
+        count: u32,
+        endpoint_policy: u64,
+        automatic_lan: bool,
+    ) -> io::Result<()> {
         let mut name = super::wide(NAME);
         let display = FWPM_DISPLAY_DATA0 {
             name: name.as_mut_ptr(),
             description: ptr::null_mut(),
         };
+        // The authenticated endpoint record refers to this ID. Split changes
+        // and authorized reconnects carry it atomically with the native rules.
+        let mut policy_data = [0; 16];
+        policy_data[..8].copy_from_slice(&CONTENT_LABEL.to_be_bytes());
+        policy_data[8..].copy_from_slice(&endpoint_policy.to_be_bytes());
         let provider = FWPM_PROVIDER0 {
             providerKey: PROVIDER,
             displayData: display,
+            providerData: FWP_BYTE_BLOB {
+                size: policy_data.len() as u32,
+                data: policy_data.as_mut_ptr(),
+            },
             ..Default::default()
         };
         check(unsafe { FwpmProviderAdd0(self.0, &provider, ptr::null_mut()) })?;
         let mut provider_key = PROVIDER;
-        let mut count = count.to_be_bytes();
+        // Earlier helpers use the same four-byte filter count when releasing
+        // a stopped policy. The description records the new scope semantics.
+        let mut sublayer_data = count.to_be_bytes();
+        let mut description = super::wide(lan_description(automatic_lan));
         let sublayer = FWPM_SUBLAYER0 {
             subLayerKey: SUBLAYER,
-            displayData: display,
+            displayData: FWPM_DISPLAY_DATA0 {
+                description: description.as_mut_ptr(),
+                ..display
+            },
             providerKey: &mut provider_key,
             weight: u16::MAX,
             providerData: FWP_BYTE_BLOB {
-                size: 4,
-                data: count.as_mut_ptr(),
+                size: sublayer_data.len() as u32,
+                data: sublayer_data.as_mut_ptr(),
             },
             ..Default::default()
         };
@@ -949,9 +1641,14 @@ impl Engine {
         self.add_filter(index, count, raw)
     }
 
-    fn install(&self, policy: &Policy) -> io::Result<()> {
+    fn install(
+        &self,
+        policy: &Policy,
+        endpoint_policy: u64,
+        automatic_lan: bool,
+    ) -> io::Result<()> {
         let count = u32::try_from(policy.rows.len()).map_err(|_| unconfirmed())?;
-        self.create_generation(count)?;
+        self.create_generation(count, endpoint_policy, automatic_lan)?;
         for (index, rule) in policy.rows.iter().enumerate() {
             self.add_rule(index as u32, count, rule, &policy.images)?;
         }
@@ -997,11 +1694,19 @@ fn encode_conditions(
                     },
                 )
             }
-            Condition::Index(index) => (
-                FWPM_CONDITION_INTERFACE_INDEX,
+            Condition::Index(key, index) => (
+                key,
                 FWP_MATCH_EQUAL,
                 FWP_UINT32,
                 FWP_CONDITION_VALUE0_0 { uint32: index },
+            ),
+            Condition::Compartment(compartment) => (
+                FWPM_CONDITION_COMPARTMENT_ID,
+                FWP_MATCH_EQUAL,
+                FWP_UINT32,
+                FWP_CONDITION_VALUE0_0 {
+                    uint32: compartment,
+                },
             ),
             Condition::Remote(IpNet::V4(network))
             | Condition::ForwardDestination(IpNet::V4(network)) => {
@@ -1074,6 +1779,11 @@ fn encode_conditions(
     Ok((conditions, backing))
 }
 
+fn validates_generation_rule(rule: &FWPM_FILTER0, index: u32, count: u32) -> io::Result<()> {
+    let layer = layer_for_filter(rule, index)?;
+    validates(rule, index, count, layer, index < LAYERS.len() as u32)
+}
+
 fn validates(
     rule: &FWPM_FILTER0,
     index: u32,
@@ -1137,6 +1847,25 @@ fn filter_ownership(count: u32) -> [u8; 12] {
     ownership
 }
 
+fn lan_description(automatic_lan: bool) -> &'static str {
+    if automatic_lan {
+        "Nelomai scoped LAN v1 automatic"
+    } else {
+        "Nelomai scoped LAN v1 restricted"
+    }
+}
+
+fn read_lan_description(description: *const u16) -> io::Result<Option<bool>> {
+    if description.is_null() || wide_matches(description, "") {
+        return Ok(None);
+    }
+    [false, true]
+        .into_iter()
+        .find(|&automatic| wide_matches(description, lan_description(automatic)))
+        .map(Some)
+        .ok_or_else(unconfirmed)
+}
+
 fn filter_key(index: u32) -> GUID {
     GUID::from_u128(FILTER_NAMESPACE | u128::from(index))
 }
@@ -1150,11 +1879,15 @@ fn provider_key(pointer: *const GUID) -> bool {
 }
 
 fn name_matches(pointer: *const u16) -> bool {
+    wide_matches(pointer, NAME)
+}
+
+fn wide_matches(pointer: *const u16, text: &str) -> bool {
     if pointer.is_null() {
         return false;
     }
     // Stop reading at a mismatch or the expected terminator.
-    NAME.encode_utf16()
+    text.encode_utf16()
         .chain(Some(0))
         .enumerate()
         .all(|(index, expected)| (unsafe { pointer.add(index).read() }) == expected)
@@ -1212,6 +1945,148 @@ fn check(code: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_refuses_owned_legacy_destination_only_permits() {
+        let legacy = ProtectionReadback {
+            installed: true,
+            legacy_destination_permit: true,
+        };
+        assert!(legacy.installed);
+        assert!(legacy.status().is_err());
+        assert_eq!(
+            ProtectionReadback {
+                installed: true,
+                legacy_destination_permit: false,
+            }
+            .status()
+            .unwrap(),
+            KillSwitchState::Enforced
+        );
+        assert_eq!(
+            ProtectionReadback::default().status().unwrap(),
+            KillSwitchState::Off
+        );
+    }
+
+    #[test]
+    fn legacy_destination_filter_detection_excludes_transport_and_scoped_lan_rules() {
+        let network = "192.0.2.0/24".parse().unwrap();
+        for layer in [Layer::Connect(false), Layer::Forward(false)] {
+            let destination = split_condition(layer, network);
+            let (mut conditions, _backing) = encode_conditions(&[destination], &[]).unwrap();
+            let mut permit = FWPM_FILTER0 {
+                numFilterConditions: 1,
+                filterCondition: conditions.as_mut_ptr(),
+                action: FWPM_ACTION0 {
+                    r#type: FWP_ACTION_PERMIT,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            assert!(is_destination_only_permit(&permit));
+            permit.numFilterConditions = 2;
+            assert!(!is_destination_only_permit(&permit));
+            permit.numFilterConditions = 1;
+            permit.action.r#type = FWP_ACTION_BLOCK;
+            assert!(!is_destination_only_permit(&permit));
+        }
+    }
+
+    #[test]
+    fn automatic_lan_rules_require_exact_interface_and_compartment_fields() {
+        for prefix in ["192.0.2.0/24", "fd00::/64"] {
+            let scope = LanScope {
+                prefix: prefix.parse().unwrap(),
+                luid: 17,
+                index: 42,
+                compartment: 1,
+            };
+            let bypasses = Bypasses {
+                explicit: vec![],
+                lan: vec![scope],
+                automatic_lan: true,
+            };
+            let rules = bypass_rules(&bypasses).unwrap();
+            assert_eq!(rules.len(), 6);
+            for rule in rules {
+                let (mut actual, _backing) = encode_conditions(&rule.conditions, &[]).unwrap();
+                let native = FWPM_FILTER0 {
+                    numFilterConditions: actual.len() as u32,
+                    filterCondition: actual.as_mut_ptr(),
+                    ..Default::default()
+                };
+                assert!(
+                    matches!(filter_role(&native, rule.layer, false), Ok(FilterRole::Lan(value, _)) if value == scope)
+                );
+                let index = actual[2];
+                actual[2].fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+                assert!(filter_role(&native, rule.layer, false).is_err());
+                actual[2] = index;
+                actual[3].fieldKey = FWPM_CONDITION_IP_REMOTE_PORT;
+                assert!(filter_role(&native, rule.layer, false).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_lan_intent_is_distinct_from_legacy_merged_bypasses() {
+        assert_eq!(read_lan_description(ptr::null()).unwrap(), None);
+        assert_eq!(read_lan_description([0u16].as_ptr()).unwrap(), None);
+        for automatic in [false, true] {
+            let description = lan_description(automatic);
+            let typed = super::super::wide(description);
+            assert_eq!(
+                read_lan_description(typed.as_ptr()).unwrap(),
+                Some(automatic)
+            );
+            let foreign = super::super::wide(format!("{description} extra"));
+            assert!(read_lan_description(foreign.as_ptr()).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_lan_migration_only_keeps_the_verified_overlap() {
+        let legacy = ["192.0.2.128/25", "203.0.113.0/24"].map(|net| net.parse().unwrap());
+        let scopes = ["192.0.2.0/24", "198.51.100.0/24"].map(|prefix| LanScope {
+            prefix: prefix.parse().unwrap(),
+            luid: 17,
+            index: 42,
+            compartment: 1,
+        });
+        assert_eq!(
+            restricted_legacy_lan(&legacy, &scopes),
+            vec![LanScope {
+                prefix: legacy[0],
+                ..scopes[0]
+            }],
+        );
+    }
+
+    #[test]
+    fn recovery_requires_the_exact_udp_endpoint_rule() {
+        for address in ["192.0.2.42", "2001:db8::42"] {
+            let peer = SocketAddr::new(address.parse().unwrap(), 51820);
+            let specs = [
+                Condition::Remote(peer.ip().into()),
+                Condition::Protocol(17),
+                Condition::Port(FWPM_CONDITION_IP_REMOTE_PORT, peer.port()),
+            ];
+            let (expected, _expected_backing) = encode_conditions(&specs, &[]).unwrap();
+            let (mut actual, _actual_backing) = encode_conditions(&specs, &[]).unwrap();
+            actual.reverse();
+            let rule = FWPM_FILTER0 {
+                numFilterConditions: actual.len() as u32,
+                filterCondition: actual.as_mut_ptr(),
+                ..Default::default()
+            };
+            assert!(matches_peer_conditions(&rule, &expected));
+            actual[0].conditionValue.Anonymous.uint16 = 51821;
+            assert!(!matches_peer_conditions(&rule, &expected));
+            actual[0] = actual[1];
+            assert!(!matches_peer_conditions(&rule, &expected));
+        }
+    }
 
     #[test]
     fn foreign_hard_permits_and_callouts_at_equal_priority_are_conflicts() {

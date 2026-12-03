@@ -18,12 +18,16 @@ use std::{
 const TICK_INTERVAL_MS: u64 = 100;
 
 /// Runs only on the engine owner thread. Frames and responses include the
-/// existing four-byte dispatcher length prefix. Implementations must keep all
-/// callbacks bounded: synchronous handling/writing cannot be preempted by ticks.
+/// existing four-byte dispatcher length prefix. Request and tick callbacks
+/// must stay bounded: synchronous handling/writing cannot be preempted by ticks.
 pub trait Handler {
     fn handle(&mut self, frame: &[u8]) -> io::Result<Vec<u8>>;
     fn tick(&mut self, now_ms: u64) -> io::Result<()>;
     fn shutdown(&mut self) -> io::Result<()>;
+    /// Cleanup after the control channel can no longer receive requests.
+    fn finish_shutdown(&mut self) -> io::Result<()> {
+        self.shutdown()
+    }
 }
 
 pub enum ChannelEvent {
@@ -66,7 +70,7 @@ impl ChannelWait for ReceiverWait {
 /// the engine process after return: on handler/tick/write failure the detached
 /// reader can remain blocked in Read until process exit. Joining it here could
 /// hang cleanup forever. No per-probe thread is created, and no handler/native
-/// state moves into the pump. Spawn failure also invokes shutdown.
+/// state moves into the pump. Spawn failure also invokes final cleanup.
 pub fn run_engine_channel<R: Read + Send + 'static>(
     reader: R,
     writer: &mut impl Write,
@@ -98,7 +102,7 @@ pub fn run_engine_channel<R: Read + Send + 'static>(
     match spawned {
         Ok(reader_thread) => drop(reader_thread),
         Err(error) => {
-            let _ = handler.shutdown();
+            let _ = handler.finish_shutdown();
             return Err(error);
         }
     }
@@ -124,8 +128,8 @@ pub fn run_receiver(
 }
 
 /// Tick immediately, then on a 100ms timer checked between every queued frame.
-/// Sustained input cannot bypass the timer. All ordinary exit paths invoke
-/// shutdown exactly once; its error is returned only if no earlier error exists.
+/// Sustained input cannot bypass the timer. Exit paths invoke final cleanup
+/// once. Its error is returned only if no earlier error exists.
 pub fn run_with_wait(
     wait: &mut impl ChannelWait,
     writer: &mut impl Write,
@@ -164,6 +168,6 @@ pub fn run_with_wait(
             }
         }
     })();
-    let cleanup = handler.shutdown();
+    let cleanup = handler.finish_shutdown();
     result.and(cleanup)
 }

@@ -306,7 +306,7 @@ fn encode_address(address: IpAddr, index: u32) -> SOCKADDR_INET {
         },
     }
 }
-fn decode_address(raw: &SOCKADDR_INET, index: u32) -> io::Result<IpAddr> {
+pub(super) fn decode_address(raw: &SOCKADDR_INET, index: u32) -> io::Result<IpAddr> {
     match unsafe { raw.si_family } {
         AF_INET => {
             let r = unsafe { raw.Ipv4 };

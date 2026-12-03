@@ -33,6 +33,15 @@ $source = Join-Path $work "wireguard-windows"
 $amneziaSource = Join-Path $work "amneziawg-windows"
 $archive = Join-Path $work "wireguard-nt.zip"
 $expanded = Join-Path $work "wireguard-nt"
+$embeddedFirewallPatch = Join-Path $root "patches/windows-embedded-firewall-permit.patch"
+
+function Apply-EmbeddedFirewallPatch([string]$SourceDirectory) {
+    # The pinned checkouts use different line endings. Both contain the same
+    # blanket service permit. It must defer to the host firewall when the
+    # vendor's block-untunneled policy is off.
+    git -C $SourceDirectory -c core.whitespace=cr-at-eol apply --ignore-space-change $embeddedFirewallPatch
+    if ($LASTEXITCODE -ne 0) { throw "Pinned embedded tunnel firewall patch no longer applies" }
+}
 
 if (Test-Path $work) {
     Remove-Item -Recurse -Force $work
@@ -44,6 +53,7 @@ git init $source
 git -C $source remote add origin https://github.com/WireGuard/wireguard-windows.git
 git -C $source fetch --depth 1 origin $WireGuardWindowsCommit
 git -C $source checkout --detach FETCH_HEAD
+Apply-EmbeddedFirewallPatch $source
 $downloadPatch = Join-Path $root "patches/wireguard-windows-toolchain-download.patch"
 git -C $source apply --check --unidiff-zero $downloadPatch
 if ($LASTEXITCODE -ne 0) { throw "Pinned WireGuard download patch no longer applies" }
@@ -68,6 +78,7 @@ git init $amneziaSource
 git -C $amneziaSource remote add origin https://github.com/amnezia-vpn/amneziawg-windows.git
 git -C $amneziaSource fetch --depth 1 origin $AmneziaWgWindowsCommit
 git -C $amneziaSource checkout --detach FETCH_HEAD
+Apply-EmbeddedFirewallPatch $amneziaSource
 $amneziaBuild = Join-Path $amneziaSource "build.cmd"
 $amneziaBuildText = Get-Content -LiteralPath $amneziaBuild -Raw
 $amneziaBuildOriginal = $amneziaBuildText

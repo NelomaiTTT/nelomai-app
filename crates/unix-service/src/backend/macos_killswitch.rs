@@ -5,7 +5,7 @@ mod native;
 mod tests;
 
 use self::native::{interface_index, Native, Reference};
-use crate::member_network::journal::ScopedJournal;
+use crate::member_network::{journal::ScopedJournal, macos::MacSplitBypasses, policy::LanBypass};
 use defguard_wireguard_rs::peer::Peer;
 use ipnet::IpNet;
 use nelomai_client_tunnel::{
@@ -14,16 +14,18 @@ use nelomai_client_tunnel::{
 use nelomai_contracts::{RuntimeSlot, PANEL_BACKUP_ADDRESS};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fmt::Write,
     fs::{self, File},
     io::{self, Read},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     os::unix::fs::DirBuilderExt,
     path::Path,
 };
 
 const ANCHOR: &str = "com.apple/000.nelomai-killswitch";
 const MAX_BYPASSES: usize = 32_768;
+const MAX_LAN_BYPASSES: usize = 512;
 const MAX_PEERS: usize = 64;
 const JOURNAL: &str = "macos-pf.json";
 
@@ -31,6 +33,16 @@ pub(crate) struct Guard {
     file: ScopedJournal<Record>,
     boot: String,
     broker_uid: u32,
+}
+
+#[derive(Clone, Copy)]
+enum ProjectionChange<'a> {
+    Apply,
+    Replace(&'a Projection),
+    RetireLinks {
+        previous: &'a Projection,
+        keep_active: bool,
+    },
 }
 
 impl Guard {
@@ -62,7 +74,7 @@ impl Guard {
         let Some(record) = self.read()? else {
             return Ok(false);
         };
-        if !record.current.rules.is_empty() || !matches!(record.reference, RefOwnership::None) {
+        if record.has_rules_or_reference() {
             return Ok(true);
         }
         // An interrupted write-ahead intent alone did not establish protection.
@@ -71,9 +83,44 @@ impl Guard {
         Ok(!actual.is_empty())
     }
 
+    pub(crate) fn blocks_forward_nat(&self) -> io::Result<bool> {
+        self.blocks_forward_nat_with(|| Native::new().inspect_anchor())
+    }
+
+    fn blocks_forward_nat_with(
+        &self,
+        inspect_anchor: impl FnOnce() -> io::Result<Vec<String>>,
+    ) -> io::Result<bool> {
+        if self
+            .read()?
+            .is_some_and(|record| record.has_rules_or_reference())
+        {
+            return Ok(true);
+        }
+        // A missing journal does not prove that the private PF anchor is empty.
+        Ok(!inspect_anchor()?.is_empty())
+    }
+
     pub(crate) fn status(&mut self) -> io::Result<KillSwitchState> {
         let native = Native::new();
-        let actual = native.inspect_anchor()?;
+        self.status_with(
+            || native.inspect_anchor(),
+            |links| native.check_link_incarnations(links),
+            || native.verify_environment(),
+            |reference| native.verify_enabled_reference(reference),
+            Self::retain_blocked,
+        )
+    }
+
+    fn status_with(
+        &mut self,
+        inspect_anchor: impl Fn() -> io::Result<Vec<String>>,
+        check_link_incarnations: impl FnOnce(&[Link]) -> io::Result<bool>,
+        verify_environment: impl FnOnce() -> io::Result<()>,
+        verify_enabled_reference: impl FnOnce(&RefOwnership) -> io::Result<()>,
+        retire_blocked: impl FnOnce(&mut Self) -> io::Result<()>,
+    ) -> io::Result<KillSwitchState> {
+        let actual = inspect_anchor()?;
         let Some(record) = self.read()? else {
             return if actual.is_empty() {
                 Ok(KillSwitchState::Off)
@@ -82,54 +129,261 @@ impl Guard {
             };
         };
         let projection = record.match_projection(&actual)?;
-        let reference = native.resolve_reference(&record.reference)?;
-        if let Some(projection) = projection {
-            native.check_link_incarnations(&projection.links)?;
-            native.verify_enforcement(reference)?;
-        } else {
+        let Some(projection) = projection else {
             return Ok(KillSwitchState::Off);
-        }
+        };
+        let has_live_link = check_link_incarnations(&projection.links)?;
+        let retired;
+        let (record, projection) = if !has_live_link && projection.needs_blocked_retirement() {
+            retire_blocked(self)?;
+            retired = self.read()?.ok_or_else(conflict)?;
+            if retired.pending.is_some()
+                || retired.current.rules.is_empty()
+                || retired.current.needs_blocked_retirement()
+            {
+                return Err(conflict());
+            }
+            (&retired, &retired.current)
+        } else {
+            (&record, projection)
+        };
+        native::verify_enforcement_with(
+            &projection.rules,
+            verify_environment,
+            inspect_anchor,
+            || verify_enabled_reference(&record.reference),
+        )?;
         Ok(KillSwitchState::Enforced)
     }
 
     pub(crate) fn apply(&mut self, policy: &PeerPolicy, links: &[(&str, u32)]) -> io::Result<()> {
-        self.apply_projection(policy, links, None)
+        self.apply_projection(policy, links, ProjectionChange::Apply)
+    }
+
+    pub(crate) fn replace_live_split(
+        &mut self,
+        policy: &PeerPolicy,
+        link: (&str, u32),
+    ) -> io::Result<()> {
+        let native = Native::new();
+        let record = self.read()?.ok_or_else(conflict)?;
+        let actual = native.inspect_anchor()?;
+        let previous = record.match_projection(&actual)?.ok_or_else(conflict)?;
+        // A live split change may replace a confirmed projection. It cannot
+        // recreate a lost PF reference or adopt an unrelated anchor.
+        self.apply_projection(policy, &[link], ProjectionChange::Replace(previous))
+    }
+
+    pub(crate) fn retain_blocked(&mut self) -> io::Result<()> {
+        self.retire_permissions(|_| false, None, false).map(drop)
+    }
+
+    pub(crate) fn revalidate_active_lan(&mut self) -> io::Result<()> {
+        use crate::member_network::macos::{check_assigned_lan_routes, NativeMacCommands};
+
+        self.revalidate_active_lan_with(
+            || Native::new().inspect_anchor(),
+            |lan| check_assigned_lan_routes(&mut NativeMacCommands, lan),
+            |guard, policy, previous| {
+                let links: Vec<_> = previous
+                    .links
+                    .iter()
+                    .map(|link| (link.name.as_str(), link.index))
+                    .collect();
+                guard.apply_projection(policy, &links, ProjectionChange::Replace(previous))
+            },
+        )
+    }
+
+    fn revalidate_active_lan_with(
+        &mut self,
+        inspect_anchor: impl FnOnce() -> io::Result<Vec<String>>,
+        read_lan_routes: impl FnOnce(&[LanBypass]) -> (Vec<LanBypass>, Vec<LanBypass>),
+        replace: impl FnOnce(&mut Self, &PeerPolicy, &Projection) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let Some(record) = self.read()? else {
+            return Ok(());
+        };
+        let previous = if let Some(pending) = &record.pending {
+            let Some(current_policy) = record.current.active_lan_policy() else {
+                return Ok(());
+            };
+            let Some(pending_policy) = pending.active_lan_policy() else {
+                return Ok(());
+            };
+            // Only recover an interrupted LAN readback. A different scope
+            // belongs to the live split or retirement operation that began it.
+            if record.current.links != pending.links
+                || current_policy.peers != pending_policy.peers
+                || current_policy.bypass != pending_policy.bypass
+                || current_policy.requested_lan() != pending_policy.requested_lan()
+            {
+                return Ok(());
+            }
+            let actual = inspect_anchor()?;
+            let Some(previous) = record.match_projection(&actual)? else {
+                return Ok(());
+            };
+            previous
+        } else {
+            &record.current
+        };
+        let Some(policy) = previous.active_lan_policy() else {
+            return Ok(());
+        };
+        let (verified, conflicts) = read_lan_routes(policy.requested_lan());
+        let mut updated = policy.clone();
+        updated.replace_lan_proof(verified, conflicts);
+        if record.pending.is_some() || updated != *policy {
+            replace(self, &updated, previous)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn retire_member(
+        &mut self,
+        interface: Option<u32>,
+        peer: Option<SocketAddr>,
+    ) -> io::Result<bool> {
+        self.retire_permissions(|link| Some(link.index) != interface, peer, true)
+    }
+
+    pub(crate) fn confirm_enforcement(&mut self) -> io::Result<()> {
+        match self.status()? {
+            KillSwitchState::Enforced => Ok(()),
+            KillSwitchState::Off => Err(conflict()),
+        }
+    }
+
+    fn retire_permissions(
+        &mut self,
+        keep_link: impl Fn(&Link) -> bool,
+        peer: Option<SocketAddr>,
+        keep_active: bool,
+    ) -> io::Result<bool> {
+        let native = Native::new();
+        let actual = native.inspect_anchor()?;
+        let Some(record) = self.read()? else {
+            return if actual.is_empty() {
+                Ok(false)
+            } else {
+                Err(conflict())
+            };
+        };
+        let Some(previous) = record.match_projection(&actual)? else {
+            return if keep_active && self.has_claim()? {
+                Err(conflict())
+            } else {
+                Ok(false)
+            };
+        };
+        if keep_active {
+            native.verify_enforcement(&record.reference, &previous.rules)?;
+        }
+        let links = previous
+            .links
+            .iter()
+            .filter(|link| keep_link(link))
+            .map(|link| (link.name.as_str(), link.index))
+            .collect::<Vec<_>>();
+        let mut policy = previous.recovery_policy()?;
+        if links.is_empty()
+            || previous
+                .rules
+                .iter()
+                .any(|rule| rule.contains(" route-to "))
+        {
+            // PF's interface network test can survive a gateway change within
+            // the same prefix. Retained enforcement never grants this bypass.
+            policy.clear_lan();
+        }
+        if let Some(peer) = peer {
+            policy.peers.retain(|entry| *entry != peer);
+        }
+        if links.len() == previous.links.len() && previous.policy.as_ref() == Some(&policy) {
+            return Ok(true);
+        }
+        self.apply_projection(
+            &policy,
+            &links,
+            ProjectionChange::RetireLinks {
+                previous,
+                keep_active,
+            },
+        )?;
+        Ok(true)
     }
 
     fn apply_projection(
         &mut self,
         policy: &PeerPolicy,
         links: &[(&str, u32)],
-        replacing: Option<&Projection>,
+        change: ProjectionChange<'_>,
     ) -> io::Result<()> {
+        let mut policy = policy.clone();
+        if links.is_empty() {
+            policy.clear_lan();
+        }
         policy.validate()?;
         let native = Native::new();
         let actual = native.inspect_anchor()?;
         let mut record = match self.read()? {
             Some(record) => record,
-            None if actual.is_empty() && replacing.is_none() => Record::new(&self.boot)?,
+            None if actual.is_empty() && matches!(change, ProjectionChange::Apply) => {
+                Record::new(&self.boot)?
+            }
             None => return Err(conflict()),
         };
         let previous = record
             .match_projection(&actual)?
             .cloned()
             .unwrap_or_default();
-        if let Some(expected) = replacing {
+        if let ProjectionChange::Replace(expected)
+        | ProjectionChange::RetireLinks {
+            previous: expected, ..
+        } = change
+        {
             if &previous != expected {
                 return Err(conflict());
             }
-            native.verify_enforcement(native.resolve_reference(&record.reference)?)?;
         }
-        native.verify_environment()?;
+        match change {
+            ProjectionChange::Apply => native.verify_environment()?,
+            ProjectionChange::Replace(_) => {
+                native.verify_enforcement(&record.reference, &previous.rules)?;
+            }
+            ProjectionChange::RetireLinks { .. } => (),
+        }
+        let retiring_links = matches!(change, ProjectionChange::RetireLinks { .. });
+        if !retiring_links {
+            let (verified, conflicts) = crate::member_network::macos::check_assigned_lan_routes(
+                &mut crate::member_network::macos::NativeMacCommands,
+                policy.requested_lan(),
+            );
+            policy.replace_lan_proof(verified, conflicts);
+            policy.validate()?;
+        }
         let links = native.links(links)?;
-        let body = render(policy, &links, self.broker_uid, &record.label);
+        if let ProjectionChange::Replace(expected) = change {
+            if links != expected.links {
+                return Err(conflict());
+            }
+        }
+        let body = render(&policy, &links, self.broker_uid, &record.label);
         let expected = native.dry_run(&body)?;
         if expected.is_empty() || !owned_rules(&expected, &record.label) {
             return Err(invalid());
         }
+        // Stop may shrink a proven owned anchor even when the surrounding
+        // environment would refuse a fresh Arm. The new rules must be an
+        // ordered subset of the rules read back from that anchor.
+        if retiring_links && !rule_subset(&expected, &actual) {
+            return Err(conflict());
+        }
         let next = Projection {
             rules: expected,
             links,
+            policy: Some(policy),
         };
         if actual != next.rules {
             record.current = previous.clone();
@@ -149,22 +403,33 @@ impl Guard {
             record.pending = None;
             self.file.save_state(&record)?;
         }
+        if let ProjectionChange::RetireLinks { keep_active, .. } = change {
+            if keep_active {
+                native.verify_enforcement(&record.reference, &record.current.rules)?;
+            }
+            return Ok(());
+        }
 
         let reference = match native.resolve_reference(&record.reference)? {
             Some(reference) => reference,
-            None if replacing.is_some() => return Err(conflict()),
-            None => {
-                let pending = native.prepare_reference()?;
-                record.reference = RefOwnership::Acquiring(pending.clone());
-                self.file.save_state(&record)?;
-                let reference = native.acquire_reference(&pending)?;
-                record.reference = RefOwnership::Owned(reference.clone());
-                self.file.save_state(&record)?;
-                reference
-            }
+            None => match change {
+                ProjectionChange::RetireLinks { .. } => {
+                    unreachable!("retirement preserves the reference")
+                }
+                ProjectionChange::Replace(_) => return Err(conflict()),
+                ProjectionChange::Apply => {
+                    let pending = native.prepare_reference()?;
+                    record.reference = RefOwnership::Acquiring(pending.clone());
+                    self.file.save_state(&record)?;
+                    let reference = native.acquire_reference(&pending)?;
+                    record.reference = RefOwnership::Owned(reference.clone());
+                    self.file.save_state(&record)?;
+                    reference
+                }
+            },
         };
-        native.verify_enforcement(Some(reference))?;
-        native.check_links(&record.current.links)
+        native.check_links(&record.current.links)?;
+        native.verify_enforcement(&RefOwnership::Owned(reference), &record.current.rules)
     }
 
     pub(crate) fn release(&mut self) -> io::Result<()> {
@@ -216,22 +481,10 @@ impl Guard {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
         }
-        let peers = previous
-            .rules
-            .iter()
-            .filter(|rule| rule.contains(" proto udp ") && rule.contains(" user "))
-            .map(|rule| recovery_peer(rule).ok_or_else(conflict))
-            .collect::<Result<Vec<_>, _>>()?;
-        use crate::member_network::macos::{MacNetwork, NativeMacCommands};
-        let bypass = MacNetwork {
-            commands: NativeMacCommands,
-        }
-        .resolve_blocked_split(options)?;
-        self.apply_projection(
-            &PeerPolicy::from_endpoints(peers, bypass),
-            &[],
-            Some(previous),
-        )?;
+        let mut policy = previous.recovery_policy()?;
+        policy.bypass = explicit_bypasses(options)?;
+        policy.clear_lan();
+        self.apply_projection(&policy, &[], ProjectionChange::Replace(previous))?;
         Ok(KillSwitchState::Enforced)
     }
 
@@ -244,6 +497,11 @@ impl Guard {
         }
         Ok((record.boot.eq_ignore_ascii_case(&self.boot) && record.has_claim()).then_some(record))
     }
+}
+
+fn explicit_bypasses(options: &DesktopTunnelOptions) -> io::Result<Vec<IpNet>> {
+    let plan = Ipv4RoutePlan::from_options(options).map_err(|_| invalid())?;
+    Ok(plan.excluded_networks.into_iter().map(IpNet::V4).collect())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -314,9 +572,11 @@ impl Record {
     }
 
     fn has_claim(&self) -> bool {
-        !self.current.rules.is_empty()
-            || self.pending.is_some()
-            || !matches!(self.reference, RefOwnership::None)
+        self.has_rules_or_reference() || self.pending.is_some()
+    }
+
+    fn has_rules_or_reference(&self) -> bool {
+        !self.current.rules.is_empty() || !matches!(self.reference, RefOwnership::None)
     }
 
     fn match_projection(&self, actual: &[String]) -> io::Result<Option<&Projection>> {
@@ -342,32 +602,115 @@ impl Record {
 struct Projection {
     rules: Vec<String>,
     links: Vec<Link>,
+    #[serde(default)]
+    policy: Option<PeerPolicy>,
 }
 
 impl Projection {
+    fn active_lan_policy(&self) -> Option<&PeerPolicy> {
+        self.policy
+            .as_ref()
+            .filter(|policy| !self.links.is_empty() && !policy.requested_lan().is_empty())
+    }
+
     fn valid(&self, label: &str) -> bool {
         owned_rules(&self.rules, label)
             && self.links.len() <= 2
+            && self
+                .policy
+                .as_ref()
+                .is_none_or(|policy| policy.validate().is_ok())
             && (!self.rules.is_empty() || self.links.is_empty())
             && self.links.iter().all(Link::valid)
+    }
+
+    fn recovery_policy(&self) -> io::Result<PeerPolicy> {
+        if let Some(policy) = &self.policy {
+            return Ok(policy.clone());
+        }
+        // Legacy automatic LAN discovery rejected host prefixes. Wider
+        // passes need a fresh split policy to establish their provenance.
+        let peers = self
+            .rules
+            .iter()
+            .filter(|rule| rule.contains(" proto udp ") && rule.contains(" user "))
+            .map(|rule| recovery_peer(rule).ok_or_else(conflict))
+            .collect::<Result<Vec<_>, _>>()?;
+        let explicit = self
+            .rules
+            .iter()
+            .filter_map(|rule| recovery_explicit_host(rule))
+            .collect();
+        Ok(PeerPolicy::from_endpoints(peers, explicit))
+    }
+
+    fn needs_blocked_retirement(&self) -> bool {
+        !self.links.is_empty()
+            || self.policy.as_ref().is_none_or(|policy| {
+                !policy.lan_bypasses.is_empty() || !policy.lan_route_conflicts.is_empty()
+            })
     }
 }
 
 fn owned_rules(rules: &[String], label: &str) -> bool {
     rules.is_empty()
-        || (rules.len() <= MAX_BYPASSES + MAX_PEERS + 32
+        || (rules.len() <= MAX_BYPASSES + MAX_LAN_BYPASSES * 3 + MAX_PEERS + 32
             && rules[..rules.len() - 1].iter().all(|rule| {
                 rule.len() <= 512
                     && rule.is_ascii()
-                    && rule.starts_with("pass out quick ")
+                    && (rule.starts_with("pass out quick ")
+                        || lan_classifier(rule, label)
+                        || lan_conflict_rule(rule, label))
                     && !rule.contains(char::is_control)
             })
             && rules.last() == Some(&format!("block drop out quick all label \"{label}\"")))
 }
 
+fn lan_classifier(rule: &str, label: &str) -> bool {
+    let fields = rule.split_whitespace().collect::<Vec<_>>();
+    let ["pass", "out", "on", interface, family, "from", "any", "to", network, "no", "state", "tag", tag] =
+        fields.as_slice()
+    else {
+        return false;
+    };
+    valid_lan_interface(interface)
+        && matches!(*family, "inet" | "inet6")
+        && *network == format!("({interface}:network)")
+        && *tag == label
+}
+
+fn valid_lan_interface(interface: &str) -> bool {
+    crate::forward_nat::valid_name(interface)
+        && crate::member_network::macos::physical_interface(interface)
+}
+
+fn lan_conflict_rule(rule: &str, label: &str) -> bool {
+    let fields = rule.split_whitespace().collect::<Vec<_>>();
+    let ["block", "drop", "out", "quick", "on", interface, af, "from", "any", "to", destination, "label", quoted] =
+        fields.as_slice()
+    else {
+        return false;
+    };
+    valid_lan_interface(interface)
+        && *quoted == format!("\"{label}\"")
+        && (destination
+            .parse::<IpNet>()
+            .map(|net| net.addr())
+            .or_else(|_| destination.parse::<IpAddr>()))
+        .is_ok_and(|addr| *af == family(addr))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PeerPolicy {
     peers: Vec<SocketAddr>,
-    pub(crate) bypass: Vec<IpNet>,
+    bypass: Vec<IpNet>,
+    #[serde(default)]
+    lan_bypasses: Vec<LanBypass>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lan_route_conflicts: Vec<LanBypass>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lan_requested: Vec<LanBypass>,
 }
 
 fn recovery_peer(rule: &str) -> Option<SocketAddr> {
@@ -381,24 +724,25 @@ fn recovery_peer(rule: &str) -> Option<SocketAddr> {
     (*ip_family == family(address)).then_some(SocketAddr::new(address, port.parse().ok()?))
 }
 
+fn recovery_explicit_host(rule: &str) -> Option<IpNet> {
+    let address = rule
+        .strip_prefix("pass out quick inet from any to ")?
+        .strip_suffix(" no state")?
+        .parse::<Ipv4Addr>()
+        .ok()?;
+    Some(IpNet::from(IpAddr::V4(address)))
+}
+
 impl PeerPolicy {
     pub(crate) fn from_route_options(
         options: &DesktopTunnelOptions,
         peers: &[Peer],
     ) -> io::Result<Self> {
-        let routes = Ipv4RoutePlan::from_options(options).map_err(|_| invalid())?;
         let peers = peers
             .iter()
             .map(|peer| peer.endpoint.ok_or_else(invalid))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self::from_endpoints(
-            peers,
-            routes
-                .excluded_networks
-                .into_iter()
-                .map(IpNet::V4)
-                .collect(),
-        ))
+        Ok(Self::from_endpoints(peers, explicit_bypasses(options)?))
     }
 
     pub(crate) fn from_endpoints(mut peers: Vec<SocketAddr>, mut bypass: Vec<IpNet>) -> Self {
@@ -406,14 +750,97 @@ impl PeerPolicy {
         peers.dedup();
         bypass.sort_unstable();
         bypass.dedup();
-        Self { peers, bypass }
+        Self {
+            peers,
+            bypass,
+            lan_bypasses: Vec::new(),
+            lan_route_conflicts: Vec::new(),
+            lan_requested: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_lan_bypasses(mut self, mut lan: Vec<LanBypass>) -> Self {
+        lan.sort_unstable();
+        lan.dedup();
+        lan.truncate(MAX_LAN_BYPASSES);
+        self.lan_bypasses = lan;
+        self
+    }
+
+    pub(crate) fn set_bypasses(&mut self, mut bypasses: MacSplitBypasses) {
+        self.bypass = bypasses.explicit;
+        bypasses.lan.truncate(MAX_LAN_BYPASSES);
+        self.lan_bypasses = bypasses.lan;
+        self.lan_route_conflicts.clear();
+        self.lan_requested.clear();
+    }
+
+    fn clear_lan(&mut self) {
+        self.lan_bypasses.clear();
+        self.lan_route_conflicts.clear();
+        self.lan_requested.clear();
+    }
+
+    fn requested_lan(&self) -> &[LanBypass] {
+        if self.lan_requested.is_empty() {
+            &self.lan_bypasses
+        } else {
+            &self.lan_requested
+        }
+    }
+
+    fn replace_lan_proof(&mut self, mut verified: Vec<LanBypass>, mut conflicts: Vec<LanBypass>) {
+        if conflicts.len() > MAX_LAN_BYPASSES {
+            // Drop affected permits atomically. Truncating the fence list
+            // would leave matching gateway traffic in a surviving exception.
+            verified.retain(|lan| {
+                !conflicts.iter().any(|route| {
+                    route.ifindex == lan.ifindex
+                        && (lan.network.contains(&route.network)
+                            || route.network.contains(&lan.network))
+                })
+            });
+            conflicts.clear();
+        }
+        // A failed census closes the affected permissions, while a later
+        // successful read can still prove the previously requested LAN.
+        let requested = self.requested_lan();
+        self.lan_requested = if requested == verified {
+            Vec::new()
+        } else {
+            requested.to_vec()
+        };
+        self.lan_bypasses = verified;
+        self.lan_route_conflicts = conflicts;
     }
 
     fn validate(&self) -> io::Result<()> {
         if self.peers.is_empty()
             || self.peers.len() > MAX_PEERS
             || self.bypass.len() > MAX_BYPASSES
+            || self.lan_bypasses.len() > MAX_LAN_BYPASSES
+            || self.lan_route_conflicts.len() > MAX_LAN_BYPASSES
+            || self.lan_requested.len() > MAX_LAN_BYPASSES
             || self.bypass.iter().any(|net| *net != net.trunc())
+            || self.requested_lan().iter().any(|lan| {
+                !valid_lan_interface(&lan.interface)
+                    || lan.ifindex == 0
+                    || lan.network != lan.network.trunc()
+                    || lan.network.prefix_len() == 0
+                    || lan.network.prefix_len() == lan.network.max_prefix_len()
+            })
+            || self
+                .lan_bypasses
+                .iter()
+                .any(|lan| !self.requested_lan().contains(lan))
+            || self.lan_route_conflicts.iter().any(|route| {
+                route.network != route.network.trunc()
+                    || !self.lan_bypasses.iter().any(|lan| {
+                        lan.interface == route.interface
+                            && lan.ifindex == route.ifindex
+                            && lan.network.contains(&route.network)
+                    })
+            })
             || self.peers.iter().any(|peer| {
                 let ip = peer.ip();
                 peer.port() == 0
@@ -501,6 +928,35 @@ fn render(policy: &PeerPolicy, links: &[Link], uid: u32, label: &str) -> String 
         let family = family(net.addr());
         pass(format_args!("{family} from any to {net} no state"));
     }
+    let active = !links.is_empty();
+    for route in policy.lan_route_conflicts.iter().filter(|_| active) {
+        let interface = &route.interface;
+        let network = route.network;
+        let family = family(network.addr());
+        writeln!(
+            rules,
+            "block drop out quick on {interface} {family} from any to {network} label \"{label}\""
+        )
+        .expect("write string");
+    }
+    let mut classified = BTreeSet::new();
+    for lan in policy.lan_bypasses.iter().filter(|_| active) {
+        let interface = &lan.interface;
+        let network = lan.network;
+        let family = family(network.addr());
+        if classified.insert((interface, family)) {
+            // The tag matches the current interface network. The following
+            // pass also requires the proven prefix and keeps the FIB next hop.
+            writeln!(rules,
+                "pass out on {interface} {family} from any to ({interface}:network) no state tag {label}"
+            ).expect("write string");
+        }
+        writeln!(
+            rules,
+            "pass out quick on {interface} {family} from any to {network} no state tagged {label}"
+        )
+        .expect("write string");
+    }
     writeln!(rules, "block drop out quick all label \"{label}\"").expect("write string");
     rules
 }
@@ -511,6 +967,13 @@ fn family(address: IpAddr) -> &'static str {
     } else {
         "inet6"
     }
+}
+
+fn rule_subset(narrowed: &[String], current: &[String]) -> bool {
+    let mut existing = current.iter();
+    narrowed
+        .iter()
+        .all(|rule| existing.any(|entry| entry == rule))
 }
 
 fn safe_states(output: &str) -> bool {

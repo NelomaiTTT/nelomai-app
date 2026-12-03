@@ -210,9 +210,10 @@ impl<N: NetworkSystem> NetworkSystem for DiagnosticNetwork<N> {
         &mut self,
         present: &[&RouteValue],
         target: &[&RouteValue],
+        observe_lost: &mut dyn FnMut(&RouteValue),
     ) -> io::Result<()> {
         self.0
-            .check_main_routes(present, target)
+            .check_main_routes(present, target, observe_lost)
             .map_err(|error| context(Stage::Network, error))
     }
 
@@ -279,6 +280,18 @@ impl<N: NetworkSystem> NetworkSystem for DiagnosticNetwork<N> {
         }
         Ok(values)
     }
+    fn read_many_observed(
+        &mut self,
+        keys: &[ResourceKey],
+        observe: &mut dyn FnMut(&ResourceKey, Option<NetworkValue>),
+    ) -> io::Result<()> {
+        for group in keys.chunk_by(|a, b| resource_stage(a, false) == resource_stage(b, false)) {
+            self.0
+                .read_many_observed(group, observe)
+                .map_err(|error| context(resource_stage(&group[0], false), error))?;
+        }
+        Ok(())
+    }
     fn compare_exchange(
         &mut self,
         key: &ResourceKey,
@@ -298,7 +311,18 @@ impl<N: NetworkSystem> NetworkSystem for DiagnosticNetwork<N> {
     ) -> Result<(), RouteRefreshError> {
         self.0
             .compare_exchange_prepared(key, before, after, prepare)
-            .map_err(|e| e.map_io_error(|e| context(resource_stage(key, true), e)))
+            .map_err(|e| {
+                e.map_io_error(|error| {
+                    if error
+                        .get_ref()
+                        .is_some_and(|source| source.is::<NetworkPreconditionChanged>())
+                    {
+                        error
+                    } else {
+                        context(resource_stage(key, true), error)
+                    }
+                })
+            })
     }
 }
 impl<N: PhysicalPolicyProvider> PhysicalPolicyProvider for DiagnosticNetwork<N> {

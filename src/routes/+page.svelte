@@ -119,8 +119,10 @@
   let selectedLayer = $state<Layer>("stray");
   let ticConnectionMode = $state<TicConnectionMode>("dynamic");
   let routeMode = $state<RouteMode>("standalone");
-  let busy = $state(false);
+  let pageBusy = $state(false);
   let connectionActionState = $state(initialConnectionActionState());
+  let busy = $derived(pageBusy || connectionActionState.startBusy || connectionActionState.cancelBusy);
+  let connectionObservationRevision = 0;
   let probeBusy = $state(false);
   let availableCandidates = $state(0);
   let connection = $state<Connection | null>(null);
@@ -218,8 +220,23 @@
   let appPreferences = $state<AppPreferences | null>(null);
   let preferencesLoaded = $state(false);
   let killSwitch = $state<KillSwitchStatus | null>(null);
-  let killSwitchBusy = $state(false);
+  let killSwitchMutation = $state<"setting" | "confirmed-disable" | null>(null);
+  let killSwitchBusy = $derived(killSwitchMutation !== null);
   let killSwitchRevision = 0;
+  let killSwitchStopError = $state<string | null>(null);
+  let killSwitchDialog = $state<HTMLDialogElement>();
+  let killSwitchConfirmation = $state<"enable" | "disable">("enable");
+  let connectedHeading = $derived(
+    killSwitch?.state === "blocked" || (killSwitch?.enabled && killSwitch.state !== "armed")
+      ? "VPN подключён"
+      : "Интернет защищён",
+  );
+  let killSwitchNeedsStop = $derived(
+    killSwitch?.state === "blocked" ||
+      (killSwitch?.enabled === true &&
+        (killSwitch.state === "unknown" ||
+          (killSwitch.state === "off" && (phase === "connected" || phase === "stopping")))),
+  );
   const killSwitchMessages: Record<KillSwitchStatus["state"], string> = {
     off: "Защита включится после подключения к VPN",
     armed: "Защита действует",
@@ -458,8 +475,8 @@
     }
   });
 
-  async function refreshKillSwitch() {
-    if (killSwitchBusy) return;
+  async function refreshKillSwitch(afterStop = false) {
+    if (killSwitchBusy || (connectionActionState.cancelBusy && !afterStop)) return;
     const revision = ++killSwitchRevision;
     try {
       const observed = await nativeClient.killSwitch();
@@ -471,31 +488,70 @@
     }
   }
 
-  async function setKillSwitch(event: Event) {
+  function setKillSwitch(event: Event) {
     const input = event.currentTarget as HTMLInputElement;
     const previous = killSwitch;
-    if (!previous || killSwitchBusy) {
-      input.checked = previous?.enabled ?? false;
-      return;
-    }
     const enabled = input.checked;
-    const confirmed = enabled && !previous.disclosed && window.confirm(
-      "Kill Switch заблокирует прямой доступ в интернет при потере VPN. Чтобы снять блокировку, нажмите «Отключить VPN». Включить защиту?",
-    );
-    if (enabled && !previous.disclosed && !confirmed) {
-      input.checked = previous.enabled;
+    input.checked = previous?.enabled ?? false;
+    if (!previous || killSwitchBusy || connectionActionState.cancelBusy) return;
+    if (enabled && !previous.disclosed) {
+      killSwitchConfirmation = "enable";
+      killSwitchDialog?.showModal();
       return;
     }
-    ++killSwitchRevision;
-    killSwitchBusy = true;
+    void applyKillSwitch(enabled, false);
+  }
+
+  function confirmKillSwitch() {
+    if (!killSwitchDialog?.open) return;
+    killSwitchDialog.close();
+    void applyKillSwitch(killSwitchConfirmation === "enable", true);
+  }
+
+  async function applyKillSwitch(enabled: boolean, confirmed: boolean) {
+    if (killSwitchBusy || connectionActionState.cancelBusy) return;
+    const revision = ++killSwitchRevision;
+    const actionEpoch = connectionActionState.epoch;
+    const confirmedDisable = !enabled && confirmed;
+    let refreshConnection = confirmedDisable;
+    killSwitchMutation = confirmedDisable ? "confirmed-disable" : "setting";
     try {
-      killSwitch = await nativeClient.setKillSwitch(enabled, confirmed);
+      const observed = await nativeClient.setKillSwitch(enabled, confirmed);
+      if (revision !== killSwitchRevision) return;
+      killSwitch = observed;
     } catch (reason) {
+      if (revision !== killSwitchRevision) return;
+      const code = commandCode(reason);
+      if (!enabled && !confirmed && code === "killswitch_disable_confirmation_required") {
+        killSwitchConfirmation = "disable";
+        killSwitchDialog?.showModal();
+        return;
+      }
+      const committedEnable = enabled && (code === "desktop_killswitch_enable_unconfirmed" ||
+        code === "killswitch_preference_not_durable");
+      if (committedEnable || code === "desktop_killswitch_stop_unconfirmed" ||
+        (!enabled && code === "desktop_killswitch_restore_unconfirmed")) {
+        // Enable saves consent before Arm and any fallback Stop.
+        if (killSwitch) {
+          killSwitch = {
+            ...killSwitch,
+            enabled: enabled || killSwitch.enabled,
+            disclosed: enabled || killSwitch.disclosed,
+            state: "unknown",
+          };
+        }
+        refreshConnection = true;
+      }
       error = commandMessage(reason, "preferences");
     } finally {
-      killSwitchBusy = false;
-      await refreshKillSwitch();
-      input.checked = killSwitch?.enabled ?? previous.enabled;
+      if (revision === killSwitchRevision) {
+        killSwitchMutation = null;
+        // Either preference change can trigger a fallback Stop.
+        if (refreshConnection && isCurrentConnectionAction(connectionActionState, actionEpoch)) {
+          void refreshProtectionConnection(actionEpoch);
+        }
+        void refreshKillSwitch();
+      }
     }
   }
 
@@ -712,6 +768,7 @@
     const sync = beginRuntimeStateSync(runtimeStateSync, foreground);
     runtimeStateSync = sync.state;
     if (!sync.started) return;
+    const observationRevision = ++connectionObservationRevision;
     const isRecoveryCurrent = observingUnavailable ? startupRetry.checkpoint() : null;
     try {
       const previous = phase;
@@ -728,6 +785,7 @@
       // A confirmed EOF for this device remains valid across a startup retry.
       if ((sameBootstrap || (observingUnavailable && bootstrap?.device.id === observedBootstrap.device.id)) &&
         applyRuntimeChannelClosure(stateError)) return;
+      if (observationRevision !== connectionObservationRevision) return;
       if (!sameBootstrap || (isRecoveryCurrent !== null && !isRecoveryCurrent())) return;
       if (!current || (observingStop && !connectionActionState.cancelBusy)) return;
       if (connectionActionState.cancelBusy) {
@@ -784,7 +842,9 @@
         await loadSplitTunnel(false);
       }
     } finally {
-      runtimeStateSync = initialRuntimeStateSync();
+      if (observationRevision === connectionObservationRevision) {
+        runtimeStateSync = initialRuntimeStateSync();
+      }
     }
   }
 
@@ -810,7 +870,7 @@
     startupPending = false;
     refreshPending = false;
     bootstrapPending = true;
-    busy = true;
+    pageBusy = true;
     localStopPendingCleanup = false;
     error = null;
     diagnosticsStatus = null;
@@ -880,8 +940,8 @@
       if (ownsStartup) {
         startupTimer = null;
         bootstrapPending = false;
+        pageBusy = false;
       }
-      if (ownsStartup && isCurrentConnectionAction(connectionActionState, actionEpoch)) busy = false;
     }
   }
 
@@ -950,7 +1010,7 @@
     event.preventDefault();
     if (runtimeChannelClosed || busy) return;
     startupRetry.cancel();
-    busy = true;
+    pageBusy = true;
     error = null;
     diagnosticsStatus = null;
     phase = "authenticating";
@@ -974,7 +1034,7 @@
       void nativeClient.recordStartupStage("sign_in_login_failed");
       error = commandMessage(reason, "login");
     } finally {
-      busy = false;
+      pageBusy = false;
     }
   }
 
@@ -1000,7 +1060,7 @@
 
   async function bindSelectedPeer() {
     if (!bootstrap || !selectedPeerId || busy) return;
-    busy = true;
+    pageBusy = true;
     error = null;
     try {
       await nativeClient.bindPeer(
@@ -1010,7 +1070,37 @@
     } catch (reason) {
       error = commandMessage(reason, "peer_bind");
     } finally {
-      busy = false;
+      pageBusy = false;
+    }
+  }
+
+  function applyConnectionActionSnapshot(current: AppState) {
+    localStopPendingCleanup = current.localStopPendingCleanup === true;
+    phase = current.phase;
+    runtimeWarning = current.warning;
+    connectionMetrics = current.metrics;
+    reserveState = current.reserveState;
+    desktopActiveSlot = readDesktopActiveSlot(current);
+    desktopTunnelBackend = readDesktopTunnelBackend(current);
+  }
+
+  async function refreshProtectionConnection(actionEpoch: number) {
+    const observedBootstrap = bootstrap;
+    // A previous foreground read must not hold the controls after this read.
+    runtimeStateSync = initialRuntimeStateSync();
+    const observationRevision = ++connectionObservationRevision;
+    const isCurrent = () => !runtimeChannelClosed && view === "connection" &&
+      bootstrap === observedBootstrap && isCurrentConnectionAction(connectionActionState, actionEpoch);
+    try {
+      const current = await nativeClient.state();
+      if (!isCurrent() || observationRevision !== connectionObservationRevision) return;
+      applyConnectionActionSnapshot(current);
+      connection = current.connection;
+      connectionIntentStatus = current.connectionIntentStatus;
+      nextRetryAtUnix = current.nextRetryAtUnix;
+      updateViewFromRuntimeState(current);
+    } catch (reason) {
+      if (isCurrent()) applyRuntimeChannelClosure(reason);
     }
   }
 
@@ -1031,7 +1121,11 @@
     }
     const stopping =
       forceStop || connectionAction === "stop" || connectionActionState.startBusy;
-    if (!canBeginConnectionAction(connectionActionState, busy, stopping, runtimeStateSync.blocking)) return;
+    if (!stopping && killSwitchMutation === "confirmed-disable") return;
+    const priorityStop = forceStop && killSwitchNeedsStop;
+    if (!canBeginConnectionAction(connectionActionState, busy && !priorityStop, stopping, runtimeStateSync.blocking)) return;
+    const keepAdmissionView = priorityStop && view !== "connection";
+    const restartBootstrap = keepAdmissionView && (bootstrapPending || startupPending || view === "loading");
     const startDeviceId = bootstrap?.device.id;
     const startPlatform = bootstrap?.device.platform;
     if (!stopping && !startDeviceId) return;
@@ -1041,12 +1135,29 @@
     connectionActionState = action.state;
     runtimeStateUnavailable = false;
     let shouldReportStartFailure = !stopping;
-    busy = true;
-    error = null;
+    const refreshProtectionAfterStop = stopping && supportAvailable;
+    if (refreshProtectionAfterStop) {
+      // Stop supersedes both the pending preference change and its older readback.
+      ++killSwitchRevision;
+      killSwitchMutation = null;
+      killSwitchDialog?.close();
+    }
+    if (priorityStop) killSwitchStopError = null;
+    else error = null;
     try {
       if (stopping) {
-        phase = "stopping";
-        connection = await nativeClient.stop();
+        if (!keepAdmissionView) phase = "stopping";
+        try {
+          connection = await nativeClient.stop();
+        } finally {
+          if (refreshProtectionAfterStop) {
+            if (killSwitch && (killSwitch.supported || killSwitch.enabled)) {
+              killSwitch = { ...killSwitch, state: "unknown" };
+            }
+            // Read native enforcement even if the full connection state is still pending.
+            void refreshKillSwitch(true);
+          }
+        }
         if (runtimeChannelClosed) return;
         connectionMetrics = null;
         reserveState = null;
@@ -1054,6 +1165,11 @@
         desktopTunnelBackend = null;
         connectionIntentStatus = "none";
         nextRetryAtUnix = null;
+        if (keepAdmissionView) return;
+        if (priorityStop) {
+          void refreshProtectionConnection(action.token);
+          return;
+        }
       } else {
         if (!startDeviceId) return;
         phase = "connecting";
@@ -1094,17 +1210,16 @@
       view = "connection";
       const current = await nativeClient.state();
       if (runtimeChannelClosed || !isCurrentConnectionAction(connectionActionState, action.token)) return;
-      localStopPendingCleanup = current.localStopPendingCleanup === true;
-      phase = current.phase;
-      runtimeWarning = current.warning;
-      connectionMetrics = current.metrics;
-      reserveState = current.reserveState;
+      applyConnectionActionSnapshot(current);
       if (stopping && isAndroidRuntime()) updateViewFromRuntimeState(current, true);
-      desktopActiveSlot = readDesktopActiveSlot(current);
-      desktopTunnelBackend = readDesktopTunnelBackend(current);
     } catch (reason) {
       if (runtimeChannelClosed || !isCurrentConnectionAction(connectionActionState, action.token)) return;
       if (applyRuntimeChannelClosure(reason)) return;
+      if (priorityStop) {
+        killSwitchStopError = commandMessage(reason, "stop");
+        if (!keepAdmissionView) void refreshProtectionConnection(action.token);
+        return;
+      }
       const failureCode = commandCode(reason);
       if (!stopping && ["peer_binding_required", "binding_conflict"].includes(failureCode ?? "")) {
         await restore();
@@ -1157,7 +1272,8 @@
       connectionActionState = stopping
         ? finishConnectionStop(connectionActionState)
         : finishConnectionStart(connectionActionState);
-      busy = connectionActionState.startBusy || connectionActionState.cancelBusy;
+      // The stop epoch retired any pending bootstrap snapshot along with Start.
+      if (restartBootstrap) void restore();
     }
   }
 
@@ -1202,32 +1318,38 @@
 
   async function toggleSavedStray() {
     if (busy) return;
+    const actionEpoch = connectionActionState.epoch;
     const leaseId =
       pinnedStray?.lease_id ??
       (connection?.layer === "stray" && connection.pinned
         ? connection.lease_id
         : null);
-    busy = true;
+    pageBusy = true;
     error = null;
     try {
       if (leaseId) {
         const updated = await nativeClient.unpinStray(leaseId);
-        if (connection?.lease_id === leaseId) connection = updated;
+        if (isCurrentConnectionAction(connectionActionState, actionEpoch) && connection?.lease_id === leaseId) {
+          connection = updated;
+        }
         pinnedStray = null;
       } else {
-        connection = await nativeClient.pinStray();
-        pinnedStray = connection;
+        const pinned = await nativeClient.pinStray();
+        if (isCurrentConnectionAction(connectionActionState, actionEpoch)) connection = pinned;
+        pinnedStray = pinned;
       }
     } catch (reason) {
-      error = commandMessage(reason, "saved_stray");
+      if (isCurrentConnectionAction(connectionActionState, actionEpoch)) {
+        error = commandMessage(reason, "saved_stray");
+      }
     } finally {
-      busy = false;
+      pageBusy = false;
     }
   }
 
   async function unbindPeer() {
     if (runtimeChannelClosed || busy) return;
-    busy = true;
+    pageBusy = true;
     error = null;
     try {
       await nativeClient.unbindPeer();
@@ -1247,7 +1369,7 @@
       if (applyRuntimeChannelClosure(reason) || runtimeChannelClosed) return;
       error = commandMessage(reason, "unbind_peer");
     } finally {
-      busy = false;
+      pageBusy = false;
     }
   }
 
@@ -1341,7 +1463,7 @@
     if (busy) return;
     startupRetry.cancel();
     const android = isAndroidRuntime();
-    busy = true;
+    pageBusy = true;
     error = null;
     try {
       await nativeClient.logout();
@@ -1353,7 +1475,7 @@
       // also reconciles the account screen when no peer is bound to poll.
       restoringLogout = android && !applyRuntimeChannelClosure(reason);
     } finally {
-      busy = false;
+      pageBusy = false;
       if (restoringLogout) void restore();
       else if (startupPending) startupRetry.schedule("runtime_startup_pending", retryPendingStartup);
     }
@@ -1839,14 +1961,17 @@
   {#if diagnosticsStatus}
     <p class="diagnostics-status" aria-live="polite">{diagnosticsStatus}</p>
   {/if}
-  {#if killSwitch?.state === "blocked" || (killSwitch?.enabled && killSwitch.state === "unknown")}
+  {#if killSwitch && killSwitchNeedsStop}
     <section class="killswitch-banner" aria-live="polite">
       <div>
         <strong>Kill Switch</strong>
-        <span>{killSwitchMessages[killSwitch.state]}</span>
+        <span>{killSwitch.state === "off"
+          ? "Защита не действует. Нажмите «Отключить VPN»."
+          : killSwitchMessages[killSwitch.state]}</span>
+        {#if killSwitchStopError}<p role="alert">{killSwitchStopError}</p>{/if}
       </div>
       <button class="secondary-button defender-action" type="button"
-        onclick={() => toggleConnection(true)} disabled={busy || killSwitchBusy}>
+        onclick={() => toggleConnection(true)} disabled={connectionActionState.cancelBusy}>
         Отключить VPN
       </button>
     </section>
@@ -2024,7 +2149,7 @@
                 : visibleConnectionIntent === "blocked_terminal"
                   ? "Нужно ваше действие"
                 : phase === "connected"
-                ? "Интернет защищён"
+                ? connectedHeading
                 : phase === "connecting"
                   ? "Подключаемся"
                 : phase === "stopping"
@@ -2051,6 +2176,7 @@
             ) ||
               (connectionAction === "start" &&
                 (!splitTunnelLoaded || splitTunnelBlocksStart)) ||
+              (connectionAction !== "stop" && killSwitchMutation === "confirmed-disable") ||
               (connectionAction !== "stop" && runtimeStartBlocked(runtimeStatus))}
           >
             <span>
@@ -2319,7 +2445,7 @@
                 <strong>Kill Switch</strong>
                 <small aria-live="polite">
                   {killSwitch.enabled || killSwitch.state !== "off"
-                    ? killSwitch.state === "off" && phase === "connected"
+                    ? killSwitch.state === "off" && (phase === "connected" || phase === "stopping")
                       ? "Защита не действует"
                       : killSwitchMessages[killSwitch.state]
                     : "Блокирует прямой доступ в интернет при потере VPN"}
@@ -2328,10 +2454,35 @@
               <input
                 type="checkbox"
                 checked={killSwitch.enabled}
-                disabled={killSwitchBusy || busy || phase === "connecting" || phase === "stopping"}
+                disabled={killSwitchBusy || busy || phase === "connecting" ||
+                  (phase === "stopping" && !(killSwitch.enabled && killSwitchNeedsStop))}
                 onchange={setKillSwitch}
               />
             </label>
+            <dialog
+              class="killswitch-confirmation"
+              bind:this={killSwitchDialog}
+              aria-labelledby="killswitch-confirmation-title"
+              aria-describedby="killswitch-confirmation-description"
+            >
+              <h2 id="killswitch-confirmation-title">
+                {killSwitchConfirmation === "enable" ? "Включить Kill Switch?" : "Отключить Kill Switch?"}
+              </h2>
+              <p id="killswitch-confirmation-description">
+                {#if killSwitchConfirmation === "enable"}
+                  Kill Switch заблокирует прямой доступ в интернет при потере VPN.
+                  Чтобы снять блокировку, нажмите «Отключить VPN».
+                {:else}
+                  Для отключения защиты нужно остановить VPN. Трафик сможет идти напрямую.
+                {/if}
+              </p>
+              <div class="killswitch-confirmation-actions">
+                <button class="secondary-button" type="button" onclick={() => killSwitchDialog?.close()}>Отмена</button>
+                <button class="primary-button" type="button" onclick={confirmKillSwitch}>
+                  {killSwitchConfirmation === "enable" ? "Включить" : "Отключить VPN и защиту"}
+                </button>
+              </div>
+            </dialog>
           {/if}
           {#if updateStatus?.supported}
             <label class="update-preference">
@@ -2489,6 +2640,8 @@
     state={splitTunnelState}
     applications={splitTunnelApplications}
     busy={splitTunnelBusy}
+    killSwitchEnabled={killSwitch?.enabled || killSwitch?.state === "armed" || killSwitch?.state === "blocked"}
+    allowCloseWhileBusy={killSwitchNeedsStop}
     ondiagnostics={supportAvailable ? openSupportDiagnostics : undefined}
     onclose={() => closeOverlay("split_tunnel")}
     onsave={saveSplitTunnel}
@@ -2530,6 +2683,35 @@
 {/if}
 
 <style>
+  .killswitch-confirmation {
+    width: min(420px, calc(100vw - 48px));
+    padding: 28px;
+    border: 1px solid #68707855;
+    border-radius: 8px;
+    background: #101418;
+    color: #f5f6f8;
+  }
+
+  .killswitch-confirmation::backdrop {
+    background: #10182088;
+  }
+
+  .killswitch-confirmation h2 {
+    margin: 0 0 16px;
+  }
+
+  .killswitch-confirmation p {
+    line-height: 1.5;
+  }
+
+  .killswitch-confirmation-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 10px;
+    margin-top: 24px;
+  }
+
   :global(*) {
     box-sizing: border-box;
   }
@@ -2680,6 +2862,7 @@
   }
 
   .update-banner .eyebrow,
+  .killswitch-banner [role="alert"],
   .defender-banner .eyebrow {
     margin: 0;
   }

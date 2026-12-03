@@ -840,7 +840,10 @@ mod tests {
         let mut a = owner(first.path(), system.clone());
         a.refresh("utun4", 4).unwrap();
         let original = system.native.borrow().live.clone();
-        let second = tempfile::tempdir().unwrap();
+        let second = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
         let other = FakeSystem {
             native: system.native.clone(),
             journal: second.path().join("forward-nat/forward-nat.json"),

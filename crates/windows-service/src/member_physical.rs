@@ -4,10 +4,14 @@
 #![cfg_attr(not(windows), allow(dead_code))] // Portable fake tests have no native caller.
 
 use crate::member_routes::{NativeProof, Row, MAX_TABLE_ROWS};
+use ipnet::{IpNet, IpSubnets, Ipv4Subnets, Ipv6Subnets};
 use nelomai_client_tunnel::redundancy::network::{
     NetworkJournalStore, NetworkOwner, NetworkReadView, NetworkSystem, RouteScope, RouteValue,
 };
-use std::{collections::BTreeMap, net::IpAddr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum Family {
@@ -30,6 +34,12 @@ pub(crate) struct InterfaceIdentity {
     pub luid: u64,
     /// GUID in canonical/network byte order, not Windows struct memory order.
     pub guid: [u8; 16],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ConnectedLanPath {
+    pub prefix: IpNet,
+    pub interface: InterfaceIdentity,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -310,20 +320,83 @@ impl PhysicalSnapshot {
     /// marks local-address and broadcast delivery as Loopback even on Ethernet;
     /// leave those native rows untouched rather than trying to route through them.
     pub(crate) fn lan_prefixes(&self) -> Vec<ipnet::IpNet> {
-        self.rows()
-            .iter()
-            .filter(|row| {
-                row.route.gateway.is_none()
-                    && row.route.destination.prefix_len() > 0
-                    && row.flags[0] == 0
-                    && row.valid_lifetime != 0
-                    && self.proofs.contains_key(&(
-                        Family::of(row.route.destination.addr()),
-                        row.route.interface,
-                    ))
-            })
+        self.on_link_forwarding_rows()
             .map(|row| row.route.destination)
             .collect()
+    }
+
+    fn on_link_forwarding_rows(&self) -> impl Iterator<Item = &Row> {
+        self.rows()
+            .iter()
+            .filter(|row| self.on_link_forwarding(row))
+    }
+
+    fn on_link_forwarding(&self, row: &Row) -> bool {
+        row.route.gateway.is_none()
+            && row.route.destination.prefix_len() > 0
+            && row.flags[0] == 0
+            && row.valid_lifetime != 0
+            && self.proofs.contains_key(&(
+                Family::of(row.route.destination.addr()),
+                row.route.interface,
+            ))
+    }
+
+    fn assigned_lan(&self, row: &Row, assigned: &BTreeSet<(u32, u64, IpNet)>) -> bool {
+        row.protocol == 2 // MIB_IPPROTO_LOCAL
+            && self.on_link_forwarding(row)
+            && assigned.contains(&(row.route.interface, row.luid, row.route.destination))
+    }
+
+    /// Native connected prefixes for route planning. The member route planner
+    /// retains an existing row only when it has this exact prefix.
+    pub(crate) fn connected_lan_prefixes(
+        &self,
+        assigned: &BTreeSet<(u32, u64, IpNet)>,
+    ) -> Vec<IpNet> {
+        self.rows()
+            .iter()
+            .filter(|row| self.assigned_lan(row, assigned))
+            .map(|row| row.route.destination)
+            .collect()
+    }
+
+    /// Project destination ranges that are on-link when the physical interface
+    /// is the actual egress. Same-interface routes compete by longest prefix.
+    /// When a prefix has both a connected row and an unproved row, leave that
+    /// range closed regardless of the current metric or source preference.
+    pub(crate) fn connected_lan_paths(
+        &self,
+        assigned: &BTreeSet<(u32, u64, IpNet)>,
+    ) -> Result<Vec<ConnectedLanPath>> {
+        let mut interfaces: BTreeMap<_, BTreeMap<_, bool>> = self
+            .rows()
+            .iter()
+            .filter(|row| self.assigned_lan(row, assigned))
+            .map(|row| {
+                let key = (
+                    Family::of(row.route.destination.addr()),
+                    row.route.interface,
+                );
+                (key, BTreeMap::new())
+            })
+            .collect();
+        for row in self.rows() {
+            let prefix = row.route.destination;
+            let key = (Family::of(prefix.addr()), row.route.interface);
+            if let Some(prefixes) = interfaces.get_mut(&key) {
+                let on_link = self.assigned_lan(row, assigned);
+                prefixes
+                    .entry(prefix)
+                    .and_modify(|previous| *previous &= on_link)
+                    .or_insert(on_link);
+            }
+        }
+        let mut paths = Vec::new();
+        for (key @ (family, _), prefixes) in interfaces {
+            project_connected_ranges(&mut paths, family, self.proofs[&key].identity, prefixes)?;
+        }
+        Ok(paths)
     }
     /// Exclude only exact rows backed by the enclosing owner's committed or
     /// pending journal. A foreign replacement at the same native key is an
@@ -517,5 +590,231 @@ impl PhysicalSnapshot {
             return Err(DiscoveryError::Stale);
         }
         Ok(())
+    }
+}
+
+fn project_connected_ranges(
+    paths: &mut Vec<ConnectedLanPath>,
+    family: Family,
+    interface: InterfaceIdentity,
+    prefixes: BTreeMap<IpNet, bool>,
+) -> Result<()> {
+    let address_number = |address| match address {
+        IpAddr::V4(address) => u128::from(u32::from(address)),
+        IpAddr::V6(address) => u128::from(address),
+    };
+    // At a shared boundary, retire the preceding prefix before installing the
+    // next one. Different prefixes of the same length can never overlap.
+    let mut changes = BTreeMap::new();
+    for (prefix, on_link) in prefixes {
+        let length = prefix.prefix_len();
+        changes.insert((address_number(prefix.network()), true, length), on_link);
+        if let Some(after) = address_number(prefix.broadcast()).checked_add(1) {
+            changes.insert((after, false, length), false);
+        }
+    }
+    let mut active = BTreeMap::new();
+    let mut start = None;
+    let mut changes = changes.into_iter().peekable();
+    while let Some(&((position, _, _), _)) = changes.peek() {
+        while let Some(((_, begins, length), on_link)) =
+            changes.next_if(|((change, _, _), _)| *change == position)
+        {
+            if begins {
+                active.insert(length, on_link);
+            } else {
+                active.remove(&length);
+            }
+        }
+        let on_link = active.last_key_value().is_some_and(|(_, on_link)| *on_link);
+        match (start, on_link) {
+            (None, true) => start = Some(position),
+            (Some(first), false) => {
+                append_connected_range(paths, family, interface, first, position - 1)?;
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(first) = start {
+        let last = match family {
+            Family::V4 => u128::from(u32::MAX),
+            Family::V6 => u128::MAX,
+        };
+        append_connected_range(paths, family, interface, first, last)?;
+    }
+    Ok(())
+}
+
+fn append_connected_range(
+    paths: &mut Vec<ConnectedLanPath>,
+    family: Family,
+    interface: InterfaceIdentity,
+    start: u128,
+    end: u128,
+) -> Result<()> {
+    const MAX_LAN_PATHS: usize = 16_384;
+    let prefixes = match family {
+        Family::V4 => IpSubnets::from(Ipv4Subnets::new(
+            Ipv4Addr::from(u32::try_from(start).map_err(|_| DiscoveryError::Invalid)?),
+            Ipv4Addr::from(u32::try_from(end).map_err(|_| DiscoveryError::Invalid)?),
+            0,
+        )),
+        Family::V6 => IpSubnets::from(Ipv6Subnets::new(
+            Ipv6Addr::from(start),
+            Ipv6Addr::from(end),
+            0,
+        )),
+    };
+    for prefix in prefixes {
+        if paths.len() == MAX_LAN_PATHS {
+            return Err(DiscoveryError::Invalid);
+        }
+        paths.push(ConnectedLanPath { prefix, interface });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod connected_lan_tests {
+    use super::*;
+
+    fn interface(index: u32, family: Family, physical: bool) -> InterfaceRecord {
+        InterfaceRecord {
+            proof: PhysicalProof {
+                identity: InterfaceIdentity {
+                    index,
+                    luid: u64::from(index) * 100,
+                    guid: [index as u8; 16],
+                },
+                family,
+                metric: 20,
+            },
+            alias: format!("Ethernet {index}"),
+            if_type: 6,
+            tunnel_type: 0,
+            oper_status: 1,
+            status_flags: u8::from(physical),
+        }
+    }
+
+    fn row(prefix: &str, index: u32, gateway: Option<&str>, local: bool) -> Row {
+        let mut row = Row::static_route(
+            RouteValue {
+                destination: prefix.parse().unwrap(),
+                scope: RouteScope::WindowsInterface(index),
+                interface: index,
+                gateway: gateway.map(|ip| ip.parse().unwrap()),
+                metric: 256,
+            },
+            NativeProof {
+                index,
+                luid: u64::from(index) * 100,
+            },
+        );
+        if local {
+            row.protocol = 2;
+        }
+        row
+    }
+
+    fn assigned(prefixes: &[(u32, &str)]) -> BTreeSet<(u32, u64, ipnet::IpNet)> {
+        prefixes
+            .iter()
+            .map(|&(index, prefix)| (index, u64::from(index) * 100, prefix.parse().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn cuts_only_off_link_and_unproved_subranges_on_the_same_interface() {
+        let mut local_host = row("192.168.3.8/32", 7, None, true);
+        local_host.flags[0] = 1;
+        let device = interface(7, Family::V4, true);
+        let snapshot = PhysicalSnapshot::new(
+            vec![
+                row("192.168.3.0/24", 7, None, true),
+                row("192.168.3.64/26", 7, Some("192.168.3.1"), false),
+                row("192.168.3.96/27", 7, None, true),
+                row("192.168.3.98/32", 7, None, false),
+                local_host,
+            ],
+            vec![device.clone()],
+            &[],
+        )
+        .unwrap();
+        let paths = snapshot
+            .connected_lan_paths(&assigned(&[(7, "192.168.3.0/24"), (7, "192.168.3.96/27")]))
+            .unwrap();
+        for last in 0..=255 {
+            let address = IpAddr::from([192, 168, 3, last]);
+            let owners: Vec<_> = paths
+                .iter()
+                .filter(|path| path.prefix.contains(&address))
+                .map(|path| path.interface)
+                .collect();
+            if (64..96).contains(&last) || matches!(last, 8 | 98) {
+                assert!(owners.is_empty(), "{address} has no proven on-link path");
+            } else {
+                assert_eq!(owners, [device.proof.identity], "{address}");
+            }
+        }
+    }
+
+    #[test]
+    fn competing_same_prefix_and_unassigned_or_nonphysical_paths_do_not_pass() {
+        let snapshot = PhysicalSnapshot::new(
+            vec![
+                row("192.168.3.0/24", 7, None, true),
+                row("192.168.3.0/24", 7, Some("192.168.3.1"), false),
+                row("192.168.4.0/24", 7, None, true),
+                row("192.168.5.0/24", 8, None, true),
+            ],
+            vec![
+                interface(7, Family::V4, true),
+                interface(8, Family::V4, false),
+            ],
+            &[],
+        )
+        .unwrap();
+        assert!(snapshot
+            .connected_lan_paths(&assigned(&[(7, "192.168.3.0/24"), (8, "192.168.5.0/24")]))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn identical_ipv6_zone_prefixes_keep_independent_physical_paths() {
+        let first = interface(7, Family::V6, true);
+        let second = interface(8, Family::V6, true);
+        let snapshot = PhysicalSnapshot::new(
+            vec![
+                row("fe80::/64", 7, None, true),
+                row("fe80::/64", 8, None, true),
+                row("fe80::40/122", 8, Some("fe80::1"), false),
+            ],
+            vec![first.clone(), second.clone()],
+            &[],
+        )
+        .unwrap();
+        let paths = snapshot
+            .connected_lan_paths(&assigned(&[(7, "fe80::/64"), (8, "fe80::/64")]))
+            .unwrap();
+        for (destination, expected) in [
+            ("fe80::42", vec![first.proof.identity]),
+            (
+                "fe80::82",
+                vec![first.proof.identity, second.proof.identity],
+            ),
+        ] {
+            let address: IpAddr = destination.parse().unwrap();
+            assert_eq!(
+                paths
+                    .iter()
+                    .filter(|path| path.prefix.contains(&address))
+                    .map(|path| path.interface)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 }

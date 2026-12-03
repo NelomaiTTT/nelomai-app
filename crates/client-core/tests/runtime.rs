@@ -401,7 +401,12 @@ struct MemoryTunnel {
     starts: AtomicUsize,
     killswitch_supported: AtomicBool,
     killswitch_enforced: AtomicBool,
+    killswitch_status_error: Mutex<Option<&'static str>>,
+    fail_killswitch_arm: AtomicBool,
+    fail_killswitch_release: AtomicBool,
     lose_killswitch_arm_reply: AtomicBool,
+    lose_killswitch_release_reply: AtomicBool,
+    healthy_killswitch_path: AtomicBool,
     async_stop_supported: AtomicBool,
     stops: AtomicUsize,
     fail_next_starts: AtomicUsize,
@@ -488,10 +493,20 @@ impl TunnelController for MemoryTunnel {
     ) -> Result<KillSwitchState, TunnelError> {
         assert!(self.killswitch_supported.load(Ordering::SeqCst));
         match action {
-            KillSwitchAction::Status => (),
+            KillSwitchAction::Status => {
+                if let Some(code) = *self.killswitch_status_error.lock().unwrap() {
+                    return Err(TunnelError::Backend(code.into()));
+                }
+            }
             KillSwitchAction::Arm => {
                 assert_eq!(*self.status.lock().unwrap(), TunnelStatus::Running);
+                if self.fail_killswitch_arm.swap(false, Ordering::SeqCst) {
+                    return Err(TunnelError::Backend(
+                        "desktop_killswitch_unconfirmed".into(),
+                    ));
+                }
                 self.killswitch_enforced.store(true, Ordering::SeqCst);
+                *self.killswitch_status_error.lock().unwrap() = None;
                 if self.lose_killswitch_arm_reply.swap(false, Ordering::SeqCst) {
                     return Err(TunnelError::Backend(
                         "desktop_killswitch_unconfirmed".into(),
@@ -499,8 +514,21 @@ impl TunnelController for MemoryTunnel {
                 }
             }
             KillSwitchAction::Release => {
-                assert_eq!(*self.status.lock().unwrap(), TunnelStatus::Stopped);
+                if !self.healthy_killswitch_path.load(Ordering::SeqCst) {
+                    assert_eq!(*self.status.lock().unwrap(), TunnelStatus::Stopped);
+                }
+                if self.fail_killswitch_release.swap(false, Ordering::SeqCst) {
+                    return Err(TunnelError::Backend(
+                        "desktop_killswitch_unconfirmed".into(),
+                    ));
+                }
                 self.killswitch_enforced.store(false, Ordering::SeqCst);
+                if self
+                    .lose_killswitch_release_reply
+                    .swap(false, Ordering::SeqCst)
+                {
+                    return Err(TunnelError::Backend("lost_release_reply".into()));
+                }
             }
         }
         Ok(if self.killswitch_enforced.load(Ordering::SeqCst) {
@@ -508,6 +536,16 @@ impl TunnelController for MemoryTunnel {
         } else {
             KillSwitchState::Off
         })
+    }
+
+    async fn release_stopped_killswitch(&self) -> Result<(), TunnelError> {
+        if *self.status.lock().unwrap() != TunnelStatus::Stopped {
+            return Err(TunnelError::Backend(
+                "desktop_killswitch_stop_unconfirmed".into(),
+            ));
+        }
+        self.desktop_killswitch(KillSwitchAction::Release).await?;
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
@@ -789,7 +827,14 @@ impl TunnelController for MemoryTunnel {
             self.zero_handshake_before_rebind.load(Ordering::SeqCst)
         };
         Ok(Some(TunnelMetrics {
-            latest_handshake_epoch_millis: if established {
+            latest_handshake_epoch_millis: if self.healthy_killswitch_path.load(Ordering::SeqCst) {
+                Some(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64,
+                )
+            } else if established {
                 Some(1)
             } else if zero_handshake {
                 Some(0)
@@ -5765,6 +5810,491 @@ async fn killswitch_survives_failed_native_stop_and_releases_on_retry_without_pa
         Some(KillSwitchState::Off)
     );
     assert!(core.killswitch_requested());
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn killswitch_start_uses_committed_preference_while_disable_is_unpublished() {
+    let api = Arc::new(MockApi::new(0));
+    let store = Arc::new(MemoryStore::new(auth()));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    tunnel.killswitch_supported.store(true, Ordering::SeqCst);
+    tunnel.metrics_supported.store(true, Ordering::SeqCst);
+    tunnel.handshake_before_rebind.store(true, Ordering::SeqCst);
+    let core = support::core(api, store, tunnel, Arc::new(MemoryLogger::default()));
+    core.set_killswitch_preference(true);
+
+    assert_eq!(
+        core.apply_killswitch_preference(false, || Ok(()), || Ok(()))
+            .await
+            .unwrap(),
+        Some(KillSwitchState::Off)
+    );
+    core.start(options(), 1_700_000_000).await.unwrap();
+    assert_eq!(
+        core.killswitch_status().await.unwrap(),
+        Some(KillSwitchState::Enforced)
+    );
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn killswitch_start_requires_native_support_until_explicit_disable() {
+    for offline in [false, true] {
+        let mut stored = auth();
+        stored.saved_connection = Some(StoredConnection {
+            lease_id: "11111111-1111-4111-8111-111111111111".into(),
+            pool_id: None,
+            layer: Layer::Stray,
+            tic_connection_mode: TicConnectionMode::Dynamic,
+            route_mode: RouteMode::Standalone,
+            egress_mode: EgressMode::Ipv4,
+            probe_url: Some("https://5a.example.test/probe".into()),
+            kind: StoredConnectionKind::DynamicWarm,
+            configuration: "[Interface]\nPrivateKey = offline-secret\n".into(),
+            valid_until_unix: Some(1_700_000_100),
+        });
+        let api = Arc::new(MockApi::new(0));
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let core = support::core(
+            api.clone(),
+            Arc::new(MemoryStore::new(stored)),
+            tunnel.clone(),
+            Arc::new(MemoryLogger::default()),
+        );
+        let start = || async {
+            if offline {
+                core.start_saved_stray_offline(1_700_000_000)
+                    .await
+                    .map(|_| ())
+            } else {
+                core.start(options(), 1_700_000_000).await.map(|_| ())
+            }
+        };
+        core.set_killswitch_preference(true);
+
+        assert!(matches!(
+            start().await,
+            Err(CoreError::Tunnel(code)) if code == "desktop_killswitch_unavailable"
+        ));
+        assert_eq!(api.start_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(tunnel.starts.load(Ordering::SeqCst), 0);
+        assert!(core.killswitch_requested());
+
+        assert_eq!(
+            core.apply_killswitch_preference(
+                false,
+                || Ok(()),
+                || {
+                    core.set_killswitch_preference(false);
+                    Ok(())
+                }
+            )
+            .await
+            .unwrap(),
+            Some(KillSwitchState::Off)
+        );
+        assert!(!core.killswitch_requested());
+        start().await.unwrap();
+        assert_eq!(tunnel.starts.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn killswitch_start_admits_only_a_recognized_legacy_guard_for_repair() {
+    for offline in [false, true] {
+        for (code, recognized, lose_arm_reply) in [
+            ("desktop_killswitch_unconfirmed", false, false),
+            ("legacy_linux_oif_policy_unconfirmed", true, false),
+            ("legacy_linux_oif_policy_unconfirmed", true, true),
+            ("legacy_linux_lan_policy_unconfirmed", true, false),
+            ("legacy_linux_lan_policy_unconfirmed", true, true),
+        ] {
+            let mut stored = auth();
+            stored.saved_connection = Some(StoredConnection {
+                lease_id: "11111111-1111-4111-8111-111111111111".into(),
+                pool_id: None,
+                layer: Layer::Stray,
+                tic_connection_mode: TicConnectionMode::Dynamic,
+                route_mode: RouteMode::Standalone,
+                egress_mode: EgressMode::Ipv4,
+                probe_url: Some("https://5a.example.test/probe".into()),
+                kind: StoredConnectionKind::DynamicWarm,
+                configuration: "[Interface]\nPrivateKey = offline-secret\n".into(),
+                valid_until_unix: Some(1_700_000_100),
+            });
+            let tunnel = Arc::new(MemoryTunnel::default());
+            tunnel.killswitch_supported.store(true, Ordering::SeqCst);
+            tunnel.metrics_supported.store(true, Ordering::SeqCst);
+            tunnel.handshake_before_rebind.store(true, Ordering::SeqCst);
+            tunnel
+                .lose_killswitch_arm_reply
+                .store(lose_arm_reply, Ordering::SeqCst);
+            *tunnel.killswitch_status_error.lock().unwrap() = Some(code);
+            let core = support::core(
+                Arc::new(MockApi::new(0)),
+                Arc::new(MemoryStore::new(stored)),
+                tunnel.clone(),
+                Arc::new(MemoryLogger::default()),
+            );
+            core.set_killswitch_preference(true);
+            assert!(matches!(
+                core.killswitch_status().await,
+                Err(CoreError::Tunnel(_))
+            ));
+
+            let start = if offline {
+                core.start_saved_stray_offline(1_700_000_000)
+                    .await
+                    .map(|_| ())
+            } else {
+                core.start(options(), 1_700_000_000).await.map(|_| ())
+            };
+            if recognized {
+                if lose_arm_reply {
+                    assert!(
+                        matches!(start, Err(CoreError::Tunnel(code)) if code == "desktop_killswitch_unconfirmed")
+                    );
+                    assert_eq!(*tunnel.status.lock().unwrap(), TunnelStatus::Stopped);
+                } else {
+                    start.unwrap();
+                }
+                assert_eq!(tunnel.starts.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    core.killswitch_status().await.unwrap(),
+                    Some(KillSwitchState::Enforced)
+                );
+            } else {
+                assert!(matches!(start, Err(CoreError::Tunnel(actual)) if actual == code));
+                assert_eq!(tunnel.starts.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn killswitch_stopped_release_checks_revision_and_waits_for_receipt() {
+    let tunnel = Arc::new(MemoryTunnel::default());
+    tunnel.killswitch_supported.store(true, Ordering::SeqCst);
+    tunnel.killswitch_enforced.store(true, Ordering::SeqCst);
+    let core = support::core(
+        Arc::new(MockApi::new(0)),
+        Arc::new(MemoryStore::new(auth())),
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    );
+    core.set_killswitch_preference(true);
+
+    let error = core
+        .release_stopped_killswitch(|| Err(CoreError::StartCancelled), || panic!("cancelled"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CoreError::StartCancelled));
+    assert!(tunnel.killswitch_enforced.load(Ordering::SeqCst));
+
+    *tunnel.status.lock().unwrap() = TunnelStatus::Running;
+    let error = core
+        .release_stopped_killswitch(|| Ok(()), || panic!("transport still running"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, CoreError::Tunnel(code) if code == "desktop_killswitch_stop_unconfirmed")
+    );
+    assert!(tunnel.killswitch_enforced.load(Ordering::SeqCst));
+
+    *tunnel.status.lock().unwrap() = TunnelStatus::Stopped;
+    tunnel
+        .lose_killswitch_release_reply
+        .store(true, Ordering::SeqCst);
+    let error = core
+        .release_stopped_killswitch(|| Ok(()), || panic!("release receipt was lost"))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CoreError::Tunnel(code) if code == "lost_release_reply"));
+    assert!(core.killswitch_requested());
+
+    core.release_stopped_killswitch(
+        || Ok(()),
+        || {
+            core.set_killswitch_preference(false);
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!core.killswitch_requested());
+    assert!(!tunnel.killswitch_enforced.load(Ordering::SeqCst));
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn killswitch_start_waits_for_disable_publication() {
+    use std::{future::Future, task::Context};
+
+    let api = Arc::new(MockApi::new(0));
+    let store = Arc::new(MemoryStore::new(auth()));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    tunnel.killswitch_supported.store(true, Ordering::SeqCst);
+    tunnel.metrics_supported.store(true, Ordering::SeqCst);
+    tunnel.handshake_before_rebind.store(true, Ordering::SeqCst);
+    let core = support::core(api, store, tunnel, Arc::new(MemoryLogger::default()));
+    core.set_killswitch_preference(true);
+
+    let mut start = Box::pin(core.start(options(), 1_700_000_000));
+    core.apply_killswitch_preference(
+        false,
+        || Ok(()),
+        || {
+            let context = &mut Context::from_waker(futures::task::noop_waker_ref());
+            assert!(
+                start.as_mut().poll(context).is_pending(),
+                "Start preempted the preference commit"
+            );
+            core.set_killswitch_preference(false);
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    start.await.unwrap();
+    assert_eq!(
+        core.killswitch_status().await.unwrap(),
+        Some(KillSwitchState::Off)
+    );
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn killswitch_disable_failure_restores_native_protection_before_returning() {
+    for lose_release_reply in [false, true] {
+        let api = Arc::new(MockApi::new(0));
+        let store = Arc::new(MemoryStore::new(auth()));
+        let tunnel = Arc::new(MemoryTunnel::default());
+        tunnel.killswitch_supported.store(true, Ordering::SeqCst);
+        tunnel.metrics_supported.store(true, Ordering::SeqCst);
+        tunnel.healthy_killswitch_path.store(true, Ordering::SeqCst);
+        let core = support::core(
+            api,
+            store,
+            tunnel.clone(),
+            Arc::new(MemoryLogger::default()),
+        );
+        core.set_killswitch_preference(true);
+        core.start(options(), 1_700_000_000).await.unwrap();
+        assert_eq!(
+            core.killswitch_status().await.unwrap(),
+            Some(KillSwitchState::Enforced)
+        );
+
+        tunnel
+            .lose_killswitch_release_reply
+            .store(lose_release_reply, Ordering::SeqCst);
+        let result = core
+            .apply_killswitch_preference(
+                false,
+                || Ok(()),
+                || {
+                    assert!(
+                        !lose_release_reply,
+                        "Release must precede preference commit"
+                    );
+                    Err(CoreError::Storage)
+                },
+            )
+            .await;
+        if lose_release_reply {
+            assert!(matches!(result, Err(CoreError::Tunnel(code)) if code == "lost_release_reply"));
+        } else {
+            assert!(matches!(result, Err(CoreError::Storage)));
+        }
+        assert!(core.killswitch_requested());
+        assert_eq!(*tunnel.status.lock().unwrap(), TunnelStatus::Running);
+        assert_eq!(
+            core.killswitch_status().await.unwrap(),
+            Some(KillSwitchState::Enforced)
+        );
+
+        core.apply_killswitch_preference(
+            false,
+            || Ok(()),
+            || {
+                core.set_killswitch_preference(false);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!core.killswitch_requested());
+        assert_eq!(
+            core.killswitch_status().await.unwrap(),
+            Some(KillSwitchState::Off)
+        );
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn killswitch_disable_identifies_a_failed_restore_only_when_protection_was_lost() {
+    for (lost_reply, release_failed, expected) in [
+        (true, false, "desktop_killswitch_restore_unconfirmed"),
+        (false, false, "desktop_killswitch_restore_unconfirmed"),
+        (false, true, "desktop_killswitch_unconfirmed"),
+    ] {
+        let tunnel = Arc::new(MemoryTunnel::default());
+        tunnel.killswitch_supported.store(true, Ordering::SeqCst);
+        tunnel.metrics_supported.store(true, Ordering::SeqCst);
+        tunnel.healthy_killswitch_path.store(true, Ordering::SeqCst);
+        let core = support::core(
+            Arc::new(MockApi::new(0)),
+            Arc::new(MemoryStore::new(auth())),
+            tunnel.clone(),
+            Arc::new(MemoryLogger::default()),
+        );
+        core.set_killswitch_preference(true);
+        core.start(options(), 1_700_000_000).await.unwrap();
+
+        tunnel.fail_killswitch_arm.store(true, Ordering::SeqCst);
+        tunnel
+            .lose_killswitch_release_reply
+            .store(lost_reply, Ordering::SeqCst);
+        tunnel
+            .fail_killswitch_release
+            .store(release_failed, Ordering::SeqCst);
+        let result = core
+            .apply_killswitch_preference(
+                false,
+                || Ok(()),
+                || {
+                    assert!(!lost_reply && !release_failed);
+                    Err(CoreError::Storage)
+                },
+            )
+            .await;
+
+        assert!(matches!(result, Err(CoreError::Tunnel(code)) if code == expected));
+        assert!(core.killswitch_requested());
+        assert_eq!(
+            tunnel.killswitch_enforced.load(Ordering::SeqCst),
+            release_failed
+        );
+        assert_eq!(
+            tunnel.fail_killswitch_arm.load(Ordering::SeqCst),
+            release_failed,
+            "an already-enforced policy does not need restoration"
+        );
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn killswitch_disable_visible_after_storage_failure_keeps_the_native_guard_off() {
+    let api = Arc::new(MockApi::new(0));
+    let store = Arc::new(MemoryStore::new(auth()));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    tunnel.killswitch_supported.store(true, Ordering::SeqCst);
+    tunnel.metrics_supported.store(true, Ordering::SeqCst);
+    tunnel.healthy_killswitch_path.store(true, Ordering::SeqCst);
+    let core = support::core(
+        api,
+        store,
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    );
+    core.set_killswitch_preference(true);
+    core.start(options(), 1_700_000_000).await.unwrap();
+    assert_eq!(
+        core.killswitch_status().await.unwrap(),
+        Some(KillSwitchState::Enforced)
+    );
+
+    let result = core
+        .apply_killswitch_preference(
+            false,
+            || Ok(()),
+            || {
+                core.set_killswitch_preference(false);
+                Err(CoreError::Tunnel(
+                    "killswitch_preference_not_durable".into(),
+                ))
+            },
+        )
+        .await;
+
+    assert!(
+        matches!(result, Err(CoreError::Tunnel(code)) if code == "killswitch_preference_not_durable")
+    );
+    assert!(!core.killswitch_requested());
+    assert_eq!(*tunnel.status.lock().unwrap(), TunnelStatus::Running);
+    assert_eq!(
+        core.killswitch_status().await.unwrap(),
+        Some(KillSwitchState::Off)
+    );
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn killswitch_cancelled_disable_preserves_guard_if_the_overtaking_stop_fails() {
+    let api = Arc::new(MockApi::new(0));
+    let store = Arc::new(MemoryStore::new(auth()));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    tunnel.killswitch_supported.store(true, Ordering::SeqCst);
+    tunnel.metrics_supported.store(true, Ordering::SeqCst);
+    tunnel.healthy_killswitch_path.store(true, Ordering::SeqCst);
+    let core = support::core(
+        api,
+        store,
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    );
+    core.set_killswitch_preference(true);
+    core.start(options(), 1_700_000_000).await.unwrap();
+
+    tunnel
+        .lose_killswitch_release_reply
+        .store(true, Ordering::SeqCst);
+    assert!(matches!(
+        core.apply_killswitch_preference(
+            false,
+            || Err(CoreError::StartCancelled),
+            || panic!("a stale disable must not commit"),
+        )
+        .await,
+        Err(CoreError::StartCancelled)
+    ));
+    assert!(tunnel
+        .lose_killswitch_release_reply
+        .swap(false, Ordering::SeqCst));
+
+    let outcome = core
+        .apply_killswitch_preference(
+            false,
+            || Ok(()),
+            || {
+                // The final preference fence sees Stop after native Release.
+                core.signal_start_cancellation();
+                Err(CoreError::StartCancelled)
+            },
+        )
+        .await;
+    assert!(matches!(outcome, Err(CoreError::StartCancelled)));
+    tunnel.fail_next_stops.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        core.stop_locally().await,
+        Err(CoreError::Tunnel(_))
+    ));
+    assert!(core.killswitch_requested());
+    assert_eq!(*tunnel.status.lock().unwrap(), TunnelStatus::Running);
+    assert_eq!(
+        core.killswitch_status().await.unwrap(),
+        Some(KillSwitchState::Enforced)
+    );
+    core.stop_locally().await.unwrap();
+    assert_eq!(
+        core.killswitch_status().await.unwrap(),
+        Some(KillSwitchState::Off)
+    );
 }
 
 #[cfg(not(target_os = "android"))]

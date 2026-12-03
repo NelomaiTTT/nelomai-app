@@ -1,6 +1,10 @@
 use super::*;
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    rc::Rc,
+};
 
 const BOOT: &str = "11111111-1111-4111-8111-111111111111";
 const JOURNAL: &str = "ordinary-routing/ordinary-routes.json";
@@ -29,18 +33,38 @@ struct Kernel {
     rows: BTreeMap<String, String>,
     mutations: Vec<Vec<String>>,
     netstat_reads: Vec<String>,
+    fail_netstat_ipv6: bool,
     fail_add: Option<String>,
     lost_add_ack: Option<String>,
     no_op_add: Option<String>,
     fail_delete: bool,
+    refuse_delete: Option<IpNet>,
+    delete_refused: bool,
     lookup: Option<String>,
     forbid_native: bool,
     fail_commit_after: Option<String>,
+    ipv6_ifname_gateway: bool,
     journal: std::path::PathBuf,
 }
 #[derive(Clone)]
 struct Commands(Rc<RefCell<Kernel>>);
 impl MacNetworkCommands for Commands {
+    fn check_route_before(
+        &mut self,
+        action: crate::member_network::macos::RouteAction,
+        previous: &RouteValue,
+    ) -> io::Result<()> {
+        use crate::member_network::macos::RouteAction;
+        let mut kernel = self.0.borrow_mut();
+        if matches!(action, RouteAction::Delete)
+            && kernel.refuse_delete == Some(previous.destination)
+        {
+            kernel.delete_refused = true;
+            return Err(io::Error::other("route write temporarily unavailable"));
+        }
+        Ok(())
+    }
+
     fn run(&mut self, program: &str, args: &[String]) -> io::Result<String> {
         let mut k = self.0.borrow_mut();
         assert!(
@@ -51,6 +75,9 @@ impl MacNetworkCommands for Commands {
             assert_eq!(&args[..2], ["-rn", "-f"]);
             k.netstat_reads.push(args[2].clone());
             let v6 = args[2] == "inet6";
+            if v6 && k.fail_netstat_ipv6 {
+                return Err(io::Error::other("IPv6 table unavailable"));
+            }
             return Ok(format!(
                 "Routing tables\n\nInternet:\nDestination Gateway Flags Netif Expire\n{}",
                 k.rows
@@ -60,6 +87,17 @@ impl MacNetworkCommands for Commands {
                     .collect::<Vec<_>>()
                     .join("\n")
             ));
+        }
+        if program == "/sbin/ifconfig" {
+            assert_eq!(args, ["-a"]);
+            return Ok(concat!(
+                "en0: flags=8863<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500\n",
+                "\tinet 192.168.1.20 netmask 0xffffff00 broadcast 192.168.1.255\n",
+                "\tinet6 fd00:1::20 prefixlen 64\n",
+                "en1: flags=8863<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500\n",
+                "\tinet6 fd00:2::20 prefixlen 64\n",
+            )
+            .into());
         }
         assert_eq!(
             program, "/sbin/route",
@@ -115,7 +153,13 @@ impl MacNetworkCommands for Commands {
             return Err(io::Error::other("File exists"));
         }
         assert_eq!(args[args.len() - 2], "-interface");
-        let row = format!("{destination} link#10 USc {}", args.last().unwrap());
+        let interface = args.last().unwrap();
+        let gateway = if k.ipv6_ifname_gateway && destination.contains(':') {
+            interface
+        } else {
+            "link#10"
+        };
+        let row = format!("{destination} {gateway} USc {interface}");
         k.rows.insert(destination.clone(), row);
         if k.fail_commit_after.as_ref() == Some(destination) {
             std::fs::set_permissions(&k.journal, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -177,6 +221,20 @@ fn split(
             .map(|s| s.parse().unwrap())
             .collect(),
         exclude_local_networks,
+    }
+}
+
+fn lan_bypasses(networks: &[&str]) -> MacSplitBypasses {
+    MacSplitBypasses {
+        explicit: Vec::new(),
+        lan: networks
+            .iter()
+            .map(|network| LanBypass {
+                network: network.parse().unwrap(),
+                interface: "en0".into(),
+                ifindex: 5,
+            })
+            .collect(),
     }
 }
 fn install(owner: &mut OrdinaryRoutes<Commands>) -> io::Result<()> {
@@ -250,6 +308,684 @@ fn retains_identical_physical_endpoint_without_acquiring_cleanup_authority() {
         .mutations
         .iter()
         .all(|a| a[4] != "198.51.100.1"));
+}
+
+#[test]
+fn ordinary_start_and_refresh_only_bypass_assigned_lan_prefixes() {
+    let (_dir, commands, mut owner) = setup();
+    let physical = [
+        ("192.168.1/24", "192.168.1/24 link#5 UCS en0"),
+        ("203.0.113/24", "203.0.113/24 link#5 UCS en0"),
+        ("fd00:1::/64", "fd00:1::/64 en0 UCS en0"),
+        ("2001:db8:2::/64", "2001:db8:2::/64 link#5 UCS en0"),
+    ];
+    commands
+        .0
+        .borrow_mut()
+        .rows
+        .extend(physical.map(|(key, row)| (key.to_owned(), row.to_owned())));
+    let expected = lan_bypasses(&["192.168.1.0/24", "fd00:1::/64"]);
+    let lan = split(&[], true);
+    let initial = owner
+        .install("utun10", &allowed(), &endpoints(), &lan)
+        .unwrap();
+    let mut bypasses = Vec::new();
+    let mut apply_guard = |bypass: &MacSplitBypasses| {
+        bypasses.push(bypass.clone());
+        Ok(())
+    };
+    owner
+        .refresh("utun10", 10, &split(&[], false), &mut apply_guard, &|| {
+            Ok(())
+        })
+        .unwrap();
+    owner
+        .refresh("utun10", 10, &lan, &mut apply_guard, &|| Ok(()))
+        .unwrap();
+    assert_eq!(initial, expected);
+    assert_eq!(bypasses.last().unwrap(), &expected);
+    for (key, row) in physical {
+        assert_eq!(commands.0.borrow().rows[key], row);
+    }
+}
+
+#[test]
+fn ipv4_only_ordinary_start_and_refresh_preserve_ipv6_lan_bypass() {
+    let (_dir, commands, mut owner) = setup();
+    let physical = [
+        ("fd00:1::/64", "fd00:1::/64 en0 UCS en0"),
+        ("2001:db8:2::/64", "2001:db8:2::/64 link#5 UCS en0"),
+    ];
+    commands
+        .0
+        .borrow_mut()
+        .rows
+        .extend(physical.map(|(key, row)| (key.to_owned(), row.to_owned())));
+    let allowed = ["10.77.0.0/24".parse().unwrap()];
+    let lan = split(&[], true);
+    let initial = owner
+        .install("utun10", &allowed, &endpoints(), &lan)
+        .unwrap();
+    let writes = commands.0.borrow().mutations.len();
+    let mut bypasses = Vec::new();
+    let mut apply_guard = |bypass: &MacSplitBypasses| {
+        bypasses.push(bypass.clone());
+        Ok(())
+    };
+    owner
+        .refresh("utun10", 10, &split(&[], false), &mut apply_guard, &|| {
+            Ok(())
+        })
+        .unwrap();
+    owner
+        .refresh("utun10", 10, &lan, &mut apply_guard, &|| Ok(()))
+        .unwrap();
+    let expected = lan_bypasses(&["fd00:1::/64"]);
+    assert_eq!(initial, expected);
+    assert_eq!(bypasses.last().unwrap(), &expected);
+    let kernel = commands.0.borrow();
+    assert!(kernel.mutations.iter().all(|args| args[2] == "-inet"));
+    assert_eq!(kernel.mutations.len(), writes);
+    for (key, row) in physical {
+        assert_eq!(kernel.rows[key], row);
+    }
+}
+
+#[test]
+fn ipv6_table_failure_only_blocks_ordinary_routes_that_need_it() {
+    let (_dir, commands, mut owner) = setup();
+    let row = "fd00:1::/64 link#5 UCS en0";
+    commands
+        .0
+        .borrow_mut()
+        .rows
+        .insert("fd00:1::/64".into(), row.into());
+    commands.0.borrow_mut().fail_netstat_ipv6 = true;
+    let ipv4_allowed = ["10.77.0.0/24".parse().unwrap()];
+    let lan = split(&[], true);
+    assert_eq!(
+        owner
+            .install("utun10", &ipv4_allowed, &endpoints(), &lan)
+            .unwrap(),
+        MacSplitBypasses::default()
+    );
+    assert!(commands
+        .0
+        .borrow()
+        .netstat_reads
+        .iter()
+        .any(|f| f == "inet6"));
+    commands.0.borrow_mut().fail_netstat_ipv6 = false;
+    assert_eq!(
+        owner
+            .refresh("utun10", 10, &lan, &mut |_| Ok(()), &|| Ok(()))
+            .unwrap(),
+        lan_bypasses(&["fd00:1::/64"])
+    );
+    commands.0.borrow_mut().fail_netstat_ipv6 = true;
+    let mut applied = MacSplitBypasses::default();
+    let bypass = owner
+        .refresh(
+            "utun10",
+            10,
+            &lan,
+            &mut |networks| {
+                applied = networks.clone();
+                Ok(())
+            },
+            &|| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(bypass, MacSplitBypasses::default());
+    assert_eq!(applied, MacSplitBypasses::default());
+
+    let (_dir, commands, mut owner) = setup();
+    commands.0.borrow_mut().fail_netstat_ipv6 = true;
+    assert!(owner
+        .install("utun10", &allowed(), &endpoints(), &lan)
+        .is_err());
+    assert!(commands.0.borrow().mutations.is_empty());
+}
+
+#[test]
+fn optional_ipv6_lan_ignores_a_disappeared_interface() {
+    let rows = [
+        ("192.168.1/24", "192.168.1/24 link#5 UCS en0"),
+        ("fd00:1::/64", "fd00:1::/64 link#5 UCS en0"),
+        ("fd00:2::/64", "fd00:2::/64 link#6 UCS en1"),
+    ];
+    let options = split(&[], true);
+    let (_dir, commands, mut owner) = setup();
+    commands
+        .0
+        .borrow_mut()
+        .rows
+        .extend(rows.map(|(key, value)| (key.into(), value.into())));
+    let bypass = owner
+        .install(
+            "utun10",
+            &["0.0.0.0/0".parse().unwrap()],
+            &endpoints(),
+            &options,
+        )
+        .unwrap();
+    assert_eq!(bypass, lan_bypasses(&["192.168.1.0/24", "fd00:1::/64"]));
+    let kernel = commands.0.borrow();
+    assert!(kernel.mutations.iter().all(|args| args[2] == "-inet"));
+    for (key, row) in rows {
+        assert_eq!(kernel.rows[key], row);
+    }
+
+    let (_dir, commands, mut owner) = setup();
+    commands
+        .0
+        .borrow_mut()
+        .rows
+        .extend(rows.map(|(key, value)| (key.into(), value.into())));
+    assert!(owner
+        .install("utun10", &allowed(), &endpoints(), &options)
+        .is_err());
+    assert!(commands.0.borrow().mutations.is_empty());
+}
+
+#[test]
+fn live_refresh_replaces_only_owned_routes_and_repeats_without_mutation() {
+    let (_dir, commands, mut owner) = setup();
+    let foreign = "203.0.113.19 192.168.1.2 UGHS en0";
+    commands
+        .0
+        .borrow_mut()
+        .rows
+        .insert("203.0.113.19".into(), foreign.into());
+    owner
+        .install(
+            "utun10",
+            &["10.77.0.0/24".parse().unwrap()],
+            &endpoints(),
+            &split(&[], false),
+        )
+        .unwrap();
+    let new = split(&["10.77.0.128/25"], false);
+    let mut guard_updates = Vec::new();
+    let mut apply_guard = |bypass: &MacSplitBypasses| {
+        guard_updates.push(bypass.explicit.clone());
+        Ok(())
+    };
+    owner
+        .refresh("utun10", 10, &new, &mut apply_guard, &|| Ok(()))
+        .unwrap();
+    assert_eq!(
+        commands
+            .0
+            .borrow()
+            .rows
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["10.77.0.0/25", "203.0.113.19"]
+    );
+    let writes = commands.0.borrow().mutations.len();
+    owner
+        .refresh("utun10", 10, &new, &mut apply_guard, &|| Ok(()))
+        .unwrap();
+    assert_eq!(commands.0.borrow().mutations.len(), writes);
+    owner
+        .refresh("utun10", 10, &split(&[], false), &mut apply_guard, &|| {
+            Ok(())
+        })
+        .unwrap();
+    let rows = &commands.0.borrow().rows;
+    assert!(rows.contains_key("10.77.0.0/24"));
+    assert!(!rows.contains_key("10.77.0.0/25"));
+    assert_eq!(rows["203.0.113.19"], foreign);
+    assert!(guard_updates.contains(&vec!["10.77.0.128/25".parse().unwrap()]));
+    assert!(guard_updates.last().unwrap().is_empty());
+}
+
+#[test]
+fn live_ipv4_refresh_keeps_owned_ipv6_routes_with_interface_name_gateways() {
+    let (_dir, commands, mut owner) = setup();
+    commands.0.borrow_mut().ipv6_ifname_gateway = true;
+    owner
+        .install(
+            "utun10",
+            &["10.77.0.0/24".parse().unwrap(), "::/0".parse().unwrap()],
+            &endpoints(),
+            &split(&[], false),
+        )
+        .unwrap();
+    let before = commands.0.borrow().rows["8000::/1"].clone();
+    assert_eq!(before, "8000::/1 utun10 USc utun10");
+    let writes = commands.0.borrow().mutations.len();
+    owner
+        .refresh(
+            "utun10",
+            10,
+            &split(&["10.77.0.128/25"], false),
+            &mut |_| Ok(()),
+            &|| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(commands.0.borrow().rows.get("8000::/1"), Some(&before));
+    assert!(commands.0.borrow().mutations[writes..]
+        .iter()
+        .all(|args| args[2] == "-inet"));
+}
+
+#[test]
+fn failed_final_guard_restores_old_fib_before_restoring_exceptions() {
+    let (_dir, commands, mut owner) = setup();
+    owner
+        .install(
+            "utun10",
+            &["10.77.0.0/24".parse().unwrap()],
+            &endpoints(),
+            &split(&[], false),
+        )
+        .unwrap();
+    let before = commands.0.borrow().rows.clone();
+    let mut states = Vec::new();
+    let mut apply_guard = |bypass: &MacSplitBypasses| {
+        let rows = commands.0.borrow().rows.clone();
+        states.push((bypass.explicit.clone(), rows.contains_key("10.77.0.0/24")));
+        if bypass.explicit.is_empty() {
+            Ok(())
+        } else {
+            Err(io::Error::other("lost PF replacement acknowledgement"))
+        }
+    };
+    assert!(owner
+        .refresh(
+            "utun10",
+            10,
+            &split(&["10.77.0.128/25"], false),
+            &mut apply_guard,
+            &|| Ok(()),
+        )
+        .is_err());
+    assert_eq!(commands.0.borrow().rows, before);
+    assert_eq!(
+        states,
+        [
+            (vec![], true),
+            (vec!["10.77.0.128/25".parse().unwrap()], false),
+            (vec![], false),
+            (vec![], true),
+        ]
+    );
+}
+
+#[test]
+fn forward_write_failure_defers_compensation_until_peers_are_verified_again() {
+    let (_dir, commands, mut owner) = setup();
+    let first = "10.77.0.0/24";
+    let second = "10.88.0.0/24";
+    let previous = split(&[], false);
+    owner
+        .install(
+            "utun10",
+            &[first.parse().unwrap(), second.parse().unwrap()],
+            &endpoints(),
+            &previous,
+        )
+        .unwrap();
+    commands.0.borrow_mut().refuse_delete = Some(second.parse().unwrap());
+    let before = commands.0.borrow().rows.clone();
+    let peer_recovers = Cell::new(false);
+    let verify_peers = || {
+        if commands.0.borrow().delete_refused && !peer_recovers.get() {
+            Err(io::Error::other("the configured peer changed"))
+        } else {
+            Ok(())
+        }
+    };
+    let mut apply_guard = |bypass: &MacSplitBypasses| {
+        assert_eq!(*bypass, MacSplitBypasses::default());
+        Ok(())
+    };
+    assert!(owner
+        .refresh(
+            "utun10",
+            10,
+            &split(&["10.77.0.128/25", "10.88.0.128/25"], false),
+            &mut apply_guard,
+            &verify_peers,
+        )
+        .is_err());
+    assert!(commands.0.borrow().delete_refused);
+    assert!(
+        !commands.0.borrow().rows.contains_key(first),
+        "automatic compensation reopened a route before verifying the peer"
+    );
+
+    commands.0.borrow_mut().refuse_delete = None;
+    peer_recovers.set(true);
+    owner
+        .refresh("utun10", 10, &previous, &mut apply_guard, &verify_peers)
+        .unwrap();
+    assert_eq!(commands.0.borrow().rows, before);
+    owner.verify_live_projection().unwrap();
+}
+
+#[test]
+fn live_refresh_refuses_an_exact_route_recreated_during_final_pf_apply() {
+    let (_dir, commands, mut owner) = setup();
+    let address = "203.0.113.47";
+    let host = "203.0.113.47/32";
+    owner
+        .install(
+            "utun10",
+            &[host.parse().unwrap()],
+            &endpoints(),
+            &split(&[], false),
+        )
+        .unwrap();
+    let original = commands.0.borrow().rows[address].clone();
+    let mut inserted_after_pf = false;
+    let result = owner.refresh(
+        "utun10",
+        10,
+        &split(&[host], false),
+        &mut |bypass| {
+            if !bypass.explicit.is_empty() && !inserted_after_pf {
+                let mut kernel = commands.0.borrow_mut();
+                assert!(kernel
+                    .rows
+                    .insert(address.into(), original.clone())
+                    .is_none());
+                inserted_after_pf = true;
+            }
+            Ok(())
+        },
+        &|| Ok(()),
+    );
+    assert!(inserted_after_pf);
+    assert!(result.is_err());
+    assert_eq!(commands.0.borrow().rows[address], original);
+    assert_eq!(
+        commands
+            .0
+            .borrow()
+            .mutations
+            .iter()
+            .filter(|args| args[1] == "delete")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn live_refresh_refuses_a_retired_route_recreated_during_final_peer_readback() {
+    let (_dir, commands, mut owner) = setup();
+    let address = "203.0.113.47";
+    let host = "203.0.113.47/32";
+    let previous = split(&[], false);
+    owner
+        .install("utun10", &[host.parse().unwrap()], &endpoints(), &previous)
+        .unwrap();
+    let foreign = commands.0.borrow().rows[address].clone();
+    let final_pf = Cell::new(false);
+    let mut last_filter = Vec::new();
+    let result = owner.refresh(
+        "utun10",
+        10,
+        &split(&[host], false),
+        &mut |bypass| {
+            last_filter.clone_from(&bypass.explicit);
+            if !bypass.explicit.is_empty() {
+                final_pf.set(true);
+            }
+            Ok(())
+        },
+        &|| {
+            if final_pf.replace(false) {
+                assert!(commands
+                    .0
+                    .borrow_mut()
+                    .rows
+                    .insert(address.into(), foreign.clone())
+                    .is_none());
+            }
+            Ok(())
+        },
+    );
+    assert!(result.is_err());
+    assert!(last_filter.is_empty());
+    assert!(owner.installed.as_ref().unwrap().rollback.is_some());
+    let writes = commands.0.borrow().mutations.len();
+    assert!(owner
+        .refresh("utun10", 10, &previous, &mut |_| Ok(()), &|| Ok(()))
+        .is_err());
+    let kernel = commands.0.borrow();
+    assert_eq!(kernel.rows[address], foreign);
+    assert_eq!(kernel.mutations.len(), writes);
+}
+
+#[test]
+fn rollback_retains_receipt_if_removed_route_is_recreated_during_final_peer_readback() {
+    let (_dir, commands, mut owner) = setup();
+    let address = "203.0.113.47";
+    let host = "203.0.113.47/32";
+    let previous = split(&[host], false);
+    owner
+        .install("utun10", &[host.parse().unwrap()], &endpoints(), &previous)
+        .unwrap();
+    let restored_pf = Cell::new(false);
+    let foreign = format!("{address} link#10 USc utun10");
+    let mut last_filter = Vec::new();
+    let mut lost_apply = false;
+    let result = owner.refresh(
+        "utun10",
+        10,
+        &split(&[], false),
+        &mut |bypass| {
+            last_filter.clone_from(&bypass.explicit);
+            if !bypass.explicit.is_empty() {
+                restored_pf.set(true);
+            } else if !lost_apply && commands.0.borrow().rows.contains_key(address) {
+                lost_apply = true;
+                return Err(io::Error::other("lost PF apply acknowledgement"));
+            }
+            Ok(())
+        },
+        &|| {
+            if restored_pf.replace(false) {
+                assert!(commands
+                    .0
+                    .borrow_mut()
+                    .rows
+                    .insert(address.into(), foreign.clone())
+                    .is_none());
+            }
+            Ok(())
+        },
+    );
+    assert!(result.is_err() && lost_apply);
+    assert!(owner.installed.as_ref().unwrap().rollback.is_some());
+    assert!(last_filter.is_empty());
+    let writes = commands.0.borrow().mutations.len();
+    assert!(owner
+        .refresh("utun10", 10, &previous, &mut |_| Ok(()), &|| Ok(()))
+        .is_err());
+    {
+        let mut kernel = commands.0.borrow_mut();
+        assert_eq!(
+            kernel.rows.remove(address).as_deref(),
+            Some(foreign.as_str())
+        );
+        assert_eq!(kernel.mutations.len(), writes);
+    }
+    owner
+        .refresh("utun10", 10, &previous, &mut |_| Ok(()), &|| Ok(()))
+        .unwrap();
+    assert!(owner.installed.as_ref().unwrap().rollback.is_none());
+}
+
+#[test]
+fn peer_drift_during_pf_defers_route_rollback_until_reverified() {
+    let (_dir, commands, mut owner) = setup();
+    let address = "203.0.113.47";
+    let host = "203.0.113.47/32";
+    owner
+        .install(
+            "utun10",
+            &[host.parse().unwrap()],
+            &endpoints(),
+            &split(&[], false),
+        )
+        .unwrap();
+    let changed = std::cell::Cell::new(false);
+    let verify_peers = || {
+        if changed.get() {
+            Err(io::Error::other("peer drift"))
+        } else {
+            Ok(())
+        }
+    };
+    let split = split(&[host], false);
+    let attempted = owner.refresh(
+        "utun10",
+        10,
+        &split,
+        &mut |bypass| {
+            if !bypass.explicit.is_empty() {
+                changed.set(true);
+            }
+            Ok(())
+        },
+        &verify_peers,
+    );
+    assert!(attempted.is_err());
+    assert!(!commands.0.borrow().rows.contains_key(address));
+    assert!(owner.verify_live_projection().is_err());
+
+    changed.set(false);
+    owner
+        .refresh("utun10", 10, &split, &mut |_| Ok(()), &verify_peers)
+        .unwrap();
+    owner.verify_live_projection().unwrap();
+    assert!(!commands.0.borrow().rows.contains_key(address));
+}
+
+#[test]
+fn peer_drift_during_pf_rollback_narrows_and_keeps_recovery_pending() {
+    let (_dir, _commands, mut owner) = setup();
+    let old = "203.0.113.48/32";
+    let new = "203.0.113.47/32";
+    owner
+        .install(
+            "utun10",
+            &[old.parse().unwrap(), new.parse().unwrap()],
+            &endpoints(),
+            &split(&[old], false),
+        )
+        .unwrap();
+    let drift = std::cell::Cell::new(false);
+    let verify_peers = || {
+        if drift.get() {
+            Err(io::Error::other("peer drift"))
+        } else {
+            Ok(())
+        }
+    };
+    let mut last_filter = Vec::new();
+    let failed = owner.refresh(
+        "utun10",
+        10,
+        &split(&[new], false),
+        &mut |bypass| {
+            last_filter.clone_from(&bypass.explicit);
+            if bypass.explicit == [new.parse::<IpNet>().unwrap()] {
+                return Err(io::Error::other("PF apply receipt lost"));
+            }
+            if bypass.explicit == [old.parse::<IpNet>().unwrap()] {
+                drift.set(true);
+            }
+            Ok(())
+        },
+        &verify_peers,
+    );
+    assert!(failed.is_err());
+    assert!(last_filter.is_empty());
+    assert!(owner.verify_live_projection().is_err());
+    drift.set(false);
+    owner
+        .refresh(
+            "utun10",
+            10,
+            &split(&[new], false),
+            &mut |_| Ok(()),
+            &verify_peers,
+        )
+        .unwrap();
+    owner.verify_live_projection().unwrap();
+}
+
+#[test]
+fn live_readback_does_not_confirm_a_recreated_exact_route() {
+    let (_dir, commands, mut owner) = setup();
+    let key = "10.77.0.0/24";
+    owner
+        .install(
+            "utun10",
+            &[key.parse().unwrap()],
+            &endpoints(),
+            &split(&[], false),
+        )
+        .unwrap();
+    let owned = commands.0.borrow_mut().rows.remove(key).unwrap();
+    assert!(owner.verify_live_projection().is_err());
+
+    commands
+        .0
+        .borrow_mut()
+        .rows
+        .insert(key.into(), owned.clone());
+    assert!(owner.verify_live_projection().is_err());
+    let writes = commands.0.borrow().mutations.len();
+    assert!(owner
+        .refresh(
+            "utun10",
+            10,
+            &split(&["10.77.0.128/25"], false),
+            &mut |_| panic!("the guard must keep rejecting the foreign route"),
+            &|| Ok(()),
+        )
+        .is_err());
+    owner.cleanup().unwrap();
+    assert_eq!(commands.0.borrow().mutations.len(), writes);
+    assert_eq!(commands.0.borrow().rows[key], owned);
+}
+
+#[test]
+fn live_refresh_refuses_foreign_replacement_of_owned_prefix() {
+    let (_dir, commands, mut owner) = setup();
+    owner
+        .install(
+            "utun10",
+            &["10.77.0.0/24".parse().unwrap()],
+            &endpoints(),
+            &split(&[], false),
+        )
+        .unwrap();
+    let foreign = "10.77.0.0/24 192.168.1.2 UGS en0";
+    commands
+        .0
+        .borrow_mut()
+        .rows
+        .insert("10.77.0.0/24".into(), foreign.into());
+    let writes = commands.0.borrow().mutations.len();
+    assert!(owner
+        .refresh(
+            "utun10",
+            10,
+            &split(&["10.77.0.128/25"], false),
+            &mut |_| { panic!("native ownership must be checked before changing PF") },
+            &|| Ok(()),
+        )
+        .is_err());
+    assert_eq!(commands.0.borrow().mutations.len(), writes);
+    assert_eq!(commands.0.borrow().rows["10.77.0.0/24"], foreign);
 }
 
 #[test]

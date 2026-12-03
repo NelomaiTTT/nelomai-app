@@ -1,23 +1,30 @@
 //! Read-only IPHelper discovery used by the native pair factory.
 
-use super::member_routes::{decode_prefix, decode_row};
+use super::member_routes::{decode_address, decode_prefix, decode_row};
 use crate::{
     member_physical::{
-        Family, InterfaceIdentity, InterfaceRecord, PhysicalProof, PhysicalRoute, PhysicalSnapshot,
+        ConnectedLanPath, Family, InterfaceIdentity, InterfaceRecord, PhysicalProof, PhysicalRoute,
+        PhysicalSnapshot,
     },
     member_routes::{Row, MAX_TABLE_ROWS},
 };
-use std::{collections::BTreeMap, io, ptr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io, ptr,
+};
 use windows_sys::Win32::{
     Foundation::{ERROR_NOT_FOUND, NO_ERROR},
     NetworkManagement::{
         IpHelper::{
-            FreeMibTable, GetIfEntry2, GetIpForwardTable2, GetIpInterfaceEntry, MIB_IF_ROW2,
-            MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_ROW,
+            FreeMibTable, GetIfEntry2, GetIpForwardTable2, GetIpInterfaceEntry,
+            GetUnicastIpAddressTable, MIB_IF_ROW2, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
+            MIB_IPINTERFACE_ROW, MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
         },
         Ndis::NET_LUID_LH,
     },
-    Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6},
+    Networking::WinSock::{
+        IpDadStateDeprecated, IpDadStatePreferred, ADDRESS_FAMILY, AF_INET, AF_INET6, AF_UNSPEC,
+    },
 };
 
 /// The owned list comes from the member owner, not discovery/name adoption.
@@ -26,6 +33,81 @@ use windows_sys::Win32::{
 /// capture fail closed. Callers still need fresh verification before mutation.
 pub(crate) fn capture(owned: &[InterfaceIdentity]) -> io::Result<PhysicalSnapshot> {
     capture_rows(owned, full_route_table()?)
+}
+
+pub(super) fn connected_lan_prefixes(snapshot: &PhysicalSnapshot) -> io::Result<Vec<ipnet::IpNet>> {
+    Ok(snapshot.connected_lan_prefixes(&assigned_lan_prefixes(snapshot)?))
+}
+
+/// Firewall projection requires a full, current route census. Bind each result
+/// to the actual outgoing interface, including for overlapping IPv6 zones.
+pub(crate) fn connected_lan_paths(
+    snapshot: &PhysicalSnapshot,
+) -> io::Result<Vec<ConnectedLanPath>> {
+    let paths = snapshot
+        .connected_lan_paths(&assigned_lan_prefixes(snapshot)?)
+        .map_err(io::Error::other)?;
+    let mut verified = BTreeSet::new();
+    for path in &paths {
+        let interface = path.interface;
+        if verified.insert(interface.index) && read_identity(interface.index)? != interface {
+            return Err(invalid());
+        }
+    }
+    Ok(paths)
+}
+
+fn assigned_lan_prefixes(
+    snapshot: &PhysicalSnapshot,
+) -> io::Result<BTreeSet<(u32, u64, ipnet::IpNet)>> {
+    let mut raw = ptr::null_mut::<MIB_UNICASTIPADDRESS_TABLE>();
+    let code = unsafe { GetUnicastIpAddressTable(AF_UNSPEC, &mut raw) };
+    let _memory = TableMemory(raw.cast());
+    if code == ERROR_NOT_FOUND {
+        return Ok(BTreeSet::new());
+    }
+    status(code)?;
+    if raw.is_null() {
+        return Err(invalid());
+    }
+    let count = unsafe { ptr::addr_of!((*raw).NumEntries).read() } as usize;
+    if count > MAX_TABLE_ROWS {
+        return Err(invalid());
+    }
+    if count == 0 {
+        return Ok(BTreeSet::new());
+    }
+    let first = unsafe { ptr::addr_of!((*raw).Table).cast::<MIB_UNICASTIPADDRESS_ROW>() };
+    let rows = unsafe { std::slice::from_raw_parts(first, count) };
+    let mut assigned = BTreeSet::new();
+    for row in rows {
+        let family = match unsafe { row.Address.si_family } {
+            AF_INET => Family::V4,
+            AF_INET6 => Family::V6,
+            _ => continue,
+        };
+        let index = row.InterfaceIndex;
+        let luid = unsafe { row.InterfaceLuid.Value };
+        let Some(proof) = snapshot.proofs().get(&(family, index)) else {
+            continue;
+        };
+        if luid != proof.identity.luid {
+            return Err(invalid());
+        }
+        if row.ValidLifetime == 0
+            || (row.DadState != IpDadStatePreferred && row.DadState != IpDadStateDeprecated)
+            || row.OnLinkPrefixLength == 0
+        {
+            continue;
+        }
+        let address = decode_address(&row.Address, index)?;
+        if address.is_unspecified() || address.is_loopback() || address.is_multicast() {
+            continue;
+        }
+        let prefix = ipnet::IpNet::new(address, row.OnLinkPrefixLength).map_err(|_| invalid())?;
+        assigned.insert((index, luid, prefix.trunc()));
+    }
+    Ok(assigned)
 }
 
 /// Only the outer planning census can certify that its failed first query
@@ -71,14 +153,26 @@ pub(crate) fn full_route_table() -> io::Result<Vec<Row>> {
     read_route_table(None)
 }
 
+pub(super) fn ipv4_route_prefixes(
+    observe: impl FnMut(&MIB_IPFORWARD_ROW2),
+) -> io::Result<Vec<ipnet::Ipv4Net>> {
+    Ok(read_family(Family::V4, false, &[], observe)?
+        .into_iter()
+        .filter_map(|row| match row.route.destination {
+            ipnet::IpNet::V4(network) => Some(network),
+            ipnet::IpNet::V6(_) => None,
+        })
+        .collect())
+}
+
 fn read_route_table(planning_tunnel: Option<&[InterfaceIdentity]>) -> io::Result<Vec<Row>> {
     let skip_tunnel = planning_tunnel.unwrap_or_default();
-    let mut rows = read_family(Family::V4, planning_tunnel.is_some(), skip_tunnel)?;
+    let mut rows = read_family(Family::V4, planning_tunnel.is_some(), skip_tunnel, |_| {})?;
     #[cfg(test)]
     if planning_tunnel.is_some() {
         super::member_worker_factory_native_tests::observed_planning_ipv4(&rows);
     }
-    rows.extend(read_family(Family::V6, false, skip_tunnel)?);
+    rows.extend(read_family(Family::V6, false, skip_tunnel, |_| {})?);
     rows.sort_by_key(|r| {
         (
             (r.route.destination, r.route.interface),
@@ -138,11 +232,11 @@ fn status(code: u32) -> io::Result<()> {
     }
 }
 
-struct TableMemory(*mut MIB_IPFORWARD_TABLE2);
+struct TableMemory(*mut std::ffi::c_void);
 impl Drop for TableMemory {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            unsafe { FreeMibTable(self.0.cast()) };
+            unsafe { FreeMibTable(self.0) };
         }
     }
 }
@@ -150,6 +244,7 @@ fn read_family(
     family: Family,
     first_planning_query: bool,
     skip_tunnel: &[InterfaceIdentity],
+    observe: impl FnMut(&MIB_IPFORWARD_ROW2),
 ) -> io::Result<Vec<Row>> {
     let mut raw = ptr::null_mut();
     let mut query = || unsafe { GetIpForwardTable2(native_family(family), &mut raw) };
@@ -165,7 +260,7 @@ fn read_family(
         }
     };
     let code = query();
-    let memory = TableMemory(raw);
+    let _memory = TableMemory(raw.cast());
     if code == ERROR_NOT_FOUND {
         return Ok(Vec::new());
     }
@@ -182,7 +277,7 @@ fn read_family(
     #[cfg(test)]
     super::member_carrier_factory_test_os::native_table_read(false)?;
     // Allocation belongs to IPHelper and remains live until decoding completes.
-    unsafe { decode_table(memory.0, family, skip_tunnel) }
+    unsafe { decode_table(raw, family, skip_tunnel, observe) }
 }
 
 /// Safety: non-null `raw` must point to an SDK table allocation valid for its
@@ -192,6 +287,7 @@ unsafe fn decode_table(
     raw: *const MIB_IPFORWARD_TABLE2,
     family: Family,
     skip_tunnel: &[InterfaceIdentity],
+    mut observe: impl FnMut(&MIB_IPFORWARD_ROW2),
 ) -> io::Result<Vec<Row>> {
     if raw.is_null() {
         return Err(invalid());
@@ -224,6 +320,7 @@ unsafe fn decode_table(
             return Err(invalid());
         }
         result.push(decode_row(raw, prefix)?);
+        observe(raw);
     }
     Ok(result)
 }
@@ -357,11 +454,205 @@ fn decode_interface(
 
 #[cfg(test)]
 mod tests {
+    use super::super::lan_watch::LanWatch;
     use super::*;
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        thread,
+        time::{Duration, Instant},
+    };
     use windows_sys::{
         core::GUID,
-        Win32::Networking::WinSock::{IN_ADDR, IN_ADDR_0, SOCKADDR_IN, SOCKADDR_INET},
+        Win32::{
+            NetworkManagement::IpHelper::{
+                CreateIpForwardEntry2, DeleteIpForwardEntry2, GetBestRoute2, GetIpForwardEntry2,
+                IP_ADDRESS_PREFIX,
+            },
+            Networking::WinSock::{
+                IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0, MIB_IPPROTO_NETMGMT, SOCKADDR_IN,
+                SOCKADDR_IN6, SOCKADDR_IN6_0, SOCKADDR_INET,
+            },
+        },
     };
+
+    fn fixture_address(address: IpAddr, interface: InterfaceIdentity) -> SOCKADDR_INET {
+        match address {
+            IpAddr::V4(address) => SOCKADDR_INET {
+                Ipv4: SOCKADDR_IN {
+                    sin_family: AF_INET,
+                    sin_addr: IN_ADDR {
+                        S_un: IN_ADDR_0 {
+                            S_addr: u32::from_ne_bytes(address.octets()),
+                        },
+                    },
+                    ..Default::default()
+                },
+            },
+            IpAddr::V6(address) => SOCKADDR_INET {
+                Ipv6: SOCKADDR_IN6 {
+                    sin6_family: AF_INET6,
+                    sin6_addr: IN6_ADDR {
+                        u: IN6_ADDR_0 {
+                            Byte: address.octets(),
+                        },
+                    },
+                    Anonymous: SOCKADDR_IN6_0 {
+                        sin6_scope_id: if address.is_unicast_link_local() {
+                            interface.index
+                        } else {
+                            0
+                        },
+                    },
+                    ..Default::default()
+                },
+            },
+        }
+    }
+
+    fn fixture_selected(destination: IpAddr, interface: InterfaceIdentity) -> Row {
+        let luid = NET_LUID_LH {
+            Value: interface.luid,
+        };
+        let address = fixture_address(destination, interface);
+        let mut row = MIB_IPFORWARD_ROW2::default();
+        let mut source = SOCKADDR_INET::default();
+        status(unsafe {
+            GetBestRoute2(
+                &luid,
+                interface.index,
+                ptr::null(),
+                &address,
+                0,
+                &mut row,
+                &mut source,
+            )
+        })
+        .unwrap();
+        assert_eq!(row.InterfaceIndex, interface.index);
+        assert_eq!(unsafe { row.InterfaceLuid.Value }, interface.luid);
+        decode_row(&row, decode_prefix(&row).unwrap()).unwrap()
+    }
+
+    struct FixtureRoute(MIB_IPFORWARD_ROW2);
+    impl Drop for FixtureRoute {
+        fn drop(&mut self) {
+            let mut observed = self.0;
+            if unsafe { GetIpForwardEntry2(&mut observed) } == NO_ERROR
+                && observed.Protocol == self.0.Protocol
+                && observed.Metric == self.0.Metric
+            {
+                let _ = unsafe { DeleteIpForwardEntry2(&self.0) };
+            }
+        }
+    }
+
+    fn require_route_notification(watch: &LanWatch, family: Family, operation: &str) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !watch.changed_during_readback() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "no {family:?} {operation} notification"
+            );
+            thread::park_timeout(remaining);
+        }
+        println!("{family:?} {operation} notified by IP Helper");
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Windows VM and explicit FIB-mutation opt-in"]
+    fn native_lan_paths_keep_ipv4_and_ipv6_on_link_peers() {
+        assert_eq!(
+            std::env::var("NELOMAI_NATIVE_LAN_PATHS").as_deref(),
+            Ok("1")
+        );
+        assert_eq!(std::env::var("COMPUTERNAME").as_deref(), Ok("NELOMAI033"));
+        let read_paths = || connected_lan_paths(&capture(&[]).unwrap()).unwrap();
+        let watch = LanWatch::start();
+        for family in [Family::V4, Family::V6] {
+            let snapshot = capture(&[]).unwrap();
+            let baseline = connected_lan_paths(&snapshot).unwrap();
+            let gateways: BTreeSet<_> = snapshot
+                .rows()
+                .iter()
+                .filter_map(|row| row.route.gateway)
+                .collect();
+            let (path, target, gateway, peer) = baseline
+                .iter()
+                .filter(|path| Family::of(path.prefix.addr()) == family)
+                .find_map(|path| {
+                    let addresses = match path.prefix {
+                        ipnet::IpNet::V4(prefix) => prefix
+                            .hosts()
+                            .rev()
+                            .take(32)
+                            .map(IpAddr::V4)
+                            .collect::<Vec<_>>(),
+                        ipnet::IpNet::V6(prefix) => prefix
+                            .hosts()
+                            .skip(16)
+                            .take(32)
+                            .map(IpAddr::V6)
+                            .collect(),
+                    };
+                    let mut addresses = addresses.into_iter().filter(|address| {
+                        !gateways.contains(address)
+                            && !matches!(address, IpAddr::V4(address) if *address == Ipv4Addr::BROADCAST)
+                            && !snapshot.rows().iter().any(|row| {
+                                row.route.destination == ipnet::IpNet::from(*address)
+                            })
+                    });
+                    Some((*path, addresses.next()?, addresses.next()?, addresses.next()?))
+                })
+                .unwrap_or_else(|| panic!("no unoccupied physical LAN peers for {family:?}"));
+            let permits = |paths: &[ConnectedLanPath], destination| {
+                paths.iter().any(|candidate| {
+                    candidate.interface == path.interface && candidate.prefix.contains(&destination)
+                })
+            };
+            assert_eq!(fixture_selected(target, path.interface).route.gateway, None);
+            assert_eq!(fixture_selected(peer, path.interface).route.gateway, None);
+            let destination = ipnet::IpNet::from(target);
+            let route = MIB_IPFORWARD_ROW2 {
+                InterfaceIndex: path.interface.index,
+                InterfaceLuid: NET_LUID_LH {
+                    Value: path.interface.luid,
+                },
+                DestinationPrefix: IP_ADDRESS_PREFIX {
+                    Prefix: fixture_address(target, path.interface),
+                    PrefixLength: destination.prefix_len(),
+                },
+                NextHop: fixture_address(gateway, path.interface),
+                ValidLifetime: u32::MAX,
+                PreferredLifetime: u32::MAX,
+                Metric: 48_719,
+                Protocol: MIB_IPPROTO_NETMGMT,
+                ..Default::default()
+            };
+            println!("{family:?} route fixture {destination} via {gateway}");
+            watch.begin_readback();
+            status(unsafe { CreateIpForwardEntry2(&route) }).unwrap();
+            let owned = FixtureRoute(route);
+            require_route_notification(&watch, family, "route creation");
+            let selected = fixture_selected(target, path.interface).route;
+            assert_eq!(selected.destination, destination);
+            assert_eq!(selected.gateway, Some(gateway));
+            let projected = read_paths();
+            assert!(!permits(&projected, target));
+            assert!(permits(&projected, peer));
+
+            watch.begin_readback();
+            drop(owned);
+            require_route_notification(&watch, family, "route removal");
+            let mut observed = route;
+            assert_eq!(
+                unsafe { GetIpForwardEntry2(&mut observed) },
+                ERROR_NOT_FOUND
+            );
+            assert_eq!(fixture_selected(target, path.interface).route.gateway, None);
+            assert!(permits(&read_paths(), target));
+        }
+    }
 
     fn raw_interface() -> (MIB_IF_ROW2, MIB_IPINTERFACE_ROW) {
         let mut row = MIB_IF_ROW2 {
@@ -431,8 +722,8 @@ mod tests {
         // The destination and next hop are deliberately undecodable. A full
         // capture must inspect them. A physical-only plan never does.
         for family in [Family::V4, Family::V6] {
-            assert!(unsafe { decode_table(&table, family, &[]) }.is_err());
-            assert!(unsafe { decode_table(&table, family, &tunnel) }
+            assert!(unsafe { decode_table(&table, family, &[], |_| {}) }.is_err());
+            assert!(unsafe { decode_table(&table, family, &tunnel, |_| {}) }
                 .expect("planning decoded a route on the original Wintun")
                 .is_empty());
         }
@@ -448,27 +739,27 @@ mod tests {
             table.Table[0].InterfaceIndex = index;
             table.Table[0].InterfaceLuid.Value = luid;
             assert!(
-                unsafe { decode_table(&table, Family::V4, &tunnel) }.is_err(),
+                unsafe { decode_table(&table, Family::V4, &tunnel, |_| {}) }.is_err(),
                 "reused index or LUID"
             );
         }
         table.Table[0].InterfaceIndex = 8;
         table.Table[0].InterfaceLuid.Value = 800;
         table.Table[0].Metric = 42;
-        let physical = unsafe { decode_table(&table, Family::V4, &tunnel) }.unwrap();
+        let physical = unsafe { decode_table(&table, Family::V4, &tunnel, |_| {}) }.unwrap();
         assert_eq!(physical.len(), 1);
         assert_eq!(physical[0].route.metric, 42);
     }
 
     #[test]
     fn table_decoder_checks_null_count_and_family_before_returning_rows() {
-        assert!(unsafe { decode_table(ptr::null(), Family::V4, &[]) }.is_err());
+        assert!(unsafe { decode_table(ptr::null(), Family::V4, &[], |_| {}) }.is_err());
         let mut table = MIB_IPFORWARD_TABLE2::default();
-        assert!(unsafe { decode_table(&table, Family::V4, &[]) }
+        assert!(unsafe { decode_table(&table, Family::V4, &[], |_| {}) }
             .unwrap()
             .is_empty());
         table.NumEntries = MAX_TABLE_ROWS as u32 + 1;
-        assert!(unsafe { decode_table(&table, Family::V4, &[]) }.is_err());
+        assert!(unsafe { decode_table(&table, Family::V4, &[], |_| {}) }.is_err());
         table.NumEntries = 1;
         let address = SOCKADDR_INET {
             Ipv4: SOCKADDR_IN {
@@ -486,10 +777,46 @@ mod tests {
         table.Table[0].Metric = 19;
         table.Table[0].Protocol = 16;
         table.Table[0].ValidLifetime = 30;
-        let rows = unsafe { decode_table(&table, Family::V4, &[]) }.unwrap();
+        let rows = unsafe { decode_table(&table, Family::V4, &[], |_| {}) }.unwrap();
         assert_eq!(rows[0].route.metric, 19);
         assert_eq!(rows[0].protocol, 16);
         assert_eq!(rows[0].valid_lifetime, 30);
-        assert!(unsafe { decode_table(&table, Family::V6, &[]) }.is_err());
+        assert!(unsafe { decode_table(&table, Family::V6, &[], |_| {}) }.is_err());
+    }
+
+    #[test]
+    fn table_decoder_reports_valid_rows_before_a_later_malformed_row() {
+        #[repr(C)]
+        struct TwoRows {
+            count: u32,
+            rows: [MIB_IPFORWARD_ROW2; 2],
+        }
+        let address = SOCKADDR_INET {
+            Ipv4: SOCKADDR_IN {
+                sin_family: AF_INET,
+                ..Default::default()
+            },
+        };
+        let mut table = TwoRows {
+            count: 2,
+            rows: [MIB_IPFORWARD_ROW2::default(); 2],
+        };
+        table.rows[0].DestinationPrefix.Prefix = address;
+        table.rows[0].NextHop = address;
+        table.rows[0].InterfaceIndex = 7;
+        table.rows[0].InterfaceLuid.Value = 700;
+        table.rows[1].InterfaceIndex = 8;
+        assert_eq!(
+            std::mem::offset_of!(TwoRows, rows),
+            std::mem::offset_of!(MIB_IPFORWARD_TABLE2, Table)
+        );
+        let mut observed = Vec::new();
+        let decoded = unsafe {
+            decode_table(ptr::from_ref(&table).cast(), Family::V4, &[], |row| {
+                observed.push(row.InterfaceIndex)
+            })
+        };
+        assert!(decoded.is_err());
+        assert_eq!(observed, [7]);
     }
 }

@@ -75,8 +75,11 @@ fn run() -> std::io::Result<()> {
 fn run_dispatcher(root: &Path) -> std::io::Result<()> {
     prepare_runtime_directory(Path::new("/var/run/nelomai"))?;
     let mut dispatcher = ProcessDispatcher::new(Installation::production(root)?)?;
-    nelomai_unix_service::recover_dispatcher(&mut dispatcher)
+    let recovered = nelomai_unix_service::recover_dispatcher(&mut dispatcher)
         .map_err(|_| nelomai_contracts::dispatcher::blocked())?;
+    if !recovered {
+        eprintln!("nelomai dispatcher: native cleanup pending");
+    }
     let uid = dispatcher
         .layout
         .broker

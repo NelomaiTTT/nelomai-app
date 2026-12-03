@@ -1,0 +1,39 @@
+diff --git a/tunnel/firewall/blocker.go b/tunnel/firewall/blocker.go
+--- a/tunnel/firewall/blocker.go
++++ b/tunnel/firewall/blocker.go
+@@ -116,5 +116,5 @@
+ 		}
+ 
+-		err = permitWireGuardService(session, baseObjects, 15)
++		err = permitWireGuardService(session, baseObjects, 15, !doNotRestrict)
+ 		if err != nil {
+ 			return wrapErr(err)
+diff --git a/tunnel/firewall/rules.go b/tunnel/firewall/rules.go
+--- a/tunnel/firewall/rules.go
++++ b/tunnel/firewall/rules.go
+@@ -125,5 +125,5 @@
+ }
+ 
+-func permitWireGuardService(session uintptr, baseObjects *baseObjects, weight uint8) error {
++func permitWireGuardService(session uintptr, baseObjects *baseObjects, weight uint8, hardPermit bool) error {
+ 	var conditions [2]wtFwpmFilterCondition0
+ 
+@@ -171,12 +171,17 @@
+ 		providerKey:         &baseObjects.provider,
+ 		subLayerKey:         baseObjects.filters,
+ 		weight:              filterWeight(weight),
+-		flags:               cFWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
+ 		numFilterConditions: uint32(len(conditions)),
+ 		filterCondition:     (*wtFwpmFilterCondition0)(unsafe.Pointer(&conditions)),
+ 		action: wtFwpmAction0{
+ 			_type: cFWP_ACTION_PERMIT,
+ 		},
+ 	}
+ 
++	// Outside the vendor block policy, the host may also enforce WFP
++	// rules for this service. Keep that permit overridable.
++	if hardPermit {
++		filter.flags = cFWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT
++	}
++
+ 	filterID := uint64(0)

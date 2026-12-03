@@ -1,5 +1,7 @@
 use crate::connection_metrics::{ConnectionMetricsResponse, ConnectionMetricsTracker};
 use crate::diagnostics::{AppDiagnostics, RuntimeActionSource};
+#[cfg(desktop)]
+use crate::preferences::{KillSwitchCommit, KillSwitchPreference, KillSwitchStore};
 use crate::runtime_control::RuntimeControls;
 use crate::updates::{NativeUpdater, UpdateStatusResponse};
 use crate::{
@@ -11,7 +13,7 @@ use nelomai_client_application::{ApplicationError, LoginParameters};
 use nelomai_client_container::RuntimeSwitchStatusV1;
 use nelomai_client_core::{
     split_tunnel_active, ConnectOptions, CoreApiError, CoreError, CoreState, Phase,
-    SavedSplitTunnelAddressRules, SplitTunnelContext,
+    SavedSplitTunnelAddressRules, SplitTunnelContext, DESKTOP_KILLSWITCH_RESTORE_UNCONFIRMED,
 };
 use nelomai_client_tunnel::{TunnelCapabilities, TunnelPlatform};
 #[cfg(any(target_os = "android", test))]
@@ -1358,6 +1360,11 @@ impl CommandError {
             }
             "desktop_killswitch_unsupported" | "desktop_killswitch_unavailable" => "Kill Switch недоступен для этого подключения",
             "desktop_killswitch_unconfirmed" => "Не удалось подтвердить состояние Kill Switch",
+            DESKTOP_KILLSWITCH_RESTORE_UNCONFIRMED => "Не удалось восстановить Kill Switch",
+            "killswitch_preference_failed" => "Не удалось сохранить настройку Kill Switch",
+            "killswitch_preference_not_durable" => {
+                "Настройка Kill Switch применена. Сохранение после перезагрузки не подтверждено"
+            }
             "endpoint_route_lost" => {
                 "Сеть изменилась, поэтому Stray остановлен для защиты. Нажмите «Старт» снова"
             }
@@ -1477,18 +1484,11 @@ async fn stop_connection(
             }
         };
         #[cfg(desktop)]
-        let stopped =
-            match tokio::time::timeout(std::time::Duration::from_secs(12), local_stop).await {
-                Err(_) | Ok(Err(ApplicationError::Core(CoreError::Tunnel(_)))) => {
-                    force_desktop_tunnel_stop(app).await?;
-                    return Ok(None);
-                }
-                Ok(stopped) => stopped,
-            };
+        let stopped = desktop_stop_with_fallback(local_stop, force_desktop_tunnel_stop()).await?;
         #[cfg(not(desktop))]
-        let stopped = local_stop.await;
+        let stopped = local_stop.await.map(Some);
         let result = match stopped {
-            Ok(connection) => Ok(Some(connection)),
+            Ok(connection) => Ok(connection),
             Err(ApplicationError::Core(CoreError::Tunnel(code)))
                 if code == "redundancy_stop_pending" =>
             {
@@ -1522,7 +1522,22 @@ async fn stop_connection(
 }
 
 #[cfg(desktop)]
-async fn force_desktop_tunnel_stop(app: &AppHandle) -> Result<(), CommandError> {
+async fn desktop_stop_with_fallback(
+    local_stop: impl std::future::Future<Output = Result<Connection, ApplicationError>>,
+    force_stop: impl std::future::Future<Output = Result<(), CommandError>>,
+) -> Result<Result<Option<Connection>, ApplicationError>, CommandError> {
+    match tokio::time::timeout(std::time::Duration::from_secs(12), local_stop).await {
+        Err(_) | Ok(Err(ApplicationError::Core(CoreError::Tunnel(_) | CoreError::Storage))) => {
+            // Failure to record panel cleanup cannot prevent confirmed local teardown.
+            force_stop.await?;
+            Ok(Ok(None))
+        }
+        Ok(stopped) => Ok(stopped.map(Some)),
+    }
+}
+
+#[cfg(desktop)]
+async fn force_desktop_tunnel_stop() -> Result<(), CommandError> {
     let unconfirmed = || {
         CommandError::new(
             "desktop_killswitch_stop_unconfirmed",
@@ -1537,7 +1552,6 @@ async fn force_desktop_tunnel_stop(app: &AppHandle) -> Result<(), CommandError> 
     .await
     .map_err(|_| unconfirmed())?
     .map_err(|_| unconfirmed())?;
-    queue_desktop_tunnel_stopped(app).await;
     Ok(())
 }
 
@@ -3032,11 +3046,11 @@ pub(crate) async fn quick_toggle(
             current_connection_intent(app, nelomai_client_core::ConnectionIntentStatus::Recovering)
                 .await;
         if intent_status != nelomai_client_core::ConnectionIntentStatus::None {
-            stop_connection(app, application).await?;
+            stop_connection_for_user(app, application).await?;
         } else {
             match state.phase {
                 Phase::Connected => {
-                    stop_connection(app, application).await?;
+                    stop_connection_for_user(app, application).await?;
                 }
                 Phase::Ready | Phase::Error | Phase::ServerUnavailable => {
                     #[cfg(not(target_os = "android"))]
@@ -4222,7 +4236,18 @@ pub async fn app_stop(
     app: AppHandle,
     application: State<'_, Arc<NativeApplication>>,
 ) -> Result<Option<Connection>, CommandError> {
-    Box::pin(stop_connection(&app, &application)).await
+    Box::pin(stop_connection_for_user(&app, &application)).await
+}
+
+async fn stop_connection_for_user(
+    app: &AppHandle,
+    application: &NativeApplication,
+) -> Result<Option<Connection>, CommandError> {
+    #[cfg(desktop)]
+    if let Some(store) = app.try_state::<Arc<KillSwitchStore>>() {
+        store.note_user_stop();
+    }
+    stop_connection(app, application).await
 }
 
 #[derive(Serialize)]
@@ -4265,7 +4290,7 @@ pub async fn app_killswitch(
     application: State<'_, Arc<NativeApplication>>,
 ) -> Result<KillSwitchResponse, CommandError> {
     #[cfg(desktop)]
-    if let Some(store) = app.try_state::<Arc<crate::preferences::KillSwitchStore>>() {
+    if let Some(store) = app.try_state::<Arc<KillSwitchStore>>() {
         return Ok(Box::pin(killswitch_response(&store, &application)).await);
     }
     let _ = (app, application);
@@ -4285,18 +4310,16 @@ pub async fn app_set_killswitch(
     confirmed: bool,
 ) -> Result<KillSwitchResponse, CommandError> {
     #[cfg(desktop)]
-    if let Some(store) = app.try_state::<Arc<crate::preferences::KillSwitchStore>>() {
+    if let Some(store) = app.try_state::<Arc<KillSwitchStore>>() {
+        let application = application.inner().as_ref();
+        let epoch = application.start_cancellation_epoch();
+        let stop_revision = store.stop_revision();
         let _operation = store.operation.lock().await;
+        check_killswitch_stop_revision(&store, stop_revision).map_err(CommandError::from_core)?;
         let mut preference = store.get();
-        let previous = preference;
-        let storage_error = |_| {
-            CommandError::new(
-                "killswitch_preference_failed",
-                "Не удалось сохранить настройку Kill Switch",
-            )
-        };
+        let publish = |enabled| application.set_killswitch_preference(enabled);
         if enabled {
-            if !kill_switch_supported_for_enable(&application).await? {
+            if !kill_switch_supported_for_enable(application).await? {
                 return Err(CommandError::new(
                     "desktop_killswitch_unsupported",
                     "Kill Switch недоступен в текущей версии",
@@ -4308,37 +4331,204 @@ pub async fn app_set_killswitch(
                     "Подтвердите включение Kill Switch",
                 ));
             }
+            application.check_start_cancellation(epoch)?;
             preference.enabled = true;
             preference.disclosed = true;
-            store.set(preference).map_err(storage_error)?;
-            if let Err(error) = application.apply_killswitch_preference(true).await {
-                Box::pin(stop_connection(&app, &application)).await?;
-                return Err(error.into());
+            let commit = commit_killswitch_preference(&store, stop_revision, preference, publish)
+                .map_err(CommandError::from_core)?;
+            if let Err(error) = application
+                .apply_killswitch_preference(true, || Ok(()), || Ok(()))
+                .await
+            {
+                return Err(Box::pin(killswitch_enable_failure(
+                    error,
+                    application.start_cancellation_epoch() == epoch
+                        && store.stop_revision() == stop_revision,
+                    stop_connection(&app, application),
+                ))
+                .await);
             }
+            require_durable_killswitch_preference(commit).map_err(CommandError::from_core)?;
         } else {
-            match Box::pin(application.apply_killswitch_preference(false)).await {
-                Err(ApplicationError::Core(CoreError::Tunnel(code)))
-                    if code == "desktop_killswitch_requires_stop" =>
-                {
-                    Box::pin(stop_connection(&app, &application)).await?;
-                    Box::pin(application.apply_killswitch_preference(false)).await?;
-                }
-                Err(error) => return Err(error.into()),
-                Ok(_) => (),
-            }
-            preference.enabled = false;
-            if let Err(error) = store.set(preference) {
-                application.set_killswitch_preference(previous.enabled);
-                return Err(storage_error(error));
-            }
+            let disabled = Box::pin(disable_desktop_killswitch(
+                &store,
+                stop_revision,
+                confirmed,
+                || {
+                    application.apply_killswitch_preference(
+                        false,
+                        || check_killswitch_stop_revision(&store, stop_revision),
+                        || commit_disabled_killswitch(&store, stop_revision, publish),
+                    )
+                },
+                || stop_connection(&app, application),
+            ))
+            .await;
+            #[cfg(windows)]
+            let disabled = finish_stopped_killswitch_disable(
+                disabled,
+                confirmed,
+                application.release_stopped_killswitch(
+                    || check_killswitch_stop_revision(&store, stop_revision),
+                    || commit_disabled_killswitch(&store, stop_revision, publish),
+                ),
+            )
+            .await;
+            Box::pin(finish_failed_killswitch_disable(
+                disabled,
+                application.start_cancellation_epoch() == epoch
+                    && store.stop_revision() == stop_revision,
+                stop_connection_for_user(&app, application),
+            ))
+            .await?;
         }
-        return Ok(Box::pin(killswitch_response(&store, &application)).await);
+        return Ok(Box::pin(killswitch_response(&store, application)).await);
     }
     let _ = (app, application, enabled, confirmed);
     Err(CommandError::new(
         "desktop_killswitch_unsupported",
         "Kill Switch недоступен в текущей версии",
     ))
+}
+
+#[cfg(desktop)]
+fn check_killswitch_stop_revision(
+    store: &KillSwitchStore,
+    stop_revision: u64,
+) -> Result<(), CoreError> {
+    if store.stop_revision() == stop_revision {
+        Ok(())
+    } else {
+        Err(CoreError::StartCancelled)
+    }
+}
+
+#[cfg(desktop)]
+fn commit_killswitch_preference(
+    store: &KillSwitchStore,
+    stop_revision: u64,
+    preference: KillSwitchPreference,
+    publish: impl FnOnce(bool),
+) -> Result<KillSwitchCommit, CoreError> {
+    let committed = store
+        .set_if_current(stop_revision, preference, publish)
+        .map_err(|_| CoreError::Tunnel("killswitch_preference_failed".into()))?;
+    if committed == KillSwitchCommit::Superseded {
+        Err(CoreError::StartCancelled)
+    } else {
+        Ok(committed)
+    }
+}
+
+#[cfg(desktop)]
+fn require_durable_killswitch_preference(commit: KillSwitchCommit) -> Result<(), CoreError> {
+    match commit {
+        KillSwitchCommit::Durable => Ok(()),
+        KillSwitchCommit::VisibleOnly => Err(CoreError::Tunnel(
+            "killswitch_preference_not_durable".into(),
+        )),
+        KillSwitchCommit::Superseded => Err(CoreError::StartCancelled),
+    }
+}
+
+#[cfg(desktop)]
+fn commit_disabled_killswitch(
+    store: &KillSwitchStore,
+    stop_revision: u64,
+    publish: impl FnOnce(bool),
+) -> Result<(), CoreError> {
+    let mut preference = store.get();
+    preference.enabled = false;
+    require_durable_killswitch_preference(commit_killswitch_preference(
+        store,
+        stop_revision,
+        preference,
+        publish,
+    )?)
+}
+
+#[cfg(desktop)]
+async fn killswitch_enable_failure(
+    error: ApplicationError,
+    current: bool,
+    stop: impl std::future::Future<Output = Result<Option<Connection>, CommandError>>,
+) -> CommandError {
+    if !current || matches!(error, ApplicationError::Core(CoreError::StartCancelled)) {
+        return error.into();
+    }
+    // Consent was committed before Arm. The caller must reread the tunnel
+    // even when fallback Stop succeeded and the original Arm error remains.
+    let reason = stop.await.err().unwrap_or_else(|| error.into());
+    if reason.code() == "desktop_killswitch_stop_unconfirmed" {
+        return reason;
+    }
+    CommandError::new("desktop_killswitch_enable_unconfirmed", reason.message)
+}
+
+#[cfg(desktop)]
+async fn disable_desktop_killswitch<Apply, Stop>(
+    store: &KillSwitchStore,
+    stop_revision: u64,
+    confirmed: bool,
+    mut apply: impl FnMut() -> Apply,
+    stop: impl FnOnce() -> Stop,
+) -> Result<(), CommandError>
+where
+    Apply: std::future::Future<
+        Output = Result<Option<nelomai_client_tunnel::KillSwitchState>, ApplicationError>,
+    >,
+    Stop: std::future::Future<Output = Result<Option<Connection>, CommandError>>,
+{
+    match apply().await {
+        Err(ApplicationError::Core(CoreError::Tunnel(code)))
+            if code == "desktop_killswitch_requires_stop" =>
+        {
+            check_killswitch_stop_revision(store, stop_revision)
+                .map_err(CommandError::from_core)?;
+            if !confirmed {
+                return Err(CommandError::new(
+                    "killswitch_disable_confirmation_required",
+                    "Чтобы отключить Kill Switch, подтвердите остановку VPN",
+                ));
+            }
+            stop().await?;
+            check_killswitch_stop_revision(store, stop_revision)
+                .map_err(CommandError::from_core)?;
+            apply().await?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+        Ok(_) => Ok(()),
+    }
+}
+
+#[cfg(all(desktop, any(windows, test)))]
+async fn finish_stopped_killswitch_disable(
+    result: Result<(), CommandError>,
+    confirmed: bool,
+    release: impl std::future::Future<Output = Result<(), ApplicationError>>,
+) -> Result<(), CommandError> {
+    match result {
+        Err(error) if confirmed && error.code() == "desktop_killswitch_stop_unconfirmed" => {
+            release.await.map_err(CommandError::from)
+        }
+        result => result,
+    }
+}
+
+#[cfg(desktop)]
+async fn finish_failed_killswitch_disable(
+    result: Result<(), CommandError>,
+    current: bool,
+    stop: impl std::future::Future<Output = Result<Option<Connection>, CommandError>>,
+) -> Result<(), CommandError> {
+    match result {
+        Err(error) if current && error.code() == DESKTOP_KILLSWITCH_RESTORE_UNCONFIRMED => {
+            stop.await?;
+            Err(error)
+        }
+        result => result,
+    }
 }
 
 #[cfg(desktop)]
@@ -5407,6 +5597,417 @@ pub(crate) fn current_platform() -> Platform {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(desktop)]
+    fn enabled_killswitch_test_store() -> (tempfile::TempDir, super::KillSwitchStore) {
+        use super::{KillSwitchCommit, KillSwitchPreference, KillSwitchStore};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = KillSwitchStore::open(directory.path().join("killswitch.json")).unwrap();
+        assert_eq!(
+            store
+                .set_if_current(
+                    0,
+                    KillSwitchPreference {
+                        enabled: true,
+                        disclosed: true
+                    },
+                    |_| {}
+                )
+                .unwrap(),
+            KillSwitchCommit::Durable
+        );
+        (directory, store)
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn killswitch_enable_failure_respects_stop_cancellation() {
+        use super::{killswitch_enable_failure, ApplicationError, CoreError};
+        use std::cell::Cell;
+
+        for (error, current, should_stop) in [
+            (CoreError::StartCancelled, true, false),
+            (
+                CoreError::Tunnel("desktop_killswitch_unavailable".into()),
+                false,
+                false,
+            ),
+            (
+                CoreError::Tunnel("desktop_killswitch_unavailable".into()),
+                true,
+                true,
+            ),
+        ] {
+            let vpn_running = Cell::new(true);
+            let response =
+                killswitch_enable_failure(ApplicationError::Core(error), current, async {
+                    vpn_running.set(false);
+                    Ok(None)
+                })
+                .await;
+            assert_ne!(vpn_running.get(), should_stop, "{}", response.code());
+            if !should_stop {
+                assert_ne!(response.code(), "desktop_killswitch_enable_unconfirmed");
+            }
+        }
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn killswitch_failed_enable_identifies_committed_consent_and_keeps_the_explanation() {
+        use super::{killswitch_enable_failure, ApplicationError, CommandError, CoreError};
+        let arm_error = || CoreError::Tunnel("desktop_killswitch_unconfirmed".into());
+        let before_commit = CommandError::from_core(arm_error());
+        assert_eq!(before_commit.code(), "desktop_killswitch_unconfirmed");
+        for refusal in [
+            None,
+            Some("stop_pending"),
+            Some("desktop_killswitch_stop_unconfirmed"),
+        ] {
+            let reason =
+                killswitch_enable_failure(ApplicationError::Core(arm_error()), true, async {
+                    match refusal {
+                        Some(code) => Err(CommandError::new(code, "Остановка ещё не подтверждена")),
+                        None => Ok(None),
+                    }
+                })
+                .await;
+            assert_eq!(
+                reason.code(),
+                if refusal == Some("desktop_killswitch_stop_unconfirmed") {
+                    "desktop_killswitch_stop_unconfirmed"
+                } else {
+                    "desktop_killswitch_enable_unconfirmed"
+                }
+            );
+            assert_eq!(
+                reason.message,
+                if refusal.is_some() {
+                    "Остановка ещё не подтверждена"
+                } else {
+                    &before_commit.message
+                }
+            );
+        }
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn killswitch_disable_requiring_stop_preserves_vpn_until_confirmed() {
+        use super::{
+            commit_disabled_killswitch, disable_desktop_killswitch, ApplicationError, CoreError,
+        };
+        use std::cell::Cell;
+
+        let (_directory, store) = enabled_killswitch_test_store();
+        let stop_revision = store.stop_revision();
+        let vpn_running = Cell::new(true);
+        let enabled = Cell::new(true);
+        let apply = || async {
+            if vpn_running.get() {
+                return Err(ApplicationError::Core(CoreError::Tunnel(
+                    "desktop_killswitch_requires_stop".into(),
+                )));
+            }
+            commit_disabled_killswitch(&store, stop_revision, |value| enabled.set(value))?;
+            Ok(None)
+        };
+        let stop = || async {
+            vpn_running.set(false);
+            Ok(None)
+        };
+
+        let unconfirmed =
+            disable_desktop_killswitch(&store, stop_revision, false, apply, stop).await;
+        assert!(vpn_running.get());
+        assert!(enabled.get());
+        assert_eq!(
+            unconfirmed.unwrap_err().code(),
+            "killswitch_disable_confirmation_required"
+        );
+
+        assert!(
+            disable_desktop_killswitch(&store, stop_revision, true, apply, stop)
+                .await
+                .is_ok()
+        );
+        assert!(!vpn_running.get());
+        assert!(!enabled.get());
+        assert!(!store.get().enabled);
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn killswitch_disable_rechecks_current_path_when_confirmation_arrives() {
+        use super::{
+            commit_disabled_killswitch, disable_desktop_killswitch, ApplicationError, CoreError,
+        };
+        use std::cell::Cell;
+
+        let (_directory, store) = enabled_killswitch_test_store();
+        let stop_revision = store.stop_revision();
+        let path_healthy = Cell::new(false);
+        let enabled = Cell::new(true);
+        let apply = || async {
+            if !path_healthy.get() {
+                return Err(ApplicationError::Core(CoreError::Tunnel(
+                    "desktop_killswitch_requires_stop".into(),
+                )));
+            }
+            commit_disabled_killswitch(&store, stop_revision, |value| enabled.set(value))?;
+            Ok(None)
+        };
+        let stop = || async { panic!("a healthy path must keep running") };
+
+        let unconfirmed = disable_desktop_killswitch(&store, stop_revision, false, apply, stop)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            unconfirmed.code(),
+            "killswitch_disable_confirmation_required"
+        );
+        path_healthy.set(true);
+        assert!(
+            disable_desktop_killswitch(&store, stop_revision, true, apply, stop)
+                .await
+                .is_ok()
+        );
+        assert!(!enabled.get());
+
+        enabled.set(true);
+        assert!(
+            disable_desktop_killswitch(&store, stop_revision, false, apply, stop)
+                .await
+                .is_ok()
+        );
+        assert!(!enabled.get());
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn desktop_stop_with_journal_failure_requires_a_native_receipt() {
+        use super::{desktop_stop_with_fallback, ApplicationError, CommandError, CoreError};
+        use std::cell::Cell;
+
+        for confirmed in [true, false] {
+            let forced = Cell::new(0);
+            let result = desktop_stop_with_fallback(
+                async { Err(ApplicationError::Core(CoreError::Storage)) },
+                async {
+                    forced.set(forced.get() + 1);
+                    if confirmed {
+                        Ok(())
+                    } else {
+                        Err(CommandError::new(
+                            "desktop_killswitch_stop_unconfirmed",
+                            "native shutdown was not confirmed",
+                        ))
+                    }
+                },
+            )
+            .await;
+
+            assert_eq!(forced.get(), 1);
+            if confirmed {
+                assert!(matches!(result, Ok(Ok(None))));
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    "desktop_killswitch_stop_unconfirmed"
+                );
+            }
+        }
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn killswitch_confirmed_disable_overtaken_by_user_stop_keeps_committed_preference() {
+        use super::{
+            commit_disabled_killswitch, disable_desktop_killswitch, ApplicationError, CommandError,
+            CoreError, KillSwitchStore,
+        };
+        use std::cell::Cell;
+
+        for internal_stop_succeeds in [true, false] {
+            let (directory, store) = enabled_killswitch_test_store();
+            let revision = store.stop_revision();
+            let published = Cell::new(true);
+            let apply_calls = Cell::new(0);
+            let error = disable_desktop_killswitch(
+                &store,
+                revision,
+                true,
+                || async {
+                    apply_calls.set(apply_calls.get() + 1);
+                    if apply_calls.get() == 1 {
+                        return Err(ApplicationError::Core(CoreError::Tunnel(
+                            "desktop_killswitch_requires_stop".into(),
+                        )));
+                    }
+                    commit_disabled_killswitch(&store, revision, |value| published.set(value))?;
+                    Ok(None)
+                },
+                || async {
+                    store.note_user_stop();
+                    if internal_stop_succeeds {
+                        Ok(None)
+                    } else {
+                        Err(CommandError::new(
+                            "desktop_killswitch_stop_unconfirmed",
+                            "failed Stop",
+                        ))
+                    }
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.code(),
+                if internal_stop_succeeds {
+                    "connection_intent_cancelled"
+                } else {
+                    "desktop_killswitch_stop_unconfirmed"
+                }
+            );
+            assert_eq!(apply_calls.get(), 1);
+            assert!(published.get());
+            assert!(store.get().enabled);
+            assert!(
+                KillSwitchStore::open(directory.path().join("killswitch.json"))
+                    .unwrap()
+                    .get()
+                    .enabled
+            );
+        }
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn killswitch_stopped_release_requires_explicit_confirmation_and_failed_stop() {
+        use super::{finish_stopped_killswitch_disable, ApplicationError, CommandError, CoreError};
+
+        let failed_stop = || {
+            Err(CommandError::new(
+                "desktop_killswitch_stop_unconfirmed",
+                "failed Stop",
+            ))
+        };
+        for (result, confirmed, expected) in [
+            (Ok(()), true, None),
+            (
+                failed_stop(),
+                false,
+                Some("desktop_killswitch_stop_unconfirmed"),
+            ),
+            (
+                Err(CommandError::new(
+                    "connection_intent_cancelled",
+                    "cancelled",
+                )),
+                true,
+                Some("connection_intent_cancelled"),
+            ),
+        ] {
+            let result = finish_stopped_killswitch_disable(result, confirmed, async {
+                panic!("the recovery release must only follow a confirmed, failed Stop")
+            })
+            .await;
+            assert_eq!(result.as_ref().err().map(CommandError::code), expected);
+        }
+        assert!(
+            finish_stopped_killswitch_disable(failed_stop(), true, async { Ok(()) })
+                .await
+                .is_ok()
+        );
+        let error = finish_stopped_killswitch_disable(failed_stop(), true, async {
+            Err(ApplicationError::Core(CoreError::StartCancelled))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "connection_intent_cancelled");
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn killswitch_failed_restoration_stops_only_the_current_disable_operation() {
+        use super::{finish_failed_killswitch_disable, CommandError};
+
+        let failed_restore = || {
+            CommandError::new(
+                "desktop_killswitch_restore_unconfirmed",
+                "failed to restore the prior protection",
+            )
+        };
+        for (error, current) in [
+            (
+                CommandError::new("desktop_killswitch_unconfirmed", "native reply was lost"),
+                true,
+            ),
+            (failed_restore(), false),
+        ] {
+            let expected = error.code().to_owned();
+            let actual = finish_failed_killswitch_disable(Err(error), current, async {
+                panic!("generic or superseded errors must not stop the tunnel")
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(actual.code(), expected);
+        }
+
+        let stopped = std::cell::Cell::new(false);
+        let error = finish_failed_killswitch_disable(Err(failed_restore()), true, async {
+            stopped.set(true);
+            Ok(None)
+        })
+        .await
+        .unwrap_err();
+        assert!(stopped.get());
+        assert_eq!(error.code(), "desktop_killswitch_restore_unconfirmed");
+
+        let error = finish_failed_killswitch_disable(Err(failed_restore()), true, async {
+            Err(CommandError::new(
+                "desktop_killswitch_stop_unconfirmed",
+                "cleanup still pending",
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "desktop_killswitch_stop_unconfirmed");
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn killswitch_unconfirmed_healthy_disable_cannot_commit_after_user_stop() {
+        use super::{commit_disabled_killswitch, disable_desktop_killswitch, KillSwitchStore};
+        use std::cell::Cell;
+
+        let (directory, store) = enabled_killswitch_test_store();
+        let revision = store.stop_revision();
+        let published = Cell::new(true);
+        let error = disable_desktop_killswitch(
+            &store,
+            revision,
+            false,
+            || async {
+                store.note_user_stop();
+                commit_disabled_killswitch(&store, revision, |value| published.set(value))?;
+                Ok(None)
+            },
+            || async { panic!("a healthy path must keep running") },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "connection_intent_cancelled");
+        assert!(published.get());
+        assert!(store.get().enabled);
+        assert!(
+            KillSwitchStore::open(directory.path().join("killswitch.json"))
+                .unwrap()
+                .get()
+                .enabled
+        );
+    }
+
     #[test]
     fn retired_native_start_is_presented_as_cancellation_without_hiding_other_failures() {
         use nelomai_client_core::CoreError;

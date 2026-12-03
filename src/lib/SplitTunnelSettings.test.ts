@@ -35,6 +35,24 @@ function state(androidApiLevel: number): SplitTunnelState {
 }
 
 describe("SplitTunnelSettings", () => {
+  it("keeps the overlay dismissible during a pending mutation when Stop is needed", () => {
+    const renderBusySettings = (allowCloseWhileBusy: boolean) => render(SplitTunnelSettings, {
+      props: {
+        state: state(35),
+        applications,
+        busy: true,
+        allowCloseWhileBusy,
+        onclose: () => {},
+        onsave: async () => true,
+        onrefresh: async () => {},
+      },
+    }).body.match(/<button[^>]*aria-label="Закрыть"[^>]*>/)?.[0];
+
+    expect(renderBusySettings(false)).toContain("disabled");
+    expect(renderBusySettings(true)).toBeDefined();
+    expect(renderBusySettings(true)).not.toContain("disabled");
+  });
+
   it("shows the mode, local-network option, search, and application", () => {
     const { body } = render(SplitTunnelSettings, {
       props: {
@@ -140,6 +158,57 @@ describe("SplitTunnelSettings", () => {
     expect(body).toContain("Все мои устройства");
     expect(body).not.toContain("Режим приложений");
     expect(body).not.toContain("Browser");
+  });
+
+  it("explains the IPv4 LAN exception requirement with Linux Kill Switch enabled", () => {
+    const linux = state(35);
+    linux.capabilities = {
+      platform: "linux",
+      androidApiLevel: null,
+      addressSplitTunnel: true,
+      applicationSplitTunnel: false,
+    };
+    const { body } = render(SplitTunnelSettings, {
+      props: {
+        state: linux,
+        applications,
+        busy: false,
+        killSwitchEnabled: true,
+        onclose: () => {},
+        onsave: async () => true,
+        onrefresh: async () => {},
+      },
+    });
+
+    expect(body).toContain("Для локальных IPv4-адресов при активном Kill Switch нужны отдельные исключения.");
+    expect(body).not.toContain("локальная сеть всегда доступна напрямую");
+  });
+
+  it.each([
+    ["windows", "Windows подтверждает маршрут без шлюза"],
+    ["macos", "при работающем VPN и подтверждённом прямом маршруте"],
+  ] as const)("explains automatic on-link access on %s with Kill Switch enabled", (platform, description) => {
+    const desktop = state(35);
+    desktop.capabilities = {
+      platform,
+      androidApiLevel: null,
+      addressSplitTunnel: true,
+      applicationSplitTunnel: false,
+    };
+    const { body } = render(SplitTunnelSettings, {
+      props: {
+        state: desktop,
+        applications,
+        busy: false,
+        killSwitchEnabled: true,
+        onclose: () => {},
+        onsave: async () => true,
+        onrefresh: async () => {},
+      },
+    });
+
+    expect(body).toContain(description);
+    expect(body).not.toContain("локальная сеть всегда доступна напрямую");
   });
 
   it("hides personal address controls while split-tunnel is globally disabled", () => {

@@ -75,13 +75,20 @@ remains pending and the existing connection keeps its last working routes. A
 domain never changes regular panel peer configuration.
 
 `Исключить локальные адреса` is enabled by default. On Android 13 and newer the
-user can change it. Desktop systems always keep real Wi-Fi and Ethernet
-networks outside the tunnel by using their existing on-link routes; the desktop
-UI therefore shows this behavior as fixed instead of offering a switch that
-the operating-system route table cannot safely honor. The same networks are
-included in the opaque physical-network fingerprint used to detect a network
-change. VPN, loopback, multicast, link-local, any-local, IPv6, and host-only
-`/32` routes are ignored.
+user can change it. Desktop systems use their existing on-link Wi-Fi and
+Ethernet routes for local access. The desktop UI shows the setting as fixed.
+The app uses an opaque physical-network fingerprint to detect network changes.
+
+With Kill Switch active, Windows automatically allows direct LAN traffic on
+the verified interface and in its routing compartment. A more-specific route
+through a gateway removes the affected addresses from the automatic allowance.
+Route and address changes trigger revalidation. Explicit address exclusions
+keep their existing scope.
+
+macOS permits verified automatic LAN routes while the tunnel is active. When
+Kill Switch retains a block after Stop, explicit address exclusions can still
+be updated. On Linux, direct IPv4 access with Kill Switch active requires an
+explicit address exclusion.
 
 macOS keeps the unspecified IPv4 and IPv6 host addresses outside the tunnel's
 route prefixes. XNU treats a route whose destination starts at the all-zero
@@ -122,9 +129,9 @@ The native process owns one serialized scheduler:
   and application selection.
 
 A forced synchronization refreshes the local application inventory and asks
-the panel for the complete policy. If the effective policy changes while a
-tunnel is active, the native core briefly reconnects it. This applies to both
-Tic route modes and to Stray.
+the panel for the complete policy. An effective policy change uses the same
+native application path as an edit. This applies to both Tic route modes and
+to Stray.
 
 When the panel is unavailable, the last validated policy remains usable and
 the UI shows a warning without blocking Start. An unsupported or invalid new
@@ -142,13 +149,18 @@ does not report the new policy as successfully applied.
 
 ## Apply and rollback
 
-Policy application is serialized with connection mutations. The native core
-stops the current tunnel, starts it once with the new effective options, and
-rolls back once to the previous working options if the new start fails. Apply
-failures have a one-hour retry cooldown; a new policy or an explicit forced
-synchronization may retry immediately. Apply results may be queued locally and
-reported later, but diagnostics and frontend responses contain no local CIDRs,
-access tokens, or WireGuard material. Diagnostic reports also contain no
+Policy application is serialized with connection mutations. Current desktop
+helpers can update routes on the existing tunnel and verify the resulting
+policy. A retained Kill Switch can also accept address exclusions while the
+tunnel is stopped. On older desktop helpers, a protected connection keeps its
+working policy and leaves the edit pending. When an unprotected connection
+requires a restart, the core tries the new options and restores the previous
+working options if Start fails.
+
+Apply failures have a one-hour retry cooldown. A new policy or an explicit
+forced synchronization may retry immediately. Apply results may be queued
+locally and reported later. Diagnostics and frontend responses omit local
+CIDRs, access tokens, and WireGuard material. Diagnostic reports also omit
 installed-package inventory.
 
 ## Desktop recovery checks

@@ -696,10 +696,17 @@ fn worker_factory_killswitch_arms_and_recovers_through_real_wintun() {
             Ok::<_, std::io::Error>(())
         })();
         let stopped = actor
-            .redundant(Command::Stop { scope })
+            .redundant(Command::Stop {
+                scope: scope.clone(),
+            })
             .expect("exact scoped worker Stop");
         assert_eq!(stopped.session.phase, SessionPhase::Stopped);
         assert!(!stopped.cleanup_pending);
+        let repeated = actor
+            .redundant(Command::Stop { scope })
+            .expect("repeated Stop of the same retired worker");
+        assert_eq!(repeated.session.phase, SessionPhase::Stopped);
+        assert!(!repeated.cleanup_pending);
         result.expect("data over armed AWG across initial and recovered sessions");
         eprintln!("AWG pass {pass} passed readiness, protected data flow and exact worker Stop");
         assert_eq!(killswitch::status().unwrap(), KillSwitchState::Enforced);

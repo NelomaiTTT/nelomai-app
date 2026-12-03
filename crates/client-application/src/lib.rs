@@ -612,10 +612,24 @@ where
     pub async fn apply_killswitch_preference(
         &self,
         enabled: bool,
+        check_disable: impl FnOnce() -> Result<(), CoreError>,
+        commit_disable: impl FnOnce() -> Result<(), CoreError>,
     ) -> Result<Option<nelomai_client_tunnel::KillSwitchState>, ApplicationError> {
         let _lifecycle = self.lifecycle_gate.lock().await;
         self.core
-            .apply_killswitch_preference(enabled)
+            .apply_killswitch_preference(enabled, check_disable, commit_disable)
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn release_stopped_killswitch(
+        &self,
+        check_disable: impl FnOnce() -> Result<(), CoreError>,
+        commit_disable: impl FnOnce() -> Result<(), CoreError>,
+    ) -> Result<(), ApplicationError> {
+        let _lifecycle = self.lifecycle_gate.lock().await;
+        self.core
+            .release_stopped_killswitch(check_disable, commit_disable)
             .await
             .map_err(Into::into)
     }

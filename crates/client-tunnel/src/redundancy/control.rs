@@ -25,6 +25,11 @@ pub enum RetirementProgress {
 }
 
 pub trait PairControl: NativePair {
+    #[cfg(target_os = "macos")]
+    fn pf_retirement_pending(&self) -> bool {
+        false
+    }
+
     fn arm_killswitch(&mut self, _scope: &SessionScope) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
@@ -715,6 +720,11 @@ impl<N: PairControl, S: SessionStore> SessionControl<N, S> {
         self.driver
             .native_mut()
             .arm_killswitch(&snapshot.session.scope)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn pf_retirement_pending(&self) -> bool {
+        self.driver.native_for_cleanup().pf_retirement_pending()
     }
 
     pub fn warm_slot(&self) -> Option<Slot> {

@@ -138,6 +138,10 @@ impl<B: ServiceTunnelBackend, F: PairFactory> CompositeBackend<B, F> {
             return Ok(());
         }
         self.next_physical_sample = now.saturating_add(PHYSICAL_SAMPLE_MS);
+        #[cfg(target_os = "macos")]
+        // The ordinary and pair paths share one boot-scoped PF journal.
+        // Refresh its LAN rules independently of peer rebind eligibility.
+        self.single.revalidate_active_killswitch_lan();
         let fingerprint = pair.physical_network_fingerprint().and_then(|value| {
             if value.len() == 64
                 && value
@@ -218,6 +222,17 @@ impl<B: ServiceTunnelBackend, F: PairFactory> CompositeBackend<B, F> {
 }
 
 impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for CompositeBackend<B, F> {
+    fn supports_live_split_refresh(&self) -> bool {
+        self.single.supports_live_split_refresh()
+    }
+
+    fn refresh_live_split(&mut self, options: &DesktopTunnelOptions) -> Result<(), ServiceError> {
+        if self.pair_blocks_single() {
+            return Err(ServiceError::Backend("desktop_live_split_busy".into()));
+        }
+        self.single.refresh_live_split(options)
+    }
+
     fn supports_blocked_killswitch_split(&self) -> bool {
         self.single.supports_blocked_killswitch_split()
     }
@@ -373,6 +388,9 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
         let Some(snapshot) = self.snapshot.as_ref() else {
             return self.single.shutdown();
         };
+        if terminal(snapshot) {
+            return Ok(());
+        }
         let command = Command::Stop {
             scope: snapshot.session.scope.clone(),
         };
@@ -381,6 +399,29 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
             Ok(())
         } else {
             Err(failed())
+        }
+    }
+    fn tick_pending_shutdown(&mut self, now: u64) {
+        match self.snapshot.as_ref() {
+            None if self.pair.is_none() => self.single.tick_pending_shutdown(now),
+            Some(snapshot) if snapshot.session.phase == SessionPhase::Stopping => {
+                // The stopping driver only retries its scoped cleanup.
+                let _ = self.tick(now);
+            }
+            Some(snapshot)
+                if snapshot.session.phase == SessionPhase::Stopped && snapshot.cleanup_pending =>
+            {
+                // Native close can succeed before the terminal save is acknowledged.
+                let _ = self.shutdown();
+            }
+            _ => (),
+        }
+    }
+    #[cfg(target_os = "macos")]
+    fn pf_retirement_pending(&self) -> bool {
+        match &self.pair {
+            Some(pair) => pair.pf_retirement_pending(),
+            None => self.single.pf_retirement_pending(),
         }
     }
     fn start(
@@ -503,6 +544,8 @@ mod tests {
         fail_diagnostics: bool,
         fingerprint: Option<String>,
         fingerprint_unsupported: bool,
+        #[cfg(target_os = "macos")]
+        lan_revalidations: usize,
         fail_rebind: bool,
         unvalidated_rebind: bool,
         rebind_scopes: Vec<SessionScope>,
@@ -558,6 +601,16 @@ mod tests {
         fn tick(&mut self, _: u64) -> Result<(), ServiceError> {
             self.0.borrow_mut().events.push("single tick".into());
             Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        fn revalidate_active_killswitch_lan(&mut self) {
+            self.0.borrow_mut().lan_revalidations += 1;
+        }
+        fn tick_pending_shutdown(&mut self, _: u64) {
+            self.0
+                .borrow_mut()
+                .events
+                .push("single cleanup tick".into());
         }
         fn shutdown(&mut self) -> Result<(), ServiceError> {
             self.0.borrow_mut().events.push("single shutdown".into());
@@ -1071,6 +1124,44 @@ mod tests {
             .any(|e| e.starts_with("single ") && e != "single status"));
     }
     #[test]
+    fn pending_shutdown_ticks_only_the_current_cleanup_owner() {
+        let (mut actor, w) = setup();
+        actor.tick_pending_shutdown(0);
+        assert_eq!(w.borrow().events, ["single cleanup tick"]);
+
+        actor.redundant(start()).unwrap();
+        w.borrow_mut().events.clear();
+        actor.tick_pending_shutdown(100);
+        assert!(w.borrow().events.is_empty());
+
+        w.borrow_mut().fail_close = true;
+        assert!(actor.shutdown().is_err());
+        actor.tick_pending_shutdown(200);
+        assert_eq!(actor.status().unwrap(), ServiceTunnelState::Stopping);
+        w.borrow_mut().fail_close = false;
+        actor.tick_pending_shutdown(300);
+        assert_eq!(actor.status().unwrap(), ServiceTunnelState::Stopped);
+        actor.shutdown().unwrap();
+        assert_eq!(w.borrow().closed_scopes, [scope(), scope(), scope()]);
+        assert!(!w.borrow().events.iter().any(|e| e.starts_with("single ")));
+    }
+    #[test]
+    fn pending_shutdown_tick_retries_unpublished_terminal_pair_state() {
+        let (mut actor, w) = setup();
+        actor.redundant(start()).unwrap();
+        w.borrow_mut().fail_save = true;
+        assert!(actor.shutdown().is_err());
+        let snapshot = actor.current_redundancy_snapshot().unwrap();
+        assert_eq!(snapshot.session.phase, SessionPhase::Stopped);
+        assert!(snapshot.cleanup_pending);
+
+        w.borrow_mut().fail_save = false;
+        actor.tick_pending_shutdown(100);
+        assert!(terminal(&actor.current_redundancy_snapshot().unwrap()));
+        actor.shutdown().unwrap();
+        assert_eq!(w.borrow().closed_scopes, [scope(), scope()]);
+    }
+    #[test]
     fn ticks_poll_control_without_ui_and_backward_time_retains_cleanup_owner() {
         let (mut actor, w) = setup();
         actor.tick(1000).unwrap();
@@ -1090,10 +1181,14 @@ mod tests {
         let (mut actor, w) = setup();
         actor.redundant(start()).unwrap();
         actor.tick(0).unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(w.borrow().lan_revalidations, 1);
         let epoch = status(&mut actor).session.network_epoch;
         w.borrow_mut().fingerprint = Some("cd".repeat(32));
         w.borrow_mut().events.clear();
         actor.tick(1999).unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(w.borrow().lan_revalidations, 1);
         assert!(!w
             .borrow()
             .events
@@ -1101,6 +1196,8 @@ mod tests {
             .any(|e| e == "pair fingerprint" || e == "rebind pair"));
         w.borrow_mut().events.clear();
         actor.tick(2000).unwrap();
+        #[cfg(target_os = "macos")]
+        assert_eq!(w.borrow().lan_revalidations, 2);
         assert_eq!(status(&mut actor).session.network_epoch, epoch + 2);
         let events = w.borrow().events.clone();
         let rebind = events.iter().position(|e| e == "rebind pair").unwrap();

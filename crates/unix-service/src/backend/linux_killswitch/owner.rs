@@ -1,4 +1,7 @@
-use super::{render_batch, RecoveryTraffic, TABLE};
+use super::{
+    lan_families, policy_header, render_batch, RecoveryTraffic, LAN_CHAINS, MAX_LAN_CHECK_RULES,
+    RULE_HEAD, RULE_TABLE_HEAD, TABLE,
+};
 use crate::{forward_nat::valid_token, member_network::journal::ScopedJournal};
 use ipnet::IpNet;
 use nelomai_client_tunnel::redundancy::SessionScope;
@@ -7,6 +10,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
+    fmt::Write,
     fs::File,
     io::{self, Read},
     path::Path,
@@ -16,6 +20,12 @@ pub(super) trait Nft {
     fn begin_operation(&mut self) {}
     fn inspect(&mut self) -> io::Result<Option<Value>>;
     fn apply(&mut self, input: &str) -> io::Result<()>;
+    fn interface_index(&self, _: &str) -> Option<u32> {
+        None
+    }
+    fn numeric_oif_name(&self, _: u64) -> Option<u32> {
+        None
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -23,6 +33,10 @@ pub(super) trait Nft {
 struct Claim {
     token: String,
     batch_hash: [u8; 32],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rule_hashes: Vec<String>,
+    #[serde(default)]
+    lan_families: [bool; 2],
     rule_count: usize,
     handle: Option<u64>,
 }
@@ -34,6 +48,12 @@ struct Record {
     claim: Option<Claim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replacement: Option<Claim>,
+}
+
+#[cfg(target_os = "linux")]
+enum AppliedPolicy {
+    Current,
+    Legacy(super::LegacyPolicy),
 }
 
 /// Mutations require the service's exclusive, shared engine gate. Reopen
@@ -112,7 +132,7 @@ impl<N: Nft> Owner<N> {
                 }
             }
         };
-        let (handle, count) = owned_table(&table, &claim)?;
+        let (handle, count) = owned_table(&self.nft, &table, &claim)?;
         if count != claim.rule_count {
             return Err(conflict());
         }
@@ -151,7 +171,7 @@ impl<N: Nft> Owner<N> {
         self.nft.begin_operation();
         let table = self.nft.inspect()?.ok_or_else(conflict)?;
         if let Some(pending) = record.replacement.as_ref() {
-            if let Ok((handle, count)) = owned_table(&table, pending) {
+            if let Ok((handle, count)) = owned_table(&self.nft, &table, pending) {
                 if count != pending.rule_count {
                     return Err(conflict());
                 }
@@ -161,11 +181,13 @@ impl<N: Nft> Owner<N> {
                 return self.persist(Some(applied));
             }
         }
-        let (handle, count) = owned_table(&table, current)?;
+        let (handle, count, legacy_index) = recover_owned_table(&self.nft, &table, current)?;
         if count != current.rule_count {
             return Err(conflict());
         }
-        if record.replacement.is_none()
+        if !legacy_index
+            && !current.rule_hashes.is_empty()
+            && record.replacement.is_none()
             && render_claim(protected, bypass, links, traffic, Some(current)).is_ok()
         {
             return Ok(());
@@ -186,7 +208,7 @@ impl<N: Nft> Owner<N> {
             .nft
             .apply(&format!("delete table inet handle {handle}\n{batch}"));
         let table = self.nft.inspect()?.ok_or_else(conflict)?;
-        match owned_table(&table, &desired) {
+        match owned_table(&self.nft, &table, &desired) {
             Ok((handle, count)) if count == desired.rule_count => {
                 desired.handle = Some(handle);
                 self.persist(Some(desired))
@@ -204,31 +226,59 @@ impl<N: Nft> Owner<N> {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn status(&mut self) -> io::Result<bool> {
+        match self.applied_claim()? {
+            Some(AppliedPolicy::Legacy(policy)) => Err(io::Error::other(policy)),
+            Some(AppliedPolicy::Current) => Ok(true),
+            None => Ok(false),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn applied(&mut self) -> io::Result<bool> {
+        Ok(self.applied_claim()?.is_some())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn applied_claim(&mut self) -> io::Result<Option<AppliedPolicy>> {
         let record = self.record()?;
         if record.claim.is_none() {
-            return Ok(false);
+            return Ok(None);
         }
         self.nft.begin_operation();
         let table = self.nft.inspect()?.ok_or_else(conflict)?;
         let replacing = record.replacement.is_some();
-        let actual = record
+        let (mut claim, handle, legacy_index) = record
             .replacement
             .into_iter()
             .chain(record.claim)
             .find_map(|claim| {
-                owned_table(&table, &claim)
+                recover_owned_table(&self.nft, &table, &claim)
                     .ok()
-                    .filter(|(_, count)| *count == claim.rule_count)
-                    .map(|(handle, _)| (claim, handle))
+                    .filter(|(_, count, _)| *count == claim.rule_count)
+                    .map(|(handle, _, legacy_index)| (claim, handle, legacy_index))
             })
             .ok_or_else(conflict)?;
-        if actual.0.handle.is_none() || replacing {
-            let (mut claim, handle) = actual;
+        if claim.handle.is_none() || replacing {
             claim.handle = Some(handle);
-            self.persist(Some(claim))?;
+            self.persist(Some(claim.clone()))?;
         }
-        Ok(true)
+        let policy = if legacy_index {
+            AppliedPolicy::Legacy(super::LegacyPolicy::InterfaceIndex)
+        } else if claim.lan_families[0]
+            || (claim.rule_hashes.is_empty()
+                && entries(&table)?
+                    .iter()
+                    .any(readback::flat_destination_accept))
+        {
+            // Whole-batch journals cannot distinguish explicit exceptions
+            // from automatic LAN permission. Keep the already verified claim
+            // for replacement or release, and require a current policy for Status.
+            AppliedPolicy::Legacy(super::LegacyPolicy::Lan)
+        } else {
+            AppliedPolicy::Current
+        };
+        Ok(Some(policy))
     }
 
     #[cfg(target_os = "linux")]
@@ -241,7 +291,7 @@ impl<N: Nft> Owner<N> {
         let claim = self.record()?.claim.ok_or_else(conflict)?;
         self.nft.begin_operation();
         let table = self.nft.inspect()?.ok_or_else(conflict)?;
-        if owned_table(&table, &claim)?.1 != claim.rule_count {
+        if recover_owned_table(&self.nft, &table, &claim)?.1 != claim.rule_count {
             return Err(conflict());
         }
         // A running claim predating split updates has only a batch hash
@@ -281,9 +331,9 @@ impl<N: Nft> Owner<N> {
                 .into_iter()
                 .chain(record.claim)
                 .find_map(|claim| {
-                    owned_table(&table, &claim)
+                    recover_owned_table(&self.nft, &table, &claim)
                         .ok()
-                        .map(|(handle, _)| (claim, handle))
+                        .map(|(handle, _, _)| (claim, handle))
                 })
                 .ok_or_else(conflict)?;
             if claim.handle.is_none() {
@@ -313,9 +363,20 @@ impl<N: Nft> Owner<N> {
                     .chain(record.replacement.iter())
                     .any(|claim| {
                         !valid_token(&claim.token)
-                            || !(6..=2 * super::MAX_PREFIXES + super::MAX_PEERS + 7)
+                            || !(6..=2 * super::MAX_PREFIXES
+                                + super::MAX_PEERS
+                                + 7
+                                + MAX_LAN_CHECK_RULES)
                                 .contains(&claim.rule_count)
                             || claim.handle == Some(0)
+                            || (!claim.rule_hashes.is_empty()
+                                && (claim.rule_hashes.len() != claim.rule_count
+                                    || claim.rule_hashes.iter().any(|hash| {
+                                        hash.len() != 64
+                                            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+                                    })))
+                            || (claim.rule_hashes.is_empty()
+                                && claim.lan_families.iter().any(|enabled| *enabled))
                     })
                 || record.replacement.as_ref().is_some_and(|pending| {
                     pending.handle.is_some()
@@ -362,18 +423,67 @@ fn render_claim(
         }
     };
     let batch = render_batch(&token, protected, bypass, links, traffic)?;
-    let rule_count = batch.lines().count() - 2;
-    let batch_hash = Sha256::digest(batch.as_bytes()).into();
-    let claim = existing.cloned().unwrap_or(Claim {
+    let rules = batch
+        .lines()
+        .filter_map(|line| line.strip_prefix(RULE_TABLE_HEAD));
+    let rule_count = rules.clone().count();
+    let lan_families = lan_families(traffic.lan);
+    let batch_hash = Sha256::digest(unambiguous_index_literals(&batch).as_bytes()).into();
+    let mut claim = existing.cloned().unwrap_or(Claim {
         token,
         batch_hash,
+        rule_hashes: Vec::new(),
+        lan_families,
         rule_count,
         handle: None,
     });
-    if claim.batch_hash != batch_hash || claim.rule_count != rule_count {
+    if (claim.batch_hash != batch_hash
+        && claim.batch_hash != <[u8; 32]>::from(Sha256::digest(batch.as_bytes())))
+        || claim.rule_count != rule_count
+        || claim.lan_families != lan_families
+    {
         return Err(conflict());
     }
+    if claim.rule_hashes.is_empty() {
+        claim.rule_hashes = rules
+            .map(|line| {
+                let (chain, body) = line.split_once(' ').expect("rendered chain");
+                let (expression, _) = body.rsplit_once(" comment ").expect("rendered rule format");
+                rule_hash(chain, expression)
+            })
+            .collect();
+    }
     Ok((claim, batch))
+}
+
+fn rule_hash(chain: &str, expression: &str) -> String {
+    let mut digest = Sha256::new();
+    if chain != "output" {
+        digest.update(chain.as_bytes());
+        digest.update(b" ");
+    }
+    digest.update(expression.as_bytes());
+    format!("{:x}", digest.finalize())
+}
+
+fn unambiguous_index_literals(input: &str) -> String {
+    let mut batch = String::with_capacity(input.len());
+    for line in input.split_inclusive('\n') {
+        if let Some((index, rest)) = line
+            .strip_prefix(RULE_HEAD)
+            .and_then(|rule| rule.strip_prefix("oif "))
+            .and_then(|rule| rule.split_once(' '))
+        {
+            if let Ok(index) = index.parse::<u32>() {
+                // nft resolves a string as an interface name before parsing
+                // it as an index. A 16-byte name cannot exist on Linux.
+                write!(batch, "{RULE_HEAD}oif \"{index:016}\" {rest}").unwrap();
+                continue;
+            }
+        }
+        batch.push_str(line);
+    }
+    batch
 }
 
 #[cfg(target_os = "linux")]
@@ -435,12 +545,39 @@ fn valid_boot(boot: &str) -> bool {
 
 /// Check the dedicated table and every child before granting deletion.
 /// A missing owned rule may be cleaned up, but a foreign child may not.
-fn owned_table(table: &Value, claim: &Claim) -> io::Result<(u64, usize)> {
+fn owned_table(nft: &impl Nft, table: &Value, claim: &Claim) -> io::Result<(u64, usize)> {
+    verify_table(nft, table, claim, false)
+}
+
+fn recover_owned_table(
+    nft: &impl Nft,
+    table: &Value,
+    claim: &Claim,
+) -> io::Result<(u64, usize, bool)> {
+    match owned_table(nft, table, claim) {
+        Ok((handle, count)) => Ok((handle, count, false)),
+        Err(_) if claim.handle.is_some() => {
+            let (handle, count) = verify_table(nft, table, claim, true)?;
+            Ok((handle, count, true))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn verify_table(
+    nft: &impl Nft,
+    table: &Value,
+    claim: &Claim,
+    legacy_indexes: bool,
+) -> io::Result<(u64, usize)> {
     let mut table_handle = None;
-    let mut chain = false;
+    let mut chains = HashSet::new();
     let mut rule_count = 0;
     let mut previous_rule = None;
     let mut seen_handles = HashSet::new();
+    let mut legacy_index_found = false;
+    let mut legacy_batch = (legacy_indexes || claim.rule_hashes.is_empty())
+        .then(|| policy_header(&claim.token, claim.lan_families));
     for row in entries(table)? {
         let (kind, item) = nft_row(row)?;
         if kind == "metainfo" {
@@ -465,27 +602,43 @@ fn owned_table(table: &Value, claim: &Claim) -> io::Result<(u64, usize)> {
                 if table_handle.is_none()
                     && item.get("name").and_then(Value::as_str) == Some(TABLE)
                     && item.get("comment").and_then(Value::as_str) == Some(&claim.token)
+                    && item
+                        .get("flags")
+                        .is_none_or(|flags| flags.as_array().is_some_and(Vec::is_empty))
                     && claim.handle.is_none_or(|saved| saved == handle) =>
             {
                 table_handle = Some(handle);
             }
-            "chain"
-                if !chain
-                    && item.get("table").and_then(Value::as_str) == Some(TABLE)
-                    && item.get("name").and_then(Value::as_str) == Some("output")
-                    && item.get("comment").and_then(Value::as_str) == Some(&claim.token)
-                    && item.get("type").and_then(Value::as_str) == Some("filter")
-                    && item.get("hook").and_then(Value::as_str) == Some("output")
-                    && item.get("prio").and_then(Value::as_i64) == Some(0)
-                    && item.get("policy").and_then(Value::as_str) == Some("accept") =>
-            {
-                chain = true;
+            "chain" if item["table"] == TABLE && item["comment"] == claim.token => {
+                let name = item["name"].as_str().ok_or_else(conflict)?;
+                let expected = if name == "output" {
+                    item["type"] == "filter"
+                        && item["hook"] == "output"
+                        && item["prio"].as_i64() == Some(0)
+                        && item["policy"] == "accept"
+                } else {
+                    LAN_CHAINS
+                        .iter()
+                        .zip(claim.lan_families)
+                        .any(|(&chain, enabled)| enabled && chain == name)
+                        && item.as_object().is_some_and(|fields| {
+                            fields.keys().all(|key| {
+                                matches!(
+                                    key.as_str(),
+                                    "family" | "table" | "name" | "handle" | "comment"
+                                )
+                            })
+                        })
+                };
+                if !expected || !chains.insert(name) {
+                    return Err(conflict());
+                }
             }
-            "rule"
-                if chain
-                    && item.get("table").and_then(Value::as_str) == Some(TABLE)
-                    && item.get("chain").and_then(Value::as_str) == Some("output") =>
-            {
+            "rule" if item["table"] == TABLE => {
+                let chain = item["chain"].as_str().ok_or_else(conflict)?;
+                if !chains.contains(chain) {
+                    return Err(conflict());
+                }
                 let position = item
                     .get("comment")
                     .and_then(Value::as_str)
@@ -496,18 +649,65 @@ fn owned_table(table: &Value, claim: &Claim) -> io::Result<(u64, usize)> {
                     })
                     .filter(|position| *position < claim.rule_count)
                     .ok_or_else(conflict)?;
-                if previous_rule.is_some_and(|previous| previous >= position)
-                    || item
-                        .get("expr")
-                        .and_then(Value::as_array)
-                        .is_none_or(Vec::is_empty)
+                let mut rule = if chain == "output" {
+                    readback::expression(nft, &item["expr"])
+                } else {
+                    readback::lan_check(chain, &item["expr"])
+                }
+                .ok_or_else(conflict)?;
+                if previous_rule.is_some_and(|previous| previous >= position) {
+                    return Err(conflict());
+                }
+                if legacy_indexes
+                    && chain == "output"
+                    && (claim.rule_hashes.is_empty()
+                        || claim.rule_hashes[position] != rule_hash(chain, &rule))
+                {
+                    let alternate = nft.numeric_oif_name(handle).and_then(|alias| {
+                        let (_, rest) = rule.strip_prefix("oif ")?.split_once(' ')?;
+                        rest.starts_with("oifname \"")
+                            .then(|| format!("oif {alias} {rest}"))
+                    });
+                    if let Some(alternate) = alternate {
+                        rule = alternate;
+                        legacy_index_found = true;
+                    }
+                }
+                if !claim.rule_hashes.is_empty()
+                    && claim.rule_hashes[position] != rule_hash(chain, &rule)
                 {
                     return Err(conflict());
+                }
+                if let Some(batch) = &mut legacy_batch {
+                    writeln!(
+                        batch,
+                        "{RULE_TABLE_HEAD}{chain} {rule} comment \"{}:{position}\"",
+                        claim.token
+                    )
+                    .expect("write string");
                 }
                 previous_rule = Some(position);
                 rule_count += 1;
             }
             _ => return Err(conflict()),
+        }
+    }
+    // A numeric shadow is only credible for a complete acknowledged legacy
+    // batch. The old digest covers the pre-normalization spelling and every
+    // other expression. Newly rendered claims hash the normalized spelling.
+    if legacy_indexes && (!legacy_index_found || rule_count != claim.rule_count) {
+        return Err(conflict());
+    }
+    if let Some(batch) = legacy_batch {
+        let actual: [u8; 32] = Sha256::digest(batch.as_bytes()).into();
+        if claim.batch_hash != actual
+            && (legacy_indexes
+                || claim.batch_hash
+                    != <[u8; 32]>::from(Sha256::digest(
+                        unambiguous_index_literals(&batch).as_bytes(),
+                    )))
+        {
+            return Err(conflict());
         }
     }
     Ok((table_handle.ok_or_else(conflict)?, rule_count))
@@ -548,5 +748,6 @@ mod tests;
 
 #[cfg(target_os = "linux")]
 mod native;
+mod readback;
 #[cfg(target_os = "linux")]
 pub(super) use native::NativeNft;

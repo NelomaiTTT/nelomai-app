@@ -21,7 +21,7 @@ use nelomai_client_tunnel::{
 use nelomai_contracts::dispatcher::TunnelSlot;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -51,6 +51,7 @@ pub struct MacosBackend {
     mode: ResourceMode,
     killswitch: Option<Guard>,
     killswitch_policy: Option<PeerPolicy>,
+    pf_retirement_pending: bool,
     forward_nat: crate::forward_nat::Owner<
         crate::forward_nat::macos::Adapter<crate::forward_nat::NativeCommands>,
     >,
@@ -260,6 +261,7 @@ impl MacosBackend {
             mode,
             killswitch: None,
             killswitch_policy: None,
+            pf_retirement_pending: false,
             forward_nat,
             nat_refresh_at: None,
             nat_interface: None,
@@ -429,7 +431,7 @@ impl MacosBackend {
                 .install(&ifname, &allowed, &endpoints, &split)
                 .map_err(backend_error)?;
             if let Some(policy) = &mut killswitch_policy {
-                policy.bypass = bypass;
+                policy.set_bypasses(bypass);
             }
         }
         if configuration.transport == TunnelTransport::AmneziaWg3 {
@@ -437,6 +439,9 @@ impl MacosBackend {
         }
         self.apply_dns()?;
         if retaining_killswitch {
+            let api = self.api.as_ref().ok_or_else(killswitch_unavailable)?;
+            verify_endpoint_routes(&self.endpoints)?;
+            verify_configured_endpoints(api, &self.endpoints).map_err(killswitch_error)?;
             self.killswitch
                 .as_mut()
                 .expect("claimed guard")
@@ -445,6 +450,8 @@ impl MacosBackend {
                     &[(&ifname, native_index)],
                 )
                 .map_err(killswitch_error)?;
+            verify_endpoint_routes(&self.endpoints)?;
+            verify_configured_endpoints(api, &self.endpoints).map_err(killswitch_error)?;
         }
         self.killswitch_policy = killswitch_policy;
         self.refresh_forward_nat()?;
@@ -461,12 +468,37 @@ impl MacosBackend {
             .map_err(killswitch_error)
     }
 
+    fn retire_exited_transport(&mut self) -> Result<(), ServiceError> {
+        let Some((guard, custody)) = self.killswitch.as_mut().zip(self.custody.as_mut()) else {
+            return Ok(());
+        };
+        // The helper keeps a copy of the utun descriptor after the child exits.
+        // Retire its permissions before treating the stale interface as active.
+        retire_exited_guard(
+            self.mode,
+            self.state,
+            || custody.engine.has_exited(),
+            || guard.retain_blocked(),
+        )
+        .map_err(killswitch_error)
+    }
+
     fn refresh_forward_nat(&mut self) -> Result<(), ServiceError> {
-        if self.guard_has_claim()? {
-            // PF source NAT can create a floating state even with an explicit
-            // no-state pass. Keep the optional VM adapter dormant while the
-            // protected host guard owns the firewall.
-            return self.forward_nat.cleanup().map_err(backend_error);
+        match self
+            .killswitch
+            .as_ref()
+            .map(Guard::blocks_forward_nat)
+            .transpose()
+        {
+            // PF source NAT can create a floating state even with explicit
+            // no-state passes. Do not refresh it while our anchor is present.
+            Ok(Some(true)) => return self.forward_nat.cleanup().map_err(backend_error),
+            Ok(_) => (),
+            Err(error) => {
+                self.diagnostics
+                    .record("killswitch_read_pending", killswitch_error(error).code());
+                return Ok(());
+            }
         }
         // A reopened ordinary UAPI alone is not fresh ownership of its utun.
         // A new VPN Start captures the interface incarnation before configuring it.
@@ -509,21 +541,22 @@ impl MacosBackend {
     }
 
     fn stop_inner(&mut self) -> Result<(), ServiceError> {
-        // Remove the owned tunnel permit before the utun unit can be reused.
-        // Local teardown is still possible when PF has changed externally.
-        if let (Some(guard), Some(policy)) = (&mut self.killswitch, &self.killswitch_policy) {
-            let restricted = guard.has_claim().and_then(|claimed| {
-                if claimed {
-                    guard.apply(policy, &[])
-                } else {
-                    Ok(())
-                }
-            });
-            if restricted.is_err() {
-                self.diagnostics.record("killswitch_update", "unconfirmed");
-            }
-        }
+        // Keep custody of the utun unit until its owned PF permit is retired.
+        // The same guard journal and native link remain available for retry.
+        let restricted = if self.mode.owns_network() {
+            self.killswitch
+                .as_mut()
+                .map_or(Ok(()), Guard::retain_blocked)
+                .map_err(killswitch_error)
+        } else {
+            Ok(())
+        };
+        self.pf_retirement_pending = restricted.is_err() && self.custody.is_some();
         let nat = self.forward_nat.cleanup().map_err(backend_error);
+        if let Err(error) = restricted {
+            self.diagnostics.record("killswitch_update", "unconfirmed");
+            return Err(error);
+        }
         let native = self.stop_native_inner();
         if native.is_ok() {
             self.nat_interface = None;
@@ -743,7 +776,106 @@ impl MacosBackend {
     }
 }
 
+fn retire_exited_guard(
+    mode: ResourceMode,
+    state: ServiceTunnelState,
+    has_exited: impl FnOnce() -> io::Result<bool>,
+    retain_blocked: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    // The pair session retires its own permits, one member at a time.
+    if mode.owns_network()
+        && matches!(
+            state,
+            ServiceTunnelState::Running | ServiceTunnelState::Failed
+        )
+        && has_exited()?
+    {
+        retain_blocked()?;
+    }
+    Ok(())
+}
+
 impl ServiceTunnelBackend for MacosBackend {
+    fn supports_live_split_refresh(&self) -> bool {
+        self.mode.owns_network()
+    }
+
+    fn refresh_live_split(&mut self, options: &DesktopTunnelOptions) -> Result<(), ServiceError> {
+        use nelomai_client_tunnel::Ipv4RoutePlan;
+
+        if !self.supports_live_split_refresh() {
+            return Err(backend_error("desktop_live_split_unsupported"));
+        }
+        if self.state != ServiceTunnelState::Running
+            || self.transport_owner.stopping()
+            || self.forward_nat.is_recovering()
+        {
+            return Err(backend_error("desktop_live_split_busy"));
+        }
+        let unconfirmed = || backend_error("desktop_live_split_unconfirmed");
+        let split = Ipv4RoutePlan::from_options(options)
+            .map_err(|error| backend_error(error.stable_code()))?;
+        let identity = self.verified_identity().map_err(|_| unconfirmed())?;
+        let name = identity.interface.clone();
+        let index = identity.index;
+        if self
+            .custody
+            .as_ref()
+            .is_none_or(|custody| custody.utun.name() != name || custody.utun.ifindex() != index)
+        {
+            return Err(unconfirmed());
+        }
+        let api = self.api.as_ref().ok_or_else(unconfirmed)?;
+        let peers = &self.endpoints;
+        let verify_peers = || verify_configured_endpoints(api, peers);
+        verify_peers().map_err(|_| unconfirmed())?;
+
+        let armed = if let Some(guard) = &mut self.killswitch {
+            match guard.status().map_err(|_| unconfirmed())? {
+                KillSwitchState::Enforced => true,
+                KillSwitchState::Off if !guard.has_claim().map_err(|_| unconfirmed())? => false,
+                KillSwitchState::Off => return Err(unconfirmed()),
+            }
+        } else {
+            false
+        };
+        let guard = &mut self.killswitch;
+        let mut apply_guard = |bypass: &crate::member_network::macos::MacSplitBypasses| {
+            if armed {
+                let policy = PeerPolicy::from_endpoints(peers.clone(), bypass.explicit.clone())
+                    .with_lan_bypasses(bypass.lan.clone());
+                guard
+                    .as_mut()
+                    .expect("confirmed PF owner")
+                    .replace_live_split(&policy, (&name, index))?;
+            }
+            Ok(())
+        };
+        let bypass = self
+            .ordinary_routes
+            .as_mut()
+            .expect("ordinary route owner")
+            .refresh(&name, index, &split, &mut apply_guard, &verify_peers)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::WouldBlock {
+                    backend_error("desktop_live_split_busy")
+                } else {
+                    unconfirmed()
+                }
+            })?;
+        if let Some(policy) = &mut self.killswitch_policy {
+            policy.set_bypasses(bypass);
+        }
+        if self
+            .status()
+            .is_ok_and(|status| status == ServiceTunnelState::Running)
+        {
+            Ok(())
+        } else {
+            Err(unconfirmed())
+        }
+    }
+
     fn supports_blocked_killswitch_split(&self) -> bool {
         self.supports_killswitch()
     }
@@ -787,16 +919,19 @@ impl ServiceTunnelBackend for MacosBackend {
                 .nat_interface
                 .clone()
                 .ok_or_else(killswitch_unavailable)?;
-            let identity = self.verified_identity()?;
+            let identity = self.verified_identity()?.clone();
             if name != identity.interface || index != identity.index {
                 return Err(killswitch_unavailable());
             }
-            self.api
-                .as_ref()
-                .ok_or_else(killswitch_unavailable)?
-                .read_interface_data()
-                .map_err(|_| killswitch_unavailable())?;
             self.prepare_killswitch()?;
+            let api = self.api.as_ref().ok_or_else(killswitch_unavailable)?;
+            let routes = self
+                .ordinary_routes
+                .as_mut()
+                .ok_or_else(killswitch_unavailable)?;
+            routes.verify_live_projection().map_err(killswitch_error)?;
+            verify_endpoint_routes(&self.endpoints)?;
+            verify_configured_endpoints(api, &self.endpoints).map_err(killswitch_error)?;
             self.killswitch
                 .as_mut()
                 .ok_or_else(killswitch_unavailable)?
@@ -805,7 +940,16 @@ impl ServiceTunnelBackend for MacosBackend {
                     &[(name.as_str(), index)],
                 )
                 .map_err(killswitch_error)?;
+            routes.verify_live_projection().map_err(killswitch_error)?;
+            verify_endpoint_routes(&self.endpoints)?;
+            verify_configured_endpoints(api, &self.endpoints).map_err(killswitch_error)?;
+            if self.verified_identity()? != &identity {
+                return Err(killswitch_unavailable());
+            }
             return Ok(KillSwitchState::Enforced);
+        }
+        if action == KillSwitchAction::Status {
+            self.retire_exited_transport()?;
         }
         let guard = self
             .killswitch
@@ -849,6 +993,30 @@ impl ServiceTunnelBackend for MacosBackend {
                 .map_err(|_| backend_error("member_not_running"))?;
         }
         Ok(owned.index)
+    }
+
+    fn verify_member_endpoint(&self, endpoint: SocketAddr) -> Result<(), ServiceError> {
+        let unconfirmed = || backend_error("member_endpoint_unconfirmed");
+        let index = self.member_interface_index()?;
+        let [configured] = self.rebind_peers.as_slice() else {
+            return Err(unconfirmed());
+        };
+        let host = self
+            .api
+            .as_ref()
+            .ok_or_else(unconfirmed)?
+            .read_interface_data()
+            .map_err(|_| unconfirmed())?;
+        if host.peers.len() != 1
+            || !host.peers.values().any(|peer| {
+                peer.public_key.to_lower_hex() == configured.public_key_hex
+                    && peer.endpoint == Some(endpoint)
+            })
+            || self.member_interface_index()? != index
+        {
+            return Err(unconfirmed());
+        }
+        Ok(())
     }
     fn start(
         &mut self,
@@ -928,19 +1096,86 @@ impl ServiceTunnelBackend for MacosBackend {
     }
 
     fn tick(&mut self, _now_ms: u64) -> Result<(), ServiceError> {
-        if self.state != ServiceTunnelState::Running
-            || self
-                .nat_refresh_at
-                .is_some_and(|last| last.elapsed() < Duration::from_secs(2))
+        if !matches!(
+            self.state,
+            ServiceTunnelState::Running | ServiceTunnelState::Failed
+        ) || self
+            .nat_refresh_at
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(2))
         {
             return Ok(());
         }
         self.nat_refresh_at = Some(Instant::now());
-        self.refresh_forward_nat()
+        if let Err(error) = self.retire_exited_transport() {
+            // Keep the worker's utun custody and the journal available for the
+            // next tick. Returning this error would tear down the control loop.
+            self.diagnostics
+                .record("killswitch_retirement_pending", error.code());
+            return Ok(());
+        }
+        if self.state == ServiceTunnelState::Running {
+            self.revalidate_active_killswitch_lan();
+            self.refresh_forward_nat()?;
+        }
+        Ok(())
+    }
+
+    fn revalidate_active_killswitch_lan(&mut self) {
+        if let Some(guard) = &mut self.killswitch {
+            if let Err(error) = guard.revalidate_active_lan() {
+                // Keep the journal and live utun custody available for retry.
+                self.diagnostics.record(
+                    "killswitch_lan_revalidation_pending",
+                    killswitch_error(error).code(),
+                );
+            }
+        }
+    }
+
+    fn tick_pending_shutdown(&mut self, now_ms: u64) {
+        if self.pf_retirement_pending {
+            if self
+                .nat_refresh_at
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(2))
+            {
+                self.nat_refresh_at = Some(Instant::now());
+                let _ = self.stop();
+            }
+        } else if self.state == ServiceTunnelState::Failed {
+            let _ = self.tick(now_ms);
+        }
+    }
+
+    fn pf_retirement_pending(&self) -> bool {
+        self.pf_retirement_pending
+    }
+
+    fn holds_utun_custody(&self) -> bool {
+        self.custody.is_some()
     }
 
     fn physical_network_fingerprint(&self) -> Result<String, ServiceError> {
-        self.routes.physical_network_fingerprint()
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(self.routes.physical_network_fingerprint()?);
+        let mut commands = NativeMacCommands;
+        let assigned = crate::member_network::macos::assigned_lan_bypasses(&mut commands)
+            .map_err(backend_error)?;
+        let (verified, conflicts) =
+            crate::member_network::macos::check_lan_routes(&mut commands, &assigned);
+        for lan in verified {
+            digest.update(format!(
+                "\0{}\0{}\0{}",
+                lan.interface, lan.ifindex, lan.network
+            ));
+        }
+        for route in conflicts {
+            digest.update(format!(
+                "\0gateway\0{}\0{}\0{}",
+                route.interface, route.ifindex, route.network
+            ));
+        }
+        Ok(format!("{:x}", digest.finalize()))
     }
 
     fn metrics(&self, probe: bool) -> Result<TunnelMetrics, ServiceError> {
@@ -1038,6 +1273,23 @@ impl ServiceTunnelBackend for MacosBackend {
             }
         }
     }
+}
+
+fn verify_configured_endpoints(api: &WGApi<Userspace>, expected: &[SocketAddr]) -> io::Result<()> {
+    let unconfirmed = || io::Error::other("ordinary_endpoint_unconfirmed");
+    let host = api.read_interface_data().map_err(|_| unconfirmed())?;
+    let mut observed = host
+        .peers
+        .values()
+        .map(|peer| peer.endpoint.ok_or_else(unconfirmed))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut expected = expected.to_vec();
+    observed.sort_unstable();
+    expected.sort_unstable();
+    if expected.is_empty() || observed != expected {
+        return Err(unconfirmed());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Serialize)]
@@ -1511,6 +1763,147 @@ fn backend_error(error: impl std::fmt::Display) -> ServiceError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires root and a disposable macOS VM on the host-only test network"]
+    fn native_guard_rechecks_a_gateway_added_after_arm() {
+        use super::super::macos_boot_identity;
+        use super::*;
+        use crate::member_network::macos::assigned_lan_bypasses;
+        use std::{net::Ipv4Addr, panic::AssertUnwindSafe};
+
+        assert_eq!(std::env::var("NELOMAI_PF_QA").as_deref(), Ok("1"));
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let run = |program: &str, args: &[&str]| {
+            let output = Command::new(program).args(args).output().unwrap();
+            assert!(output.status.success(), "{program}: {:?}", output.stderr);
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert!(run("/usr/sbin/sysctl", &["-n", "hw.model"]).starts_with("VirtualMac"));
+        let gateway: Ipv4Addr = std::env::var("NELOMAI_PF_QA_LAN_GATEWAY")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let [first, second, third, last] = gateway.octets();
+        assert!(first == 192 && second == 168 && matches!(third, 128 | 129) && last == 1);
+        let target = Ipv4Addr::new(first, second, third, 241);
+        let gateway_text = gateway.to_string();
+        let target_text = target.to_string();
+        let lan = assigned_lan_bypasses(&mut NativeMacCommands)
+            .unwrap()
+            .into_iter()
+            .find(|lan| lan.interface == "en0" && lan.network.contains(&IpAddr::from(target)))
+            .expect("the test destination is in the directly connected guest LAN");
+        let uid = std::env::var("NELOMAI_PF_QA_UID").unwrap().parse().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let mut guard = Guard::open(runtime.path(), &macos_boot_identity().unwrap(), uid).unwrap();
+        let tun = utun::Utun::open().unwrap();
+        run(
+            "/sbin/ifconfig",
+            &[tun.name(), "inet", "198.19.229.1", "198.19.229.2", "up"],
+        );
+        assert_eq!(guard.status().unwrap(), KillSwitchState::Off);
+        let rules = || {
+            run(
+                "/sbin/pfctl",
+                &["-a", "com.apple/000.nelomai-killswitch", "-sr"],
+            )
+        };
+        let fingerprint = || run("/sbin/route", &["-n", "get", "-inet", &target_text]);
+        let route = |action| {
+            run(
+                "/sbin/route",
+                &["-n", action, "-inet", "-host", &target_text, &gateway_text],
+            );
+        };
+        let mut added = false;
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let policy = PeerPolicy::from_endpoints(
+                vec![SocketAddr::new(IpAddr::from(gateway), 47165)],
+                Vec::new(),
+            )
+            .with_lan_bypasses(vec![lan.clone()]);
+            guard
+                .apply(&policy, &[(tun.name(), tun.ifindex())])
+                .unwrap();
+            let initial = rules();
+            assert!(initial.contains(&format!(
+                "on en0 inet from any to {} no state tagged",
+                lan.network
+            )));
+
+            route("add");
+            added = true;
+            let foreign = fingerprint();
+            assert!(foreign.contains(&format!("gateway: {gateway_text}")));
+            assert!(foreign.contains("interface: en0"));
+            guard.revalidate_active_lan().unwrap();
+            let narrowed = rules();
+            assert!(narrowed.contains(&format!(
+                "block drop out quick on en0 inet from any to {target_text} label"
+            )));
+            assert!(narrowed
+                .lines()
+                .any(|rule| rule.contains(&format!("pass out quick on {} ", tun.name()))));
+            assert_eq!(fingerprint(), foreign);
+            guard.confirm_enforcement().unwrap();
+
+            route("delete");
+            added = false;
+            guard.revalidate_active_lan().unwrap();
+            assert_eq!(rules(), initial);
+        }));
+        if added {
+            route("delete");
+        }
+        guard.release().unwrap();
+        assert!(rules().is_empty());
+        if let Err(failure) = result {
+            std::panic::resume_unwind(failure);
+        }
+    }
+
+    #[test]
+    fn failed_stop_retries_guard_retirement_after_owned_child_exit() {
+        use std::{cell::Cell, io};
+
+        let exited = Cell::new(false);
+        let attempts = Cell::new(0);
+        let check_retained_guard = || {
+            super::retire_exited_guard(
+                super::ResourceMode::Single,
+                super::ServiceTunnelState::Failed,
+                || Ok(exited.get()),
+                || {
+                    let attempt = attempts.get();
+                    attempts.set(attempt + 1);
+                    if attempt == 0 {
+                        Err(io::Error::other("temporary PF read failure"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+        };
+        check_retained_guard().unwrap();
+        assert_eq!(attempts.get(), 0);
+
+        exited.set(true);
+        assert!(check_retained_guard().is_err());
+        check_retained_guard().unwrap();
+        assert_eq!(attempts.get(), 2);
+    }
+
+    #[test]
+    fn exiting_standby_does_not_retire_shared_pf_permissions() {
+        retire_exited_guard(
+            ResourceMode::Member(TunnelSlot::B),
+            ServiceTunnelState::Running,
+            || Ok(true),
+            || panic!("a member cannot retire both utun permits"),
+        )
+        .unwrap();
+    }
+
     use super::*;
     use std::ffi::OsStr;
 

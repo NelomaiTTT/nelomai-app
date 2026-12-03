@@ -1,12 +1,20 @@
 //! Read-only physical discovery behind the session's private ownership boundary.
 use super::session::NetworkPolicy;
-#[cfg(test)]
 use ipnet::IpNet;
 use nelomai_client_tunnel::{
     redundancy::network::{NetworkSystem, RouteValue},
     DesktopTunnelOptions,
 };
 use std::{io, net::IpAddr};
+
+/// A directly connected network proven by a native physical-route reader.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LanBypass {
+    pub network: IpNet,
+    pub interface: String,
+    pub ifindex: u32,
+}
 
 pub trait PhysicalPolicyProvider: NetworkSystem {
     /// `owned` is supplied by SessionNetwork from its journal, never by IPC.
@@ -154,6 +162,7 @@ mod tests {
                 retained_routes: vec![],
                 dns_services: vec![],
                 split_bypasses: Vec::new(),
+                lan_bypasses: Vec::new(),
                 metric: 10,
             })
         }
@@ -193,6 +202,7 @@ mod tests {
             retained_routes: vec![],
             dns_services: vec![],
             split_bypasses: Vec::new(),
+            lan_bypasses: Vec::new(),
             metric: 10,
         }
     }

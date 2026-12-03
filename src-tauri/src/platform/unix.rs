@@ -119,7 +119,11 @@ fn probe_helper(
 
     let actual = response
         .ok()
-        .filter(|response| response.ok && response.contract_version == 1)
+        // A current dispatcher can prove its identity while a prior tunnel
+        // still needs cleanup. Its retained marker would prevent installation.
+        .filter(|response| {
+            response.contract_version == 1 && (response.ok || response.is_recovery_pending())
+        })
         .and_then(|response| response.identity);
     match actual {
         Some(actual) => Ok(actual.manifest_sha256 == expected.manifest_sha256
@@ -247,6 +251,43 @@ fn tunnel_error(code: &str) -> nelomai_client_tunnel::TunnelError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_probe_accepts_current_dispatcher_with_owned_cleanup_pending() {
+        use nelomai_contracts::{dispatcher::DISPATCHER_RECOVERY_PENDING, RuntimeSlot};
+
+        let expected = EngineIdentity {
+            slot: RuntimeSlot::Latest,
+            runtime_version: "0.5.0".into(),
+            runtime_contract_version: 1,
+            container_version: "0.5.0".into(),
+            manifest_sha256: "a".repeat(64),
+        };
+        let mut stable = expected.clone();
+        stable.slot = RuntimeSlot::Stable;
+        let pending = DispatcherResponse {
+            contract_version: 1,
+            ok: false,
+            identity: Some(stable),
+            running: false,
+            error: Some(DISPATCHER_RECOVERY_PENDING.into()),
+        };
+        assert!(probe_helper(&expected, 2, || Ok(pending.clone())).unwrap());
+
+        let mut different_manifest = pending.clone();
+        different_manifest
+            .identity
+            .as_mut()
+            .unwrap()
+            .manifest_sha256 = "b".repeat(64);
+        let mut malformed = pending.clone();
+        malformed.running = true;
+        let mut different_contract = pending;
+        different_contract.contract_version = 2;
+        for reply in [different_manifest, malformed, different_contract] {
+            assert!(!probe_helper(&expected, 2, || Ok(reply.clone())).unwrap());
+        }
+    }
 
     #[test]
     fn linux_helper_probe_distinguishes_temporary_errors_from_installation() {

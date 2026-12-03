@@ -1,6 +1,7 @@
 use super::backend::{resolve_endpoint, WindowsServiceBackend};
 use super::install::{record_service_diagnostic, record_service_message};
 use super::ipc::{finish_frame, wake_server, PipeServer, DISPATCHER_PIPE_NAME};
+use super::lan_watch::LanWatch;
 use super::routes::WindowsRouteManager;
 use super::{platform_error, wide};
 use crate::{
@@ -12,7 +13,7 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_service::define_windows_service;
 use windows_service::service::{
     ServiceAccess, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
@@ -134,25 +135,63 @@ impl IdleBroker {
             .name("nelomai-idle-engine-broker".into())
             .spawn(move || {
                 let mut failure_reported = false;
+                let mut lan_failure_reported = false;
+                let watch = LanWatch::start();
+                let period = Duration::from_secs(1);
+                let mut next_tick = Instant::now();
                 while !thread_stopping.load(Ordering::Acquire) {
-                    std::thread::park_timeout(Duration::from_secs(1));
+                    std::thread::park_timeout(next_tick.saturating_duration_since(Instant::now()));
                     if thread_stopping.load(Ordering::Acquire) {
                         break;
+                    }
+                    let now = Instant::now();
+                    let periodic = now >= next_tick;
+                    if periodic {
+                        next_tick = now + period;
+                    }
+                    let lan_changed = watch.needs_readback(periodic);
+                    if !periodic && !lan_changed {
+                        continue;
                     }
                     // An active GUI exchange already services primitives. Never
                     // queue a competing exchange behind it or spawn a child.
                     let Ok(mut dispatcher) = owner.try_lock() else {
                         continue;
                     };
-                    if thread_stopping.load(Ordering::Acquire) || !dispatcher.supports_idle_tick() {
+                    if thread_stopping.load(Ordering::Acquire) {
                         continue;
                     }
                     let Ok(watchdog) = RequestWatchdog::arm() else {
                         continue;
                     };
-                    let result = dispatcher.idle_tick(&mut |action, engine| {
-                        super::install::engine_primitive(action, engine)
-                    });
+                    if lan_changed {
+                        watch.begin_readback();
+                        let updated = refresh_owned_lan(&dispatcher, || {
+                            let selected = crate::split_bypasses::live_lan_scopes()?;
+                            if watch.changed_during_readback() {
+                                return Err(io::Error::other("LAN route changed during readback"));
+                            }
+                            Ok(selected)
+                        });
+                        if updated.is_err() {
+                            let _ = refresh_owned_lan(&dispatcher, || Ok(Vec::new()));
+                            watch.retry();
+                            if !lan_failure_reported {
+                                record_service_message(
+                                    "killswitch LAN path",
+                                    "revalidation pending",
+                                );
+                            }
+                        }
+                        lan_failure_reported = updated.is_err();
+                    }
+                    let result = if periodic && dispatcher.supports_idle_tick() {
+                        dispatcher.idle_tick(&mut |action, engine| {
+                            super::install::engine_primitive(action, engine)
+                        })
+                    } else {
+                        Ok(())
+                    };
                     watchdog.complete();
                     if result.is_err() && !failure_reported {
                         // A failed exchange fences the channel. A transient
@@ -171,6 +210,15 @@ impl IdleBroker {
             thread: Some(thread),
         })
     }
+}
+
+fn refresh_owned_lan(
+    dispatcher: &nelomai_contracts::dispatcher::ProcessDispatcher,
+    discover: impl FnOnce() -> io::Result<Vec<crate::split_bypasses::LanScope>>,
+) -> io::Result<()> {
+    let _guard =
+        nelomai_contracts::dispatcher::MutationGuard::acquire(&dispatcher.installation.root)?;
+    super::killswitch::revalidate_automatic_lan(discover)
 }
 
 impl Drop for IdleBroker {
@@ -251,6 +299,18 @@ fn serve_manager(
     let server = PipeServer::new(policy.clone(), broker.clone(), DISPATCHER_PIPE_NAME);
     let private = PipeServer::new(policy, broker, crate::PIPE_NAME);
     let owner = Arc::new(Mutex::new(dispatcher));
+    // The last manager may have exited without observing route changes.
+    // Withdraw its automatic permits before recovering an engine. The dirty
+    // watcher will publish a fresh projection once monitoring is installed.
+    let watchdog = RequestWatchdog::arm()?;
+    let withdrawal = owner
+        .lock()
+        .map_err(|_| ServiceError::InvalidRequest)
+        .map(|dispatcher| refresh_owned_lan(&dispatcher, || Ok(Vec::new())));
+    watchdog.complete();
+    if withdrawal?.is_err() {
+        record_service_message("killswitch LAN path", "startup withdrawal pending");
+    }
     let recovery_identity = owner
         .lock()
         .map_err(|_| ServiceError::InvalidRequest)?
@@ -265,9 +325,11 @@ fn serve_manager(
         .join(d::ACTIVE_ENGINE_NAME)
         .exists()
     {
-        let frame = d::encode_frame(&d::DispatcherRequest::Stop {
+        // Version retries Stop for the retained owner and distinguishes a
+        // refused cleanup from verified absence. Keep the manager available
+        // for authenticated recovery and Kill Switch Release.
+        let frame = d::encode_frame(&d::DispatcherRequest::Version {
             contract_version: 1,
-            identity: recovery_identity,
         })
         .map_err(|_| ServiceError::InvalidRequest)?;
         let result = serve_owned_frame(&owner, &frame, false);
@@ -276,8 +338,16 @@ fn serve_manager(
                 .map_err(|_| ServiceError::InvalidRequest)?,
         )
         .map_err(|_| ServiceError::InvalidRequest)?;
-        if !response.ok {
+        let recovery_pending = response.is_recovery_pending();
+        if response.contract_version != 1
+            || response.running
+            || response.identity.as_ref() != Some(&recovery_identity)
+            || (!response.ok && !recovery_pending)
+        {
             return Err(ServiceError::Backend("dispatcher_recovery_pending".into()));
+        }
+        if recovery_pending {
+            record_service_message("dispatcher recovery", "owned cleanup remains pending");
         }
     }
     let idle_broker = IdleBroker::start(Arc::clone(&owner), Arc::clone(&stopping))?;
@@ -340,6 +410,9 @@ fn serve_manager(
         drop(idle_broker);
         record_service_message("manager lifecycle", "SCM stop requested");
         if let Ok(mut dispatcher) = owner.lock() {
+            // Withdraw before waiting for a potentially slow engine Stop.
+            // Retry afterward so a transient BFE failure cannot skip Stop.
+            let _ = refresh_owned_lan(&dispatcher, || Ok(Vec::new()));
             let identity = dispatcher.layout.identity.clone();
             let response = dispatcher.handle(
                 d::DispatcherRequest::Stop {
@@ -348,6 +421,13 @@ fn serve_manager(
                 },
                 &mut |action, engine| super::install::engine_primitive(action, engine),
             );
+            // Withdraw automatic permits while no route observer is running.
+            if refresh_owned_lan(&dispatcher, || Ok(Vec::new())).is_err() {
+                record_service_message("killswitch LAN path", "stop revalidation pending");
+                return Err(ServiceError::Backend(
+                    "desktop_killswitch_unconfirmed".into(),
+                ));
+            }
             if !response.ok {
                 record_service_message("dispatcher stop", "cleanup remains pending");
                 return Err(ServiceError::Backend("dispatcher_recovery_pending".into()));
@@ -471,6 +551,37 @@ fn serve_owned_frame(
             ) {
                 return Err(d::blocked());
             }
+            if let crate::Request::ReleaseStoppedKillSwitch {
+                protocol_version,
+                ref identity,
+            } = request
+            {
+                let identity = identity.as_ref().ok_or_else(d::blocked)?;
+                if protocol_version != crate::PROTOCOL_VERSION
+                    || identity != &dispatcher.layout.identity
+                {
+                    return Err(d::blocked());
+                }
+                let ready = dispatcher.handle(
+                    d::DispatcherRequest::Version {
+                        contract_version: 1,
+                    },
+                    &mut |action, engine| super::install::engine_primitive(action, engine),
+                );
+                if ready.running
+                    || (!ready.ok && !ready.is_recovery_pending())
+                    || ready.identity.as_ref() != Some(identity)
+                {
+                    return Err(d::blocked());
+                }
+                let _guard = d::MutationGuard::acquire(&dispatcher.installation.root)?;
+                dispatcher
+                    .installation
+                    .load_slot(identity.slot)?
+                    .authorize(identity)?;
+                return crate::encode_response(&killswitch_response(release_stopped_killswitch()))
+                    .map_err(|_| d::blocked());
+            }
             if let crate::Request::DefenderStatus {
                 protocol_version,
                 identity: Some(identity),
@@ -507,6 +618,21 @@ fn serve_owned_frame(
     .unwrap_or_else(|_: std::io::Error| failure());
     watchdog.complete();
     output
+}
+
+pub(super) fn release_stopped_killswitch(
+) -> Result<nelomai_client_tunnel::KillSwitchState, ServiceError> {
+    // Stop can close the transports before route cleanup fails.
+    super::install::verify_all_tunnel_services_stopped().map_err(|error| {
+        record_service_diagnostic("killswitch stopped readback", &error);
+        ServiceError::Backend("desktop_killswitch_unconfirmed".into())
+    })?;
+    // The Wintun member worker is an engine child rather than an SCM service.
+    super::member_session::verify_stopped_worker_ownership().map_err(|_| {
+        record_service_message("killswitch stopped worker readback", "unconfirmed");
+        ServiceError::Backend("desktop_killswitch_unconfirmed".into())
+    })?;
+    super::killswitch::release().map_err(super::killswitch::service_error)
 }
 
 fn killswitch_response(

@@ -8,12 +8,15 @@ use super::{
     userspace_log_streams, userspace_socket_path, DiagnosticJournal, RebindPeer,
 };
 use crate::process::{status_with_timeout, COMMAND_TIMEOUT};
-use crate::routes::{LinuxOrdinaryRoutes, RouteManager, SystemRouteBackend};
+use crate::routes::{
+    LinuxOrdinaryRoutes, OrdinaryRouteDevice, OrdinaryRouteFilter, RouteManager, SystemRouteBackend,
+};
 use crate::{ParsedConfiguration, ServiceError, ServiceTunnelBackend, ServiceTunnelState};
 use defguard_wireguard_rs::{host::Host, Kernel, Userspace, WGApi, WireguardInterfaceApi};
 use nelomai_client_tunnel::redundancy::SessionScope;
 use nelomai_client_tunnel::{
-    DesktopTunnelOptions, KillSwitchAction, KillSwitchState, TunnelMetrics, TunnelTransport,
+    intersect_route_prefixes, DesktopTunnelOptions, KillSwitchAction, KillSwitchState,
+    TunnelMetrics, TunnelTransport,
 };
 use nelomai_contracts::dispatcher::TunnelSlot;
 use std::cell::RefCell;
@@ -35,6 +38,14 @@ pub struct LinuxBackend {
     mode: ResourceMode,
     killswitch: Option<Guard>,
     killswitch_policy: Option<PeerPolicy>,
+    #[cfg(test)]
+    after_split_filter_apply: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    after_split_filter_restore: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    before_retained_guard_apply: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    after_retained_guard_apply: Option<Box<dyn FnOnce() + Send>>,
     forward_nat: crate::forward_nat::Owner<
         crate::forward_nat::linux::Adapter<crate::forward_nat::NativeCommands>,
     >,
@@ -171,6 +182,14 @@ impl LinuxBackend {
             mode,
             killswitch: None,
             killswitch_policy: None,
+            #[cfg(test)]
+            after_split_filter_apply: None,
+            #[cfg(test)]
+            after_split_filter_restore: None,
+            #[cfg(test)]
+            before_retained_guard_apply: None,
+            #[cfg(test)]
+            after_retained_guard_apply: None,
             forward_nat,
             nat_refresh_at: None,
             nat_unavailable: false,
@@ -226,10 +245,19 @@ impl LinuxBackend {
             .map_err(killswitch_error)?
             .unwrap_or(false);
         if retaining_killswitch {
+            let tunnel_ipv6 = configuration
+                .peers
+                .iter()
+                .flat_map(|peer| &peer.allowed_ips)
+                .any(|network| network.addr().is_ipv6());
             self.killswitch
                 .as_mut()
                 .expect("checked guard")
-                .apply(killswitch_policy.as_ref().expect("prepared policy"), &[])
+                .apply_reconnect(
+                    killswitch_policy.as_mut().expect("prepared policy"),
+                    options,
+                    tunnel_ipv6,
+                )
                 .map_err(killswitch_error)?;
         }
         native.interface.name = interface_name.to_string();
@@ -332,17 +360,19 @@ impl LinuxBackend {
                 .ordinary_link
                 .as_mut()
                 .ok_or(ServiceError::InvalidRequest)?;
-            store.verify(configured_interface_index)?;
-            let local_bypass = self.ordinary_routes.apply(
-                configured_interface_index,
-                interface_name,
+            let bypass = self.ordinary_routes.apply(
+                OrdinaryRouteDevice {
+                    index: configured_interface_index,
+                    name: interface_name,
+                    priority: store.route_priority(configured_interface_index)?,
+                },
                 &native.interface.peers,
                 options,
+                || store.verify(configured_interface_index),
             )?;
             if let Some(policy) = &mut killswitch_policy {
-                policy.bypass.extend(local_bypass);
-                policy.bypass.sort_unstable();
-                policy.bypass.dedup();
+                policy.bypass = bypass.explicit;
+                policy.lan = bypass.lan;
             }
             if !configuration.dns.is_empty() {
                 store.verify(configured_interface_index)?;
@@ -383,6 +413,41 @@ impl LinuxBackend {
             store.persist()?;
         }
         if retaining_killswitch {
+            #[cfg(test)]
+            if let Some(before_apply) = self.before_retained_guard_apply.take() {
+                before_apply();
+            }
+            let unconfirmed = || ServiceError::Backend("desktop_killswitch_unconfirmed".into());
+            let store = self.ordinary_link.as_ref().ok_or_else(unconfirmed)?;
+            let read_peer_paths = || {
+                store
+                    .verify(configured_interface_index)
+                    .map_err(|_| unconfirmed())?;
+                let host = Self::read_transport_interface(
+                    self.active_transport,
+                    &self.wireguard_api,
+                    &self.amneziawg_api,
+                )
+                .map_err(|_| unconfirmed())?;
+                if host.peers.len() != native.interface.peers.len()
+                    || !native.interface.peers.iter().all(|peer| {
+                        host.peers
+                            .get(&peer.public_key)
+                            .is_some_and(|live| live.endpoint == peer.endpoint)
+                    })
+                {
+                    return Err(unconfirmed());
+                }
+                let paths = self
+                    .ordinary_routes
+                    .peer_paths(interface_name, host.peers.values())
+                    .map_err(|_| unconfirmed())?;
+                store
+                    .verify(configured_interface_index)
+                    .map_err(|_| unconfirmed())?;
+                Ok(paths)
+            };
+            let paths = read_peer_paths()?;
             self.killswitch
                 .as_mut()
                 .expect("checked guard")
@@ -391,6 +456,13 @@ impl LinuxBackend {
                     &[(interface_name, configured_interface_index)],
                 )
                 .map_err(killswitch_error)?;
+            #[cfg(test)]
+            if let Some(after_apply) = self.after_retained_guard_apply.take() {
+                after_apply();
+            }
+            if read_peer_paths()? != paths {
+                return Err(unconfirmed());
+            }
         }
         self.killswitch_policy = killswitch_policy;
         self.rebind_peers = rebind_peers_for_start(configuration, self.mode);
@@ -475,15 +547,25 @@ impl LinuxBackend {
         if self.member_owner.is_some() {
             self.member_interface_index()?;
         }
-        match self.active_transport {
-            Some(TunnelTransport::WireGuard) => self
-                .wireguard_api
-                .read_interface_data()
-                .map_err(backend_error),
-            Some(TunnelTransport::AmneziaWg3) => self
-                .amneziawg_api
-                .read_interface_data()
-                .map_err(backend_error),
+        Self::read_transport_interface(
+            self.active_transport,
+            &self.wireguard_api,
+            &self.amneziawg_api,
+        )
+    }
+
+    fn read_transport_interface(
+        transport: Option<TunnelTransport>,
+        wireguard: &WGApi<Kernel>,
+        amneziawg: &WGApi<Userspace>,
+    ) -> Result<Host, ServiceError> {
+        match transport {
+            Some(TunnelTransport::WireGuard) => {
+                wireguard.read_interface_data().map_err(backend_error)
+            }
+            Some(TunnelTransport::AmneziaWg3) => {
+                amneziawg.read_interface_data().map_err(backend_error)
+            }
             None => Err(ServiceError::Backend("tunnel_not_running".to_string())),
         }
     }
@@ -791,6 +873,136 @@ impl super::redundancy::KernelMemberControl for NativeKernelMember<'_> {
 }
 
 impl ServiceTunnelBackend for LinuxBackend {
+    fn supports_live_split_refresh(&self) -> bool {
+        self.mode.owns_network()
+    }
+
+    fn refresh_live_split(&mut self, options: &DesktopTunnelOptions) -> Result<(), ServiceError> {
+        let busy = || ServiceError::Backend("desktop_live_split_busy".into());
+        let unconfirmed = || ServiceError::Backend("desktop_live_split_unconfirmed".into());
+        if !self.supports_live_split_refresh() {
+            return Err(ServiceError::Backend(
+                "desktop_live_split_unsupported".into(),
+            ));
+        }
+        if self.state != ServiceTunnelState::Running || self.forward_nat.is_recovering() {
+            return Err(busy());
+        }
+        let (name, index) = self.nat_interface.as_ref().ok_or_else(busy)?;
+        let store = self.ordinary_link.as_ref().ok_or_else(busy)?;
+        let device = OrdinaryRouteDevice {
+            index: *index,
+            name,
+            priority: store.route_priority(*index).map_err(|_| unconfirmed())?,
+        };
+        let peers: Vec<_> = self
+            .read_active_interface()
+            .map_err(|_| unconfirmed())?
+            .peers
+            .into_values()
+            .collect();
+        let verify_peers = || {
+            store.verify(device.index)?;
+            let current = Self::read_transport_interface(
+                self.active_transport,
+                &self.wireguard_api,
+                &self.amneziawg_api,
+            )?;
+            if current.peers.len() != peers.len()
+                || !peers.iter().all(|peer| {
+                    current.peers.get(&peer.public_key).is_some_and(|live| {
+                        peer.endpoint == live.endpoint && peer.allowed_ips == live.allowed_ips
+                    })
+                })
+            {
+                return Err(unconfirmed());
+            }
+            Ok(())
+        };
+        let armed = self
+            .killswitch
+            .as_ref()
+            .map(Guard::has_claim)
+            .transpose()
+            .map_err(|_| unconfirmed())?
+            .unwrap_or(false);
+        let previous = self.killswitch_policy.as_ref();
+        let observed = self
+            .killswitch_policy
+            .clone()
+            .map(|policy| policy.with_current_peers(&peers))
+            .transpose()
+            .map_err(|_| unconfirmed())?;
+        let mut next = observed.clone();
+        let mut guard = self.killswitch.as_mut().filter(|_| armed);
+        if armed && previous.is_none() {
+            return Err(unconfirmed());
+        }
+        self.ordinary_routes
+            .refresh(
+                device,
+                &peers,
+                options,
+                || store.verify(device.index),
+                |stage| {
+                    if matches!(stage, OrdinaryRouteFilter::ConfirmPeers) {
+                        return verify_peers();
+                    }
+                    if let (Some(previous), Some(mut policy)) = (previous, observed.clone()) {
+                        match stage {
+                            OrdinaryRouteFilter::Narrow(bypass) => {
+                                policy.retain_shared_peers(previous);
+                                policy.bypass =
+                                    intersect_route_prefixes(policy.bypass, bypass.explicit.iter().copied());
+                                policy.lan.retain(|proof| bypass.lan.contains(proof));
+                            }
+                            OrdinaryRouteFilter::Apply(bypass) => {
+                                policy.bypass = bypass.explicit.clone();
+                                policy.lan = bypass.lan.clone();
+                            }
+                            OrdinaryRouteFilter::Restore | OrdinaryRouteFilter::ConfirmPeers => {}
+                        }
+                        if let Some(guard) = guard.as_deref_mut() {
+                            // During a resumed rollback, both cached scopes may
+                            // predate the current physical network.
+                            crate::member_network::linux::retain_current_ipv6_lan(&mut policy.lan);
+                            if matches!(stage, OrdinaryRouteFilter::Narrow(_)) {
+                                store.verify(device.index)?;
+                            } else {
+                                verify_peers()?;
+                            }
+                            guard
+                                .replace_live_split(&policy, (device.name, device.index))
+                                .map_err(|_| unconfirmed())?;
+                        }
+                        if matches!(stage, OrdinaryRouteFilter::Apply(_)) {
+                            #[cfg(test)]
+                            if let Some(after_apply) = self.after_split_filter_apply.take() {
+                                after_apply();
+                            }
+                            next = Some(policy);
+                        }
+                        #[cfg(test)]
+                        if matches!(stage, OrdinaryRouteFilter::Restore) {
+                            if let Some(after_restore) = self.after_split_filter_restore.take() {
+                                after_restore();
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|error| {
+                if matches!(&error, ServiceError::Backend(code) if code == "desktop_live_split_busy") {
+                    error
+                } else {
+                    unconfirmed()
+                }
+            })?;
+        self.killswitch_policy = next;
+        Ok(())
+    }
+
     fn supports_blocked_killswitch_split(&self) -> bool {
         self.killswitch.is_some()
     }
@@ -817,9 +1029,13 @@ impl ServiceTunnelBackend for LinuxBackend {
 
     fn killswitch(&mut self, action: KillSwitchAction) -> Result<KillSwitchState, ServiceError> {
         if action == KillSwitchAction::Arm {
+            let unconfirmed = || ServiceError::Backend("desktop_killswitch_unconfirmed".into());
+            if self.ordinary_routes.rollback_pending() {
+                return Err(unconfirmed());
+            }
             let policy = self
                 .killswitch_policy
-                .as_ref()
+                .clone()
                 .ok_or_else(killswitch_unavailable)?;
             let (name, index) = self
                 .nat_interface
@@ -833,12 +1049,31 @@ impl ServiceTunnelBackend for LinuxBackend {
                 return Err(killswitch_unavailable());
             }
             ordinary.verify(*index)?;
-            self.read_active_interface()?;
+            let host = self.read_active_interface()?;
+            let mut policy = policy
+                .with_current_peers(host.peers.values())
+                .map_err(killswitch_error)?;
+            crate::member_network::linux::retain_current_ipv6_lan(&mut policy.lan);
+            let paths = self
+                .ordinary_routes
+                .peer_paths(name, host.peers.values())
+                .map_err(|_| unconfirmed())?;
+            ordinary.verify(*index).map_err(|_| unconfirmed())?;
             self.killswitch
                 .as_mut()
                 .ok_or_else(killswitch_unavailable)?
-                .apply(policy, &[(name.as_str(), *index)])
+                .apply(&policy, &[(name.as_str(), *index)])
                 .map_err(killswitch_error)?;
+            let current = self.read_active_interface().map_err(|_| unconfirmed())?;
+            let current_paths = self
+                .ordinary_routes
+                .peer_paths(name, current.peers.values())
+                .map_err(|_| unconfirmed())?;
+            if current_paths != paths {
+                return Err(unconfirmed());
+            }
+            ordinary.verify(*index).map_err(|_| unconfirmed())?;
+            self.killswitch_policy = Some(policy);
             return Ok(KillSwitchState::Enforced);
         }
         let guard = self
@@ -846,7 +1081,9 @@ impl ServiceTunnelBackend for LinuxBackend {
             .as_mut()
             .ok_or_else(killswitch_unavailable)?;
         match action {
-            KillSwitchAction::Status => guard.status().map_err(killswitch_error),
+            KillSwitchAction::Status => guard
+                .status()
+                .map_err(super::linux_killswitch::status_error),
             KillSwitchAction::Release => {
                 guard.release().map_err(killswitch_error)?;
                 Ok(KillSwitchState::Off)
@@ -890,6 +1127,24 @@ impl ServiceTunnelBackend for LinuxBackend {
             .ok_or_else(|| backend_error("member_interface_unavailable"))?;
         owner.owned(&actual).map_err(backend_error)?;
         Ok(actual.index)
+    }
+    fn verify_member_endpoint(&self, endpoint: std::net::SocketAddr) -> Result<(), ServiceError> {
+        let unconfirmed = || backend_error("member_endpoint_unconfirmed");
+        let index = self.member_interface_index()?;
+        let [configured] = self.rebind_peers.as_slice() else {
+            return Err(unconfirmed());
+        };
+        let host = self.read_active_interface()?;
+        if host.peers.len() != 1
+            || !host.peers.values().any(|peer| {
+                peer.public_key.to_lower_hex() == configured.public_key_hex
+                    && peer.endpoint == Some(endpoint)
+            })
+            || self.member_interface_index()? != index
+        {
+            return Err(unconfirmed());
+        }
+        Ok(())
     }
     fn member_data_counters(
         &self,
@@ -998,10 +1253,13 @@ impl ServiceTunnelBackend for LinuxBackend {
     }
 
     fn tick(&mut self, _now_ms: u64) -> Result<(), ServiceError> {
-        if self.state != ServiceTunnelState::Running
-            || self
-                .nat_refresh_at
-                .is_some_and(|last| last.elapsed() < Duration::from_secs(2))
+        if self.state != ServiceTunnelState::Running {
+            return Ok(());
+        }
+        self.ordinary_routes.poll_changes();
+        if self
+            .nat_refresh_at
+            .is_some_and(|last| last.elapsed() < Duration::from_secs(2))
         {
             return Ok(());
         }

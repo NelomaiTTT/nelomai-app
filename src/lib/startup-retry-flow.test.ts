@@ -67,7 +67,11 @@ const installedUpdate: UpdateStatus = { protocol: 2, supported: true, automatic:
 
 function fixture(bootstrap: () => Promise<unknown>) {
   const context: Record<string, any> = {
-    navigator: {userAgent: "Android"}, busy: false, bootstrap: null, runtimeChannelClosed: false, runtimeSelectionBusy: false,
+    pageBusy: false,
+    get busy() { return this.pageBusy || this.connectionActionState.startBusy || this.connectionActionState.cancelBusy; },
+    set busy(value: boolean) { this.pageBusy = value; },
+    navigator: {userAgent: "Android"}, bootstrap: null, runtimeChannelClosed: false, runtimeSelectionBusy: false,
+    connectionObservationRevision: 0,
     connectionActionState: initialConnectionActionState(), startupRetry: new StartupRetry(),
     runtimeStateUnavailable: false, runtimeStateSync: initialRuntimeStateSync(), beginRuntimeStateSync, initialRuntimeStateSync,
     clearOwnedConnectionIntentNotice,

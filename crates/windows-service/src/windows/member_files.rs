@@ -20,6 +20,7 @@ const FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
 /// No caller-supplied path or basename crosses the private-file boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum PrivateFile {
+    EndpointPin,
     Index,
     Session,
     Pair,
@@ -39,6 +40,7 @@ pub(crate) enum PrivateFile {
 impl PrivateFile {
     pub(crate) fn name(self) -> String {
         match self {
+            Self::EndpointPin => "nelomai-endpoint-pin.json".into(),
             Self::Index => "nelomai-redundant-index.json".into(),
             Self::Session => "nelomai-redundant-session.json".into(),
             Self::Pair => "nelomai-redundant-pair.json".into(),
@@ -59,6 +61,7 @@ impl PrivateFile {
     }
     pub(crate) fn limit(self) -> usize {
         match self {
+            Self::EndpointPin => 1024,
             Self::Index => 8192,
             Self::Completed(_) => 4096,
             Self::Carrier

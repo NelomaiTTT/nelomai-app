@@ -638,7 +638,15 @@ fcntl.flock(lease,fcntl.LOCK_EX|fcntl.LOCK_NB)
 with open(root+'/engine-pid','w') as pid: pid.write(str(os.getpid()))
 while True:
     size=sys.stdin.buffer.read(4)
-    if not size: break
+    if not size:
+        expected=root+'/record-graceful-exit'
+        if os.path.exists(expected) and open(expected).read()==str(os.getpid()):
+            signal.alarm(12)
+            open(root+'/graceful-engine-exit-started','w').close()
+            while os.path.exists(root+'/hold-graceful-exit'): time.sleep(0.01)
+            with open(root+'/graceful-engine-exit','w') as proof: proof.write(str(os.getpid()))
+            os._exit(0)
+        break
     value=json.loads(sys.stdin.buffer.read(struct.unpack('<I',size)[0]))
     if value.get('command')=='primitive' or value.get('dispatcher_control')=='tick':
         data=json.dumps({'engine_primitive':'rebind_service'}).encode()
@@ -677,6 +685,9 @@ while True:
     elif value.get('dispatcher_control')=='stop':
         if os.path.exists(root+'/fail-stop'):
             mode=open(root+'/fail-stop').read()
+            if mode=='close':
+                os.close(1)
+                continue
             data={'negative':b'{"engine_stopped":false}', 'malformed':b'not json'}[mode]
             sys.stdout.buffer.write(struct.pack('<I',len(data))+data); sys.stdout.buffer.flush()
             continue
@@ -1068,6 +1079,202 @@ fn dispatcher_death_terminates_hung_owned_tree_and_recovers_persisted_state() {
         assert!(!target.path().join("persisted-tunnel").exists());
         assert!(!target.path().join(ACTIVE_ENGINE_NAME).exists());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn negative_stop_ack_retries_on_the_original_engine_and_fences_product_requests() {
+    let (source, key) = process_fixture_with_idle(true, false);
+    let target = tempfile::tempdir().unwrap();
+    let installation = Installation::for_owner(
+        target.path(),
+        key.verifying_key().to_bytes(),
+        "macos",
+        "aarch64",
+        current_owner(),
+    );
+    installation
+        .install(
+            source.path(),
+            &std::env::current_exe().unwrap(),
+            "501",
+            &RealInstallIo,
+        )
+        .unwrap();
+    let mut dispatcher = ProcessDispatcher::new(installation).unwrap();
+    let identity = dispatcher.layout.identity.clone();
+    let start = || DispatcherRequest::Start {
+        contract_version: 1,
+        identity: identity.clone(),
+    };
+    let stop = || DispatcherRequest::Stop {
+        contract_version: 1,
+        identity: identity.clone(),
+    };
+    let mut primitive = |_, _: &Path| Err(io::Error::other("no SCM"));
+    assert!(dispatcher.handle(start(), &mut primitive).running);
+    let pid_path = target.path().join("engine-pid");
+    let original_pid = fs::read(&pid_path).unwrap();
+    let marker = target.path().join(ACTIVE_ENGINE_NAME);
+    let fail_stop = target.path().join("fail-stop");
+    fs::write(&fail_stop, "negative").unwrap();
+    assert!(!dispatcher.handle(stop(), &mut primitive).ok);
+
+    let version = dispatcher.handle(
+        DispatcherRequest::Version {
+            contract_version: 1,
+        },
+        &mut primitive,
+    );
+    assert!(version.is_recovery_pending() && !version.running);
+    assert_eq!(fs::read(&pid_path).unwrap(), original_pid);
+    assert!(marker.exists());
+    assert!(!dispatcher.supports_idle_tick());
+    assert!(!dispatcher.handle(start(), &mut primitive).ok);
+    assert!(dispatcher
+        .relay(
+            &encode_frame(&json!({"command":"primitive"})).unwrap(),
+            &mut primitive,
+        )
+        .is_err());
+    assert!(!dispatcher.handle(stop(), &mut primitive).ok);
+    assert_eq!(fs::read(&pid_path).unwrap(), original_pid);
+
+    fs::remove_file(fail_stop).unwrap();
+    let stopped = dispatcher.handle(stop(), &mut primitive);
+    assert!(stopped.ok && !stopped.running);
+    assert_eq!(fs::read(&pid_path).unwrap(), original_pid);
+    assert!(!marker.exists());
+    assert!(dispatcher.handle(stop(), &mut primitive).ok);
+}
+
+#[cfg(target_os = "macos")]
+fn macos_refused_stop_fixture() -> (TempDir, ProcessDispatcher, Vec<u8>) {
+    let (source, key) = process_fixture();
+    let target = tempfile::tempdir().unwrap();
+    let installation = Installation::for_owner(
+        target.path(),
+        key.verifying_key().to_bytes(),
+        "macos",
+        "aarch64",
+        current_owner(),
+    );
+    installation
+        .install(
+            source.path(),
+            &std::env::current_exe().unwrap(),
+            "501",
+            &RealInstallIo,
+        )
+        .unwrap();
+    let mut dispatcher = ProcessDispatcher::new(installation).unwrap();
+    let identity = dispatcher.layout.identity.clone();
+    let mut primitive = |_, _: &Path| Ok(());
+    let started = dispatcher.handle(
+        DispatcherRequest::Start {
+            contract_version: 1,
+            identity: identity.clone(),
+        },
+        &mut primitive,
+    );
+    assert!(started.ok && started.running, "{started:?}");
+    let original_pid = fs::read(target.path().join("engine-pid")).unwrap();
+    fs::write(target.path().join("record-graceful-exit"), &original_pid).unwrap();
+    fs::write(target.path().join("fail-stop"), "negative").unwrap();
+    let refused = dispatcher.handle(
+        DispatcherRequest::Stop {
+            contract_version: 1,
+            identity,
+        },
+        &mut primitive,
+    );
+    assert!(!refused.ok, "{refused:?}");
+    assert!(target.path().join(ACTIVE_ENGINE_NAME).exists());
+    fs::write(target.path().join("hold-graceful-exit"), "retry pending").unwrap();
+    (target, dispatcher, original_pid)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_dispatcher_drop_keeps_the_refusing_engine_through_eof_cleanup() {
+    let (target, dispatcher, original_pid) = macos_refused_stop_fixture();
+    drop(dispatcher);
+    assert!(target.path().join("graceful-engine-exit-started").exists());
+    let lease = target.path().join("engine-owner.lock");
+    assert!(
+        MutationGuard::at(&lease).is_err(),
+        "original lease was lost"
+    );
+    fs::remove_file(target.path().join("hold-graceful-exit")).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while MutationGuard::at(&lease).is_err() {
+        assert!(std::time::Instant::now() < deadline, "engine did not exit");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        fs::read(target.path().join("graceful-engine-exit"))
+            .expect("the original engine must complete EOF cleanup after dispatcher Drop"),
+        original_pid
+    );
+    assert!(target.path().join(ACTIVE_ENGINE_NAME).exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_dispatcher_recovery_waits_for_the_refusing_engine_after_reply_pipe_loss() {
+    let (target, mut dispatcher, original_pid) = macos_refused_stop_fixture();
+    let identity = dispatcher.layout.identity.clone();
+    let stop = DispatcherRequest::Stop {
+        contract_version: 1,
+        identity: identity.clone(),
+    };
+    let version = DispatcherRequest::Version {
+        contract_version: 1,
+    };
+    let mut primitive = |_, _: &Path| Ok(());
+    let fail_stop = target.path().join("fail-stop");
+    fs::write(&fail_stop, "close").unwrap();
+    let lost_reply = dispatcher.handle(stop, &mut primitive);
+    assert!(!lost_reply.ok, "{lost_reply:?}");
+    fs::remove_file(fail_stop).unwrap();
+    let marker = target.path().join(ACTIVE_ENGINE_NAME);
+    let original_marker = fs::read(&marker).unwrap();
+    for _ in 0..2 {
+        let pending = dispatcher.handle(version.clone(), &mut primitive);
+        assert!(
+            pending.is_recovery_pending() && !pending.running,
+            "{pending:?}"
+        );
+        assert_eq!(pending.identity.as_ref(), Some(&identity));
+        assert_eq!(fs::read(&marker).unwrap(), original_marker);
+    }
+    assert!(target.path().join("graceful-engine-exit-started").exists());
+    assert_eq!(
+        fs::read(target.path().join("engine-pid")).unwrap(),
+        original_pid
+    );
+
+    fs::remove_file(target.path().join("hold-graceful-exit")).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let recovered = loop {
+        let response = dispatcher.handle(version.clone(), &mut primitive);
+        if !response.is_recovery_pending() {
+            break response;
+        }
+        assert!(std::time::Instant::now() < deadline, "engine did not exit");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(recovered.ok && !recovered.running, "{recovered:?}");
+    assert_eq!(
+        fs::read(target.path().join("graceful-engine-exit"))
+            .expect("the original engine must clean up before marker-based recovery"),
+        original_pid
+    );
+    assert_ne!(
+        fs::read(target.path().join("engine-pid")).unwrap(),
+        original_pid
+    );
+    assert!(!marker.exists());
 }
 
 #[cfg(unix)]

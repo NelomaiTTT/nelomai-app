@@ -457,6 +457,10 @@ pub enum KillSwitchState {
     Enforced,
 }
 
+/// Authenticated Linux status found an owned legacy policy that Start can repair.
+pub const LEGACY_LINUX_OIF_POLICY: &str = "legacy_linux_oif_policy_unconfirmed";
+pub const LEGACY_LINUX_LAN_POLICY: &str = "legacy_linux_lan_policy_unconfirmed";
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TunnelStatus {
     #[default]
@@ -614,6 +618,12 @@ pub trait TunnelController: Send + Sync {
             "desktop_killswitch_unsupported".into(),
         ))
     }
+    /// Release protection after the native owner verifies all its tunnel transports stopped.
+    async fn release_stopped_killswitch(&self) -> Result<(), TunnelError> {
+        Err(TunnelError::Backend(
+            "desktop_killswitch_unsupported".into(),
+        ))
+    }
     async fn refresh_blocked_killswitch_split(
         &self,
         _: DesktopTunnelOptions,
@@ -621,6 +631,27 @@ pub trait TunnelController: Send + Sync {
         Err(TunnelError::Backend(
             "desktop_killswitch_unsupported".into(),
         ))
+    }
+    /// Capability of the selected native owner to replace a running
+    /// ordinary tunnel's split policy in place.
+    async fn desktop_live_split_supported(&self) -> Result<bool, TunnelError> {
+        Ok(false)
+    }
+    async fn refresh_live_split(&self, _: DesktopTunnelOptions) -> Result<(), TunnelError> {
+        Err(TunnelError::Backend(
+            "desktop_live_split_unsupported".into(),
+        ))
+    }
+    #[cfg(target_os = "macos")]
+    async fn refresh_live_split_guarded(
+        &self,
+        options: DesktopTunnelOptions,
+        guard: WakeDispatchGuard,
+    ) -> Result<(), TunnelError> {
+        if !guard.is_current() {
+            return Err(TunnelError::Backend(WAKE_DISPATCH_DEFERRED.into()));
+        }
+        self.refresh_live_split(options).await
     }
     #[cfg(target_os = "macos")]
     async fn refresh_blocked_killswitch_split_guarded(

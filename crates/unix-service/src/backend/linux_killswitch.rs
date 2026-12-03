@@ -2,24 +2,55 @@
 //! lifecycle ownership are separate from rendering the policy.
 
 use super::forward_nat_reply::owned_name;
-use crate::forward_nat::valid_token;
+use crate::{
+    forward_nat::{valid_name, valid_token},
+    member_network::policy::LanBypass,
+};
 use ipnet::IpNet;
-use std::{fmt::Write as _, io, net::SocketAddr};
+use std::{
+    fmt::Write as _,
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+};
 
 const TABLE: &str = "nelomai_killswitch";
-const MAX_PREFIXES: usize = 16_384;
+const RULE_HEAD: &str = "add rule inet nelomai_killswitch output ";
+const RULE_TABLE_HEAD: &str = "add rule inet nelomai_killswitch ";
+pub(crate) const MAX_PREFIXES: usize = 16_384;
 const MAX_PEERS: usize = 16;
+const MAX_LAN_CHECK_RULES: usize = 2 * (32 + 128) + 2;
+const LAN_CHAINS: [&str; 2] = ["lan4", "lan6"];
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, thiserror::Error)]
+enum LegacyPolicy {
+    #[error("legacy Linux interface-index policy requires replacement")]
+    InterfaceIndex,
+    #[error("legacy Linux LAN policy requires replacement")]
+    Lan,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn status_error(error: io::Error) -> crate::ServiceError {
+    let code = match error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<LegacyPolicy>())
+    {
+        Some(LegacyPolicy::InterfaceIndex) => nelomai_client_tunnel::LEGACY_LINUX_OIF_POLICY,
+        Some(LegacyPolicy::Lan) => nelomai_client_tunnel::LEGACY_LINUX_LAN_POLICY,
+        None => "desktop_killswitch_unconfirmed",
+    };
+    crate::ServiceError::Backend(code.into())
+}
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct RecoveryTraffic<'a> {
     pub(super) peers: &'a [SocketAddr],
     pub(super) panel_uid: Option<u32>,
+    pub(super) lan: &'a [LanBypass],
 }
 
-/// Pass the original protected destinations and the effective, explicitly
-/// authorized split exclusions. An existing physical route is not an
-/// exclusion. Interface names and indexes come from current native ownership
-/// proof; this function validates their representation, not their ownership.
+/// Render the protected destinations and explicitly configured split exclusions.
 #[cfg(test)]
 fn create_batch(
     owner: &str,
@@ -45,7 +76,7 @@ fn render_batch(
 ) -> io::Result<String> {
     if !valid_token(owner)
         || protected.len() > MAX_PREFIXES
-        || bypass.len() > MAX_PREFIXES
+        || bypass.len() + traffic.lan.len() > MAX_PREFIXES
         || !protected.iter().any(|net| matches!(net, IpNet::V4(_)))
         || !protected.iter().any(|net| matches!(net, IpNet::V6(_)))
         || protected
@@ -55,6 +86,12 @@ fn render_batch(
         || traffic.panel_uid == Some(0)
         || traffic.peers.len() > MAX_PEERS
         || traffic.peers.iter().any(|peer| !valid_peer(*peer))
+        || traffic.lan.iter().any(|proof| {
+            !valid_name(&proof.interface)
+                || !(1..=i32::MAX as u32).contains(&proof.ifindex)
+                || proof.network != proof.network.trunc()
+                || !(1..proof.network.max_prefix_len()).contains(&proof.network.prefix_len())
+        })
         || interfaces.len() > 2
         || interfaces
             .iter()
@@ -77,19 +114,18 @@ fn render_batch(
 
     // One nftables transaction. Exclusive table creation must fail on a
     // collision, before any rules are appended to a preexisting table.
-    let mut batch = format!(
-        "create table inet {TABLE} {{ comment \"{owner}\"; }}\n\
-         add chain inet {TABLE} output {{ type filter hook output priority filter; policy accept; comment \"{owner}\"; }}\n"
-    );
+    let lan_families = lan_families(traffic.lan);
+    let mut batch = policy_header(owner, lan_families);
     let mut position = 0;
-    let mut rule = |expression: std::fmt::Arguments<'_>| {
+    let mut append = |chain: &str, expression: std::fmt::Arguments<'_>| {
         writeln!(
             &mut batch,
-            "add rule inet {TABLE} output {expression} comment \"{owner}:{position}\""
+            "{RULE_TABLE_HEAD}{chain} {expression} comment \"{owner}:{position}\""
         )
         .unwrap();
         position += 1;
     };
+    let mut rule = |expression: std::fmt::Arguments<'_>| append("output", expression);
 
     rule(format_args!("oifname \"lo\" accept"));
     for (name, index) in interfaces {
@@ -118,16 +154,108 @@ fn render_batch(
             "meta skuid {uid} ip daddr {panel} tcp dport 443 accept"
         ));
     }
-    for (networks, verdict) in [(bypass, "accept"), (protected, "drop")] {
-        for network in networks {
-            let family = match network {
-                IpNet::V4(_) => "ip",
-                IpNet::V6(_) => "ip6",
-            };
-            rule(format_args!("{family} daddr {network} {verdict}"));
+    for network in bypass {
+        let family = ip_family(network.addr().is_ipv4());
+        rule(format_args!("{family} daddr {network} accept"));
+    }
+    // On IPv4 routes through an IPv6 gateway, nft's IPv4 next-hop expression
+    // reports the packet destination. It cannot prove direct IPv4 delivery.
+    // Keep automatically discovered IPv4 destinations fenced under the guard.
+    for proof in traffic
+        .lan
+        .iter()
+        .filter(|proof| proof.network.addr().is_ipv6())
+    {
+        let network = proof.network;
+        let ipv4 = network.addr().is_ipv4();
+        let family = ip_family(ipv4);
+        let zero = address_with_bit(ipv4, 0);
+        let chain = LAN_CHAINS[usize::from(!ipv4)];
+        rule(format_args!(
+            "oif {} oifname \"{}\" {family} daddr {network} rt {family} nexthop != {zero} jump {chain}",
+            proof.ifindex, proof.interface
+        ));
+    }
+    for network in protected {
+        let family = ip_family(network.addr().is_ipv4());
+        rule(format_args!("{family} daddr {network} drop"));
+    }
+    for (index, enabled) in lan_families.into_iter().enumerate() {
+        if !enabled {
+            continue;
         }
+        let ipv4 = index == 0;
+        let chain = LAN_CHAINS[index];
+        // The FIB returns the packet destination as nexthop for an on-link
+        // route. Nft comparisons require a constant RHS on supported kernels.
+        // Compare both operands bit by bit in one shared chain per family.
+        for bit in 0..if ipv4 { 32 } else { 128 } {
+            let mask = address_with_bit(ipv4, 1 << bit);
+            for destination_set in [false, true] {
+                let check = lan_mismatch(mask, destination_set);
+                append(chain, format_args!("{check}"));
+            }
+        }
+        append(chain, format_args!("accept"));
     }
     Ok(batch)
+}
+
+fn lan_families(lan: &[LanBypass]) -> [bool; 2] {
+    [
+        false,
+        lan.iter().any(|proof| proof.network.addr().is_ipv6()),
+    ]
+}
+
+fn ip_family(ipv4: bool) -> &'static str {
+    if ipv4 {
+        "ip"
+    } else {
+        "ip6"
+    }
+}
+
+fn address_with_bit(ipv4: bool, value: u128) -> IpAddr {
+    if ipv4 {
+        Ipv4Addr::from(value as u32).into()
+    } else {
+        Ipv6Addr::from(value).into()
+    }
+}
+
+fn lan_mismatch(mask: IpAddr, destination_set: bool) -> String {
+    let family = ip_family(mask.is_ipv4());
+    let zero = address_with_bit(mask.is_ipv4(), 0);
+    let (destination_op, nexthop_op) = if destination_set {
+        ("!=", "==")
+    } else {
+        ("==", "!=")
+    };
+    format!(
+        "{family} daddr & {mask} {destination_op} {zero} rt {family} nexthop & {mask} {nexthop_op} {zero} return"
+    )
+}
+
+fn batch_header(owner: &str) -> String {
+    format!(
+        "create table inet {TABLE} {{ comment \"{owner}\"; }}\n\
+         add chain inet {TABLE} output {{ type filter hook output priority filter; policy accept; comment \"{owner}\"; }}\n"
+    )
+}
+
+fn policy_header(owner: &str, lan_families: [bool; 2]) -> String {
+    let mut batch = batch_header(owner);
+    for (enabled, chain) in lan_families.into_iter().zip(LAN_CHAINS) {
+        if enabled {
+            writeln!(
+                batch,
+                "add chain inet {TABLE} {chain} {{ comment \"{owner}\"; }}"
+            )
+            .unwrap();
+        }
+    }
+    batch
 }
 
 fn valid_peer(peer: SocketAddr) -> bool {
@@ -225,6 +353,43 @@ mod tests {
     }
 
     #[test]
+    fn lan_rules_share_ipv6_checks_and_keep_unprovable_ipv4_fenced() {
+        let explicit = nets(["192.0.2.0/24"]);
+        let lan = ["192.168.11.0/24", "fd32:11::/64", "fd32:12::/64"].map(|network| LanBypass {
+            network: network.parse().unwrap(),
+            interface: "eth0".into(),
+            ifindex: 3,
+        });
+        let batch = render_batch(
+            OWNER,
+            &full_tunnel(),
+            &explicit,
+            &[],
+            RecoveryTraffic {
+                lan: &lan,
+                ..RecoveryTraffic::default()
+            },
+        )
+        .unwrap();
+        let rules = rules(&batch);
+        assert!(rules.contains(&"ip daddr 192.0.2.0/24 accept"));
+        assert!(rules.contains(
+            &"oif 3 oifname \"eth0\" ip6 daddr fd32:11::/64 rt ip6 nexthop != :: jump lan6"
+        ));
+        assert!(rules.contains(
+            &"oif 3 oifname \"eth0\" ip6 daddr fd32:12::/64 rt ip6 nexthop != :: jump lan6"
+        ));
+        let checks = batch
+            .lines()
+            .filter_map(|line| line.strip_prefix("add rule inet nelomai_killswitch lan6 "))
+            .collect::<Vec<_>>();
+        assert_eq!(checks.len(), 257);
+        assert!(checks.last().unwrap().starts_with("accept "));
+        assert!(!batch.contains(" lan4 "));
+        assert!(!batch.contains("192.168.11.0/24"));
+    }
+
+    #[test]
     fn one_ready_tunnel_keeps_the_configured_destination_scope() {
         let protected = nets(["198.51.100.0/24", "2001:db8:20::/48"]);
         let bypass = nets(["198.51.100.83/32"]);
@@ -268,6 +433,7 @@ mod tests {
             RecoveryTraffic {
                 peers: &peers,
                 panel_uid: Some(1001),
+                lan: &[],
             },
         )
         .unwrap();
@@ -288,6 +454,7 @@ mod tests {
             RecoveryTraffic {
                 peers: &["0.0.0.0:51820".parse().unwrap()],
                 panel_uid: None,
+                lan: &[],
             }
         )
         .is_err());

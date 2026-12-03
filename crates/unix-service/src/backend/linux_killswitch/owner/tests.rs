@@ -50,7 +50,13 @@ impl Nft for FakeNft {
                 .enumerate()
             {
                 let comment = rule.rsplit('"').nth(1).unwrap_or_default();
-                rows.push(json!({"rule": {"family":"inet","table":"nelomai_killswitch","chain":"output","handle":14+position,"comment":comment,"expr":[{"accept":null}]}}));
+                let expression = rule
+                    .strip_prefix(RULE_HEAD)
+                    .unwrap()
+                    .rsplit_once(" comment ")
+                    .unwrap()
+                    .0;
+                rows.push(json!({"rule": {"family":"inet","table":"nelomai_killswitch","chain":"output","handle":14+position,"comment":comment,"expr":native_expression(expression)}}));
             }
             kernel.table = Some(json!({"nftables": rows}));
             if kernel.fail_read_after_apply {
@@ -74,6 +80,73 @@ impl Nft for FakeNft {
         }
         Ok(())
     }
+
+    fn interface_index(&self, name: &str) -> Option<u32> {
+        match name {
+            "nlm-awga" => Some(41),
+            "nlm-awgb" => Some(42),
+            _ => None,
+        }
+    }
+}
+
+fn native_expression(rule: &str) -> Vec<Value> {
+    fn payload(protocol: &str, field: &str) -> Value {
+        json!({"payload":{"protocol":protocol,"field":field}})
+    }
+
+    let tokens: Vec<_> = rule.split_whitespace().collect();
+    let (verdict, matches) = tokens.split_last().unwrap();
+    let meta = |key| json!({"meta":{"key":key}});
+    let equal = |left, right| json!({"match":{"op":"==","left":left,"right":right}});
+    let daddr = |family: &str, address: &str| {
+        let value = match address.parse::<IpNet>() {
+            Ok(net) if net.prefix_len() == net.max_prefix_len() => json!(net.addr().to_string()),
+            Ok(net) => json!({"prefix":{"addr":net.addr().to_string(),"len":net.prefix_len()}}),
+            Err(_) => json!(address),
+        };
+        equal(payload(family, "daddr"), value)
+    };
+    let mut result = match matches {
+        ["oifname", name] => vec![equal(meta("oifname"), json!(name.trim_matches('"')))],
+        ["oif", _, "oifname", name] => vec![
+            // nft prints names for indexes whose links are still live.
+            equal(meta("oif"), json!(name.trim_matches('"'))),
+            equal(meta("oifname"), json!(name.trim_matches('"'))),
+        ],
+        [family @ ("ip" | "ip6"), "daddr", net] => vec![daddr(family, net)],
+        [family @ ("ip" | "ip6"), "daddr", address, "udp", "sport", source, "udp", "dport", dest] =>
+        {
+            vec![
+                daddr(family, address),
+                equal(
+                    payload("udp", "sport"),
+                    json!(source.parse::<u16>().unwrap()),
+                ),
+                equal(payload("udp", "dport"), json!(dest.parse::<u16>().unwrap())),
+            ]
+        }
+        ["ip6", "daddr", "{", "fe80::/10,", "ff02::/16", "}", "ip6", "hoplimit", "255", "meta", "l4proto", "ipv6-icmp", "icmpv6", "type", "{", "133,", "135,", "136", "}"] =>
+        {
+            vec![
+                equal(
+                    payload("ip6", "daddr"),
+                    json!({"set":[
+                        {"prefix":{"addr":"ff02::","len":16}},
+                        {"prefix":{"addr":"fe80::","len":10}},
+                    ]}),
+                ),
+                equal(payload("ip6", "hoplimit"), json!(255)),
+                equal(
+                    payload("icmpv6", "type"),
+                    json!({"set":["nd-neighbor-advert",135,133]}),
+                ),
+            ]
+        }
+        _ => panic!("unexpected fixture rule {rule}"),
+    };
+    result.push(json!({(*verdict):null}));
+    result
 }
 
 fn fixture() -> (tempfile::TempDir, FakeNft) {
@@ -166,6 +239,148 @@ fn foreign_child_or_recreated_table_never_gets_a_delete() {
         assert!(owner.disarm().is_err());
         assert_eq!(native.0.borrow().mutations.len(), 1);
     }
+}
+
+#[test]
+fn rule_expressions_are_verified_even_when_handles_and_comments_look_owned() {
+    for (position, expression) in [
+        (
+            0,
+            json!([{"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"eth0"}},{"accept":null}]),
+        ),
+        (7, json!([{"accept":null}])),
+    ] {
+        let (dir, native) = fixture();
+        let mut owner = open(dir.path(), BOOT, &native);
+        arm(&mut owner).unwrap();
+        let saved = native.0.borrow().table.clone();
+        native.0.borrow_mut().table.as_mut().unwrap()["nftables"][position + 2]["rule"]["expr"] =
+            expression;
+        #[cfg(target_os = "linux")]
+        assert!(owner.applied().is_err());
+        assert!(arm(&mut owner).is_err());
+        assert!(replace_links(&mut owner).is_err());
+        assert!(owner.disarm().is_err());
+        assert_eq!(native.0.borrow().mutations.len(), 1);
+        native.0.borrow_mut().table = saved;
+        owner.disarm().unwrap();
+    }
+}
+
+#[test]
+fn legacy_complete_claim_is_verified_against_its_saved_batch() {
+    let (dir, native) = fixture();
+    let mut owner = open(dir.path(), BOOT, &native);
+    arm(&mut owner).unwrap();
+    let mut record = owner.record().unwrap();
+    record.claim.as_mut().unwrap().rule_hashes.clear();
+    owner.journal.save_state(&record).unwrap();
+    owner.disarm().unwrap();
+    assert!(native.0.borrow().table.is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn legacy_flat_bypass_requires_replacement_even_if_rules_are_unchanged() {
+    let (dir, native) = fixture();
+    let protected = ["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()];
+    let bypass = ["192.0.2.0/24".parse().unwrap()];
+    let mut previous = open(dir.path(), BOOT, &native);
+    previous.arm(&protected, &bypass, &[]).unwrap();
+    let mut record = previous.record().unwrap();
+    let claim = record.claim.as_mut().unwrap();
+    claim.rule_hashes.clear();
+    claim.batch_hash = Sha256::digest(native.0.borrow().mutations[0].as_bytes()).into();
+    previous.journal.save_state(&record).unwrap();
+    drop(previous);
+
+    let mut reopened = open(dir.path(), BOOT, &native);
+    let original = native.0.borrow().table.clone();
+    native.0.borrow_mut().table.as_mut().unwrap()["nftables"][0]["table"]["comment"] =
+        json!("foreign");
+    assert_eq!(
+        super::super::status_error(reopened.status().unwrap_err()).code(),
+        "desktop_killswitch_unconfirmed"
+    );
+    assert!(reopened.replace(&protected, &bypass, &[]).is_err());
+    assert!(reopened.disarm().is_err());
+    assert_eq!(native.0.borrow().mutations.len(), 1);
+    native.0.borrow_mut().table = original;
+
+    assert_eq!(
+        super::super::status_error(reopened.status().unwrap_err()).code(),
+        "legacy_linux_lan_policy_unconfirmed"
+    );
+    reopened.replace(&protected, &bypass, &[]).unwrap();
+    assert!(!reopened
+        .record()
+        .unwrap()
+        .claim
+        .unwrap()
+        .rule_hashes
+        .is_empty());
+    assert!(reopened.status().unwrap());
+    reopened.disarm().unwrap();
+    assert!(!open(dir.path(), BOOT, &native).status().unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn old_ipv4_lan_policy_is_owned_but_cannot_be_reported_as_enforced() {
+    let (dir, native) = fixture();
+    let mut owner = open(dir.path(), BOOT, &native);
+    arm(&mut owner).unwrap();
+    let mut record = owner.record().unwrap();
+    let claim = record.claim.as_mut().unwrap();
+    let position = claim.rule_count - 2;
+    let token = &claim.token;
+    let jump = "oif 3 oifname \"eth0\" ip daddr 192.0.2.0/24 rt ip nexthop != 0.0.0.0 jump lan4";
+    let comment = |position| format!("{token}:{position}");
+    {
+        let mut kernel = native.0.borrow_mut();
+        let rows = kernel.table.as_mut().unwrap()["nftables"]
+            .as_array_mut()
+            .unwrap();
+        for (index, row) in rows.iter_mut().skip(position + 2).enumerate() {
+            row["rule"]["comment"] = json!(comment(position + index + 1));
+        }
+        rows.insert(
+            position + 2,
+            json!({"rule": {"family":"inet","table":TABLE,"chain":"output","handle":1000,
+                "comment":comment(position),"expr":[
+                    {"match":{"op":"==","left":{"meta":{"key":"oif"}},"right":3}},
+                    {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"eth0"}},
+                    {"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":{"prefix":{"addr":"192.0.2.0","len":24}}}},
+                    {"match":{"op":"!=","left":{"rt":{"key":"nexthop","family":"ip"}},"right":"0.0.0.0"}},
+                    {"jump":{"target":"lan4"}}
+                ]}}),
+        );
+        rows.push(json!({"chain":{"family":"inet","table":TABLE,"name":"lan4","handle":1001,"comment":token}}));
+        rows.push(
+            json!({"rule":{"family":"inet","table":TABLE,"chain":"lan4","handle":1002,
+            "comment":comment(claim.rule_count + 1),"expr":[{"accept":null}]}}),
+        );
+    }
+    claim
+        .rule_hashes
+        .insert(position, rule_hash("output", jump));
+    claim.rule_hashes.push(rule_hash("lan4", "accept"));
+    claim.rule_count += 2;
+    claim.lan_families[0] = true;
+    owner.journal.save_state(&record).unwrap();
+    drop(owner);
+
+    let mut reopened = open(dir.path(), BOOT, &native);
+    assert!(reopened.applied().unwrap());
+    assert_eq!(
+        super::super::status_error(reopened.status().unwrap_err()).code(),
+        "legacy_linux_lan_policy_unconfirmed"
+    );
+    assert_eq!(native.0.borrow().mutations.len(), 1);
+    replace_links(&mut reopened).unwrap();
+    assert!(reopened.status().unwrap());
+    reopened.disarm().unwrap();
+    assert!(native.0.borrow().table.is_none());
 }
 
 #[test]

@@ -1030,16 +1030,49 @@ pub(crate) fn remove_tunnel_service() -> Result<(), ServiceError> {
     first_error.map_or(Ok(()), Err)
 }
 
+fn managed_tunnel_service_names() -> [&'static str; 6] {
+    [
+        TUNNEL_SERVICE_NAME,
+        AMNEZIAWG_TUNNEL_SERVICE_NAME,
+        slot_service_name(TunnelSlot::A, TunnelTransport::WireGuard),
+        slot_service_name(TunnelSlot::A, TunnelTransport::AmneziaWg3),
+        slot_service_name(TunnelSlot::B, TunnelTransport::WireGuard),
+        slot_service_name(TunnelSlot::B, TunnelTransport::AmneziaWg3),
+    ]
+}
+
 fn remove_all_owned_tunnel_services() -> Result<(), ServiceError> {
-    let mut first_error = remove_tunnel_service().err();
-    for slot in [TunnelSlot::A, TunnelSlot::B] {
-        for transport in [TunnelTransport::WireGuard, TunnelTransport::AmneziaWg3] {
-            if let Err(error) = remove_service(slot_service_name(slot, transport)) {
-                first_error.get_or_insert(error);
-            }
+    let mut first_error = None;
+    for name in managed_tunnel_service_names() {
+        if let Err(error) = remove_service(name) {
+            first_error.get_or_insert(error);
         }
     }
     first_error.map_or(Ok(()), Err)
+}
+
+pub(super) fn verify_all_tunnel_services_stopped() -> Result<(), ServiceError> {
+    let manager = service_manager(ServiceManagerAccess::CONNECT)?;
+    for name in managed_tunnel_service_names() {
+        let service = match manager.open_service(name, ServiceAccess::QUERY_STATUS) {
+            Ok(service) => service,
+            Err(windows_service::Error::Winapi(error))
+                if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(platform_error("open tunnel for stopped readback", error)),
+        };
+        let status = service
+            .query_status()
+            .map_err(|error| platform_error("read stopped tunnel state", error))?;
+        if status.current_state != ServiceState::Stopped {
+            return Err(ServiceError::Backend(
+                "desktop_killswitch_unconfirmed".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn create_service(manager: &ServiceManager, spec: &ServiceSpec) -> Result<Service, ServiceError> {

@@ -1,7 +1,11 @@
-use super::{entries, invalid, nft_row, Nft, TABLE};
-use crate::{backend::linux_owner::trusted_ip_file, process::output_with_limit};
+use super::{entries, invalid, nft_row, unambiguous_index_literals, Nft, LAN_CHAINS, TABLE};
+use crate::{
+    backend::linux_owner::trusted_ip_file, forward_nat::valid_token, process::output_with_limit,
+};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
+    ffi::CString,
     fs::{self, File},
     io::{self, Seek, Write},
     os::{fd::FromRawFd, unix::fs::MetadataExt},
@@ -18,6 +22,7 @@ const COMMAND_BUDGET: Duration = Duration::from_secs(3);
 #[derive(Default)]
 pub(in crate::backend::linux_killswitch) struct NativeNft {
     deadline: Option<Instant>,
+    numeric_oif_names: HashMap<u64, u32>,
 }
 
 impl NativeNft {
@@ -70,6 +75,7 @@ impl Nft for NativeNft {
         self.deadline = Some(Instant::now() + COMMAND_BUDGET);
     }
     fn inspect(&mut self) -> io::Result<Option<Value>> {
+        self.numeric_oif_names.clear();
         let deadline = self.deadline.ok_or_else(invalid)?;
         let listing = self.json(&["-j", "-a", "-n", "list", "tables"], deadline)?;
         let mut count = 0;
@@ -95,24 +101,186 @@ impl Nft for NativeNft {
         }
         match count {
             0 => Ok(None),
-            1 => self
-                .json(
+            1 => {
+                let mut table = self.json(
                     &["-j", "-a", "-n", "list", "table", "inet", TABLE],
                     deadline,
-                )
-                .map(Some),
+                )?;
+                let rows = entries(&table)?;
+                let needs_comments = rows.iter().any(|row| {
+                    nft_row(row).is_ok_and(|(kind, fields)| {
+                        matches!(kind, "table" | "chain") && fields.get("comment").is_none()
+                    })
+                });
+                let needs_indexes = rows
+                    .iter()
+                    .any(|row| ambiguous_index(&row["rule"]).is_some());
+                if needs_comments || needs_indexes {
+                    // nftables 1.0.2 reports table and chain comments in text
+                    // only. JSON also omits the distinction between an
+                    // all-digit link name and an index for a vanished link.
+                    let output = self.run(
+                        &["-a", "-n", "list", "table", "inet", TABLE],
+                        None,
+                        deadline,
+                    )?;
+                    let text = std::str::from_utf8(&output).map_err(|_| invalid())?;
+                    if needs_comments {
+                        supply_comments(&mut table, text)?;
+                    }
+                    if needs_indexes {
+                        self.resolve_printed_indexes(&mut table, text)?;
+                    }
+                }
+                Ok(Some(table))
+            }
             _ => Err(invalid()),
         }
     }
 
     fn apply(&mut self, input: &str) -> io::Result<()> {
+        let input = unambiguous_index_literals(input);
         self.run(
             &["-f", "-"],
-            Some(input),
+            Some(&input),
             self.deadline.ok_or_else(invalid)?,
         )?;
         Ok(())
     }
+
+    fn interface_index(&self, name: &str) -> Option<u32> {
+        let name = CString::new(name).ok()?;
+        let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+        (index != 0).then_some(index)
+    }
+
+    fn numeric_oif_name(&self, handle: u64) -> Option<u32> {
+        self.numeric_oif_names.get(&handle).copied()
+    }
+}
+
+fn ambiguous_index(rule: &Value) -> Option<&str> {
+    let first = rule.pointer("/expr/0/match")?;
+    if first.pointer("/left/meta/key")?.as_str()? != "oif" {
+        return None;
+    }
+    let value = first.get("right")?.as_str()?;
+    value.parse::<u32>().ok()?;
+    Some(value)
+}
+
+impl NativeNft {
+    fn resolve_printed_indexes(&mut self, table: &mut Value, text: &str) -> io::Result<()> {
+        let mut printed = HashMap::new();
+        for line in text.lines().map(str::trim) {
+            if let Some((body, handle)) = line
+                .strip_prefix("oif ")
+                .and_then(|line| line.rsplit_once(" # handle "))
+            {
+                let handle = handle.parse::<u64>().map_err(|_| invalid())?;
+                if printed.insert(handle, body).is_some() {
+                    return Err(invalid());
+                }
+            }
+        }
+        let rows = table
+            .get_mut("nftables")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(invalid)?;
+        for rule in rows.iter_mut().filter_map(|row| row.get_mut("rule")) {
+            let Some(value) = ambiguous_index(rule) else {
+                continue;
+            };
+            let handle = rule["handle"].as_u64().ok_or_else(invalid)?;
+            let comment = rule["comment"].as_str().ok_or_else(invalid)?;
+            let body = printed.get(&handle).ok_or_else(invalid)?;
+            let (body, rule_comment) = body.rsplit_once(" comment ").ok_or_else(invalid)?;
+            if rule_comment
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                != Some(comment)
+            {
+                return Err(invalid());
+            }
+            let (operand, _) = body.split_once(' ').ok_or_else(invalid)?;
+            let numeric = value.parse::<u32>().map_err(|_| invalid())?;
+            let index = if operand == value {
+                numeric
+            } else if operand.strip_prefix('"').and_then(|s| s.strip_suffix('"')) == Some(value) {
+                let index = self.interface_index(value).ok_or_else(invalid)?;
+                if index != numeric && numeric.to_string() == value {
+                    self.numeric_oif_names.insert(handle, numeric);
+                }
+                index
+            } else {
+                return Err(invalid());
+            };
+            *rule
+                .pointer_mut("/expr/0/match/right")
+                .ok_or_else(invalid)? = Value::from(index);
+        }
+        Ok(())
+    }
+}
+
+fn supply_comments(table: &mut Value, text: &str) -> io::Result<()> {
+    let rows = table
+        .get_mut("nftables")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(invalid)?;
+    let lines: Vec<_> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.iter().any(|line| line.starts_with("flags ")) {
+        return Err(invalid());
+    }
+    for row in rows {
+        for kind in ["table", "chain"] {
+            let Some(fields) = row.get_mut(kind) else {
+                continue;
+            };
+            let fields = fields.as_object_mut().ok_or_else(invalid)?;
+            let header = if kind == "table" {
+                format!("table inet {TABLE}")
+            } else {
+                let name = fields
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(invalid)?;
+                if name != "output" && !LAN_CHAINS.contains(&name) {
+                    return Err(invalid());
+                }
+                format!("chain {name}")
+            };
+            let handle = fields
+                .get("handle")
+                .and_then(Value::as_u64)
+                .ok_or_else(invalid)?;
+            let header = format!("{header} {{ # handle {handle}");
+            let mut candidates = lines
+                .windows(2)
+                .filter_map(|pair| (pair[0] == header).then_some(pair[1]));
+            let comment = candidates
+                .next()
+                .and_then(|line| line.strip_prefix("comment \""))
+                .and_then(|value| value.strip_suffix('"'))
+                .filter(|value| valid_token(value))
+                .ok_or_else(invalid)?;
+            if candidates.next().is_some() {
+                return Err(invalid());
+            }
+            if let Some(existing) = fields.get("comment") {
+                if existing.as_str() != Some(comment) {
+                    return Err(invalid());
+                }
+            } else {
+                fields.insert("comment".into(), Value::String(comment.into()));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn transaction_input(input: &[u8]) -> io::Result<File> {
@@ -164,8 +332,10 @@ mod tests {
 
 #[cfg(test)]
 mod packet_tests {
+    use super::super::{render_claim, Digest, Owner, RecoveryTraffic, Sha256};
     use super::*;
     use crate::backend::linux_boot_identity;
+    use crate::member_network::policy::LanBypass;
     use ipnet::IpNet;
     use nelomai_client_tunnel::redundancy::SessionScope;
     use nelomai_contracts::RuntimeSlot;
@@ -177,6 +347,151 @@ mod packet_tests {
             unix::fs::PermissionsExt,
         },
     };
+
+    #[test]
+    #[ignore = "requires Linux with nft, ip and CAP_SYS_ADMIN for a fresh network namespace"]
+    fn acknowledged_legacy_numeric_shadow_can_be_replaced_or_released() {
+        assert_eq!(
+            unsafe { libc::unshare(libc::CLONE_NEWNET) },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        ip(&["link", "set", "lo", "up"]);
+        let tunnel = path(3, "nlm-awga", "ks-a-rx");
+        let lan = path(4, "ks-lan", "ks-lan-rx");
+        for ifindex in [tunnel.index, lan.index] {
+            let shadow = ifindex.to_string();
+            ip(&["link", "add", &shadow, "type", "dummy"]);
+            assert_ne!(ifindex, index(&shadow));
+        }
+
+        let protected = ["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()];
+        let links = [("nlm-awga", tunnel.index)];
+        let lan_proofs = [LanBypass {
+            network: "2001:db8:4::/64".parse().unwrap(),
+            interface: "ks-lan".into(),
+            ifindex: lan.index,
+        }];
+        let traffic = RecoveryTraffic {
+            lan: &lan_proofs,
+            ..Default::default()
+        };
+        let boot = linux_boot_identity().unwrap();
+        for migrate in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            let open = || {
+                Owner::open(
+                    dir.path(),
+                    SessionScope {
+                        runtime: RuntimeSlot::Latest,
+                        runtime_generation: 1,
+                        session_id: "00000000-0000-4000-8000-000000000011".into(),
+                        connection_generation: 1,
+                    },
+                    unsafe { libc::geteuid() },
+                    &boot,
+                    NativeNft::default(),
+                )
+                .unwrap()
+            };
+            let mut original = open();
+            let (mut claim, legacy_batch) =
+                render_claim(&protected, &[], &links, traffic, None).unwrap();
+            original.nft.begin_operation();
+            // Write the original nft syntax without the new index literal normalization.
+            original
+                .nft
+                .run(
+                    &["-f", "-"],
+                    Some(&legacy_batch),
+                    Instant::now() + COMMAND_BUDGET,
+                )
+                .unwrap();
+            let table = original.nft.inspect().unwrap().unwrap();
+            let handle = entries(&table)
+                .unwrap()
+                .iter()
+                .find_map(|row| row.pointer("/table/handle").and_then(Value::as_u64))
+                .unwrap();
+            claim.batch_hash = Sha256::digest(legacy_batch.as_bytes()).into();
+            original.persist(Some(claim.clone())).unwrap();
+            assert!(original.applied().is_err());
+            assert!(original.disarm().is_err());
+            claim.handle = Some(handle);
+            original.persist(Some(claim)).unwrap();
+            drop(original);
+
+            assert_eq!(
+                tunnel.send(false).unwrap_err().raw_os_error(),
+                Some(libc::EPERM)
+            );
+            assert_eq!(
+                lan.send(true).unwrap_err().raw_os_error(),
+                Some(libc::EPERM)
+            );
+            let mut reopened = open();
+            let status_error = super::super::super::status_error(reopened.status().unwrap_err());
+            assert_eq!(
+                status_error.code(),
+                nelomai_client_tunnel::LEGACY_LINUX_OIF_POLICY
+            );
+            if migrate {
+                assert!(reopened.applied().unwrap());
+                reopened
+                    .replace_policy(&protected, &[], &links, traffic)
+                    .unwrap();
+                assert!(reopened.status().unwrap());
+                tunnel.observe(false);
+                lan.observe(true);
+
+                // A rewrite of the same handle and comment cannot make a
+                // freshly acknowledged guard eligible for legacy recovery.
+                reopened.nft.begin_operation();
+                let table = reopened.nft.inspect().unwrap().unwrap();
+                let rule = entries(&table)
+                    .unwrap()
+                    .iter()
+                    .filter_map(|row| row.get("rule"))
+                    .find(|row| {
+                        row.pointer("/expr/1/match/right").and_then(Value::as_str)
+                            == Some("nlm-awga")
+                    })
+                    .unwrap();
+                let handle = rule["handle"].as_u64().unwrap();
+                let comment = rule["comment"].as_str().unwrap();
+                let rewrite = |index: &str| {
+                    format!("replace rule inet {TABLE} output handle {handle} oif {index} oifname \"nlm-awga\" accept comment \"{comment}\"\n")
+                };
+                reopened
+                    .nft
+                    .run(
+                        &["-f", "-"],
+                        Some(&rewrite(&tunnel.index.to_string())),
+                        Instant::now() + COMMAND_BUDGET,
+                    )
+                    .unwrap();
+                let status_error =
+                    super::super::super::status_error(reopened.status().unwrap_err());
+                assert_eq!(status_error.code(), "desktop_killswitch_unconfirmed");
+                assert!(reopened.disarm().is_err());
+                assert!(reopened
+                    .replace_policy(&protected, &[], &links, traffic)
+                    .is_err());
+                reopened
+                    .nft
+                    .run(
+                        &["-f", "-"],
+                        Some(&rewrite(&format!("\"{:016}\"", tunnel.index))),
+                        Instant::now() + COMMAND_BUDGET,
+                    )
+                    .unwrap();
+            }
+            reopened.disarm().unwrap();
+            assert!(!open().status().unwrap());
+        }
+    }
 
     #[test]
     #[ignore = "requires Linux with nft, ip and CAP_SYS_ADMIN for a fresh network namespace"]

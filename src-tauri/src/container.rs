@@ -211,6 +211,7 @@ impl NativeStop {
         request: Request,
         guard: WakeDispatchGuard,
         start_blocked: impl FnOnce() -> io::Result<bool>,
+        killswitch_capability: &OnceLock<bool>,
     ) -> io::Result<Vec<u8>> {
         let mut operation = match self.runtime_operation().await {
             Ok(operation) => operation,
@@ -220,7 +221,14 @@ impl NativeStop {
             Err(error) => return Err(error),
         };
         operation
-            .exchange_wake_mutation(self.tunnel.transport(), request, guard, start_blocked()?)
+            .exchange_wake_mutation(
+                self.tunnel.transport(),
+                request,
+                guard,
+                start_blocked()?,
+                killswitch_preference_enabled(self.killswitch_preference.as_deref()),
+                killswitch_capability,
+            )
             .await
     }
 }
@@ -243,10 +251,39 @@ impl NativeOperationState {
             Ok(())
         }
     }
+    #[cfg(any(target_os = "macos", test))]
     fn begin_start(&mut self, update_pending: bool) -> io::Result<()> {
         self.check_start(update_pending)?;
         self.observed_helper_stop = false;
         Ok(())
+    }
+    async fn start_killswitch_refusal(
+        &mut self,
+        request: &Request,
+        enabled: io::Result<bool>,
+        capability: &OnceLock<bool>,
+        transport: &impl ServiceTransport,
+    ) -> io::Result<Option<NativeEngineResponse>> {
+        if !native_tunnel_start(request) || !enabled? {
+            return Ok(None);
+        }
+        // Older runtimes can send Start before querying the selected engine.
+        // A bound Version can start the engine, which invalidates the stop receipt.
+        if capability.get().is_none() {
+            self.observed_helper_stop = false;
+            if let Ok(response) = transport.exchange(Request::version()).await {
+                if response.protocol_version == request.protocol_version() && !response.ok {
+                    return Ok(Some(response));
+                }
+                record_killswitch_capability(capability, &response);
+            }
+        }
+        if capability.get() == Some(&true) {
+            return Ok(None);
+        }
+        Ok(Some(NativeEngineResponse::failure(
+            "desktop_killswitch_unavailable",
+        )))
     }
     #[cfg(target_os = "macos")]
     fn check_request(&self) -> io::Result<()> {
@@ -293,15 +330,33 @@ impl NativeOperationState {
         request: Request,
         guard: WakeDispatchGuard,
         start_blocked: bool,
+        killswitch_enabled: io::Result<bool>,
+        killswitch_capability: &OnceLock<bool>,
     ) -> io::Result<Vec<u8>> {
         self.check_request()?;
         if !guard.is_current() {
             return wake_dispatch_deferred();
         }
-        if matches!(request, Request::UpdateBlockedSplit { .. }) {
-            self.check_start(start_blocked)?;
-        } else {
-            self.begin_start(start_blocked)?;
+        self.check_start(start_blocked)?;
+        let refusal = self
+            .start_killswitch_refusal(
+                &request,
+                killswitch_enabled,
+                killswitch_capability,
+                transport,
+            )
+            .await?;
+        if !guard.is_current() {
+            return wake_dispatch_deferred();
+        }
+        if let Some(refusal) = refusal {
+            return serde_json::to_vec(&refusal).map_err(Into::into);
+        }
+        if !matches!(
+            request,
+            Request::UpdateBlockedSplit { .. } | Request::UpdateLiveSplit { .. }
+        ) {
+            self.observed_helper_stop = false;
         }
         match transport.exchange_wake_mutation(request, guard).await {
             Ok(response) => serde_json::to_vec(&response).map_err(Into::into),
@@ -376,8 +431,8 @@ fn retire_startup_engine(
     ) -> io::Result<nelomai_contracts::dispatcher::DispatcherResponse>,
 ) -> io::Result<()> {
     const MAX_RETRIES: usize = 2;
-    // A timed-out Stop can still be running. Each retry rechecks the
-    // dispatcher identity before sending another Stop for the source.
+    // Each retry rechecks the dispatcher identity. Version itself retries an
+    // outstanding cleanup, including a Stop whose reply was lost.
     for _ in 0..MAX_RETRIES {
         match retire_startup_engine_once(source, target, &mut exchange) {
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
@@ -398,14 +453,15 @@ fn retire_startup_engine_once(
         &nelomai_contracts::dispatcher::DispatcherRequest,
     ) -> io::Result<nelomai_contracts::dispatcher::DispatcherResponse>,
 ) -> io::Result<()> {
-    use nelomai_contracts::dispatcher::DispatcherRequest;
+    use nelomai_contracts::dispatcher::{DispatcherRequest, DISPATCHER_RECOVERY_PENDING};
     if source.manifest_sha256 != target.manifest_sha256 {
         return Err(io::Error::other("native switch manifest changed"));
     }
     let observed = exchange(&DispatcherRequest::Version {
         contract_version: 1,
     })?;
-    if !observed.ok || observed.contract_version != 1 {
+    let cleanup_pending = observed.is_recovery_pending();
+    if observed.contract_version != 1 || (!observed.ok && !cleanup_pending) {
         return Err(io::Error::other("native switch identity unavailable"));
     }
     if observed.identity.as_ref() == Some(target) {
@@ -413,6 +469,12 @@ fn retire_startup_engine_once(
     }
     if observed.identity.as_ref() != Some(source) {
         return Err(io::Error::other("native switch identity mismatch"));
+    }
+    if cleanup_pending {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            DISPATCHER_RECOVERY_PENDING,
+        ));
     }
 
     // Even a non-running source can have pending dispatcher cleanup.
@@ -426,6 +488,20 @@ fn retire_startup_engine_once(
         && stopped.identity.as_ref() == Some(source)
     {
         Ok(())
+    } else if stopped.contract_version == 1
+        && !stopped.ok
+        && !stopped.running
+        && stopped
+            .identity
+            .as_ref()
+            .is_none_or(|identity| identity == source)
+    {
+        // A refused Stop may have left the source in recovery. Obtain a fresh
+        // Version before sending another Stop. The negative reply is no receipt.
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "native switch stop receipt unavailable",
+        ))
     } else {
         Err(io::Error::other("native switch stop receipt unavailable"))
     }
@@ -457,6 +533,26 @@ enum NativeStopMode {
     UserFallback(Option<bool>),
 }
 
+impl NativeStopMode {
+    async fn protection_to_release(
+        self,
+        preference: Option<&Path>,
+        capability: impl std::future::Future<Output = Result<bool, BrokerError>>,
+    ) -> Result<bool, BrokerError> {
+        match self {
+            Self::Ordinary => Ok(false),
+            Self::UserFallback(Some(supported)) => Ok(supported),
+            // Fallback retires the engine before asking the current dispatcher
+            // to release the guard. A preflight Version can fail while native
+            // cleanup is pending, or launch an engine after it has stopped.
+            Self::UserFallback(None) => {
+                killswitch_preference_enabled(preference).map_err(|_| BrokerError::RecoveryRequired)
+            }
+            Self::Logout | Self::Transition => capability.await,
+        }
+    }
+}
+
 impl NativeStop {
     async fn stop_native(&self, mode: NativeStopMode) -> Result<(), BrokerError> {
         let mut operation = self.operation.clone().lock_owned().await;
@@ -470,11 +566,12 @@ impl NativeStop {
             operation.observed_helper_stop = false;
             #[cfg(target_os = "linux")]
             operation.stable_probe.cancel();
-            let protection = match mode {
-                NativeStopMode::Ordinary => Ok(false),
-                NativeStopMode::UserFallback(Some(supported)) => Ok(supported),
-                _ => protection_release_supported(&tunnel, preference.as_deref()).await,
-            };
+            let protection = mode
+                .protection_to_release(
+                    preference.as_deref(),
+                    protection_release_supported(&tunnel, preference.as_deref()),
+                )
+                .await;
             let result = match mode {
                 NativeStopMode::UserFallback(_) => tunnel.retire_engine().await,
                 NativeStopMode::Transition => stop_helper_for_exit(&tunnel).await,
@@ -515,8 +612,8 @@ fn killswitch_preference_enabled(preference: Option<&Path>) -> io::Result<bool> 
 
 async fn release_native_protection(tunnel: &NativeController) -> Result<(), BrokerError> {
     use nelomai_client_tunnel::{KillSwitchAction, KillSwitchState};
-    // The caller already proved the installed engine capability. Send the
-    // release through the bound broker without reopening a retired engine.
+    // Send through the bound broker without a capability query that would
+    // reopen a retired engine.
     let request = Request::killswitch(KillSwitchAction::Release);
     let protocol = request.protocol_version();
     let response = tunnel
@@ -1476,7 +1573,12 @@ async fn engine_wake_mutation(
     admission?;
     state
         .stop
-        .exchange_wake_mutation(request, guard, || native_start_blocked(state))
+        .exchange_wake_mutation(
+            request,
+            guard,
+            || native_start_blocked(state),
+            &state.killswitch_capability,
+        )
         .await
 }
 
@@ -1501,6 +1603,7 @@ async fn admit_native_start(
         request,
         Request::Start { .. }
             | Request::UpdateBlockedSplit { .. }
+            | Request::UpdateLiveSplit { .. }
             | Request::KillSwitch {
                 action: nelomai_client_tunnel::KillSwitchAction::Arm,
                 ..
@@ -1515,15 +1618,28 @@ async fn admit_native_start(
     Ok(())
 }
 
+fn native_tunnel_start(request: &Request) -> bool {
+    matches!(request, Request::Start { .. })
+        || matches!(request, Request::Redundant { request, .. } if request.is_start())
+}
+
+fn record_killswitch_capability(capability: &OnceLock<bool>, response: &NativeEngineResponse) {
+    if response.protocol_version == Request::version().protocol_version()
+        && response.ok
+        && response.service_version.is_some()
+    {
+        let _ = capability.set(response.desktop_killswitch_v1);
+    }
+}
+
 async fn engine_exchange(state: &CommonState, body: &[u8]) -> io::Result<Vec<u8>> {
     let request: Request = serde_json::from_slice(body)?;
     let version = matches!(request, Request::Version { .. });
     admit_native_start(&request, state.host.before_native_tunnel_start()).await?;
     let mut operation = state.stop.runtime_operation().await?;
-    if let Some(path) = &state.stop.killswitch_preference {
-        if let Ok(preference) = crate::preferences::KillSwitchStore::open(path.clone()) {
-            state.api.set_killswitch_recovery(preference.get().enabled);
-        }
+    let enabled = killswitch_preference_enabled(state.stop.killswitch_preference.as_deref());
+    if let Ok(enabled) = &enabled {
+        state.api.set_killswitch_recovery(*enabled);
     }
     // A bound capability query can create an engine.
     // It must share the start fence and cannot reuse an earlier stop receipt.
@@ -1534,25 +1650,33 @@ async fn engine_exchange(state: &CommonState, body: &[u8]) -> io::Result<Vec<u8>
             ..
         }
     );
-    if arms_killswitch
-        || matches!(request, Request::Start { .. } | Request::RebindUdp { .. })
-        || cfg!(any(windows, target_os = "linux", target_os = "macos"))
-            && (matches!(request, Request::Version { .. })
-                || matches!(&request, Request::Redundant { request, .. } if request.is_start()))
+    let starts_engine = arms_killswitch
+        || native_tunnel_start(&request)
+        || matches!(request, Request::RebindUdp { .. } | Request::Version { .. });
+    if starts_engine
+        || matches!(
+            request,
+            Request::UpdateBlockedSplit { .. } | Request::UpdateLiveSplit { .. }
+        )
     {
-        operation.begin_start(native_start_blocked(state)?)?;
-    } else if matches!(request, Request::UpdateBlockedSplit { .. }) {
         operation.check_start(native_start_blocked(state)?)?;
     }
     #[cfg(target_os = "macos")]
-    let reply = {
-        operation
-            .exchange_request(state.stop.tunnel.transport(), request)
-            .await
-    }?;
+    operation.check_request()?;
+    let transport = state.stop.tunnel.transport();
+    if let Some(refusal) = operation
+        .start_killswitch_refusal(&request, enabled, &state.killswitch_capability, transport)
+        .await?
+    {
+        return serde_json::to_vec(&refusal).map_err(Into::into);
+    }
+    if starts_engine {
+        operation.observed_helper_stop = false;
+    }
+    #[cfg(target_os = "macos")]
+    let reply = operation.exchange_request(transport, request).await?;
     #[cfg(not(target_os = "macos"))]
     let reply = {
-        let transport = state.stop.tunnel.transport();
         #[cfg(target_os = "linux")]
         let response = match &state.stable_probe_directory {
             Some(directory) => {
@@ -1570,11 +1694,7 @@ async fn engine_exchange(state: &CommonState, body: &[u8]) -> io::Result<Vec<u8>
     };
     if version {
         if let Ok(response) = serde_json::from_slice::<NativeEngineResponse>(&reply) {
-            if response.ok && response.service_version.is_some() {
-                let _ = state
-                    .killswitch_capability
-                    .set(response.desktop_killswitch_v1);
-            }
+            record_killswitch_capability(&state.killswitch_capability, &response);
         }
     }
     Ok(reply)
@@ -2176,7 +2296,242 @@ mod lifecycle_tests {
         assert_eq!(calls, 4);
     }
 
+    #[test]
+    fn startup_switch_retries_verified_retirement_pending() {
+        use nelomai_contracts::dispatcher as d;
+        let (source, target) = startup_switch_identities();
+        let pending = |identity| d::DispatcherResponse {
+            contract_version: 1,
+            ok: false,
+            identity: Some(identity),
+            running: false,
+            error: Some(d::DISPATCHER_RECOVERY_PENDING.into()),
+        };
+        let mut calls = Vec::new();
+        let mut versions = 0;
+        retire_startup_engine(&source, &target, |request| match request {
+            d::DispatcherRequest::Version { .. } => {
+                calls.push("version");
+                versions += 1;
+                Ok(if versions == 1 {
+                    pending(source.clone())
+                } else {
+                    d::DispatcherResponse::success(source.clone(), false)
+                })
+            }
+            d::DispatcherRequest::Stop { identity, .. } => {
+                assert_eq!(identity, &source);
+                calls.push("stop");
+                Ok(d::DispatcherResponse::success(source.clone(), false))
+            }
+            _ => panic!("unexpected dispatcher request"),
+        })
+        .unwrap();
+        assert_eq!(calls, ["version", "version", "stop"]);
+
+        let mut versions = 0;
+        let persistent = retire_startup_engine(&source, &target, |request| {
+            assert!(matches!(request, d::DispatcherRequest::Version { .. }));
+            versions += 1;
+            Ok(pending(source.clone()))
+        });
+        assert_eq!(persistent.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(versions, 3);
+
+        let mut unrelated = source.clone();
+        unrelated.runtime_version = "unknown".into();
+        let mut versions = 0;
+        let mismatch = retire_startup_engine(&source, &target, |request| {
+            assert!(matches!(request, d::DispatcherRequest::Version { .. }));
+            versions += 1;
+            Ok(pending(unrelated.clone()))
+        });
+        assert_eq!(mismatch.unwrap_err().kind(), io::ErrorKind::Other);
+        assert_eq!(versions, 1);
+
+        let mut versions = 0;
+        retire_startup_engine(&source, &target, |request| {
+            assert!(matches!(request, d::DispatcherRequest::Version { .. }));
+            versions += 1;
+            Ok(pending(target.clone()))
+        })
+        .unwrap();
+        assert_eq!(versions, 1);
+    }
+
+    #[test]
+    fn startup_switch_rechecks_verified_source_after_stop_refusal() {
+        use nelomai_contracts::dispatcher as d;
+        let (source, target) = startup_switch_identities();
+        let mut calls = 0;
+        retire_startup_engine(&source, &target, |request| {
+            calls += 1;
+            match (calls, request) {
+                (1 | 3, d::DispatcherRequest::Version { .. }) => {
+                    Ok(d::DispatcherResponse::success(source.clone(), calls == 1))
+                }
+                (2 | 4, d::DispatcherRequest::Stop { identity, .. }) => {
+                    assert_eq!(identity, &source);
+                    Ok(if calls == 2 {
+                        d::DispatcherResponse::failure()
+                    } else {
+                        d::DispatcherResponse::success(source.clone(), false)
+                    })
+                }
+                _ => panic!("expected a fresh Version before retrying Stop"),
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 4);
+    }
+
+    #[tokio::test]
+    async fn explicit_fallback_stop_releases_enabled_protection_without_live_capability() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("killswitch.json");
+        std::fs::write(&path, br#"{"enabled":true,"disclosed":true}"#).unwrap();
+        let capability = std::cell::Cell::new(false);
+        let consulted_capability = async {
+            capability.set(true);
+            Err(BrokerError::RecoveryRequired)
+        };
+        let result = NativeStopMode::UserFallback(None)
+            .protection_to_release(Some(&path), consulted_capability)
+            .await;
+        assert!(matches!(result, Ok(true)));
+        assert!(!capability.get());
+
+        for (mode, preference) in [
+            (
+                NativeStopMode::UserFallback(Some(false)),
+                Some(path.as_path()),
+            ),
+            (NativeStopMode::UserFallback(None), None),
+        ] {
+            let result = mode
+                .protection_to_release(preference, async { panic!("unexpected capability query") })
+                .await;
+            assert!(matches!(result, Ok(false)));
+        }
+    }
+
     use super::*;
+
+    #[tokio::test]
+    async fn common_checks_cold_engine_capability_before_legacy_start() {
+        use nelomai_client_tunnel::redundancy::{protocol::Command, SessionScope};
+        #[cfg(not(windows))]
+        use nelomai_unix_service::ServiceError;
+        #[cfg(windows)]
+        use nelomai_windows_service::ServiceError;
+        use std::sync::atomic::AtomicUsize;
+
+        struct Transport {
+            version: NativeEngineResponse,
+            queries: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl ServiceTransport for Transport {
+            async fn exchange(
+                &self,
+                request: Request,
+            ) -> Result<NativeEngineResponse, ServiceError> {
+                assert!(matches!(request, Request::Version { .. }));
+                self.queries.fetch_add(1, Ordering::SeqCst);
+                Ok(self.version.clone())
+            }
+        }
+
+        let ordinary_start = Request::start(String::new());
+        let pair_start = Request::Redundant {
+            protocol_version: ordinary_start.protocol_version(),
+            request: Command::Start {
+                scope: SessionScope {
+                    runtime: nelomai_contracts::RuntimeSlot::Stable,
+                    runtime_generation: 1,
+                    connection_generation: 1,
+                    session_id: "11111111-1111-4111-8111-111111111111".into(),
+                },
+                primary: nelomai_client_tunnel::redundancy::protocol::Member {
+                    slot: nelomai_client_tunnel::redundancy::Slot::A,
+                    lease_id: "22222222-2222-4222-8222-222222222222".into(),
+                    configuration: nelomai_client_tunnel::TunnelConfiguration::new("test".into()),
+                    probe: nelomai_contracts::RedundantHealthProbe {
+                        kind: nelomai_contracts::HealthProbeKind::DnsA,
+                        target_ipv4: [192, 0, 2, 1].into(),
+                        query_name: "test.example".into(),
+                        timeout_ms: 2000,
+                    },
+                },
+                role_generation: 1,
+                membership_generation: 1,
+                warm_stop_v1: false,
+                options: Default::default(),
+            },
+        };
+        let mut transport = Transport {
+            version: NativeEngineResponse::success(None),
+            queries: AtomicUsize::new(0),
+        };
+        transport.version.service_version = Some("0.3.11".into());
+        let capability = OnceLock::new();
+        let mut operation = NativeOperationState {
+            observed_helper_stop: true,
+            ..Default::default()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("killswitch.json");
+        std::fs::write(&path, br#"{"enabled":true,"disclosed":true}"#).unwrap();
+        for request in [&ordinary_start, &pair_start] {
+            let reply = operation
+                .start_killswitch_refusal(
+                    request,
+                    killswitch_preference_enabled(Some(&path)),
+                    &capability,
+                    &transport,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!reply.ok);
+            assert_eq!(
+                reply.error_code.as_deref(),
+                Some("desktop_killswitch_unavailable")
+            );
+        }
+        assert_eq!(capability.get(), Some(&false));
+        assert_eq!(transport.queries.load(Ordering::SeqCst), 1);
+        assert!(!operation.observed_helper_stop);
+
+        assert!(operation
+            .start_killswitch_refusal(&Request::stop(), Ok(true), &capability, &transport)
+            .await
+            .unwrap()
+            .is_none());
+        std::fs::write(&path, br#"{"enabled":false,"disclosed":true}"#).unwrap();
+        assert!(operation
+            .start_killswitch_refusal(
+                &ordinary_start,
+                killswitch_preference_enabled(Some(&path)),
+                &capability,
+                &transport,
+            )
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(transport.queries.load(Ordering::SeqCst), 1);
+
+        transport.version.desktop_killswitch_v1 = true;
+        let capability = OnceLock::new();
+        assert!(operation
+            .start_killswitch_refusal(&ordinary_start, Ok(true), &capability, &transport)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(capability.get(), Some(&true));
+        assert_eq!(transport.queries.load(Ordering::SeqCst), 2);
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn common_requires_runtime_admission_for_both_kinds_of_start() {
@@ -2415,7 +2770,9 @@ mod lifecycle_tests {
             ) -> Result<Response, ServiceError> {
                 assert!(matches!(
                     request,
-                    Request::Start { .. } | Request::UpdateBlockedSplit { .. }
+                    Request::Start { .. }
+                        | Request::UpdateBlockedSplit { .. }
+                        | Request::UpdateLiveSplit { .. }
                 ));
                 assert!(guard.is_current());
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -2434,6 +2791,8 @@ mod lifecycle_tests {
                 Request::start(String::new()),
                 WakeDispatchGuard::new(None, || true),
                 true,
+                Ok(false),
+                &OnceLock::new(),
             )
             .await;
         assert!(error.is_err());
@@ -2443,6 +2802,8 @@ mod lifecycle_tests {
                 Request::start(String::new()),
                 WakeDispatchGuard::new(None, || false),
                 false,
+                Ok(false),
+                &OnceLock::new(),
             )
             .await
             .unwrap();
@@ -2451,13 +2812,39 @@ mod lifecycle_tests {
         assert!(operation.observed_helper_stop);
         assert_eq!(transport.0.load(Ordering::SeqCst), 0);
 
-        for start_blocked in [true, false] {
+        let refused = operation
+            .exchange_wake_mutation(
+                &transport,
+                Request::start(String::new()),
+                WakeDispatchGuard::new(None, || true),
+                false,
+                Ok(true),
+                &OnceLock::from(false),
+            )
+            .await
+            .unwrap();
+        let refused: Response = serde_json::from_slice(&refused).unwrap();
+        assert_eq!(
+            refused.error_code.as_deref(),
+            Some("desktop_killswitch_unavailable")
+        );
+        assert!(operation.observed_helper_stop);
+        assert_eq!(transport.0.load(Ordering::SeqCst), 0);
+
+        for (request, start_blocked) in [
+            (Request::update_blocked_split(Default::default()), true),
+            (Request::update_blocked_split(Default::default()), false),
+            (Request::update_live_split(Default::default()), true),
+            (Request::update_live_split(Default::default()), false),
+        ] {
             let result = operation
                 .exchange_wake_mutation(
                     &transport,
-                    Request::update_blocked_split(Default::default()),
+                    request,
                     WakeDispatchGuard::new(None, || true),
                     start_blocked,
+                    Ok(false),
+                    &OnceLock::new(),
                 )
                 .await;
             assert_eq!(result.is_err(), start_blocked);
@@ -2469,12 +2856,14 @@ mod lifecycle_tests {
                 Request::start(String::new()),
                 WakeDispatchGuard::new(None, || true),
                 false,
+                Ok(false),
+                &OnceLock::new(),
             )
             .await
             .unwrap();
         let deferred: Response = serde_json::from_slice(&deferred).unwrap();
         assert_eq!(deferred.error_code.as_deref(), Some(WAKE_DISPATCH_DEFERRED));
-        assert_eq!(transport.0.load(Ordering::SeqCst), 2);
+        assert_eq!(transport.0.load(Ordering::SeqCst), 3);
     }
 
     #[cfg(target_os = "macos")]
@@ -2488,6 +2877,7 @@ mod lifecycle_tests {
                 Request::start(String::new()),
                 WakeDispatchGuard::new(None, || true),
                 || panic!("start must not pass a held native-operation gate"),
+                &OnceLock::new(),
             )
             .await
             .unwrap();

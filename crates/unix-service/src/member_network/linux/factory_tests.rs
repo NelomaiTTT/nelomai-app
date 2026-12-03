@@ -146,6 +146,7 @@ fn assert_start_fenced(pair: &mut Pair) {
         retained_routes: vec![],
         dns_services: vec![],
         split_bypasses: Vec::new(),
+        lan_bypasses: Vec::new(),
         metric: 42,
     };
     assert!(pair

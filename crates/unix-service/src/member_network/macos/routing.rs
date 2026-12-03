@@ -1,6 +1,8 @@
-use super::{invalid, RouteAction};
+use super::{invalid, LanRouteKind, LanRouteRow, RouteAction, RouteReceipt};
 use ipnet::IpNet;
-use nelomai_client_tunnel::redundancy::network::{RouteScope, RouteValue};
+use nelomai_client_tunnel::redundancy::network::{
+    NetworkPreconditionChanged, RouteScope, RouteValue,
+};
 use std::{
     ffi::CStr,
     io,
@@ -24,6 +26,87 @@ pub(super) fn read_routes(
     keys: &[(IpNet, RouteScope)],
 ) -> io::Result<Vec<Option<RouteValue>>> {
     find_routes(&snapshot(ipv4)?, keys)
+}
+
+pub(super) fn read_route_receipts(
+    ipv4: bool,
+    keys: &[(IpNet, RouteScope)],
+) -> io::Result<Vec<RouteReceipt>> {
+    find_route_receipts(&snapshot(ipv4)?, keys)
+}
+
+pub(super) fn read_lan_routes(ipv4: bool) -> io::Result<Vec<LanRouteRow>> {
+    lan_routes(&snapshot(ipv4)?, ipv4)
+}
+
+fn lan_routes(mut snapshot: &[u8], ipv4: bool) -> io::Result<Vec<LanRouteRow>> {
+    use libc::rt_msghdr2 as Header;
+
+    let mut routes = Vec::new();
+    while !snapshot.is_empty() {
+        let row = take_route_message(&mut snapshot)?;
+        let ifindex = u32::from(get_u16(row, offset_of!(Header, rtm_index)));
+        let flags = get_i32(row, offset_of!(Header, rtm_flags));
+        let scoped = flags & libc::RTF_IFSCOPE != 0;
+        let host = flags & libc::RTF_HOST != 0;
+        let conflict = flags & (libc::RTF_GATEWAY | libc::RTF_REJECT | libc::RTF_BLACKHOLE) != 0;
+        if !conflict && (scoped || host || ifindex == 0 || flags & libc::RTF_UP == 0) {
+            continue;
+        }
+        let addrs = get_i32(row, offset_of!(Header, rtm_addrs));
+        let fields = sockaddrs(&row[size_of::<Header>()..], addrs)?;
+        let ip = ip_address(fields[0].ok_or_else(invalid)?)?;
+        if ip.is_ipv4() != ipv4 {
+            return Err(invalid());
+        }
+        let length = if host {
+            Some(if ipv4 { 32 } else { 128 })
+        } else {
+            fields[2].and_then(|mask| prefix(mask, ipv4))
+        };
+        let network = length
+            .and_then(|length| IpNet::new(ip, length).ok())
+            .filter(|net| *net == net.trunc());
+        let kind = if conflict {
+            LanRouteKind::Conflict { scoped }
+        } else {
+            let Some(gateway) = fields[1] else {
+                continue;
+            };
+            if network.is_none()
+                || !read_gateway(gateway, flags, ifindex).is_ok_and(|gateway| gateway.is_none())
+                || (get_u16(gateway, 2) == 0 && gateway[5] == 0)
+            {
+                continue;
+            }
+            LanRouteKind::Connected
+        };
+        routes.push(LanRouteRow {
+            network,
+            ifindex,
+            kind,
+        });
+    }
+    Ok(routes)
+}
+
+fn take_route_message<'a>(snapshot: &mut &'a [u8]) -> io::Result<&'a [u8]> {
+    use libc::rt_msghdr2 as Header;
+
+    if snapshot.len() < size_of::<Header>() {
+        return Err(invalid());
+    }
+    let len = get_u16(snapshot, 0) as usize;
+    if len < size_of::<Header>()
+        || len > snapshot.len()
+        || snapshot[2] != libc::RTM_VERSION as u8
+        || snapshot[3] != libc::RTM_GET2 as u8
+    {
+        return Err(invalid());
+    }
+    let (row, rest) = snapshot.split_at(len);
+    *snapshot = rest;
+    Ok(row)
 }
 
 fn snapshot(ipv4: bool) -> io::Result<Vec<u8>> {
@@ -85,13 +168,41 @@ struct RouteRow {
     flags: i32,
 }
 
+fn usable(flags: i32) -> bool {
+    flags & libc::RTF_UP != 0
+        && flags & (libc::RTF_REJECT | libc::RTF_BLACKHOLE | libc::RTF_CONDEMNED) == 0
+}
+
 fn find_routes(
     snapshot: &[u8],
     keys: &[(IpNet, RouteScope)],
 ) -> io::Result<Vec<Option<RouteValue>>> {
+    find_rows(snapshot, keys)?
+        .into_iter()
+        .map(|row| match row {
+            Some(row) if !usable(row.flags) => Err(invalid()),
+            other => Ok(other.map(|row| row.value)),
+        })
+        .collect()
+}
+
+fn find_route_receipts(
+    snapshot: &[u8],
+    keys: &[(IpNet, RouteScope)],
+) -> io::Result<Vec<RouteReceipt>> {
     Ok(find_rows(snapshot, keys)?
         .into_iter()
-        .map(|row| row.map(|row| row.value))
+        .map(|row| match row {
+            Some(row)
+                if !usable(row.flags)
+                    || row.flags & libc::RTF_STATIC == 0
+                    || row.flags & libc::RTF_WASCLONED != 0
+                    || (row.flags & libc::RTF_HOST != 0) != uses_host_flag(&row.value) =>
+            {
+                Err(NetworkPreconditionChanged)
+            }
+            other => Ok(other.map(|row| row.value)),
+        })
         .collect())
 }
 
@@ -103,19 +214,7 @@ fn find_rows(
 
     let mut results = vec![None; keys.len()];
     while !snapshot.is_empty() {
-        if snapshot.len() < size_of::<Header>() {
-            return Err(invalid());
-        }
-        let len = get_u16(snapshot, 0) as usize;
-        if len < size_of::<Header>()
-            || len > snapshot.len()
-            || snapshot[2] != libc::RTM_VERSION as u8
-            || snapshot[3] != libc::RTM_GET2 as u8
-        {
-            return Err(invalid());
-        }
-        let (row, rest) = snapshot.split_at(len);
-        snapshot = rest;
+        let row = take_route_message(&mut snapshot)?;
         let interface = u32::from(get_u16(row, offset_of!(Header, rtm_index)));
         let flags = get_i32(row, offset_of!(Header, rtm_flags));
         let parent_flags = get_i32(row, offset_of!(Header, rtm_parentflags));
@@ -156,12 +255,7 @@ fn find_rows(
             .enumerate()
             .filter(|(_, key)| **key == (destination, scope))
         {
-            if (!host && !has_mask)
-                || interface == 0
-                || results[index].is_some()
-                || flags & libc::RTF_UP == 0
-                || flags & (libc::RTF_REJECT | libc::RTF_BLACKHOLE) != 0
-            {
+            if (!host && !has_mask) || interface == 0 || results[index].is_some() {
                 return Err(invalid());
             }
             let gateway = read_gateway(fields[1].ok_or_else(invalid)?, flags, interface)?;
@@ -295,19 +389,14 @@ pub(super) fn check_route_before(action: RouteAction, previous: &RouteValue) -> 
 fn check_delete_owner(snapshot: &[u8], previous: &RouteValue) -> io::Result<()> {
     // Keep nonstatic and legacy forms visible to observers. Deleting a live
     // route requires the static flag and native form this adapter installs.
-    let mask = libc::RTF_STATIC | libc::RTF_HOST;
-    let expected = libc::RTF_STATIC
-        | if uses_host_flag(previous) {
-            libc::RTF_HOST
-        } else {
-            0
-        };
-    let owned = find_rows(snapshot, &[(previous.destination, previous.scope)])?
+    let owned = find_route_receipts(snapshot, &[(previous.destination, previous.scope)])?
         .into_iter()
-        .flatten()
-        .any(|row| row.value == *previous && row.flags & mask == expected);
+        .any(|row| matches!(row, Ok(Some(value)) if value == *previous));
     if !owned {
-        return Err(io::Error::other("native_route_ownership_changed"));
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            NetworkPreconditionChanged,
+        ));
     }
     Ok(())
 }
@@ -409,9 +498,6 @@ fn validate_get_reply(
     if flags & libc::RTF_IFSCOPE != 0 {
         return Err(io::Error::other("native_scoped_route_conflict"));
     }
-    let required = libc::RTF_DONE | libc::RTF_UP | libc::RTF_STATIC;
-    let forbidden =
-        libc::RTF_REJECT | libc::RTF_BLACKHOLE | libc::RTF_WASCLONED | libc::RTF_CONDEMNED;
     let interface = u32::from(get_u16(packet, offset_of!(Header, rtm_index)));
     let host = flags & libc::RTF_HOST != 0;
     let fields = sockaddrs(
@@ -425,15 +511,27 @@ fn validate_get_reply(
         fields[2].and_then(|mask| prefix(mask, destination.addr().is_ipv4()))
             == Some(destination.prefix_len())
     };
-    if flags & required != required
-        || flags & forbidden != 0
-        || interface != previous.interface
+    // A scoped, cloned or differently keyed answer can shadow the original
+    // row. Refuse the change without treating that lookup as a lost receipt.
+    if flags & libc::RTF_DONE == 0
+        || flags & libc::RTF_WASCLONED != 0
+        || interface == 0
         || host != uses_host_flag(previous)
         || !mask_matches
         || ip_address(fields[0].ok_or_else(invalid)?)? != destination.network()
-        || read_gateway(fields[1].ok_or_else(invalid)?, flags, interface)? != previous.gateway
     {
-        return Err(io::Error::other("native_route_ownership_changed"));
+        return Err(io::Error::other("native_route_lookup_unconfirmed"));
+    }
+    let gateway = read_gateway(fields[1].ok_or_else(invalid)?, flags, interface)?;
+    if !usable(flags)
+        || flags & libc::RTF_STATIC == 0
+        || interface != previous.interface
+        || gateway != previous.gateway
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            NetworkPreconditionChanged,
+        ));
     }
     Ok(true)
 }

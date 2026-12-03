@@ -641,7 +641,7 @@ PersistentKeepalive = 21
 
     #[test]
     fn diagnostics_are_bounded_and_userspace_log_is_private() {
-        let runtime = tempfile::tempdir().expect("create runtime directory");
+        let runtime = diagnostic_runtime_directory();
         let file = open_userspace_log(runtime.path()).expect("open userspace log");
         let (reader, mut stdout) = UnixStream::pair().expect("create log stream");
         let collector = thread::spawn(move || collect_userspace_log(reader, file));
@@ -673,7 +673,7 @@ PersistentKeepalive = 21
 
     #[test]
     fn linux_journal_retains_stop_and_failed_start_after_engine_exit() {
-        let runtime = tempfile::tempdir().unwrap();
+        let runtime = diagnostic_runtime_directory();
         let mut journal = DiagnosticJournal::persistent(runtime.path());
         journal.record("start_begin", "transport=wireguard");
         journal.record("stop_ok", "");
@@ -704,7 +704,7 @@ PersistentKeepalive = 21
 
     #[test]
     fn linux_persisted_logs_reject_symlinks_and_non_private_files() {
-        let runtime = tempfile::tempdir().unwrap();
+        let runtime = diagnostic_runtime_directory();
         let outside = runtime.path().join("secret");
         std::fs::write(&outside, "must-not-appear").unwrap();
         let log = runtime.path().join(USERSPACE_LOG_FILE);
@@ -726,7 +726,7 @@ PersistentKeepalive = 21
 
     #[test]
     fn linux_persisted_report_is_bounded_and_failed_writes_do_not_block_journal() {
-        let runtime = tempfile::tempdir().unwrap();
+        let runtime = diagnostic_runtime_directory();
         let mut journal = DiagnosticJournal::persistent(runtime.path());
         for index in 0..200 {
             journal.record("probe", &format!("index={index} {}", "x".repeat(510)));
@@ -744,12 +744,19 @@ PersistentKeepalive = 21
                 <= 24 * 1024
         );
 
-        let blocked = tempfile::tempdir().unwrap();
+        let blocked = diagnostic_runtime_directory();
         std::fs::create_dir(blocked.path().join("helper-events.log.tmp")).unwrap();
         let mut journal = DiagnosticJournal::persistent(blocked.path());
         journal.record("stop_ok", "");
         assert!(journal.render("state=stopped").contains("event=stop_ok"));
         assert!(persisted_diagnostics(blocked.path()).contains("helper_events_unavailable"));
+    }
+
+    fn diagnostic_runtime_directory() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("create private runtime directory")
     }
 
     #[test]

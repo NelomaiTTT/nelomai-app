@@ -36,8 +36,16 @@ use thiserror::Error;
 use tokio::sync::{Mutex, Notify};
 use uuid::Uuid;
 
+pub const DESKTOP_KILLSWITCH_RESTORE_UNCONFIRMED: &str = "desktop_killswitch_restore_unconfirmed";
+
 fn killswitch_unavailable() -> CoreError {
     CoreError::Tunnel("desktop_killswitch_unavailable".into())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartingKillSwitch {
+    Off,
+    Retained,
 }
 
 async fn release_killswitch(tunnel: &impl TunnelController) -> Result<(), TunnelError> {
@@ -1837,9 +1845,13 @@ where
         }))
     }
 
+    /// Applying a disable removes native enforcement and commits the disabled
+    /// preference before another connection can read it.
     pub async fn apply_killswitch_preference(
         &self,
         enabled: bool,
+        check_disable: impl FnOnce() -> Result<(), CoreError>,
+        commit_disable: impl FnOnce() -> Result<(), CoreError>,
     ) -> Result<Option<KillSwitchState>, CoreError> {
         let _split = self.split_tunnel_gate.lock().await;
         let _connection = self.connection_gate.lock().await;
@@ -1865,28 +1877,94 @@ where
             }
             self.killswitch_status().await
         } else {
-            if self.killswitch_requested.load(Ordering::Acquire) {
-                if !matches!(
+            let requested = self.killswitch_requested();
+            let restore_on_failure = requested
+                && !matches!(
                     self.killswitch_status().await,
                     Ok(None | Some(KillSwitchState::Off))
-                ) && !matches!(self.killswitch_path_health_locked().await, Ok(Some(true)))
-                {
-                    return Err(CoreError::Tunnel("desktop_killswitch_requires_stop".into()));
-                }
-                release_killswitch(self.tunnel.as_ref()).await?;
+                );
+            if restore_on_failure
+                && !matches!(self.killswitch_path_health_locked().await, Ok(Some(true)))
+            {
+                return Err(CoreError::Tunnel("desktop_killswitch_requires_stop".into()));
             }
-            self.set_killswitch_preference(false);
+            check_disable()?;
+            let release = if requested {
+                release_killswitch(self.tunnel.as_ref())
+                    .await
+                    .map_err(CoreError::from)
+            } else {
+                Ok(())
+            };
+            if let Err(error) = release.and_then(|()| commit_disable()) {
+                // A failed commit or a lost Release response can follow actual
+                // removal of the guard. Keep the prior protection under the
+                // same connection gate. A pending Stop can still fail, so
+                // only a confirmed concurrent shutdown can skip restoration.
+                let already_stopped = matches!(error, CoreError::StartCancelled)
+                    && matches!(self.tunnel.status().await, Ok(TunnelStatus::Stopped));
+                if restore_on_failure
+                    && self.killswitch_requested()
+                    && !already_stopped
+                    && !matches!(
+                        self.killswitch_status().await,
+                        Ok(Some(KillSwitchState::Enforced))
+                    )
+                    && self.arm_killswitch().await.is_err()
+                    && !matches!(
+                        self.killswitch_status().await,
+                        Ok(Some(KillSwitchState::Enforced))
+                    )
+                {
+                    return Err(CoreError::Tunnel(
+                        DESKTOP_KILLSWITCH_RESTORE_UNCONFIRMED.into(),
+                    ));
+                }
+                return Err(error);
+            }
             Ok(Some(KillSwitchState::Off))
         }
     }
 
-    async fn starting_killswitch(&self) -> Result<Option<KillSwitchState>, CoreError> {
-        if !self.killswitch_requested.load(Ordering::Acquire) {
+    pub async fn release_stopped_killswitch(
+        &self,
+        check_disable: impl FnOnce() -> Result<(), CoreError>,
+        commit_disable: impl FnOnce() -> Result<(), CoreError>,
+    ) -> Result<(), CoreError> {
+        let _split = self.split_tunnel_gate.lock().await;
+        let _connection = self.connection_gate.lock().await;
+        check_disable()?;
+        self.tunnel.release_stopped_killswitch().await?;
+        commit_disable()
+    }
+
+    async fn starting_killswitch(&self) -> Result<Option<StartingKillSwitch>, CoreError> {
+        if !self.killswitch_requested() {
             return Ok(None);
         }
-        // A verified legacy runtime advertises no protocol. The saved
-        // preference only takes effect when the selected runtime implements it.
-        self.killswitch_status().await
+        if !self.tunnel.desktop_killswitch_supported().await? {
+            return Err(killswitch_unavailable());
+        }
+        match self
+            .tunnel
+            .desktop_killswitch(KillSwitchAction::Status)
+            .await
+        {
+            Ok(KillSwitchState::Off) => Ok(Some(StartingKillSwitch::Off)),
+            Ok(KillSwitchState::Enforced) => Ok(Some(StartingKillSwitch::Retained)),
+            #[cfg(target_os = "linux")]
+            Err(TunnelError::Backend(code))
+                if matches!(
+                    code.as_str(),
+                    nelomai_client_tunnel::LEGACY_LINUX_OIF_POLICY
+                        | nelomai_client_tunnel::LEGACY_LINUX_LAN_POLICY
+                ) =>
+            {
+                // Native Start verifies ownership again and replaces the guard before routing.
+                Ok(Some(StartingKillSwitch::Retained))
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn arm_killswitch(&self) -> Result<(), CoreError> {
@@ -6925,7 +7003,7 @@ where
         if initial_killswitch.is_some() {
             if let Err(error) = self.arm_killswitch().await {
                 self.tunnel.stop_if_unowned().await?;
-                if initial_killswitch == Some(KillSwitchState::Off) {
+                if initial_killswitch == Some(StartingKillSwitch::Off) {
                     release_killswitch(self.tunnel.as_ref()).await?;
                 }
                 let mut state = self.state.lock().await;
@@ -6944,7 +7022,7 @@ where
                 drop(state);
                 let result = self.ensure_offline_start_current(cancel_epoch).await;
                 if matches!(result, Err(CoreError::StartCancelled))
-                    && initial_killswitch == Some(KillSwitchState::Off)
+                    && initial_killswitch == Some(StartingKillSwitch::Off)
                 {
                     release_killswitch(self.tunnel.as_ref()).await?;
                 }
@@ -8228,7 +8306,7 @@ where
         context: FailedStartContext<'_>,
         stage: FailedStartStage,
         error: &CoreError,
-        initial_killswitch: Option<KillSwitchState>,
+        initial_killswitch: Option<StartingKillSwitch>,
     ) -> Result<(), CoreError> {
         let presentation_epoch = {
             let state = self.state.lock().await;
@@ -8339,7 +8417,7 @@ where
             }
             .await;
             let local_cleanup = match native_stop {
-                Ok(()) if initial_killswitch == Some(KillSwitchState::Off) => {
+                Ok(()) if initial_killswitch == Some(StartingKillSwitch::Off) => {
                     release_killswitch(self.tunnel.as_ref())
                         .await
                         .map_err(CoreError::from)

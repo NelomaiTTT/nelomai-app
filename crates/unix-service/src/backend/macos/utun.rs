@@ -27,6 +27,10 @@ pub(super) struct GuardedEngine {
 }
 
 impl GuardedEngine {
+    pub(super) fn has_exited(&mut self) -> io::Result<bool> {
+        self.child.try_wait().map(|status| status.is_some())
+    }
+
     pub(super) fn stop(&mut self) -> io::Result<()> {
         drop(self.guardian.take());
         let deadline = Instant::now() + super::START_TIMEOUT;
