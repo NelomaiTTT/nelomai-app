@@ -5,10 +5,12 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 import yaml
+from scripts.tests.test_desktop_runtime_package import pe
 from scripts.tests.test_runtime_artifact import ArtifactFixture, SOURCE, PREFIX, SCRIPTS, ROOT, module
 
 
@@ -212,3 +214,78 @@ class LinuxTestPackageTest(ArtifactFixture):
         self.stage()
         with self.assertRaisesRegex(ValueError, 'exists'):
             self.stage()
+
+    def stage_target(self, platform, architecture):
+        draft = self.root / 'draft'
+        module('build-runtime-manifest').package(
+            self.payload, draft / 'latest', '0.5.0', SOURCE, platform, architecture, self.keyfile)
+        for name in ('draft-public-key.raw', 'runtime-public-key.raw'):
+            shutil.copyfile(self.public, draft / name)
+        staged = self.root / 'staged'
+        container = module('package-linux-test').stage(
+            draft, staged, SOURCE, self.keyfile, self.public,
+            version='0.5.0', platform=platform, architecture=architecture)
+        self.assertEqual(len(container['slots']), 1)
+        self.assertEqual(container['slots'][0]['slot'], 'latest')
+        self.assertEqual(container['slots'][0]['manifest']['platform'], platform)
+        self.assertEqual(container['slots'][0]['manifest']['architecture'], architecture)
+        return staged
+
+    def test_windows_test_draft_preserves_dispatcher_worker_and_drivers(self):
+        for name in ('nelomai-runtime', 'nelomai-unix-service', 'amneziawg-go', 'resolvconf'):
+            (self.payload / name).unlink()
+        for name in ('nelomai-runtime.exe', 'nelomai-windows-service.exe', 'nelomai-windows-worker.exe'):
+            self.put(name, pe())
+        drivers = ('tunnel.dll', 'wireguard.dll', 'amneziawg-tunnel.dll', 'wintun.dll')
+        for name in drivers:
+            self.put(name, pe(dll=True))
+        for name in ('WIREGUARD-WINDOWS-LICENSE.txt', 'WIREGUARD-NT-LICENSE.txt',
+                     'AMNEZIAWG-WINDOWS-README.txt', 'WINTUN-LICENSE.txt'):
+            self.put('licenses/' + name, b'fixture attribution')
+
+        staged = self.stage_target('windows', 'x86_64')
+        service = 'nelomai-windows-service.exe'
+        self.assertEqual((staged / 'dispatcher/1' / service).read_bytes(), (self.payload / service).read_bytes())
+        for name in (*drivers, 'nelomai-windows-worker.exe'):
+            self.assertEqual((staged / 'runtime/engines/latest/0.5.0' / name).read_bytes(),
+                             (self.payload / name).read_bytes())
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'actual macOS verifier required')
+    def test_macos_test_draft_preserves_adhoc_dispatcher_and_inner_app(self):
+        source = self.root / 'probe.c'
+        source.write_text('int main(void) { return 0; }\n')
+        executable = self.root / 'probe'
+        subprocess.run(['/usr/bin/cc', '-arch', 'arm64', str(source), '-o', str(executable)],
+                       check=True, capture_output=True)
+        for name in ('nelomai-runtime', 'nelomai-unix-service', 'amneziawg-go', 'wireguard-go'):
+            self.put(name, executable.read_bytes(), 0o755)
+        (self.payload / 'resolvconf').unlink()
+        self.put('licenses/WIREGUARD-GO-LICENSE.txt', b'fixture attribution')
+
+        staged = self.stage_target('macos', 'aarch64')
+        runtime = staged / 'runtime/engines/latest/0.5.0'
+        dispatcher = staged / 'dispatcher/1/nelomai-unix-service'
+        self.assertEqual(dispatcher.read_bytes(), (runtime / 'nelomai-unix-service').read_bytes())
+        for path in (dispatcher, runtime / 'Nelomai.app'):
+            subprocess.run(['/usr/bin/codesign', '--verify', '--strict', str(path)],
+                           check=True, capture_output=True)
+
+    def test_unsupported_desktop_architecture_is_rejected_before_output(self):
+        builder = module('package-linux-test')
+        for platform, architecture in (('windows', 'aarch64'), ('macos', 'x86_64'),
+                                       ('linux', 'aarch64'), ('android', 'aarch64')):
+            with self.subTest(platform=platform, architecture=architecture):
+                with self.assertRaisesRegex(ValueError, 'unsupported desktop test target'):
+                    builder.stage(self.root / 'draft', self.root / 'staged', SOURCE,
+                                  self.keyfile, self.public, platform=platform, architecture=architecture)
+                self.assertFalse((self.root / 'staged').exists())
+
+    def test_cli_validates_the_desktop_target_before_creating_work(self):
+        work = self.root / 'work'
+        result = self.command('package-linux-test', '--source-sha', SOURCE,
+            '--draft', self.root / 'draft', '--output', self.root / 'output', '--work', work,
+            '--private-key', self.keyfile, '--public-key', self.public,
+            '--platform', 'macos', '--architecture', 'x86_64')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('unsupported desktop test target', result.stderr)
+        self.assertFalse(work.exists())

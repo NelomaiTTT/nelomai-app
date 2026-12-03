@@ -1,0 +1,99 @@
+name: Desktop branch build
+
+on:
+  push:
+    branches: [Future/desktop-killswitch-0.5.x]
+    paths:
+      - .github/workflows/desktop-branch-build.yml
+      - scripts/package-linux-test.py
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  package:
+    if: github.repository == 'NelomaiTTT/nelomai-app' && github.ref == 'refs/heads/Future/desktop-killswitch-0.5.x'
+    name: ${{ matrix.label }} test package
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows
+            platform: windows
+            arch: x86_64
+            target: x86_64-pc-windows-msvc
+            runner: windows-latest
+          - label: macOS
+            platform: macos
+            arch: aarch64
+            target: aarch64-apple-darwin
+            runner: macos-15
+          - label: Linux
+            platform: linux
+            arch: x86_64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+    env:
+      SOURCE_SHA: ${{ github.sha }}
+      PLATFORM: ${{ matrix.platform }}
+      ARCHITECTURE: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          submodules: recursive
+          persist-credentials: false
+      - name: Verify the selected checkout
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain --untracked-files=all --ignore-submodules=none)"
+      - uses: ./.github/actions/release-native-host
+        with:
+          node24: 'true'
+          platform: ${{ matrix.platform }}
+          target: ${{ matrix.target }}
+      - name: Verify the build-only source and version
+        run: |
+          set -euo pipefail
+          version="$(python scripts/set-release-version.py --check)"
+          python scripts/release-candidate-gates.py source --source-sha "$SOURCE_SHA" --version "$version" --mode build_only
+      - name: Install the Linux AppImage opener
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y xdg-utils
+      - name: Expose the Windows installer extractor
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command 7z -ErrorAction SilentlyContinue)) {
+            $directory = Join-Path $env:ProgramFiles '7-Zip'
+            Add-Content -LiteralPath $env:GITHUB_PATH -Value $directory
+          }
+      - name: Build native runtime with test trust
+        run: |
+          set -euo pipefail
+          python scripts/prepare-release-trust.py --mode build_only --public-key "$RUNNER_TEMP/desktop-test-public.raw"
+          python scripts/build-release-platform.py --mode build_only --source-sha "$SOURCE_SHA" \
+            --platform "$PLATFORM" --architecture "$ARCHITECTURE" --public-key "$RUNNER_TEMP/desktop-test-public.raw" \
+            --output "$RUNNER_TEMP/desktop-draft" --work "$RUNNER_TEMP/desktop-build"
+      - name: Package and verify re-extracted contents
+        run: |
+          set -euo pipefail
+          python scripts/prepare-release-trust.py --mode build_only --phase signing \
+            --public-key "$RUNNER_TEMP/desktop-package-public.raw" --private-key "$RUNNER_TEMP/desktop-test-private.raw"
+          python scripts/package-linux-test.py --source-sha "$SOURCE_SHA" --platform "$PLATFORM" --architecture "$ARCHITECTURE" \
+            --draft "$RUNNER_TEMP/desktop-draft" --output "$RUNNER_TEMP/desktop-package" --work "$RUNNER_TEMP/desktop-package-work" \
+            --public-key "$RUNNER_TEMP/desktop-package-public.raw" --private-key "$RUNNER_TEMP/desktop-test-private.raw"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-test-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/desktop-package/
+          if-no-files-found: error
+          retention-days: 14
