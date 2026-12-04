@@ -77,6 +77,7 @@ jobs:
             Add-Content -LiteralPath $env:GITHUB_PATH -Value $directory
           }
       - name: Build native runtime with test trust
+        if: runner.os != 'Windows'
         run: |
           set -euo pipefail
           python scripts/prepare-release-trust.py --mode build_only --public-key "$RUNNER_TEMP/desktop-test-public.raw"
@@ -84,6 +85,7 @@ jobs:
             --platform "$PLATFORM" --architecture "$ARCHITECTURE" --public-key "$RUNNER_TEMP/desktop-test-public.raw" \
             --output "$RUNNER_TEMP/desktop-draft" --work "$RUNNER_TEMP/desktop-build"
       - name: Package and verify re-extracted contents
+        if: runner.os != 'Windows'
         run: |
           set -euo pipefail
           python scripts/prepare-release-trust.py --mode build_only --phase signing \
@@ -91,6 +93,25 @@ jobs:
           python scripts/package-linux-test.py --source-sha "$SOURCE_SHA" --platform "$PLATFORM" --architecture "$ARCHITECTURE" \
             --draft "$RUNNER_TEMP/desktop-draft" --output "$RUNNER_TEMP/desktop-package" --work "$RUNNER_TEMP/desktop-package-work" \
             --public-key "$RUNNER_TEMP/desktop-package-public.raw" --private-key "$RUNNER_TEMP/desktop-test-private.raw"
+      - name: Build Windows runtime with test trust
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python scripts/prepare-release-trust.py --mode build_only --public-key "$env:RUNNER_TEMP/desktop-test-public.raw"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/build-release-platform.py --mode build_only --source-sha "$env:SOURCE_SHA" `
+            --platform "$env:PLATFORM" --architecture "$env:ARCHITECTURE" --public-key "$env:RUNNER_TEMP/desktop-test-public.raw" `
+            --output "$env:RUNNER_TEMP/desktop-draft" --work "$env:RUNNER_TEMP/desktop-build"
+      - name: Package and verify the Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python scripts/prepare-release-trust.py --mode build_only --phase signing `
+            --public-key "$env:RUNNER_TEMP/desktop-package-public.raw" --private-key "$env:RUNNER_TEMP/desktop-test-private.raw"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/package-linux-test.py --source-sha "$env:SOURCE_SHA" --platform "$env:PLATFORM" --architecture "$env:ARCHITECTURE" `
+            --draft "$env:RUNNER_TEMP/desktop-draft" --output "$env:RUNNER_TEMP/desktop-package" --work "$env:RUNNER_TEMP/desktop-package-work" `
+            --public-key "$env:RUNNER_TEMP/desktop-package-public.raw" --private-key "$env:RUNNER_TEMP/desktop-test-private.raw"
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-test-${{ matrix.platform }}-${{ matrix.arch }}-${{ github.sha }}
