@@ -78,6 +78,10 @@ impl PrivateFile {
 }
 pub(crate) trait PrivateRecords {
     fn read(&mut self, file: PrivateFile) -> std::io::Result<Option<Vec<u8>>>;
+    #[cfg(windows)]
+    fn remove_worker(&mut self, _expected: &[u8]) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
     fn compare_exchange(
         &mut self,
         file: PrivateFile,
@@ -1297,7 +1301,7 @@ mod native {
             Ok(read)
         }
         fn read_file(path: &Path, limit: usize, share: u32) -> Result<Option<ReadFile>> {
-            let mut file = match open(
+            let file = match open(
                 path,
                 GENERIC_READ | READ_CONTROL,
                 share,
@@ -1309,6 +1313,9 @@ mod native {
                 Err(ERROR_FILE_NOT_FOUND) => return Ok(None),
                 Err(_) => return Err(OwnerError::Native),
             };
+            Self::read_handle(file, limit).map(Some)
+        }
+        fn read_handle(mut file: File, limit: usize) -> Result<ReadFile> {
             let before = stamp(&file, false, limit)?;
             let security = acl(&file, Protection::File)?;
             let bytes = bounded_read(&mut file, limit)?;
@@ -1322,7 +1329,7 @@ mod native {
                 acl: security,
             };
             read.verify(limit)?;
-            Ok(Some(read))
+            Ok(read)
         }
         fn temporary(&self, slot: TunnelSlot) -> Result<(PathBuf, File)> {
             static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1561,6 +1568,45 @@ mod native {
             )
             .map(|value| value.map(|r| r.bytes.to_vec()))
             .map_err(|_| std::io::Error::other("protected_session_file_failed"))
+        }
+        fn remove_worker(&mut self, expected: &[u8]) -> std::io::Result<()> {
+            (|| -> Result<()> {
+                let key = PrivateFile::Worker;
+                let path = self.0.root.join(key.name());
+                self.0.verify_directories()?;
+                let file = open(
+                    &path,
+                    GENERIC_READ | READ_CONTROL | DELETE,
+                    FILE_SHARE_READ,
+                    OPEN_EXISTING,
+                    false,
+                    None,
+                )
+                .map_err(|_| OwnerError::Native)?;
+                let record = MemberFiles::read_handle(file, key.limit())?;
+                if record.bytes.as_slice() != expected {
+                    return Err(OwnerError::Conflict);
+                }
+                self.0.verify_directories()?;
+                let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+                if unsafe {
+                    SetFileInformationByHandle(
+                        record.file.as_raw_handle(),
+                        FileDispositionInfo,
+                        (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                        size_of::<FILE_DISPOSITION_INFO>() as u32,
+                    )
+                } == 0
+                {
+                    return Err(OwnerError::Native);
+                }
+                drop(record);
+                if self.0.read(&path, key.limit(), FILE_SHARE_READ)?.is_some() {
+                    return Err(OwnerError::Conflict);
+                }
+                Ok(())
+            })()
+            .map_err(|_| std::io::Error::other("protected_worker_retirement_failed"))
         }
         fn compare_exchange(
             &mut self,

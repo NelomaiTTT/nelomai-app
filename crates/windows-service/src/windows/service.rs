@@ -289,8 +289,9 @@ fn serve_manager(
     use nelomai_contracts::dispatcher as d;
     let installation = d::Installation::production(&super::install::installation_directory()?)
         .map_err(|_| ServiceError::UnauthorizedClient)?;
-    let dispatcher =
-        d::ProcessDispatcher::new(installation).map_err(|_| ServiceError::UnauthorizedClient)?;
+    let dispatcher = d::ProcessDispatcher::new(installation)
+        .map_err(|_| ServiceError::UnauthorizedClient)?
+        .with_cold_start_preflight(super::member_session::prepare_worker_for_slot);
     let broker = dispatcher.layout.broker.clone();
     let policy = crate::ClientPolicy {
         owner_sid: broker.owner.clone(),

@@ -121,6 +121,22 @@ impl<C: MacNetworkCommands> NetworkSystem for MacNetwork<C> {
         Ok(())
     }
 
+    fn verify_retained_route(&mut self, route: &RouteValue) -> io::Result<bool> {
+        if !matches!(route.scope, RouteScope::Global | RouteScope::Member(_)) {
+            return Err(invalid());
+        }
+        // The OS owns retained physical routes, including IPv6 autoconf rows.
+        // Verify their live identity while keeping the write receipts strict.
+        let rows = self.commands.read_routes(
+            route.destination.addr().is_ipv4(),
+            &[(route.destination, route.scope)],
+        )?;
+        let [observed] = rows.as_slice() else {
+            return Err(invalid());
+        };
+        Ok(observed.as_ref() == Some(route))
+    }
+
     fn read(&mut self, key: &ResourceKey) -> io::Result<Option<NetworkValue>> {
         if matches!(
             key,

@@ -2599,6 +2599,30 @@ pub(super) fn verify_stopped_worker_ownership() -> io::Result<()> {
 }
 
 #[cfg(windows)]
+pub(super) fn prepare_worker_for_slot(slot: RuntimeSlot) -> io::Result<()> {
+    let mut store = super::member_files::MemberFiles::new().map_err(|_| failed())?;
+    store.transaction(|files| {
+        let Some(bytes) = files.read(PrivateFile::Worker)? else {
+            return Ok(());
+        };
+        let record: super::member_worker::Record =
+            serde_json::from_slice(&bytes).map_err(|_| failed())?;
+        if record.scope.runtime == slot {
+            return Ok(());
+        }
+        // The archived engine expects its own slot in this global file.
+        // Its predecessor's permanent completion marker remains authoritative.
+        verify_stopped_worker_records(files)?;
+        let mut observer = super::member_worker_guard::Guard::open(
+            crate::member_worker_guard::Model::empty(record.scope),
+        )
+        .map_err(|_| failed())?;
+        observer.close(false, None).map_err(|_| failed())?;
+        files.remove_worker(&bytes)
+    })
+}
+
+#[cfg(windows)]
 fn verify_stopped_worker_records(files: &mut dyn PrivateRecords) -> io::Result<()> {
     let (_, index) = load_index(files)?;
     if index.active.is_some() {

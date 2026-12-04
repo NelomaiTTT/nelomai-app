@@ -3341,6 +3341,9 @@ fn worker_factory_repeats_stop_after_initial_interface_checkpoint_failure() {
 // Run in the SYSTEM factory harness after the legacy A/B/C child exits. The
 // full Stop latency requirement follows the factory shipped by run_engine_mode.
 pub(in crate::windows) fn check_hot_pair_stop_budget() {
+    use super::member_files::{MemberFiles, PrivateFile, SessionFileIo};
+    use super::member_session::prepare_worker_for_slot;
+
     let fixture = Fixture::new_worker_modules().expect("signed private worker runtime fixture");
     let mut actor = CompositeBackend::new(
         RuntimeSlot::Latest,
@@ -3412,6 +3415,7 @@ pub(in crate::windows) fn check_hot_pair_stop_budget() {
     assert_eq!(record.scope, scope);
     let interface = record.interface.expect("original worker MIB identity");
     assert!(!super::member_worker::absent(record.requested_guid, Some(interface)).unwrap());
+    assert!(prepare_worker_for_slot(RuntimeSlot::Stable).is_err());
 
     let stop = || Command::Stop {
         scope: scope.clone(),
@@ -3439,6 +3443,27 @@ pub(in crate::windows) fn check_hot_pair_stop_budget() {
         elapsed <= Duration::from_secs(5),
         "actual worker A+B full Stop exceeded five seconds: {elapsed:?}"
     );
+
+    drop(actor);
+    let read = || {
+        MemberFiles::new()
+            .unwrap()
+            .transaction(|files| {
+                Ok((
+                    files.read(PrivateFile::Worker)?,
+                    files.read(PrivateFile::Index)?,
+                    files.read(terminal_marker(&scope))?,
+                ))
+            })
+            .unwrap()
+    };
+    let (terminal, index, marker) = read();
+    assert!(terminal.is_some() && marker.is_some());
+    prepare_worker_for_slot(RuntimeSlot::Latest).unwrap();
+    assert_eq!(read(), (terminal, index.clone(), marker.clone()));
+    prepare_worker_for_slot(RuntimeSlot::Stable).unwrap();
+    prepare_worker_for_slot(RuntimeSlot::Stable).unwrap();
+    assert_eq!(read(), (None, index, marker));
 }
 
 #[test]

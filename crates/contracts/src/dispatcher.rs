@@ -1459,6 +1459,8 @@ pub struct ProcessDispatcher {
     channel_failed: bool,
     stop_pending: bool,
     supports_idle_tick: bool,
+    #[cfg(windows)]
+    cold_start_preflight: Option<fn(RuntimeSlot) -> io::Result<()>>,
     broker_authorization: BrokerAuthorizationCache,
 }
 
@@ -1496,8 +1498,15 @@ impl ProcessDispatcher {
             channel_failed: false,
             stop_pending: false,
             supports_idle_tick: false,
+            #[cfg(windows)]
+            cold_start_preflight: None,
             broker_authorization: BrokerAuthorizationCache::default(),
         })
+    }
+    #[cfg(windows)]
+    pub fn with_cold_start_preflight(mut self, check: fn(RuntimeSlot) -> io::Result<()>) -> Self {
+        self.cold_start_preflight = Some(check);
+        self
     }
     pub fn authorize_broker(
         &mut self,
@@ -1621,6 +1630,13 @@ impl ProcessDispatcher {
         self.supports_idle_tick = false;
         let verified = self.installation.load_slot(self.layout.identity.slot)?;
         verified.authorize(&self.layout.identity)?;
+        #[cfg(windows)]
+        if let Some(check) = self.cold_start_preflight {
+            // Prove the previous engine is gone. Release its lifetime lease
+            // before spawn so the verified successor can acquire it for READY.
+            let _lease = MutationGuard::at(&self.installation.root.join("engine-owner.lock"))?;
+            check(verified.identity.slot)?;
+        }
         let marker = self.installation.root.join(ACTIVE_ENGINE_NAME);
         let created_marker = !marker.try_exists()?;
         if created_marker {

@@ -141,6 +141,90 @@ fn lan_proof_reads_native_ipv6_masks_and_preserves_opaque_gateways() {
 }
 
 #[test]
+fn retained_ipv6_lan_route_does_not_need_an_owned_route_receipt() {
+    use super::super::{MacNetwork, MacNetworkCommands};
+    use nelomai_client_tunnel::redundancy::network::{NetworkSystem, ResourceKey};
+
+    struct PhysicalRoutes(Vec<u8>);
+
+    impl MacNetworkCommands for PhysicalRoutes {
+        fn run(&mut self, _: &str, _: &[String]) -> io::Result<String> {
+            unreachable!("retained route verification must only read the native route dump")
+        }
+
+        fn interface_name(&self, _: u32) -> io::Result<String> {
+            unreachable!()
+        }
+
+        fn interface_index(&self, _: &str) -> io::Result<u32> {
+            unreachable!()
+        }
+
+        fn read_routes(
+            &mut self,
+            ipv4: bool,
+            keys: &[(IpNet, RouteScope)],
+        ) -> io::Result<Vec<Option<RouteValue>>> {
+            assert!(!ipv4);
+            find_routes(&self.0, keys)
+        }
+
+        fn read_route_receipts(
+            &mut self,
+            ipv4: bool,
+            keys: &[(IpNet, RouteScope)],
+        ) -> io::Result<Vec<RouteReceipt>> {
+            assert!(!ipv4);
+            find_route_receipts(&self.0, keys)
+        }
+    }
+
+    let link = [8, libc::AF_LINK as u8, 8, 0, 0, 0, 0, 0];
+    let mut mask = vec![16, 0, 0, 0, 0, 0, 0, 0];
+    mask.extend_from_slice(&[255; 8]);
+    // macOS adds this connected row with the interface's IPv6 address.
+    let dump = route_row(
+        "fd42:23:abcd:9876::",
+        libc::RTF_UP | libc::RTF_CLONING,
+        &link,
+        Some(&mask),
+    );
+    let route = RouteValue {
+        destination: "fd42:23:abcd:9876::/64".parse().unwrap(),
+        scope: RouteScope::Global,
+        interface: 8,
+        gateway: None,
+        metric: 0,
+    };
+    let mut network = MacNetwork {
+        commands: PhysicalRoutes(dump),
+    };
+    assert!(network.verify_retained_route(&route).unwrap());
+
+    let mut moved = route.clone();
+    moved.interface += 1;
+    assert!(!network.verify_retained_route(&moved).unwrap());
+    let mut redirected = route.clone();
+    redirected.gateway = Some("fd42:23:abcd:9876::1".parse().unwrap());
+    assert!(!network.verify_retained_route(&redirected).unwrap());
+    let mut scoped = route.clone();
+    scoped.scope = RouteScope::Member(route.interface);
+    assert!(!network.verify_retained_route(&scoped).unwrap());
+
+    let owned_key = ResourceKey::Route(route.destination, route.scope);
+    assert_eq!(
+        network.read(&owned_key).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        check_delete_owner(&network.commands.0, &route)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+}
+
+#[test]
 fn non_cidr_kernel_route_does_not_block_exact_lookup() {
     let link = [8, libc::AF_LINK as u8, 8, 0, 0, 0, 0, 0];
     let foreign_mask = [7, 0, 0, 0, 255, 255, 253];

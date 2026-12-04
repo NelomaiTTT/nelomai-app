@@ -504,6 +504,7 @@ fn recover_stale_engine(
                 execution.clone(),
             )?
             .into_worker_factory();
+            super::member_session::prepare_worker_for_slot(layout.identity.slot)?;
             pair.recover(layout.identity.slot)
                 .map_err(|_| d::blocked())?;
             cleanup_legacy_services(&engine).map_err(|_| d::blocked())?;

@@ -5,6 +5,7 @@ use crate::{
     runtime::{NativeControl, NativeExitReason, NativeReply, RuntimeAction, TraySnapshot},
     PANEL_BASE,
 };
+use nelomai_client_api::RuntimeTarget;
 #[cfg(target_os = "macos")]
 use nelomai_client_container::desktop::{NATIVE_STALL_REBIND, NATIVE_WAKE_MUTATION};
 #[cfg(not(target_os = "macos"))]
@@ -212,6 +213,7 @@ impl NativeStop {
         guard: WakeDispatchGuard,
         start_blocked: impl FnOnce() -> io::Result<bool>,
         killswitch_capability: &OnceLock<bool>,
+        target: &RuntimeTarget,
     ) -> io::Result<Vec<u8>> {
         let mut operation = match self.runtime_operation().await {
             Ok(operation) => operation,
@@ -226,12 +228,21 @@ impl NativeStop {
                 request,
                 guard,
                 start_blocked()?,
-                killswitch_preference_enabled(self.killswitch_preference.as_deref()),
-                killswitch_capability,
+                KillSwitchAdmission {
+                    enabled: killswitch_preference_enabled(self.killswitch_preference.as_deref()),
+                    capability: killswitch_capability,
+                    target,
+                },
             )
             .await
     }
 }
+struct KillSwitchAdmission<'a> {
+    enabled: io::Result<bool>,
+    capability: &'a OnceLock<bool>,
+    target: &'a RuntimeTarget,
+}
+
 #[derive(Default)]
 struct NativeOperationState {
     replacement: Option<(nelomai_client_container::UpdateStopProof, bool)>,
@@ -260,10 +271,14 @@ impl NativeOperationState {
     async fn start_killswitch_refusal(
         &mut self,
         request: &Request,
-        enabled: io::Result<bool>,
-        capability: &OnceLock<bool>,
+        check: KillSwitchAdmission<'_>,
         transport: &impl ServiceTransport,
     ) -> io::Result<Option<NativeEngineResponse>> {
+        let KillSwitchAdmission {
+            enabled,
+            capability,
+            target,
+        } = check;
         if !native_tunnel_start(request) || !enabled? {
             return Ok(None);
         }
@@ -275,10 +290,17 @@ impl NativeOperationState {
                 if response.protocol_version == request.protocol_version() && !response.ok {
                     return Ok(Some(response));
                 }
-                record_killswitch_capability(capability, &response);
+                record_killswitch_capability(capability, &response, target);
             }
         }
-        if capability.get() == Some(&true) {
+        // The user confirmed the switch before this signed stable runtime
+        // became active. Its 0.5.0 engine predates desktop Kill Switch.
+        if capability.get() == Some(&true)
+            || (capability.get() == Some(&false)
+                && target.runtime_slot == nelomai_contracts::RuntimeSlot::Stable
+                && target.runtime_version == "0.5.0"
+                && target.runtime_contract_version == 1)
+        {
             return Ok(None);
         }
         Ok(Some(NativeEngineResponse::failure(
@@ -330,8 +352,7 @@ impl NativeOperationState {
         request: Request,
         guard: WakeDispatchGuard,
         start_blocked: bool,
-        killswitch_enabled: io::Result<bool>,
-        killswitch_capability: &OnceLock<bool>,
+        killswitch_admission: KillSwitchAdmission<'_>,
     ) -> io::Result<Vec<u8>> {
         self.check_request()?;
         if !guard.is_current() {
@@ -339,12 +360,7 @@ impl NativeOperationState {
         }
         self.check_start(start_blocked)?;
         let refusal = self
-            .start_killswitch_refusal(
-                &request,
-                killswitch_enabled,
-                killswitch_capability,
-                transport,
-            )
+            .start_killswitch_refusal(&request, killswitch_admission, transport)
             .await?;
         if !guard.is_current() {
             return wake_dispatch_deferred();
@@ -648,14 +664,9 @@ impl LocalAuthStop for NativeStop {
 #[async_trait::async_trait]
 impl RuntimeForceStop for NativeStop {
     async fn force_stop(&self, _: &str) -> Result<(), BrokerError> {
-        self.exit_owner
-            .stop_for_transition(&self.child, async {
-                self.stop_local_for_transition()
-                    .await
-                    .map_err(|_| io::Error::other("helper stop receipt unavailable"))
-            })
-            .await
-            .map_err(|_| BrokerError::RecoveryRequired)
+        // The switch journal fences native mutations. Stop the helper here
+        // and keep the runtime available to report the result and request Restart.
+        self.stop_local_for_transition().await
     }
 }
 
@@ -1548,7 +1559,7 @@ async fn engine_stall_rebind(
         .exchange_stall_rebind(
             state.stop.tunnel.transport(),
             guard,
-            native_start_blocked(state)?,
+            native_start_blocked(state, false)?,
         )
         .await
 }
@@ -1581,18 +1592,21 @@ async fn engine_wake_mutation(
         .exchange_wake_mutation(
             request,
             guard,
-            || native_start_blocked(state),
+            || native_start_blocked(state, false),
             &state.killswitch_capability,
+            state.host.native_target(),
         )
         .await
 }
 
-fn native_start_blocked(state: &CommonState) -> io::Result<bool> {
+fn native_start_blocked(state: &CommonState, version: bool) -> io::Result<bool> {
     Ok(state
         .host
         .native_start_blocked()
         .map_err(|_| io::Error::other("update state unavailable"))?
-        || (cfg!(any(windows, target_os = "linux"))
+        // A newly launched macOS runtime may need Version to release the
+        // guard during inherited Stop. It cannot start a tunnel via Version.
+        || (!(cfg!(target_os = "macos") && version)
             && state
                 .host
                 .runtime_switch_blocks_native_start()
@@ -1628,10 +1642,14 @@ fn native_tunnel_start(request: &Request) -> bool {
         || matches!(request, Request::Redundant { request, .. } if request.is_start())
 }
 
-fn record_killswitch_capability(capability: &OnceLock<bool>, response: &NativeEngineResponse) {
+fn record_killswitch_capability(
+    capability: &OnceLock<bool>,
+    response: &NativeEngineResponse,
+    target: &RuntimeTarget,
+) {
     if response.protocol_version == Request::version().protocol_version()
         && response.ok
-        && response.service_version.is_some()
+        && response.service_version.as_deref() == Some(target.runtime_version.as_str())
     {
         let _ = capability.set(response.desktop_killswitch_v1);
     }
@@ -1664,13 +1682,21 @@ async fn engine_exchange(state: &CommonState, body: &[u8]) -> io::Result<Vec<u8>
             Request::UpdateBlockedSplit { .. } | Request::UpdateLiveSplit { .. }
         )
     {
-        operation.check_start(native_start_blocked(state)?)?;
+        operation.check_start(native_start_blocked(state, version)?)?;
     }
     #[cfg(target_os = "macos")]
     operation.check_request()?;
     let transport = state.stop.tunnel.transport();
     if let Some(refusal) = operation
-        .start_killswitch_refusal(&request, enabled, &state.killswitch_capability, transport)
+        .start_killswitch_refusal(
+            &request,
+            KillSwitchAdmission {
+                enabled,
+                capability: &state.killswitch_capability,
+                target: state.host.native_target(),
+            },
+            transport,
+        )
         .await?
     {
         return serde_json::to_vec(&refusal).map_err(Into::into);
@@ -1699,7 +1725,11 @@ async fn engine_exchange(state: &CommonState, body: &[u8]) -> io::Result<Vec<u8>
     };
     if version {
         if let Ok(response) = serde_json::from_slice::<NativeEngineResponse>(&reply) {
-            record_killswitch_capability(&state.killswitch_capability, &response);
+            record_killswitch_capability(
+                &state.killswitch_capability,
+                &response,
+                state.host.native_target(),
+            );
         }
     }
     Ok(reply)
@@ -2422,6 +2452,18 @@ mod lifecycle_tests {
 
     use super::*;
 
+    fn desktop_target(
+        runtime_slot: nelomai_contracts::RuntimeSlot,
+        runtime_version: &str,
+    ) -> RuntimeTarget {
+        RuntimeTarget {
+            container_version: "0.5.1".into(),
+            runtime_version: runtime_version.into(),
+            runtime_contract_version: 1,
+            runtime_slot,
+        }
+    }
+
     #[tokio::test]
     async fn common_checks_cold_engine_capability_before_legacy_start() {
         use nelomai_client_tunnel::redundancy::{protocol::Command, SessionScope};
@@ -2479,6 +2521,7 @@ mod lifecycle_tests {
             queries: AtomicUsize::new(0),
         };
         transport.version.service_version = Some("0.3.11".into());
+        let legacy = desktop_target(nelomai_contracts::RuntimeSlot::Stable, "0.3.11");
         let capability = OnceLock::new();
         let mut operation = NativeOperationState {
             observed_helper_stop: true,
@@ -2491,8 +2534,11 @@ mod lifecycle_tests {
             let reply = operation
                 .start_killswitch_refusal(
                     request,
-                    killswitch_preference_enabled(Some(&path)),
-                    &capability,
+                    KillSwitchAdmission {
+                        enabled: killswitch_preference_enabled(Some(&path)),
+                        capability: &capability,
+                        target: &legacy,
+                    },
                     &transport,
                 )
                 .await
@@ -2509,7 +2555,15 @@ mod lifecycle_tests {
         assert!(!operation.observed_helper_stop);
 
         assert!(operation
-            .start_killswitch_refusal(&Request::stop(), Ok(true), &capability, &transport)
+            .start_killswitch_refusal(
+                &Request::stop(),
+                KillSwitchAdmission {
+                    enabled: Ok(true),
+                    capability: &capability,
+                    target: &legacy,
+                },
+                &transport,
+            )
             .await
             .unwrap()
             .is_none());
@@ -2517,8 +2571,11 @@ mod lifecycle_tests {
         assert!(operation
             .start_killswitch_refusal(
                 &ordinary_start,
-                killswitch_preference_enabled(Some(&path)),
-                &capability,
+                KillSwitchAdmission {
+                    enabled: killswitch_preference_enabled(Some(&path)),
+                    capability: &capability,
+                    target: &legacy,
+                },
                 &transport,
             )
             .await
@@ -2529,12 +2586,91 @@ mod lifecycle_tests {
         transport.version.desktop_killswitch_v1 = true;
         let capability = OnceLock::new();
         assert!(operation
-            .start_killswitch_refusal(&ordinary_start, Ok(true), &capability, &transport)
+            .start_killswitch_refusal(
+                &ordinary_start,
+                KillSwitchAdmission {
+                    enabled: Ok(true),
+                    capability: &capability,
+                    target: &legacy,
+                },
+                &transport,
+            )
             .await
             .unwrap()
             .is_none());
         assert_eq!(capability.get(), Some(&true));
         assert_eq!(transport.queries.load(Ordering::SeqCst), 2);
+
+        transport.version.service_version = Some("0.5.0".into());
+        transport.version.desktop_killswitch_v1 = false;
+        std::fs::write(&path, br#"{"enabled":true,"disclosed":true}"#).unwrap();
+        let stable = desktop_target(nelomai_contracts::RuntimeSlot::Stable, "0.5.0");
+        let capability = OnceLock::new();
+        for request in [&ordinary_start, &pair_start] {
+            assert!(operation
+                .start_killswitch_refusal(
+                    request,
+                    KillSwitchAdmission {
+                        enabled: killswitch_preference_enabled(Some(&path)),
+                        capability: &capability,
+                        target: &stable,
+                    },
+                    &transport,
+                )
+                .await
+                .unwrap()
+                .is_none());
+        }
+        assert_eq!(capability.get(), Some(&false));
+        assert_eq!(transport.queries.load(Ordering::SeqCst), 3);
+        assert!(killswitch_preference_enabled(Some(&path)).unwrap());
+
+        for (target, version, cached) in [
+            (
+                desktop_target(nelomai_contracts::RuntimeSlot::Latest, "0.5.1"),
+                "0.5.1",
+                Some(&false),
+            ),
+            (stable.clone(), "0.4.6", None),
+        ] {
+            transport.version.service_version = Some(version.into());
+            let capability = OnceLock::new();
+            let reply = operation
+                .start_killswitch_refusal(
+                    &pair_start,
+                    KillSwitchAdmission {
+                        enabled: killswitch_preference_enabled(Some(&path)),
+                        capability: &capability,
+                        target: &target,
+                    },
+                    &transport,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(capability.get(), cached);
+            assert_eq!(
+                reply.error_code.as_deref(),
+                Some("desktop_killswitch_unavailable")
+            );
+        }
+        transport.version = NativeEngineResponse::failure("service_unavailable");
+        let capability = OnceLock::new();
+        let reply = operation
+            .start_killswitch_refusal(
+                &ordinary_start,
+                KillSwitchAdmission {
+                    enabled: Ok(true),
+                    capability: &capability,
+                    target: &stable,
+                },
+                &transport,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.error_code.as_deref(), Some("service_unavailable"));
+        assert!(capability.get().is_none());
     }
 
     #[cfg(target_os = "macos")]
@@ -2687,6 +2823,25 @@ mod lifecycle_tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn failed_transition_fallback_preserves_runtime_exit_ownership() {
+        let operation = Arc::new(tokio::sync::Mutex::new(NativeOperationState {
+            exit_requested: true,
+            ..Default::default()
+        }));
+        let stop = stop_fixture(Arc::clone(&operation));
+        assert!(matches!(
+            stop.force_stop("switch-operation").await,
+            Err(BrokerError::RecoveryRequired)
+        ));
+        assert!(!operation.lock().await.observed_helper_stop);
+        assert!(
+            stop.exit_owner.finish_on_native_eof(),
+            "a failed local Stop must not consume the runtime's EOF handler"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn common_stall_rebind_uses_guarded_transport_after_native_fences() {
         use nelomai_unix_service::{Response, ServiceError};
         use std::{
@@ -2786,6 +2941,13 @@ mod lifecycle_tests {
         }
 
         let transport = Transport::default();
+        let target = desktop_target(nelomai_contracts::RuntimeSlot::Latest, "0.5.1");
+        let capability = OnceLock::new();
+        let disabled = || KillSwitchAdmission {
+            enabled: Ok(false),
+            capability: &capability,
+            target: &target,
+        };
         let mut operation = NativeOperationState {
             observed_helper_stop: true,
             ..Default::default()
@@ -2796,8 +2958,7 @@ mod lifecycle_tests {
                 Request::start(String::new()),
                 WakeDispatchGuard::new(None, || true),
                 true,
-                Ok(false),
-                &OnceLock::new(),
+                disabled(),
             )
             .await;
         assert!(error.is_err());
@@ -2807,8 +2968,7 @@ mod lifecycle_tests {
                 Request::start(String::new()),
                 WakeDispatchGuard::new(None, || false),
                 false,
-                Ok(false),
-                &OnceLock::new(),
+                disabled(),
             )
             .await
             .unwrap();
@@ -2823,8 +2983,11 @@ mod lifecycle_tests {
                 Request::start(String::new()),
                 WakeDispatchGuard::new(None, || true),
                 false,
-                Ok(true),
-                &OnceLock::from(false),
+                KillSwitchAdmission {
+                    enabled: Ok(true),
+                    capability: &OnceLock::from(false),
+                    target: &target,
+                },
             )
             .await
             .unwrap();
@@ -2848,8 +3011,7 @@ mod lifecycle_tests {
                     request,
                     WakeDispatchGuard::new(None, || true),
                     start_blocked,
-                    Ok(false),
-                    &OnceLock::new(),
+                    disabled(),
                 )
                 .await;
             assert_eq!(result.is_err(), start_blocked);
@@ -2861,8 +3023,7 @@ mod lifecycle_tests {
                 Request::start(String::new()),
                 WakeDispatchGuard::new(None, || true),
                 false,
-                Ok(false),
-                &OnceLock::new(),
+                disabled(),
             )
             .await
             .unwrap();
@@ -2883,6 +3044,7 @@ mod lifecycle_tests {
                 WakeDispatchGuard::new(None, || true),
                 || panic!("start must not pass a held native-operation gate"),
                 &OnceLock::new(),
+                &desktop_target(nelomai_contracts::RuntimeSlot::Latest, "0.5.1"),
             )
             .await
             .unwrap();
