@@ -1118,6 +1118,11 @@ struct AddressEditEpochs {
     start: crate::StartCancellationEpoch,
 }
 
+fn can_apply_local_split_policy(phase: Phase, retained_protection: bool) -> bool {
+    phase == Phase::Connected
+        || (retained_protection && matches!(phase, Phase::Stopping | Phase::Connecting))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum ConnectedPolicyApplyOutcome {
     PreparationFailed(String),
@@ -1486,6 +1491,7 @@ where
             .stop_for_local_restart(
                 &connection,
                 cancel_epoch,
+                false,
                 allowed,
                 #[cfg(target_os = "macos")]
                 wake_scope,
@@ -1980,6 +1986,7 @@ where
             .stop_for_local_restart(
                 &connection,
                 cancel_epoch,
+                false,
                 allowed,
                 #[cfg(target_os = "macos")]
                 wake_scope,
@@ -2646,13 +2653,14 @@ where
         &self,
         connection: &Connection,
         epoch: StartCancellationEpoch,
+        retained_protection: bool,
         allowed: &(impl Fn() -> bool + Sync),
         #[cfg(target_os = "macos")] wake_scope: Option<&MacosStartWake>,
     ) -> Result<Option<Result<(), nelomai_client_tunnel::TunnelError>>, CoreError> {
         let state = self.state.lock().await;
         let mut running = self.split_tunnel_options.lock().await;
         self.ensure_start_not_cancelled(epoch)?;
-        if state.phase != Phase::Connected
+        if !can_apply_local_split_policy(state.phase, retained_protection)
             || !state
                 .connection
                 .as_ref()
@@ -2793,11 +2801,12 @@ where
         &self,
         connection: &Connection,
         cancel_epoch: crate::StartCancellationEpoch,
+        retained_protection: bool,
     ) -> Result<(), CoreError> {
         let state = self.state.lock().await;
         let mut running = self.split_tunnel_options.lock().await;
         self.ensure_start_not_cancelled(cancel_epoch)?;
-        if state.phase != Phase::Connected
+        if !can_apply_local_split_policy(state.phase, retained_protection)
             || !state
                 .connection
                 .as_ref()
@@ -3838,7 +3847,8 @@ where
             // Explicit Save must check the live plan even when the cache and
             // working hash agree: both can predate a native background Start.
             || self.state.lock().await.phase == Phase::Connected
-            || self.killswitch_requested();
+            || self.killswitch_requested()
+            || self.tunnel.retains_protection().await?;
         let outcome = if needs_apply {
             // Settings preflight compares cached domain addresses. Refreshing
             // them here could introduce an unconfirmed route replacement.
@@ -3862,6 +3872,11 @@ where
         self.split_tunnel_store
             .save(&state)
             .map_err(|_| CoreError::Storage)?;
+        if matches!(outcome, ConnectedPolicyApplyOutcome::PreparationFailed(_))
+            && self.tunnel.capabilities().await?.platform == TunnelPlatform::Android
+        {
+            return Err(CoreError::SplitTunnel("split_tunnel_apply_failed".into()));
+        }
         if let Some(code) = outcome.error_code() {
             return Err(CoreError::SplitTunnel(code.to_string()));
         }
@@ -4314,9 +4329,10 @@ where
         if !allowed() {
             return Ok(ConnectedPolicyApplyOutcome::Deferred);
         }
+        let retained_protection = self.tunnel.retains_protection().await?;
         let current = {
             let current_state = self.state.lock().await;
-            (current_state.phase == Phase::Connected)
+            can_apply_local_split_policy(current_state.phase, retained_protection)
                 .then(|| current_state.connection.clone())
                 .flatten()
         };
@@ -4343,6 +4359,10 @@ where
             }
         }
         if current.is_none() {
+            // The retained interface still enforces the previous policy.
+            if retained_protection {
+                return Err(CoreError::SplitTunnel("split_tunnel_apply_busy".into()));
+            }
             return Ok(ConnectedPolicyApplyOutcome::Unchanged);
         }
         let stored = self.load_runtime()?;
@@ -4499,13 +4519,16 @@ where
         let connection_is_still_current = {
             let current_state = self.state.lock().await;
             self.ensure_start_not_cancelled(cancel_epoch)?;
-            current_state.phase == Phase::Connected
+            can_apply_local_split_policy(current_state.phase, retained_protection)
                 && current_state
                     .connection
                     .as_ref()
                     .is_some_and(|current| same_local_recovery_execution(current, &connection))
         };
         if !connection_is_still_current {
+            if retained_protection {
+                return Err(CoreError::SplitTunnel("split_tunnel_apply_busy".into()));
+            }
             return Ok(ConnectedPolicyApplyOutcome::Unchanged);
         }
         if !allowed() {
@@ -4596,7 +4619,7 @@ where
                 .await?;
                 return Ok(ConnectedPolicyApplyOutcome::ConfigurationUnavailable);
             };
-            self.retire_split_tunnel_confirmation(&connection, cancel_epoch)
+            self.retire_split_tunnel_confirmation(&connection, cancel_epoch, retained_protection)
                 .await?;
             let result = self
                 .tunnel
@@ -4617,6 +4640,7 @@ where
                     self.publish_owned_policy_state(
                         cancel_epoch,
                         &connection,
+                        retained_protection,
                         Phase::Connected,
                         Some(RunningSplitTunnelOptions::confirmed(
                             new_options.clone(),
@@ -4650,6 +4674,7 @@ where
                     self.publish_owned_policy_state(
                         cancel_epoch,
                         &connection,
+                        retained_protection,
                         Phase::Connected,
                         Some(RunningSplitTunnelOptions::default()),
                     )
@@ -4665,6 +4690,7 @@ where
                     self.publish_owned_policy_state(
                         cancel_epoch,
                         &connection,
+                        retained_protection,
                         Phase::Stopping,
                         Some(RunningSplitTunnelOptions::default()),
                     )
@@ -4690,8 +4716,14 @@ where
                         Ok(nelomai_client_tunnel::TunnelStatus::Starting) => Phase::Connecting,
                         _ => Phase::Stopping,
                     };
-                    self.publish_owned_policy_state(cancel_epoch, &connection, phase, None)
-                        .await?;
+                    self.publish_owned_policy_state(
+                        cancel_epoch,
+                        &connection,
+                        retained_protection,
+                        phase,
+                        None,
+                    )
+                    .await?;
                     // Equal policy hashes do not attest refreshed domain addresses
                     // or this native instance's options. Existing polling must see
                     // the desired policy as unconfirmed until a real apply succeeds.
@@ -4735,8 +4767,14 @@ where
                     } else {
                         Phase::Stopping
                     };
-                    self.publish_owned_policy_state(cancel_epoch, &connection, phase, None)
-                        .await?;
+                    self.publish_owned_policy_state(
+                        cancel_epoch,
+                        &connection,
+                        retained_protection,
+                        phase,
+                        None,
+                    )
+                    .await?;
                     mark_policy_failure(state, policy, now_unix);
                     (
                         ConnectedPolicyApplyOutcome::ApplyFailed,
@@ -4830,6 +4868,7 @@ where
             .stop_for_local_restart(
                 &connection,
                 cancel_epoch,
+                retained_protection,
                 allowed,
                 #[cfg(target_os = "macos")]
                 wake_scope,
@@ -5313,6 +5352,7 @@ where
         &self,
         cancel_epoch: crate::StartCancellationEpoch,
         connection: &Connection,
+        retained_protection: bool,
         phase: Phase,
         options: Option<RunningSplitTunnelOptions>,
     ) -> Result<(), CoreError> {
@@ -5320,7 +5360,8 @@ where
         let mut running = self.split_tunnel_options.lock().await;
         let mut detector = self.physical_network_change.lock().await;
         self.ensure_start_not_cancelled(cancel_epoch)?;
-        if !matches!(current.phase, Phase::Connected | Phase::Connecting)
+        if !(can_apply_local_split_policy(current.phase, retained_protection)
+            || current.phase == Phase::Connecting)
             || !current
                 .connection
                 .as_ref()

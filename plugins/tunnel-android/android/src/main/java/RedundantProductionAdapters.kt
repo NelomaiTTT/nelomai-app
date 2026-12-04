@@ -157,6 +157,9 @@ internal class ServiceRedundantConnectionNative(
     private val preparePolicy: ((ByteArray, AndroidTunnelOptions) -> PreparedRedundantConfiguration)? = null,
     private val equivalentPolicy: ((AndroidTunnelOptions, AndroidTunnelOptions) -> Boolean)? = null,
     private val closeTunFd: (Int) -> Unit = { ParcelFileDescriptor.adoptFd(it).close() },
+    private val onTunClosed: () -> Unit = {},
+    private val onTunReady: () -> Boolean = { true },
+    private val prepareLiveTunToggle: Boolean = false,
 ) : RedundantConnectionNative {
     private data class SlotRuntime(
         val leaseId: String,
@@ -198,6 +201,10 @@ internal class ServiceRedundantConnectionNative(
 
     private val gate = Any()
     private var session: NativeSession? = null
+    // Never hold this gate across JNI, DNS or configuration work.
+    private val tunReadinessGate = Any()
+    private var tunReadyForConfirmation = false
+    private var transportTunCopy: ParcelFileDescriptor? = null
     @Volatile private var closedForStop = false
     private val slots = mutableMapOf<RedundantSlot, SlotRuntime>()
     private var activeSlot: RedundantSlot? = null
@@ -206,6 +213,36 @@ internal class ServiceRedundantConnectionNative(
     private var standbyCheckStartedAtMs: Long? = null
     private var standbyCheckFirstProbeAtMs: Long? = null
     private val transportDiagnostics = RedundantTransportDiagnostics()
+
+    fun confirmTunReady(): Boolean = synchronized(tunReadinessGate) {
+        !closedForStop && tunReadyForConfirmation && onTunReady()
+    }
+
+    fun duplicateTun(): ParcelFileDescriptor? = synchronized(tunReadinessGate) {
+        if (closedForStop || !tunReadyForConfirmation) null else transportTunCopy?.dup()
+    }
+
+    private fun captureTransportTun(fd: Int) = synchronized(tunReadinessGate) {
+        if (prepareLiveTunToggle) {
+            check(transportTunCopy == null) { "Previous transport TUN still owned" }
+            transportTunCopy = ParcelFileDescriptor.fromFd(fd)
+        }
+    }
+
+    private fun closeTransportTun() = synchronized(tunReadinessGate) {
+        transportTunCopy?.let { copy ->
+            val descriptor = copy.fileDescriptor
+            copy.close()
+            check(!descriptor.valid()) { "Transport TUN close unconfirmed" }
+            transportTunCopy = null
+        }
+    }
+
+    private fun publishTunReadiness(available: Boolean) = synchronized(tunReadinessGate) {
+        val previous = tunReadyForConfirmation
+        tunReadyForConfirmation = available
+        previous
+    }
 
     private fun recordTransportLocked(phase: String) {
         val nativeSession = session ?: return
@@ -250,7 +287,9 @@ internal class ServiceRedundantConnectionNative(
                         runCatching { closeTunFd(tunFd) }
                         return@synchronized false
                     }
-                    backend.start(tunFd, slot.index, prepared.userspace)?.also { session = it }
+                    try { captureTransportTun(tunFd) }
+                    catch (error: Throwable) { closeTunFd(tunFd); throw error }
+                    backend.start(tunFd, slot.index, prepared.userspace)?.also { session = it; publishTunReadiness(true) }
                         ?: return@synchronized false
                 }
                 existing?.let {
@@ -281,6 +320,7 @@ internal class ServiceRedundantConnectionNative(
             prepared.userspace.fill(0)
             prepared.baseConfiguration?.fill(0)
             retained.fill(0)
+            synchronized(gate) { if (session == null) { closeTransportTun(); onTunClosed() } }
         }
     }
 
@@ -313,6 +353,7 @@ internal class ServiceRedundantConnectionNative(
     }
 
     override fun stop(): Boolean = synchronized(gate) {
+        publishTunReadiness(false)
         val nativeSession = session
         if (nativeSession != null) {
             recordTransportLocked("before_stop")
@@ -323,6 +364,8 @@ internal class ServiceRedundantConnectionNative(
         session = null
         activeSlot = null
         clearStandbyCheckLocked()
+        closeTransportTun()
+        onTunClosed()
         true
     }
 
@@ -345,6 +388,7 @@ internal class ServiceRedundantConnectionNative(
         val members = slots.values.sortedBy { if (it.slot == active) 0 else 1 }
         val prepared = mutableListOf<Pair<SlotRuntime, PreparedRedundantConfiguration>>()
         var replacementEstablished = false
+        var previousTunReadiness: Boolean? = null
         var pendingTunFd: Int? = null
         try {
             for (member in members) {
@@ -358,6 +402,7 @@ internal class ServiceRedundantConnectionNative(
             if (shouldCancel()) return@synchronized earlyCancellation
             // Android can transfer routing to the replacement without dropping the VPN
             // if the old TUN is still open when establish() runs.
+            previousTunReadiness = publishTunReadiness(false)
             val fd = establishTun(prepared.first().second.config)
                 ?: return@synchronized RedundantPolicyReplacement.FAILED
             pendingTunFd = fd
@@ -365,9 +410,11 @@ internal class ServiceRedundantConnectionNative(
             if (closedForStop || shouldCancel()) return@synchronized RedundantPolicyReplacement.FAILED
             session?.let(backend::close)
             session = null
+            closeTransportTun()
             members.forEach { cancelProbeLocked(it) }
             clearStandbyCheckLocked()
             if (closedForStop || shouldCancel()) return@synchronized RedundantPolicyReplacement.FAILED
+            captureTransportTun(fd)
             pendingTunFd = null // The backend owns the descriptor even if start fails.
             val newSession = backend.start(fd, active.index, prepared.first().second.userspace)
                 ?: return@synchronized RedundantPolicyReplacement.FAILED
@@ -386,6 +433,7 @@ internal class ServiceRedundantConnectionNative(
                 member.configuration.fill(0)
             }
             transportDiagnostics.begin(elapsedNowMs())
+            publishTunReadiness(true)
             RedundantPolicyReplacement.APPLIED
         } catch (_: Throwable) {
             RedundantPolicyReplacement.FAILED
@@ -397,6 +445,11 @@ internal class ServiceRedundantConnectionNative(
             }
             if (closedForStop || ((replacementEstablished || !keepTunOnEarlyCancellation) && shouldCancel())) {
                 closeForStop()
+            } else if (replacementEstablished && session == null) {
+                closeTransportTun()
+                onTunClosed()
+            } else if (!replacementEstablished) {
+                previousTunReadiness?.let(::publishTunReadiness)
             }
         }
     }

@@ -7,6 +7,13 @@
   import UpdatePrompt from "$lib/UpdatePrompt.svelte";
   import {canConfirmUpdate,updatePrompt,updateMessage} from "$lib/update-presentation";
   import ChangelogPanel from "$lib/ChangelogPanel.svelte";
+  import KillSwitchPanel from "$lib/KillSwitchPanel.svelte";
+  import {
+    KillSwitchControls,
+    confirmAndroidTransition,
+    unknownProtection,
+    type KillSwitchStatus as AndroidKillSwitchStatus,
+  } from "$lib/kill-switch";
   import SplitTunnelSettings from "$lib/SplitTunnelSettings.svelte";
   import NotificationsPanel from "$lib/NotificationsPanel.svelte";
   import RuntimeSelector from "$lib/RuntimeSelector.svelte";
@@ -100,6 +107,31 @@
     updateStatusNeedsPolling,
   } from "$lib/update-diagnostics";
 
+  let protectionStatus = $state<AndroidKillSwitchStatus | null>(null);
+  let protectionBusy = $state(false);
+  let protectionActionError = $state<string | null>(null);
+  let protectionActionEpoch = 0;
+  const protection = new KillSwitchControls(nativeClient, () => {
+    protectionStatus = protection.status;
+    protectionBusy = protection.busy;
+  });
+  async function protectionAction(action: () => Promise<void>) {
+    const epoch = ++protectionActionEpoch;
+    protectionActionError = null;
+    try { await action(); }
+    catch (reason) { if (epoch === protectionActionEpoch) protectionActionError = commandMessage(reason, "stop"); }
+  }
+  let transitionConfirming = false;
+  async function confirmProtectionTransition(kind: "update" | "runtime") {
+    if (!isAndroidRuntime()) return true;
+    if (transitionConfirming) return false;
+    transitionConfirming = true;
+    try {
+      await protection.refresh(true);
+      return confirmAndroidTransition(protection.status ?? unknownProtection(), kind,
+        ["connected", "connecting", "stopping"].includes(phase), (message) => window.confirm(message));
+    } finally { transitionConfirming = false; }
+  }
   let vpnNotificationSettings = $state<{ open(): void } | null>(null);
   let supportAvailable = $state(false);
   let supportOpen = $state(false);
@@ -323,6 +355,7 @@
     supportAvailable = isTauri() && !/Android/i.test(navigator.userAgent);
     updateUiVisible=document.visibilityState === "visible";
     let disposed = false;
+    if (isAndroidRuntime()) void protection.refresh();
     void nativeClient.recordStartupStage("frontend_mounted");
     window.requestAnimationFrame(() => {
       startupKickoffTimer = window.setTimeout(() => {
@@ -377,7 +410,11 @@
       else connectionIntentNotificationUnlisten = unlisten;
     });
     stateTimer = window.setInterval(() => {
-      if (document.visibilityState === "visible") {void synchronizeRuntimeState(false);if(bootstrap)void refreshUpdateStatus();}
+      if (document.visibilityState === "visible") {
+        if (isAndroidRuntime()) void protection.refresh();
+        void synchronizeRuntimeState(false);
+        if (bootstrap) void refreshUpdateStatus();
+      }
     }, 1_000);
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void refreshProbes();
@@ -390,6 +427,7 @@
     const handleVisibility = () => {
       updateUiVisible = document.visibilityState === "visible";
       if (document.visibilityState === "visible") {
+        if (isAndroidRuntime()) void protection.refresh();
         wakeStartup();
         void nativeClient.wakeConnectionIntent();
         void synchronizeRuntimeState();
@@ -677,15 +715,18 @@
 
   async function selectRuntime(useStable: boolean) {
     if (runtimeSelectionBusy) return;
+    const android = isAndroidRuntime();
+    if (android && !await confirmProtectionTransition("runtime")) return;
     const previous = runtimeStatus;
     const desired = useStable ? "stable" : "latest";
+    if (android) startupRetry.cancel();
     runtimeSelectionBusy = true;
     error = null;
     try {
       runtimeStatusRefresher.commit(
         await nativeClient.runtimeSelect(useStable),
         (status) => {
-          if ((status.pendingSlot ?? status.selectedSlot) === desired &&
+          if (!android && (status.pendingSlot ?? status.selectedSlot) === desired &&
             (previous?.selectedSlot !== status.selectedSlot || previous?.pendingSlot !== status.pendingSlot)) {
             startupRetry.cancel();
           }
@@ -703,6 +744,7 @@
 
   async function restartRuntime() {
     if (runtimeSelectionBusy) return;
+    if (isAndroidRuntime() && !await confirmProtectionTransition("runtime")) return;
     startupRetry.cancel();
     runtimeSelectionBusy = true;
     error = null;
@@ -719,6 +761,7 @@
     if (commandCode(reason) !== "runtime_channel_closed") return false;
     // Owner EOF is not logout, remote cleanup success, or a network timeout.
     // Keep the account/cleanup barrier; only retire unverified presentation.
+    if (isAndroidRuntime()) void protection.refresh(true);
     runtimeChannelClosed = true;
     desktopActiveSlot = null;
     desktopTunnelBackend = null;
@@ -1121,7 +1164,7 @@
     }
     const stopping =
       forceStop || connectionAction === "stop" || connectionActionState.startBusy;
-    if (!stopping && killSwitchMutation === "confirmed-disable") return;
+    if (!stopping && (protectionBusy || killSwitchMutation === "confirmed-disable")) return;
     const priorityStop = forceStop && killSwitchNeedsStop;
     if (!canBeginConnectionAction(connectionActionState, busy && !priorityStop, stopping, runtimeStateSync.blocking)) return;
     const keepAdmissionView = priorityStop && view !== "connection";
@@ -1690,6 +1733,7 @@
   async function installUpdate() {
     const id=updateDialogId;
     if (updateBusy || !id) return;
+    if (isAndroidRuntime() && (!await confirmProtectionTransition("update") || updateBusy || updateDialogId !== id)) return;
     updateBusy = true;
     error = null;
     void nativeClient.recordStartupStage("update_install_requested");
@@ -1720,6 +1764,7 @@
 
   async function restartForUpdate() {
     if (updateBusy) return;
+    if (isAndroidRuntime() && !await confirmProtectionTransition("update")) return;
     updateBusy = true;
     try {
       await nativeClient.restartForUpdate();
@@ -1906,7 +1951,7 @@
   <title>Nelomai</title>
 </svelte:head>
 
-<main class="app-shell">
+<main class="app-shell" class:has-protection={!!protectionStatus}>
   <header>
     <a class="brand" href="/" aria-label="Nelomai">
       <span class="brand-mark" aria-hidden="true">✦</span>
@@ -1958,6 +2003,12 @@
       {/if}
     </div>
   </header>
+  {#if protectionStatus}
+    <KillSwitchPanel status={protectionStatus} busy={protectionBusy} actionError={protectionActionError}
+      onenabled={(enabled) => void protectionAction(() => protection.setEnabled(enabled, (message) => window.confirm(message)))}
+      onstop={() => void protectionAction(() => protection.stop())}
+      onretry={() => void protectionAction(() => protection.retry())} />
+  {/if}
   {#if diagnosticsStatus}
     <p class="diagnostics-status" aria-live="polite">{diagnosticsStatus}</p>
   {/if}
@@ -2176,6 +2227,7 @@
             ) ||
               (connectionAction === "start" &&
                 (!splitTunnelLoaded || splitTunnelBlocksStart)) ||
+              (protectionBusy && connectionAction !== "stop" && !connectionActionState.startBusy) ||
               (connectionAction !== "stop" && killSwitchMutation === "confirmed-disable") ||
               (connectionAction !== "stop" && runtimeStartBlocked(runtimeStatus))}
           >
@@ -2754,6 +2806,10 @@
       env(safe-area-inset-left, 0px);
     display: grid;
     grid-template-rows: auto 1fr;
+  }
+
+  .app-shell.has-protection {
+    grid-template-rows: auto auto 1fr;
   }
 
   header {

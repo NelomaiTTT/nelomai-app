@@ -76,7 +76,7 @@ pub fn setup_android(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Err
         Arc::new(record.operational()),
         Arc::new(record.split()),
         port.clone(),
-        local,
+        local.clone(),
         diagnostics.clone(),
         port.clone(),
     ));
@@ -92,6 +92,7 @@ pub fn setup_android(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Err
     app.manage(Arc::new(
         updates::NativeUpdater::new(port.clone()).with_update_protocol(update_protocol),
     ));
+    app.manage(local);
     app.manage(application.clone());
     app.manage(tunnel.clone());
     app.manage(diagnostics.clone());

@@ -3092,6 +3092,219 @@ async fn login_diagnostics_preserve_private_failure_before_core_conversion() {
 }
 
 #[tokio::test]
+async fn pre_login_state_reply_cannot_restore_stamp_after_server_rejection() {
+    let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), false);
+    let (mut peer, socket) = private_socketpair().unwrap();
+    let client = Arc::new(PrivateRuntimeAuthClient::new(
+        socket,
+        fixture.child.clone(),
+        fixture.local.clone(),
+    ));
+    let (stamp, _) = fixture.broker.observe_stamped().await.unwrap();
+    let deadline = Instant::now() + REQUEST_BUDGET;
+    let c = client.clone();
+    let initial = tokio::spawn(async move { c.state().await });
+    let request = read_frame(&mut peer, deadline).await.unwrap();
+    write_frame(
+        &mut peer,
+        FrameV1::new(
+            request.id,
+            MessageV1::Response(AuthResponseV1::State {
+                stamp: stamp.clone(),
+                state: RuntimeAuthState::LoggedOut,
+            }),
+        ),
+        deadline,
+    )
+    .await
+    .unwrap();
+    initial.await.unwrap().unwrap();
+    let c = client.clone();
+    let delayed = tokio::spawn(async move { c.state().await });
+    let old_request = read_frame(&mut peer, deadline).await.unwrap();
+    let c = client.clone();
+    let login = tokio::spawn(async move {
+        c.login(RuntimeLogin {
+            login: "synthetic".into(),
+            password: "synthetic".into(),
+            device_name: "fixture".into(),
+        })
+        .await
+    });
+    let request = read_frame(&mut peer, deadline).await.unwrap();
+    assert!(matches!(
+        request.message,
+        MessageV1::Request(AuthRequestV1::Login { .. })
+    ));
+    write_frame(
+        &mut peer,
+        FrameV1::new(
+            request.id,
+            MessageV1::Response(AuthResponseV1::Error {
+                error: PrivateError::Service,
+            }),
+        ),
+        deadline,
+    )
+    .await
+    .unwrap();
+    assert!(login.await.unwrap().is_err());
+    write_frame(
+        &mut peer,
+        FrameV1::new(
+            old_request.id,
+            MessageV1::Response(AuthResponseV1::State {
+                stamp,
+                state: RuntimeAuthState::LoggedOut,
+            }),
+        ),
+        deadline,
+    )
+    .await
+    .unwrap();
+    delayed.await.unwrap().unwrap();
+    let c = client.clone();
+    let retry = tokio::spawn(async move {
+        c.login(RuntimeLogin {
+            login: "corrected".into(),
+            password: "synthetic".into(),
+            device_name: "fixture".into(),
+        })
+        .await
+    });
+    let request = read_frame(&mut peer, deadline).await.unwrap();
+    assert!(
+        matches!(request.message, MessageV1::Request(AuthRequestV1::State)),
+        "late pre-login state must not restore an obsolete stamp"
+    );
+    drop(peer);
+    assert!(retry.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn fresh_state_before_login_rejection_still_fences_older_state() {
+    for rejection in [
+        AuthResponseV1::Error {
+            error: PrivateError::Service,
+        },
+        AuthResponseV1::LoginRejected {
+            reason: nelomai_client_api::LoginRejection::InvalidCredentials,
+        },
+        AuthResponseV1::LoginRejected {
+            reason: nelomai_client_api::LoginRejection::DeviceLimitReached,
+        },
+    ] {
+        let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), false);
+        let (mut peer, socket) = private_socketpair().unwrap();
+        let client = Arc::new(PrivateRuntimeAuthClient::new(
+            socket,
+            fixture.child.clone(),
+            fixture.local.clone(),
+        ));
+        let (stamp, _) = fixture.broker.observe_stamped().await.unwrap();
+        let deadline = Instant::now() + REQUEST_BUDGET;
+        let c = client.clone();
+        let initial = tokio::spawn(async move { c.state().await });
+        let request = read_frame(&mut peer, deadline).await.unwrap();
+        write_frame(
+            &mut peer,
+            FrameV1::new(
+                request.id,
+                MessageV1::Response(AuthResponseV1::State {
+                    stamp: stamp.clone(),
+                    state: RuntimeAuthState::LoggedOut,
+                }),
+            ),
+            deadline,
+        )
+        .await
+        .unwrap();
+        initial.await.unwrap().unwrap();
+        let c = client.clone();
+        let delayed = tokio::spawn(async move { c.state().await });
+        let old_request = read_frame(&mut peer, deadline).await.unwrap();
+        let c = client.clone();
+        let login = tokio::spawn(async move {
+            c.login(RuntimeLogin {
+                login: "synthetic".into(),
+                password: "synthetic".into(),
+                device_name: "fixture".into(),
+            })
+            .await
+        });
+        let request = read_frame(&mut peer, deadline).await.unwrap();
+        assert!(matches!(
+            request.message,
+            MessageV1::Request(AuthRequestV1::Login { .. })
+        ));
+        // Auth epoch already advanced while HTTP was in flight. A concurrent
+        // observation can cache it before the login error continuation runs.
+        let mut fresh_json = serde_json::to_value(&stamp).unwrap();
+        fresh_json["epoch"] = serde_json::json!(fresh_json["epoch"].as_u64().unwrap() + 1);
+        let fresh_stamp: ScopeStamp = serde_json::from_value(fresh_json).unwrap();
+        let c = client.clone();
+        let fresh = tokio::spawn(async move { c.state().await });
+        let fresh_request = read_frame(&mut peer, deadline).await.unwrap();
+        write_frame(
+            &mut peer,
+            FrameV1::new(
+                fresh_request.id,
+                MessageV1::Response(AuthResponseV1::State {
+                    stamp: fresh_stamp.clone(),
+                    state: RuntimeAuthState::AuthenticationOutcomeUnknown,
+                }),
+            ),
+            deadline,
+        )
+        .await
+        .unwrap();
+        fresh.await.unwrap().unwrap();
+        write_frame(
+            &mut peer,
+            FrameV1::new(request.id, MessageV1::Response(rejection)),
+            deadline,
+        )
+        .await
+        .unwrap();
+        assert!(login.await.unwrap().is_err());
+        write_frame(
+            &mut peer,
+            FrameV1::new(
+                old_request.id,
+                MessageV1::Response(AuthResponseV1::State {
+                    stamp,
+                    state: RuntimeAuthState::LoggedOut,
+                }),
+            ),
+            deadline,
+        )
+        .await
+        .unwrap();
+        delayed.await.unwrap().unwrap();
+        let c = client.clone();
+        let retry = tokio::spawn(async move {
+            c.login(RuntimeLogin {
+                login: "corrected".into(),
+                password: "synthetic".into(),
+                device_name: "fixture".into(),
+            })
+            .await
+        });
+        let request = read_frame(&mut peer, deadline).await.unwrap();
+        match request.message {
+            MessageV1::Request(AuthRequestV1::Login { stamp, .. }) => assert_eq!(
+                stamp,
+                Some(fresh_stamp),
+                "late State must not replace the newer stamp"
+            ),
+            other => panic!("retry must preserve the already observed fresh stamp: {other:?}"),
+        }
+        drop(peer);
+        assert!(retry.await.unwrap().is_err());
+    }
+}
+
+#[tokio::test]
 async fn migrated_credentials_without_confirmed_identity_still_require_recovery() {
     let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), false);
     let mut auth = fixture.auth.load().unwrap().unwrap();

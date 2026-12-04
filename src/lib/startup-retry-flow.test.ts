@@ -12,6 +12,7 @@ import { viewForAppState } from "./app-model";
 import { canConfirmUpdate, updatePrompt } from "./update-presentation";
 import { updateDiagnosticStage, updateRefreshDiagnosticStage, updateStatusNeedsPolling } from "./update-diagnostics";
 import type { UpdateStatus } from "./app-model";
+import { KillSwitchControls, confirmAndroidTransition, unknownProtection } from "./kill-switch";
 
 // Exercise the page's real restore/retry and lifecycle callbacks, with only the
 // native boundary replaced by controlled responses.
@@ -19,7 +20,8 @@ const script = page.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1];
 const ast = ts.createSourceFile("page.ts", script, ts.ScriptTarget.Latest, true);
 const names = ["isAndroidRuntime", "restore", "retryPendingStartup", "applyBootstrap", "applyRuntimeChannelClosure",
   "selectRuntime", "restartRuntime", "logout", "finishLogout", "observeUpdateStatus", "synchronizeRuntimeState",
-  "updateViewFromRuntimeState", "refreshUpdateStatus", "restartForUpdate", "readDesktopTunnelBackend", "submitLogin"];
+  "updateViewFromRuntimeState", "refreshUpdateStatus", "restartForUpdate", "readDesktopTunnelBackend", "submitLogin",
+  "confirmProtectionTransition", "installUpdate"];
 const functions = ast.statements.filter((node) => ts.isFunctionDeclaration(node)
   && names.includes(node.name?.text ?? "")).map((node) => node.getText(ast)).join("\n");
 const startupPresentation = ast.statements.filter(ts.isVariableStatement)
@@ -72,6 +74,12 @@ function fixture(bootstrap: () => Promise<unknown>) {
     set busy(value: boolean) { this.pageBusy = value; },
     navigator: {userAgent: "Android"}, bootstrap: null, runtimeChannelClosed: false, runtimeSelectionBusy: false,
     connectionObservationRevision: 0,
+    protectionBusy: false, transitionConfirming: false, confirmAndroidTransition, unknownProtection,
+    protection: new KillSwitchControls({
+      killSwitchStatus: async () => null,
+      setKillSwitchPreference: async () => { throw new Error("not used by this fixture"); },
+      stopProtection: async () => {}, retryProtectedConnection: async () => {},
+    }, () => {}),
     connectionActionState: initialConnectionActionState(), startupRetry: new StartupRetry(),
     runtimeStateUnavailable: false, runtimeStateSync: initialRuntimeStateSync(), beginRuntimeStateSync, initialRuntimeStateSync,
     clearOwnedConnectionIntentNotice,
@@ -162,6 +170,75 @@ describe("bounded bootstrap recovery", () => {
     expect(f.context.bootstrap).toBeNull();
     expect(f.context.updateStatus).toBeNull();
     expect(f.context.updateDialogId).toBeNull();
+  });
+
+  it.each(["selectRuntime", "restartRuntime", "installUpdate"])(
+    "requires actual protection confirmation before %s and reports native failure", async (action) => {
+      const f = fixture(async () => response);
+      const status = { vpnActive: true, supported: true, enabled: true, disclosed: true,
+        state: "armed" as const, error: null, cause: null, externalLockdown: false };
+      f.context.protection = new KillSwitchControls({
+        killSwitchStatus: async () => status,
+        setKillSwitchPreference: async () => status,
+        stopProtection: async () => {}, retryProtectedConnection: async () => {},
+      }, () => {});
+      const confirm = vi.fn(() => false);
+      f.context.window.confirm = confirm;
+      f.context.updateBusy = false;
+      f.context.updateTimer = null;
+      const mutate = vi.fn(async () => { throw { code: "transition_failed", message: "Transition failed" }; });
+      Object.assign(f.context.nativeClient, { runtimeSelect: mutate, restartRuntime: mutate, confirmUpdate: mutate });
+      if (action === "installUpdate") f.context.updateDialogId = "offer-1";
+      await f.page[action](true);
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(mutate).not.toHaveBeenCalled();
+      expect(f.context.protection.status.state).toBe("armed");
+      confirm.mockReturnValue(true);
+      if (action === "installUpdate") f.context.updateDialogId = "offer-1";
+      await f.page[action](true);
+      expect(mutate).toHaveBeenCalledOnce();
+      expect(f.context.error).not.toBeNull();
+      expect(f.context.runtimeSelectionBusy).toBe(false);
+      expect(f.context.updateBusy).toBe(false);
+    },
+  );
+
+  it.each(["selectRuntime", "restartRuntime", "installUpdate", "restartForUpdate"])(
+    "waits for Android consent before %s when protection status is missing", async (action) => {
+      const { context, page } = fixture(async () => androidResponse);
+      const confirm = vi.fn(() => false);
+      context.window.confirm = confirm;
+      context.updateDialogId = "offer-1";
+      const mutate = vi.fn(async () => {});
+      Object.assign(context.nativeClient, {
+        runtimeSelect: mutate,
+        restartRuntime: mutate,
+        confirmUpdate: mutate,
+        restartForUpdate: mutate,
+      });
+
+      await page[action](true);
+
+      expect(confirm).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("статус защиты неизвестен"));
+      expect(mutate).not.toHaveBeenCalled();
+    },
+  );
+
+  it("uses the existing desktop update consent without reading Android protection", async () => {
+    const { context, page } = fixture(async () => response);
+    context.navigator.userAgent = "Macintosh";
+    context.protection.refresh = vi.fn();
+    context.window.confirm = vi.fn();
+    context.updateDialogId = "offer-1";
+    context.nativeClient.confirmUpdate = vi.fn(async () => installedUpdate);
+
+    await page.installUpdate();
+    await page.restartForUpdate();
+
+    expect(context.protection.refresh).not.toHaveBeenCalled();
+    expect(context.window.confirm).not.toHaveBeenCalled();
+    expect(context.nativeClient.confirmUpdate).toHaveBeenCalledExactlyOnceWith("offer-1");
+    expect(context.nativeClient.restartForUpdate).toHaveBeenCalledOnce();
   });
 
   it("shows the Android connection panel while bootstrap is in flight", async () => {

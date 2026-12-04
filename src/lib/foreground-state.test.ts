@@ -6,6 +6,7 @@ import { beginConnectionStart, beginConnectionStop, initialConnectionActionState
   beginRuntimeStateSync, initialRuntimeStateSync, canBeginConnectionAction, finishConnectionStart,
   finishConnectionStop, prepareConnectionStartForPlatform } from "./connection-action";
 import { clearOwnedConnectionIntentNotice } from "./connection-intent-notice";
+import { KillSwitchControls } from "./kill-switch";
 import { commandCode, commandMessage, waitForSettlement,
   START_FAILURE_DIAGNOSTICS_UI_TIMEOUT_MILLIS } from "./native-client";
 import { bindingPreferenceUpdateRequest, connectionEgressMode, primaryAction,
@@ -40,6 +41,10 @@ function executePageFunction(name: string, context: unknown, ...args: unknown[])
     sharedFunctions + fn.getText(ast), { target: ts.ScriptTarget.ES2022 })};
     return ${name}(...args); }`)(context, args);
 }
+
+it("offers background update preferences on Android regardless of protection status", () => {
+  expect(page).toMatch(/\{#if updateStatus\?\.supported\}\s*<label class="update-preference">[\s\S]*?checked=\{updateStatus\.automatic\}\s*onchange=\{setAutomaticUpdates\}/);
+});
 
 // Evaluate the real Svelte rendering condition, not a copied UI predicate.
 const template = parse(page, { modern: true });
@@ -82,6 +87,12 @@ function fixture() {
     get busy() { return this.pageBusy || this.connectionActionState.startBusy || this.connectionActionState.cancelBusy; },
     set busy(value: boolean) { this.pageBusy = value; },
     supportAvailable: false, killSwitchMutation: null, connectionObservationRevision: 0,
+    protectionBusy: false,
+    protection: new KillSwitchControls({
+      killSwitchStatus: async () => null,
+      setKillSwitchPreference: async () => { throw new Error("not used by this fixture"); },
+      stopProtection: async () => {}, retryProtectedConnection: async () => {},
+    }, () => {}),
     bootstrapPending: false, restoringLogout: false, runtimeStateSync: initialRuntimeStateSync(), bootstrap: { binding: {} },
     phase: "ready", connection: null, runtimeWarning: "tunnel_runtime_stopped" as string | null,
     runtimeChannelClosed: false, runtimeSelectionBusy: false, runtimeStateUnavailable: false, startupConnection: false,

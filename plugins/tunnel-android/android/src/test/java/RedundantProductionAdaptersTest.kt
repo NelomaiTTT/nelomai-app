@@ -1522,6 +1522,52 @@ class RedundantProductionAdaptersTest {
     }
 
     @Test
+    fun persistentLocalSendErrorsFailOverAfterFreshReserveProofForEitherActiveSlot() {
+        for (primary in 0..1) {
+            val fixture = pairFixture(primary)
+            fixture.backend.failedProbeSendSlots += primary
+            var switchedAt: Long? = null
+            for (now in 30_000L..38_000L step 1_000L) {
+                val decision = fixture.tick(now) { slot, _ -> slot != primary }
+                assertFalse(decision.sessionStalled)
+                if (decision.switchTo != null) {
+                    assertEquals(1 - primary, decision.switchTo)
+                    switchedAt = now
+                    break
+                }
+            }
+            assertTrue("Failed UDP writes must not strand healthy reserve $primary", switchedAt != null)
+        }
+    }
+
+    @Test
+    fun oneOldSendErrorDoesNotConfirmContinuingDnsFailure() {
+        val fixture = timingFixture(active = true)
+        fixture.backend.countProbeSend = false
+        fixture.backend.failedProbeSendSlots += 0
+        fixture.observe(0, healthy = false)
+        fixture.backend.failedProbeSendSlots.clear()
+        fixture.observe(2_000, healthy = false)
+        for (now in 4_000L..12_000L step 2_000L) {
+            val observation = fixture.observe(now, healthy = false)
+            assertFalse(observation.independentFailureSignal)
+            assertFalse(RedundantHealthMonitor().failed(now, observation))
+        }
+    }
+
+    @Test
+    fun decryptedProgressClearsSendErrorSuspicion() {
+        val fixture = timingFixture(active = true)
+        fixture.backend.failedProbeSendSlots += 0
+        fixture.observe(0, healthy = false)
+        assertTrue(fixture.observe(2_000, healthy = false).independentFailureSignal)
+        fixture.backend.decryptedReceivePackets = 1
+        val recovered = fixture.observe(3_000, healthy = false)
+        assertFalse(recovered.independentFailureSignal)
+        assertFalse(RedundantHealthMonitor().failed(3_000, recovered))
+    }
+
+    @Test
     fun readyStandbyKeepsSlowCadenceUntilPromotedToActive() {
         val fixture = timingFixture(active = false)
         for (now in 0L..13_000L step 1_000L) fixture.observe(now, healthy = true)

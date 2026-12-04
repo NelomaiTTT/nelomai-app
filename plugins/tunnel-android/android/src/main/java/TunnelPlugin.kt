@@ -122,6 +122,9 @@ class CancelOwnedRedundantPolicyArgs { lateinit var operationId: String }
 class AndroidLanModeArgs { var automatic: Boolean? = null }
 
 @InvokeArg
+class KillSwitchPreferenceArgs { var enabled: Boolean? = null; var confirmed: Boolean = false }
+
+@InvokeArg
 class ReservePreferenceArgs { var enabled: Boolean? = null }
 
 @InvokeArg
@@ -283,6 +286,7 @@ class VersionedTunnelArgs {
 class StopTunnelArgs {
     var apiVersion: Int = 0
     var legacyOnly: Boolean = false
+    var failedStartOperationId: String? = null
 }
 
 @InvokeArg
@@ -843,6 +847,7 @@ internal object TunnelRuntime {
                 serviceReady.get(5, TimeUnit.SECONDS)
                 requireCurrentStart()
                 logStage("start.service_ready", serviceStartedAt)
+                NelomaiVpnService.legacyStartBeginning(args.clientOperationId)
                 if (replaceExisting) {
                     val replaceStartedAt = System.nanoTime()
                     activeSession?.let { logDataPlaneSnapshot(it, "tunnel_replaced") }
@@ -1183,7 +1188,9 @@ internal object TunnelRuntime {
             } catch (error: Throwable) {
                 args.clearSensitiveConfigurations()
                 quickPlan?.clearSensitiveConfigurations()
-                if (startedBackend != null || args.startSource == "local_restart") {
+                if (startedBackend != null || args.startSource == "local_restart" ||
+                    (error is TunnelOperationException && error.code == "tunnel_start_cancelled")
+                ) {
                     // Rejection from the completion callback can arrive after native UP.
                     clearActiveSession()
                     suppressBackendStateChanges.set(true)
@@ -1274,6 +1281,7 @@ internal object TunnelRuntime {
                     TunnelLog.warning("client_start.cancel_failed", code)
                     completeCancellation(state())
                 },
+                failedStartOperationId = clientOperationId,
                 onlyClientOperation = clientOperationId,
             )
         }
@@ -1491,6 +1499,7 @@ internal object TunnelRuntime {
         onSuccess: (SessionState, Long) -> Unit,
         onError: (String) -> Unit,
         keepForegroundService: Boolean = false,
+        failedStartOperationId: String? = null,
         onlyClientOperation: String? = null,
     ) {
         try {
@@ -1500,6 +1509,9 @@ internal object TunnelRuntime {
             return
         }
 
+        // Record the rejected attempt even if native Stop is busy. A later
+        // generic compensation retry must not keep its provisional protection.
+        failedStartOperationId?.let { NelomaiVpnService.legacyStartRejected(it) }
         var inactiveSession: ActiveTunnelSession? = null
         val (decision, operation) = synchronized(stateGate) {
             val current = nativeStop
@@ -1521,7 +1533,13 @@ internal object TunnelRuntime {
             }
         }
         if (decision == TransitionDecision.ALREADY_COMPLETE) {
+            try { NelomaiVpnService.legacyTransportStopped() }
+            catch (error: Throwable) { onError(errorCode(error)); return }
             inactiveSession?.monitor?.stop()
+            applicationContext?.let { context ->
+                runCatching { AutomaticDiagnostics.onTunnelStopped(context) }
+                    .onFailure { TunnelLog.warning("diagnostics.lifecycle_failed", error = it) }
+            }
             if (!keepForegroundService) NelomaiVpnService.stopForegroundServiceIfIdle()
             onSuccess(SessionState.STOPPED, 0)
             return
@@ -1581,7 +1599,12 @@ internal object TunnelRuntime {
                         suppressBackendStateChanges.set(false)
                     }
                     AndroidSplitTunnel.clear()
-                    val resolved = if (state == Tunnel.State.DOWN) SessionState.STOPPED else SessionState.FAILED
+                    val resolved = if (state == Tunnel.State.DOWN) {
+                        NelomaiVpnService.legacyTransportStopped()
+                        SessionState.STOPPED
+                    } else {
+                        SessionState.FAILED
+                    }
                     logStage("stop.completed", startedAt, "state=${resolved.wireName}")
                     StopResult(resolved, elapsedMillis(startedAt))
                 } catch (error: Throwable) {
@@ -1630,6 +1653,9 @@ internal object TunnelRuntime {
                     .mapNotNull { key -> statistics.peer(key)?.latestHandshakeEpochMillis() }
                     .filter { it > 0 }
                     .maxOrNull()
+                if (latestHandshakeEpochMillis != null) {
+                    NelomaiVpnService.legacyTransportReady(requireBackend(), latestHandshakeEpochMillis)
+                }
                 val target = if (probe) {
                     session.config.peers.firstOrNull()?.endpoint?.orElse(null)?.host
                 } else {
@@ -1793,7 +1819,7 @@ internal object TunnelRuntime {
         }.onFailure {
             TunnelLog.warning("backend.memory_limit_failed", error = it)
         }
-        return GoBackend(context.applicationContext)
+        return GoBackend(context.applicationContext, true)
     }
 
     private fun replaceBackend(context: Context): GoBackend = synchronized(this) {
@@ -1869,7 +1895,17 @@ internal object TunnelRuntime {
         return TunnelOperationWatchdog(token, future)
     }
 
+    fun scheduleLocalStopFallback(action: () -> Unit): ScheduledFuture<*> =
+        watchdogExecutor.schedule(Runnable(action), TUNNEL_OPERATION_WATCHDOG_MILLIS, TimeUnit.MILLISECONDS)
+
     private fun terminateHungTunnelProcess(context: Context, operation: String) {
+        // An automatic watchdog must not destroy an owner that is still blocking
+        // protected traffic. Explicit Stop has its own durable, owner-scoped expiry.
+        if (NelomaiVpnService.retainsProtection()) {
+            NelomaiVpnService.legacyTransportUnavailable()
+            TunnelLog.warning("tunnel.operation_watchdog_expired", "${operation}_timeout_retaining_tun")
+            return
+        }
         val processId = android.os.Process.myPid()
         Thread(
             {
@@ -2106,6 +2142,8 @@ internal object TunnelRuntime {
             session.udpStallStartedElapsedMillis = null
         }
         if (tunWriteDelta > 0) {
+            // The existing telemetry proves decrypted traffic, not merely native UP.
+            NelomaiVpnService.legacyTransportReady(requireBackend())
             session.openNetworkIncidentElapsedMillis?.let { detectedAt ->
                 TunnelLog.incident(
                     "tunnel.network_incident_recovered",
@@ -2234,6 +2272,7 @@ internal object TunnelRuntime {
                 "samples" to JSONArray(session.recentNetworkTelemetry.toList()),
             ),
         )
+        NelomaiVpnService.legacyTransportUnavailable()
         if (session.openNetworkIncidentElapsedMillis == null) {
             session.networkIncidentCount += 1
             session.openNetworkIncidentElapsedMillis = now
@@ -2722,6 +2761,9 @@ internal object TunnelRuntime {
                 .mapNotNull { key -> statistics.peer(key)?.latestHandshakeEpochMillis() }
                 .filter { it > 0 }
                 .maxOrNull()
+            if (latestHandshakeEpochMillis != null) {
+                NelomaiVpnService.legacyTransportReady(requireBackend(), latestHandshakeEpochMillis)
+            }
             val uptimeSeconds = (
                 SystemClock.elapsedRealtime() - session.startedAtElapsedMillis
             ).coerceAtLeast(0) / 1_000L
@@ -3384,6 +3426,30 @@ class TunnelPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
+    fun retryProtectedConnection(invoke: Invoke) {
+        TunnelServiceClient.retryProtectedConnection(activity.applicationContext,
+            { activity.runOnUiThread { invoke.resolve() } },
+            { code -> activity.runOnUiThread { invoke.reject(code) } })
+    }
+
+    @Command
+    fun killSwitchStatus(invoke: Invoke) {
+        TunnelStatusTransport.request(activity.applicationContext, TUNNEL_API_VERSION,
+            { status -> activity.runOnUiThread { invoke.resolve(status.killSwitchStatus()) } },
+            { code -> activity.runOnUiThread { invoke.reject(code) } })
+    }
+
+    @Command
+    fun setKillSwitchPreference(invoke: Invoke) {
+        val args = try { invoke.parseArgs(KillSwitchPreferenceArgs::class.java) }
+        catch (_: Throwable) { invoke.reject("invalid_kill_switch_preference"); return }
+        val enabled = args.enabled ?: run { invoke.reject("invalid_kill_switch_preference"); return }
+        TunnelServiceClient.setKillSwitchPreference(activity.applicationContext, enabled, args.confirmed,
+            { status -> activity.runOnUiThread { invoke.resolve(status.killSwitchStatus()) } },
+            { code -> activity.runOnUiThread { invoke.reject(code) } })
+    }
+
+    @Command
     fun setReservePreference(invoke: Invoke) {
         val enabled = try { invoke.parseArgs(ReservePreferenceArgs::class.java).enabled } catch (_: Throwable) { null }
         if (enabled == null) { invoke.reject("invalid_reserve_preference"); return }
@@ -3530,6 +3596,7 @@ class TunnelPlugin(private val activity: Activity) : Plugin(activity) {
             { state, duration -> resolveOperation(invoke, state, duration) },
             { code -> activity.runOnUiThread { invoke.reject(code) } },
             legacyOnly = args.legacyOnly,
+            failedStartOperationId = args.failedStartOperationId,
         )
     }
 

@@ -1,6 +1,7 @@
 import page from "../routes/+page.svelte?raw";
 import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { KillSwitchControls } from "./kill-switch";
 import { StartupRetry } from "./startup-retry";
 import { beginConnectionStop, initialConnectionActionState, isCurrentConnectionAction } from "./connection-action";
 import { commandCode, commandMessage } from "./native-client";
@@ -45,6 +46,11 @@ function fixture(call: () => Promise<unknown>) {
   const context: Record<string, any> = {
     pageBusy: false,
     get busy() { return this.pageBusy || this.connectionActionState.startBusy || this.connectionActionState.cancelBusy; },
+    protection: new KillSwitchControls({
+      killSwitchStatus: async () => null,
+      setKillSwitchPreference: async () => { throw new Error("not used by this fixture"); },
+      stopProtection: async () => {}, retryProtectedConnection: async () => {},
+    }, () => {}),
     runtimeChannelClosed: false, bootstrapPending: false, ownedConnectionIntentNotice: null, bootstrap: null, runtimeSelectionBusy: false, runtimeStatus: null,
     connectionActionState: initialConnectionActionState(), startupRetry: new StartupRetry(), runtimeStateUnavailable: false,
     startupPending: false, restoringLogout: false, refreshPending: false, startupSlow: false, startupTimer: null,

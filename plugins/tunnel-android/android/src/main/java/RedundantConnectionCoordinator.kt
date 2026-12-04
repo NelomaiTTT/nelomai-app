@@ -161,6 +161,7 @@ private data class PendingPrimaryReadiness(
     val freshStart: Boolean,
     val onReady: () -> Unit,
     val onFailed: () -> Unit,
+    val onUnavailable: () -> Unit,
     val onCancelled: () -> Unit,
 ) {
     fun switchAttempts(retry: AndroidRedundantRetryState): Int =
@@ -272,6 +273,8 @@ internal class RedundantConnectionCoordinator(
     private val mutationFence: RedundantOperationMutationFence = RedundantOperationMutationFence(),
     private val onAllSlotsStalled: () -> Unit = {},
     private val onRecoveryReadiness: (Boolean) -> Unit = {},
+    private val onPrimaryReady: () -> Boolean = { true },
+    private val onPathUsable: (Boolean) -> Unit = {},
     private val standbyExecutor: Executor = Executor { task ->
         Thread(task, "nelomai-standby-request").apply { isDaemon = true }.start()
     },
@@ -665,8 +668,8 @@ internal class RedundantConnectionCoordinator(
         if (recoveryStarted || pendingPrimaryReadiness != null) return@synchronized true
         if (primaryReadinessFailed) return@synchronized false
         if (recoveryRetryAtUnix?.let { currentUnixSeconds() < it } == true) return@synchronized false
-        // Retryable control-plane errors retain the exact session. Native readiness
-        // failure remains terminal; a durable switch has its own bounded retries.
+        // Retryable control-plane errors retain the exact session. Native setup
+        // failures remain terminal; unavailable paths use total-loss restart.
         val response = try {
             fetch(transaction)
         } catch (error: Throwable) {
@@ -805,6 +808,7 @@ internal class RedundantConnectionCoordinator(
                     drainPendingWork = true,
                     onReady = {},
                     onFailed = { onRecoveryReadiness(false) },
+                    onUnavailable = { status()?.let { emitTotalLossCommandLocked(it, "startup_standby_unavailable") } },
                     onCancelled = {},
                 )
             } finally {
@@ -862,12 +866,14 @@ internal class RedundantConnectionCoordinator(
         onReady: () -> Unit,
         onFailed: () -> Unit,
         onCancelled: () -> Unit,
+        onUnavailable: () -> Unit = onFailed,
     ): Boolean {
         if (healthProbe == null && transaction.retry.pendingNativeSwitchReason != STARTUP_SWITCH_REASON) {
             return completePrimaryReadinessLocked(
                 transaction,
                 drainPendingWork,
                 onReady,
+                onFailed,
             )
         }
         // With live probes, publish readiness and release the owner gate first.
@@ -885,6 +891,7 @@ internal class RedundantConnectionCoordinator(
             freshStart = freshStart,
             onReady = onReady,
             onFailed = onFailed,
+            onUnavailable = onUnavailable,
             onCancelled = onCancelled,
         )
         publishReserveStateLocked(transaction, emptyList())
@@ -973,6 +980,7 @@ internal class RedundantConnectionCoordinator(
                 ready,
                 drainPendingWork = false,
                 pending.onReady,
+                pending.onFailed,
             )
         }
         if (switchAttemptAvailable && !pending.standbySwitchRebindPending && standbyReadyForStart(switchTarget, now)) {
@@ -992,6 +1000,7 @@ internal class RedundantConnectionCoordinator(
                 switched,
                 drainPendingWork = false,
                 pending.onReady,
+                pending.onFailed,
             )
         }
         // The primary must not depend on reserve HTTP work. Reuse the existing
@@ -1135,7 +1144,7 @@ internal class RedundantConnectionCoordinator(
             if (standby != null && !standbyFailed && now < pending.deadlineElapsedMs) {
                 return true
             }
-            return failPrimaryReadinessLocked(pending)
+            return failPrimaryReadinessLocked(pending, unavailable = true)
         }
         pending.standbySwitchRebindPending = false
         if (!switchActiveLocked(
@@ -1163,6 +1172,7 @@ internal class RedundantConnectionCoordinator(
             switched,
             drainPendingWork = false,
             pending.onReady,
+            pending.onFailed,
         )
     }
 
@@ -1197,7 +1207,19 @@ internal class RedundantConnectionCoordinator(
         transaction: AndroidRedundantTransaction,
         drainPendingWork: Boolean,
         onReady: () -> Unit,
+        onFailed: () -> Unit,
     ): Boolean {
+        // The caller can observe RUNNING (and the process can die) as soon as onReady runs.
+        val ready = mutationFence.runIfActive(transaction.startOperationId) {
+            onPrimaryReady() && store.recordRedundantCheckpoint(transaction.startOperationId) is RecoveryStoreResult.Success
+        }
+        if (!ready) {
+            recoveryStarted = false
+            primaryReadinessFailed = true
+            runCatching(native::stop)
+            onFailed()
+            return false
+        }
         recoveryStarted = true
         primaryReadinessFailed = false
         failoverActive = transaction.retry.acquirePending &&
@@ -1208,7 +1230,10 @@ internal class RedundantConnectionCoordinator(
         return !drainPendingWork || drainPendingWorkLocked()
     }
 
-    private fun failPrimaryReadinessLocked(pending: PendingPrimaryReadiness): Boolean {
+    private fun failPrimaryReadinessLocked(
+        pending: PendingPrimaryReadiness,
+        unavailable: Boolean = false,
+    ): Boolean {
         if (pendingPrimaryReadiness !== pending) return false
         pendingPrimaryReadiness = null
         recoveryStarted = false
@@ -1216,7 +1241,10 @@ internal class RedundantConnectionCoordinator(
         standbyWorkEpoch++
         runCatching(native::stop)
         publishReserveStateLocked(null, emptyList())
-        pending.onFailed()
+        // A recovered session whose paths are still unavailable must keep the
+        // durable intent. Reuse total-loss cleanup/replay; terminal validation,
+        // persistence and explicit cancellation retain their existing paths.
+        if (unavailable) pending.onUnavailable() else pending.onFailed()
         return false
     }
 
@@ -1277,6 +1305,7 @@ internal class RedundantConnectionCoordinator(
         val bounded = observations
             .filter { transaction.standbyDesired || it.index == activeIndex }
             .map { it.copy(active = it.index == activeIndex) }
+        onPathUsable(bounded.any { it.active && healthMonitor.primaryReady(elapsedNow(), it) })
         val replacingIndex = transaction.slotIndex(transaction.retry.acquireReplaceLeaseId)
         if (transaction.retry.acquirePending && transaction.candidateLeaseId == null &&
             replacingIndex != null && bounded.firstOrNull { it.index == replacingIndex }?.let {
@@ -1468,6 +1497,7 @@ internal class RedundantConnectionCoordinator(
     }
 
     private fun publishNetworkAvailabilityLocked(available: Boolean) {
+        onPathUsable(false)
         healthMonitor.onUnderlyingNetworkChanged(elapsedNow(), available)
         native.setNetworkAvailable(available)
         pendingPrimaryReadiness?.standbySwitchRebindPending = true
@@ -1497,6 +1527,11 @@ internal class RedundantConnectionCoordinator(
             progress?.availabilityApplied = true
         }
         if (!rebindSockets) return true
+        // Wake an existing retained-TUN recovery once its network is usable.
+        if (available && recoveryRetryAtUnix != null && !primaryReadinessFailed) {
+            recoveryRetryAtUnix = currentUnixSeconds()
+            return recover()
+        }
         val readiness = pendingPrimaryReadiness
         if (readiness != null && elapsedNow() >= readiness.deadlineElapsedMs) {
             return failPrimaryReadinessLocked(readiness)

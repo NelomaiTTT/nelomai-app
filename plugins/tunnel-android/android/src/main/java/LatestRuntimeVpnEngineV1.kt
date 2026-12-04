@@ -32,6 +32,7 @@ internal fun requiresVpnStartAdmission(context: android.content.Context, intent:
             !intent.getBooleanExtra(ru.nelomai.runtime.v1.RuntimeServiceIntents.EXTRA_QUICK_STOP_ONLY, false) &&
                 (intent.getBooleanExtra(NelomaiVpnService.EXTRA_START_AFTER_INTERRUPTED_STOP, false) ||
                     !QuickTunnelController.desiredActive(context))
+        NelomaiVpnService.ACTION_KILL_SWITCH_PREFERENCE,
         NelomaiVpnService.ACTION_CANCEL_CLIENT_START, NelomaiVpnService.ACTION_CLIENT_STOP,
         NelomaiVpnService.ACTION_CANCEL_OWNED_REDUNDANT_POLICY,
         NelomaiVpnService.ACTION_CLIENT_STATUS, NelomaiVpnService.ACTION_CLIENT_METRICS,

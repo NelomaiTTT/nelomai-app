@@ -25,12 +25,19 @@ internal object QuickDesiredActiveProjection {
         ownerCurrent: () -> Boolean = { true },
         expectedGeneration: Long? = null,
         expectedQuickStart: AndroidPendingQuickStart? = null,
+        newUiStart: Boolean = false,
     ): RecoveryStoreResult<AndroidConnectionIntent> {
         val generation = expectedGeneration ?: when (val current = read(store)) {
             is RecoveryStoreResult.Failure -> return current
             is RecoveryStoreResult.Success -> current.value.generation
         }
-        return when (val result = store.setDesiredActive(generation, desiredActive, expectedQuickStart, ownerCurrent)) {
+        return when (val result = store.setDesiredActive(
+            generation,
+            desiredActive,
+            expectedQuickStart = expectedQuickStart,
+            ownerCurrent = ownerCurrent,
+            newUiStart = newUiStart,
+        )) {
             is RecoveryStoreResult.Success -> RecoveryStoreResult.Success(result.value.intent)
             is RecoveryStoreResult.Failure -> result
         }
@@ -116,6 +123,9 @@ object QuickTunnelController {
         return interruptedAt(state, prefs.getLong(STATE_UPDATED_AT_MILLIS, 0), envelope, lastStop)
     }
 
+    internal fun armedSince(context: Context, envelope: AndroidRecoveryEnvelope): Long =
+        envelope.armedAtMillis ?: preferences(context).getLong(STATE_UPDATED_AT_MILLIS, 0L)
+
     private fun interruptedAt(state: SessionState, updatedAt: Long, envelope: AndroidRecoveryEnvelope, lastStop: Long): Boolean {
         if (envelope.intent.desiredActive) {
             // Older records have only the projected timestamp. If both timestamps
@@ -145,6 +155,7 @@ object QuickTunnelController {
         ownerCurrent: () -> Boolean = { true },
         expectedGeneration: Long? = null,
         expectedQuickStart: AndroidPendingQuickStart? = null,
+        newUiStart: Boolean = false,
         onDesiredActiveSaved: (Long) -> Unit = {},
     ): Boolean {
         val preferences = preferences(context)
@@ -155,7 +166,8 @@ object QuickTunnelController {
                 desiredActive,
                 ownerCurrent,
                 expectedGeneration,
-                expectedQuickStart,
+                expectedQuickStart = expectedQuickStart,
+                newUiStart = newUiStart,
             )
             when (recoveryResult) {
                 is RecoveryStoreResult.Failure -> {

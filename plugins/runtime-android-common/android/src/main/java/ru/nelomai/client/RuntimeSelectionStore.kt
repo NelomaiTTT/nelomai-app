@@ -18,13 +18,17 @@ import java.util.concurrent.TimeUnit
 /** Read-through Binder client. The Rust owner remains the only selection store. */
 class RuntimeSelectionStore @JvmOverloads constructor(
     private val context: Context,
-    private val allowOwnerOomManagement: Boolean = true,
     private val readOffMain: Boolean = false,
 ) : AutoCloseable {
     private var vpnProcessToken: IBinder? = null
 
+    // Runtimes compiled against the earlier Kotlin default constructor still use this ABI.
+    @Suppress("UNUSED_PARAMETER")
+    constructor(context: Context, allowOwnerOomManagement: Boolean = true, readOffMain: Boolean = false) :
+        this(context, readOffMain)
+
     constructor(context: Context, vpnProcessToken: IBinder) :
-        this(context, allowOwnerOomManagement = false, readOffMain = true) {
+        this(context, readOffMain = true) {
         this.vpnProcessToken = vpnProcessToken
     }
 
@@ -34,6 +38,7 @@ class RuntimeSelectionStore @JvmOverloads constructor(
     @Volatile private var remote: IBinder? = null
     private var connection: ServiceConnection? = null
     private var rebindAttempted = false
+    private var unfrozenBindingAttempted = false
     private var ownerConnectionObserver: ((RuntimeSelectionV1) -> Unit)? = null
     private val pending = PendingSelectionReads<RuntimeSelectionV1>(8)
     private val worker = if (readOffMain) ThreadPoolExecutor(
@@ -56,7 +61,7 @@ class RuntimeSelectionStore @JvmOverloads constructor(
     }
     private fun newConnection() = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            if (connection !== this) return
+            if (connection !== this || !unfrozenBindingAttempted) return
             handler.removeCallbacks(retryBinding)
             readVersion++
             remote = binder
@@ -89,6 +94,14 @@ class RuntimeSelectionStore @JvmOverloads constructor(
             invalidateBinding()
             complete(Result.failure(IllegalStateException("runtime_owner_unavailable")))
         }
+    }
+    // Android can cache an owner that has displayed UI even while a noncached
+    // child is normally bound to it. WPRI separately keeps that owner unfrozen;
+    // retain the normal binding as well so foreground/VPN OOM priority is not lost.
+    // The normal connection owns Binder delivery, death handling and both releases.
+    private val unfrozenConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) = Unit
+        override fun onServiceDisconnected(name: ComponentName?) = Unit
     }
 
     /** Observe successful snapshots from each Binder connection of the runtime UI. */
@@ -132,20 +145,19 @@ class RuntimeSelectionStore @JvmOverloads constructor(
     }
 
     private fun bind() {
-        // UI callers keep the freezer dependency even when the broker is cached.
-        // The VPN dispatcher needs its foreground importance to reach the broker.
-        val flags = Context.BIND_AUTO_CREATE or
-            (if (allowOwnerOomManagement) Context.BIND_ALLOW_OOM_MANAGEMENT else 0)
         val next = newConnection()
         connection = next
         val intent = Intent().setClassName(context.packageName, "ru.nelomai.client.RuntimeAuthBrokerService")
         val bound = try {
-            context.bindService(intent, next, flags)
+            if (context.bindService(intent, next, Context.BIND_AUTO_CREATE) && connection === next) {
+                unfrozenBindingAttempted = true
+                context.bindService(intent, unfrozenConnection, Context.BIND_AUTO_CREATE or Context.BIND_WAIVE_PRIORITY)
+            } else false
         } catch (_: RuntimeException) {
             false
         }
         if (!bound && connection === next) {
-            connection = null
+            invalidateBinding()
             complete(Result.failure(IllegalStateException("runtime_owner_unavailable")))
         }
     }
@@ -300,6 +312,10 @@ class RuntimeSelectionStore @JvmOverloads constructor(
         val old = connection
         connection = null
         if (old != null) runCatching { context.unbindService(old) }
+        if (unfrozenBindingAttempted) {
+            unfrozenBindingAttempted = false
+            runCatching { context.unbindService(unfrozenConnection) }
+        }
     }
 
     override fun close() {

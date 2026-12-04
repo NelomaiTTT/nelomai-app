@@ -1339,7 +1339,7 @@ impl RemoteOwner {
 #[derive(Default)]
 struct CachedScopeStamp {
     value: Option<ScopeStamp>,
-    logout_generation: u64,
+    invalidation_generation: u64,
 }
 
 /// Local diagnostic stages, never added to the private wire protocol.
@@ -1743,7 +1743,7 @@ impl PrivateRuntimeAuthClient {
             .stamp
             .lock()
             .map_err(|_| PrivateError::Closed)?
-            .logout_generation;
+            .invalidation_generation;
         let mut lifetime = RequestLifetime {
             outbox: self.outbox.clone(),
             complete: false,
@@ -1794,8 +1794,8 @@ impl PrivateRuntimeAuthClient {
             )
         }) {
             let mut cache = self.stamp.lock().map_err(|_| PrivateError::Closed)?;
-            cache.logout_generation = cache
-                .logout_generation
+            cache.invalidation_generation = cache
+                .invalidation_generation
                 .checked_add(1)
                 .ok_or(PrivateError::Protocol)?;
             // A late failure may belong to an older request than an already
@@ -1831,7 +1831,7 @@ impl PrivateRuntimeAuthClient {
                     // This status check borrows the caller's existing scope.
                     // Its delayed response must not replace the cached stamp.
                     if !scoped_status
-                        && (cache.logout_generation == cache_generation || live_access)
+                        && (cache.invalidation_generation == cache_generation || live_access)
                     {
                         cache.value = Some(stamp.clone());
                     }
@@ -1841,8 +1841,8 @@ impl PrivateRuntimeAuthClient {
                         let mut cache = self.stamp.lock().map_err(|_| PrivateError::Closed)?;
                         // Fence replies already in flight, but preserve a newer
                         // login which completed before this logout response.
-                        cache.logout_generation = cache
-                            .logout_generation
+                        cache.invalidation_generation = cache
+                            .invalidation_generation
                             .checked_add(1)
                             .ok_or(PrivateError::Protocol)?;
                         if cache.value == logout_stamp {

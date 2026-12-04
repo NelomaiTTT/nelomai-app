@@ -3,6 +3,8 @@ package ru.nelomai.tunnel
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.app.Application
+import android.app.Notification
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -47,6 +49,249 @@ import java.util.concurrent.TimeUnit
     CompletionFileDescriptor::class, CompletionQuickPlan::class, CompletionPanel::class])
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativeLocalRestartCompletionTest {
+    @Test
+    @Config(shadows = [NoNativeLibrary::class, OwnershipNative::class, OwnershipVpn::class,
+        RetentionServiceBuilder::class, OwnershipDescriptor::class])
+    fun forcedStopRequiresDurableCancellationExactVpnProcessAndCurrentEpoch() {
+        for (scenario in listOf("force", "active_intent", "other_process", "new_start", "already_stopped")) {
+            OwnershipNative.reset(); OwnershipDescriptor.reset(); OwnershipVpn.protectSucceeds = true
+            org.robolectric.shadows.ShadowProcess.clearKilledProcesses()
+            try { withRuntime(retainTunDescriptor = true) { f ->
+                f.armCheckpoint()
+                TunnelRuntime.start(f.context, args(), { _, _ -> }, { fail(it) }, keepForegroundServiceOnFailure = true)
+                f.work.runNext()
+                f.service.onLegacyTransportReady(f.backend)
+                val retention = ReflectionHelpers.getField<ServiceTunRetention>(f.service, "tunRetention")
+                val pid = android.os.Process.myPid()
+                val manager = f.context.getSystemService(android.app.ActivityManager::class.java)
+                org.robolectric.Shadows.shadowOf(manager).setProcesses(listOf(
+                    android.app.ActivityManager.RunningAppProcessInfo().apply {
+                        this.pid = pid; uid = android.os.Process.myUid()
+                        processName = f.context.packageName + if (scenario == "other_process") ":runtime" else ":vpn"
+                    }))
+                if (scenario != "active_intent") assertTrue(f.coordinator.cancelCurrent() is AndroidCoordinatorResult.Accepted)
+                ReflectionHelpers.callInstanceMethod<Boolean>(f.service, "releaseProtection",
+                    ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, false))
+                val expiry = f.timers.scheduled.last()
+                assertEquals(40_000L, expiry.second)
+                if (scenario == "new_start") retention.allowStart()
+                if (scenario == "already_stopped") {
+                    TunnelRuntime.stop(TUNNEL_API_VERSION, { _, _ -> }, { fail(it) })
+                    f.work.runNext()
+                }
+                expiry.first.run()
+                assertEquals(scenario, scenario == "force", org.robolectric.shadows.ShadowProcess.wasKilled(pid))
+                if (scenario == "force") assertFalse(f.envelope().intent.desiredActive)
+            } } finally {
+                OwnershipNative.reset()
+                OwnershipDescriptor.files.values.toSet().forEach { it.delete() }
+            }
+        }
+    }
+
+    @Test
+    @Config(shadows = [NoNativeLibrary::class, OwnershipNative::class, OwnershipVpn::class,
+        RetentionServiceBuilder::class, OwnershipDescriptor::class])
+    fun automaticWatchdogCannotDestroyRetainedProtection() {
+        OwnershipNative.reset(); OwnershipDescriptor.reset(); OwnershipVpn.protectSucceeds = true
+        org.robolectric.shadows.ShadowProcess.clearKilledProcesses()
+        try { withRuntime(retainTunDescriptor = true) { f ->
+            TunnelRuntime.start(f.context, args(), { _, _ -> }, { fail(it) }, keepForegroundServiceOnFailure = true)
+            f.work.runNext(); f.service.onLegacyTransportReady(f.backend)
+            ReflectionHelpers.callInstanceMethod<Unit>(TunnelRuntime, "terminateHungTunnelProcess",
+                ReflectionHelpers.ClassParameter.from(Context::class.java, f.context),
+                ReflectionHelpers.ClassParameter.from(String::class.java, "metrics"))
+            assertFalse(org.robolectric.shadows.ShadowProcess.wasKilled(android.os.Process.myPid()))
+            assertEquals("blocked", ReflectionHelpers.getField<ServiceTunRetention>(f.service, "tunRetention").state())
+        } } finally { OwnershipNative.reset(); OwnershipDescriptor.files.values.toSet().forEach { it.delete() } }
+    }
+
+    @Test
+    @Config(shadows = [NoNativeLibrary::class, OwnershipNative::class, OwnershipVpn::class,
+        RetentionServiceBuilder::class, OwnershipDescriptor::class])
+    fun nativeStartCancellationAfterHandshakeMustReleaseTun() {
+        OwnershipNative.reset(); OwnershipDescriptor.reset(); OwnershipVpn.protectSucceeds = true
+        try {
+            withRuntime(retainTunDescriptor = true) { f ->
+                OwnershipNative.statistics = "public_key=${"01".repeat(32)}\nlast_handshake_time_sec=1\n"
+                val start = args().apply { startSource = "connection_intent" }
+                val id = requireNotNull(start.clientOperationId)
+                TunnelRuntime.start(f.context, start, { _, _ -> }, { fail(it) }, keepForegroundServiceOnFailure = true)
+                f.work.runNext()
+                TunnelRuntime.metrics(TUNNEL_API_VERSION, false, { _, _, _, _ -> }, { fail(it) })
+                f.work.runNext()
+                // The service-owned Start fence calls this cancellation directly;
+                // no Core failed-start compensation follows it.
+                TunnelRuntime.cancelClientStart(f.context, id)
+                f.work.runNext()
+                f.work.runNext()
+                assertEquals(SessionState.STOPPED, TunnelRuntime.state())
+                assertTrue(OwnershipNative.engineDescriptors.isEmpty())
+                assertFalse("Cancelled service-owned initial Start must not retain its TUN",
+                    ReflectionHelpers.getField<ServiceTunRetention>(f.service, "tunRetention").hasTun())
+            }
+        } finally {
+            OwnershipNative.reset()
+            OwnershipDescriptor.files.values.toSet().forEach { it.delete() }
+        }
+    }
+
+    @Test
+    @Config(shadows = [NoNativeLibrary::class, OwnershipNative::class, OwnershipVpn::class,
+        RetentionServiceBuilder::class, OwnershipDescriptor::class])
+    fun rejectedInitialStartCloseFailureMustRetry() {
+        OwnershipNative.reset(); OwnershipDescriptor.reset(); OwnershipVpn.protectSucceeds = true
+        try {
+            withRuntime(retainTunDescriptor = true) { f ->
+                OwnershipNative.statistics = "public_key=${"01".repeat(32)}\nlast_handshake_time_sec=1\n"
+                TunnelRuntime.start(f.context, args().apply { startSource = "user" },
+                    { _, _ -> }, { fail(it) }, keepForegroundServiceOnFailure = true)
+                f.work.runNext()
+                TunnelRuntime.metrics(TUNNEL_API_VERSION, false, { _, _, _, _ -> }, { fail(it) })
+                f.work.runNext()
+                val retention = ReflectionHelpers.getField<ServiceTunRetention>(f.service, "tunRetention")
+                // Fail the service-owned original's close once, after native DOWN.
+                OwnershipDescriptor.controlCopy = OwnershipBuilder.established
+                OwnershipDescriptor.failControlClose = true
+                var errors = 0
+                TunnelRuntime.stop(TUNNEL_API_VERSION, { _, _ -> fail("unconfirmed close succeeded") },
+                    { errors++ }, failedStartOperationId = args().clientOperationId)
+                f.work.runNext()
+                assertEquals(1, errors)
+                assertEquals(Tunnel.State.DOWN, f.backend.getState(f.tunnel))
+                assertEquals(SessionState.FAILED, TunnelRuntime.state())
+                assertTrue(retention.hasTun())
+                // Core resumes durable compensation using ordinary legacy-only Stop.
+                var successes = 0
+                TunnelRuntime.stop(TUNNEL_API_VERSION, { _, _ -> successes++ }, { fail(it) })
+                f.work.runNext()
+                assertEquals(1, successes)
+                assertEquals(SessionState.STOPPED, TunnelRuntime.state())
+                assertFalse("Successful cleanup retry must release retained TUN", retention.hasTun())
+            }
+        } finally {
+            OwnershipNative.reset()
+            OwnershipDescriptor.files.values.toSet().forEach { it.delete() }
+        }
+    }
+
+    @Test
+    @Config(shadows = [NoNativeLibrary::class, OwnershipNative::class, OwnershipVpn::class,
+        RetentionServiceBuilder::class, OwnershipDescriptor::class])
+    fun initialStartCancelledAfterHandshakeMustReleaseTun() = verifyRejectedStart(false)
+
+    @Test
+    @Config(shadows = [NoNativeLibrary::class, OwnershipNative::class, OwnershipVpn::class,
+        RetentionServiceBuilder::class, OwnershipDescriptor::class])
+    fun rejectedRecoveryPreservesPreviouslyArmedTun() = verifyRejectedStart(true)
+
+    private fun verifyRejectedStart(previouslyArmed: Boolean) {
+        OwnershipNative.reset(); OwnershipDescriptor.reset(); OwnershipVpn.protectSucceeds = true
+        try {
+            withRuntime(retainTunDescriptor = true) { f ->
+                OwnershipNative.statistics = "public_key=${"01".repeat(32)}\nlast_handshake_time_sec=1\n"
+                TunnelRuntime.start(f.context, args().apply { startSource = "user" },
+                    { _, _ -> }, { fail(it) }, keepForegroundServiceOnFailure = true)
+                f.work.runNext()
+                TunnelRuntime.metrics(TUNNEL_API_VERSION, false, { _, _, observed, _ ->
+                    assertNotNull(observed)
+                }, { fail(it) })
+                f.work.runNext()
+                val rejectedOperationId = if (previouslyArmed) "40000000-0000-4000-8000-000000000002"
+                    else requireNotNull(args().clientOperationId)
+                if (previouslyArmed) {
+                    TunnelRuntime.start(f.context, args().apply { clientOperationId = rejectedOperationId }, { _, _ -> }, { fail(it) },
+                        keepForegroundServiceOnFailure = true)
+                    f.work.runNext()
+                    TunnelRuntime.metrics(TUNNEL_API_VERSION, false, { _, _, _, _ -> }, { fail(it) })
+                    f.work.runNext()
+                }
+                // Core still checks cancellation after ensure_awg3_handshake and
+                // uses scoped compensation before publishing Phase::Connected.
+                var replies = 0
+                val receiver = Receiver { code, _ -> assertEquals(SERVICE_RESULT_OK, code); replies++ }
+                ReflectionHelpers.setField(f.service, "redundantWork",
+                    RedundantVpnWorkDispatcher(java.util.concurrent.Executor { it.run() }))
+                ReflectionHelpers.callInstanceMethod<Unit>(f.service, "handleClientStop",
+                    ReflectionHelpers.ClassParameter.from(Intent::class.java,
+                        Intent(NelomaiVpnService.ACTION_CLIENT_STOP)
+                            .putExtra(EXTRA_API_VERSION, TUNNEL_API_VERSION)
+                            .putExtra(EXTRA_LEGACY_STOP_ONLY, true)
+                            .putExtra(EXTRA_FAILED_START_OPERATION_ID, rejectedOperationId)
+                            .putExtra(EXTRA_RESULT_RECEIVER, receiver)))
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                f.work.runNext()
+                assertEquals(1, replies)
+                assertEquals(SessionState.STOPPED, TunnelRuntime.state())
+                val retained = ReflectionHelpers.getField<ServiceTunRetention>(f.service, "tunRetention")
+                assertEquals("Only protection predating the rejected Start may remain",
+                    previouslyArmed, retained.hasTun())
+            }
+        } finally {
+            OwnershipNative.reset()
+            OwnershipDescriptor.files.values.toSet().forEach { it.delete() }
+        }
+    }
+
+    @Test
+    @Config(shadows = [NoNativeLibrary::class, OwnershipNative::class, OwnershipVpn::class,
+        RetentionServiceBuilder::class, OwnershipDescriptor::class])
+    fun existingMetricsArmsServiceRetentionOnlyAfterHandshake() {
+        for (handshake in listOf(0L, 1L)) {
+            OwnershipNative.reset(); OwnershipDescriptor.reset(); OwnershipVpn.protectSucceeds = true
+            withRuntime(retainTunDescriptor = true) { f ->
+                OwnershipNative.statistics = "public_key=${"01".repeat(32)}\nlast_handshake_time_sec=$handshake\n"
+                TunnelRuntime.start(f.context, args(), { _, _ -> }, { fail(it) }, keepForegroundServiceOnFailure = true)
+                f.work.runNext()
+                var replies = 0
+                TunnelRuntime.metrics(TUNNEL_API_VERSION, false, { _, _, observed, _ ->
+                    replies++
+                    assertEquals(handshake.takeIf { it > 0 }?.times(1000), observed)
+                }, { fail(it) })
+                f.work.runNext()
+                assertEquals(1, replies)
+                f.backend.setState(f.tunnel, Tunnel.State.DOWN, null)
+                val retained = ReflectionHelpers.getField<ServiceTunRetention>(f.service, "tunRetention")
+                assertEquals(handshake > 0, retained.hasTun())
+            }
+            OwnershipNative.reset()
+            OwnershipDescriptor.files.values.toSet().forEach { it.delete() }
+        }
+    }
+
+    @Test
+    @Config(shadows = [NoNativeLibrary::class, OwnershipNative::class, OwnershipVpn::class,
+        RetentionServiceBuilder::class, OwnershipDescriptor::class])
+    fun failedStartBusyStopIsStillReleasedByGenericCleanupRetry() {
+        OwnershipNative.reset(); OwnershipDescriptor.reset(); OwnershipVpn.protectSucceeds = true
+        try {
+            withRuntime(retainTunDescriptor = true) { f ->
+                OwnershipNative.statistics = "public_key=${"01".repeat(32)}\nlast_handshake_time_sec=1\n"
+                TunnelRuntime.start(f.context, args(), { _, _ -> }, { fail(it) }, keepForegroundServiceOnFailure = true)
+                f.work.runNext()
+                TunnelRuntime.metrics(TUNNEL_API_VERSION, false, { _, _, _, _ -> }, { fail(it) })
+                f.work.runNext()
+                val gate = ReflectionHelpers.getField<TunnelStateGate>(TunnelRuntime, "stateGate")
+                assertEquals(TransitionDecision.PROCEED, gate.beginRebind())
+                var errors = 0
+                TunnelRuntime.stop(TUNNEL_API_VERSION, { _, _ -> fail("busy Stop succeeded") }, {
+                    assertEquals("tunnel_operation_in_progress", it); errors++
+                }, failedStartOperationId = args().clientOperationId!!)
+                assertEquals(1, errors)
+                gate.complete(SessionState.RUNNING)
+                // A queued observation must not re-arm the rejected Start.
+                TunnelRuntime.metrics(TUNNEL_API_VERSION, false, { _, _, _, _ -> }, { fail(it) })
+                f.work.runNext()
+                TunnelRuntime.stop(TUNNEL_API_VERSION, { _, _ -> }, { fail(it) })
+                f.work.runNext()
+                assertFalse(ReflectionHelpers.getField<ServiceTunRetention>(f.service, "tunRetention").hasTun())
+            }
+        } finally {
+            OwnershipNative.reset()
+            OwnershipDescriptor.files.values.toSet().forEach { it.delete() }
+        }
+    }
+
     // Returning normally cannot signal rejection to the runtime's native catch.
     // This characterizes the mechanism, not a historical RED against old production.
     @Test fun normalCallbackRejectionLeavesNativeUp() = withRuntime { f ->
@@ -59,6 +304,9 @@ class NativeLocalRestartCompletionTest {
         assertEquals(SessionState.RUNNING, TunnelRuntime.state())
         assertEquals(listOf("up"), CompletionNative.events)
     }
+
+    @Test fun thrownLateCallbackRejectionClosesNativeBeforeError() = verifyLateRejection("local_restart")
+    @Test fun cancelledInitialCallbackClosesNativeBeforeError() = verifyLateRejection("user")
 
     @Test fun wireGuardBindsRecoveryToItsStartAfterATemporaryStoreReadError() = withRuntime { f ->
         assertTrue(f.store.setDesiredActive(0, true) is RecoveryStoreResult.Success)
@@ -75,9 +323,9 @@ class NativeLocalRestartCompletionTest {
         assertEquals("the successful start captured its owner", generation as Long?, boundGeneration)
     }
 
-    @Test fun thrownLateCallbackRejectionClosesNativeBeforeError() = withRuntime { f ->
+    private fun verifyLateRejection(source: String) = withRuntime { f ->
         var callbacks = 0
-        TunnelRuntime.start(f.context, args(), { state, _ ->
+        TunnelRuntime.start(f.context, args().apply { startSource = source }, { state, _ ->
             callbacks++
             assertEquals(SessionState.RUNNING, state)
             assertEquals(Tunnel.State.UP, f.backend.getState(f.tunnel))
@@ -845,6 +1093,449 @@ class NativeLocalRestartCompletionTest {
         }
     }
 
+    @Test fun lateSystemStopCancelsRecoveryOnNextStatus() = lateSystemStop(afterStatus = true)
+
+    @Test fun lateSystemStopCancelsRecoveryWithoutOpeningTheApp() = lateSystemStop(afterStatus = false)
+
+    @Test fun systemStopPublishedAfterFirstBackgroundCheckStillCancelsTheWatch() =
+        lateSystemStop(afterStatus = false, afterFirstCheck = true)
+
+    @Test fun coldReadFailureStillCancelsRecoveryOnDelayedSystemStop() =
+        lateSystemStop(afterStatus = false, failFirstRead = true)
+
+    private fun lateSystemStop(afterStatus: Boolean, afterFirstCheck: Boolean = false, failFirstRead: Boolean = false) {
+        val record = armedKillSwitchRecord { f ->
+            assertTrue(QuickTunnelController.updateState(f.context, SessionState.RUNNING))
+        }
+        record.failNextRead = failFirstRead
+        val stoppedAt = System.currentTimeMillis()
+        withTileRuntime(record, retainTunDescriptor = true) { f ->
+            assertFalse(record.failNextRead)
+            if (failFirstRead) f.service.onStartCommand(Intent(NelomaiVpnService.ACTION_TAKE_STATE_CHANGE), 0, 1)
+            shadowOf(Looper.getMainLooper()).idle()
+            if (!failFirstRead) assertNotNull(f.protectionNotice())
+            val scheduler = f.context.getSystemService(android.app.job.JobScheduler::class.java)
+            registerTestVpnWatch(f.context, TaskRemovalVpnWatch(123, stoppedAt))
+            assertEquals(1, scheduler.allPendingJobs.size)
+            if (afterFirstCheck) f.publishSystemStop(requireNotNull(f.envelope().armedAtMillis) - 1)
+            f.service.onStartCommand(Intent(NelomaiVpnService.ACTION_TAKE_STATE_CHANGE), 0, 1)
+            if (afterFirstCheck) {
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(6))
+                assertTrue(f.envelope().intent.desiredActive)
+                assertNotNull(f.protectionNotice())
+            }
+            f.publishSystemStop(stoppedAt)
+            if (afterStatus) {
+                f.service.onStartCommand(Intent(NelomaiVpnService.ACTION_CLIENT_STATUS)
+                    .putExtra(EXTRA_API_VERSION, TUNNEL_API_VERSION), 0, 2)
+            } else {
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(if (afterFirstCheck) 60 else 6))
+            }
+            f.drainImmediateWork()
+            assertTrue(scheduler.allPendingJobs.isEmpty())
+            assertFalse("late system Stop must disarm the persisted owner", f.envelope().intent.desiredActive)
+            assertNull(f.protectionNotice())
+            f.service.onStartCommand(Intent(NelomaiVpnService.ACTION_ENSURE_RUNNING), 0, 3)
+            f.drainImmediateWork()
+            assertFalse(f.envelope().intent.desiredActive)
+            assertTrue(CompletionNative.events.none { it == "up" })
+        }
+    }
+
+    private fun Fixture.publishSystemStop(at: Long) {
+        val exit = ShadowActivityManager.ApplicationExitInfoBuilder.newBuilder()
+            .setPid(123).setProcessName(context.packageName + ":vpn").setTimestamp(at)
+            .setReason(ApplicationExitInfo.REASON_USER_REQUESTED).setDescription("[STOP APP]").build()
+        shadowOf(context.getSystemService(ActivityManager::class.java)).addApplicationExitInfo(exit)
+    }
+
+    @Test fun lateSystemStopAlsoStopsAnAlreadyRestoredLocalTunnel() {
+        val record = Record()
+        withTileRuntime(record) { f ->
+            assertTrue(QuickTunnelController.updateState(f.context, SessionState.RUNNING, desiredActive = true))
+            assertNull(f.envelope().leaseTransaction)
+        }
+        val stoppedAt = System.currentTimeMillis()
+        withTileRuntime(record) { f ->
+            f.service.onStartCommand(Intent(NelomaiVpnService.ACTION_TAKE_STATE_CHANGE), 0, 1)
+            TunnelRuntime.start(f.context, args(), { _, _ -> }, { fail(it) }, keepForegroundServiceOnFailure = true)
+            f.work.runNext()
+            assertEquals(SessionState.RUNNING, TunnelRuntime.state())
+            // The recovery worker waits for a callback from the separate native executor.
+            f.work.runImmediately = true
+            f.publishSystemStop(stoppedAt)
+            f.service.onStartCommand(Intent(NelomaiVpnService.ACTION_CLIENT_STATUS)
+                .putExtra(EXTRA_API_VERSION, TUNNEL_API_VERSION), 0, 2)
+            f.drainImmediateWork()
+            assertFalse(f.envelope().intent.desiredActive)
+            assertEquals(Tunnel.State.DOWN, f.backend.getState(f.tunnel))
+            assertNull(f.envelope().intent.retry.pendingAction)
+            assertNull(f.protectionNotice())
+        }
+    }
+
+    @Test fun delayedSystemStopCannotCancelANewerStart() {
+        val record = Record()
+        withTileRuntime(record) { f ->
+            assertTrue(f.store.setDesiredActive(0, true) is RecoveryStoreResult.Success)
+        }
+        val stoppedAt = System.currentTimeMillis()
+        withTileRuntime(record) { f ->
+            f.service.onStartCommand(Intent(NelomaiVpnService.ACTION_TAKE_STATE_CHANGE), 0, 1)
+            assertTrue(f.store.cancelCurrentIntent() is RecoveryStoreResult.Success)
+            val replacement = f.beginReplacement()
+            f.publishSystemStop(stoppedAt)
+            f.service.onStartCommand(Intent(NelomaiVpnService.ACTION_TAKE_STATE_CHANGE), 0, 2)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(6))
+            assertEquals(replacement, f.envelope())
+        }
+    }
+
+    private fun Fixture.startUi(hotStandby: Boolean, onReply: () -> Unit = {}): String {
+        var replies = 0
+        if (hotStandby) KillSwitchPreference(context).save(enabled = true, confirmed = true)
+        val args = if (hotStandby) prepareQuick() else args()
+        val lease = java.util.UUID.randomUUID().toString()
+        val operation = java.util.UUID.randomUUID().toString()
+        val quick = requireNotNull(args.quickConnection).apply { leaseId = lease; allowAlternate = hotStandby }
+        val redundant = if (hotStandby) RedundantStartArgs().apply {
+            sessionId = java.util.UUID.randomUUID().toString()
+            state = "ready"
+            operationId = operation
+            requestFingerprint = "a".repeat(64)
+            virtualAddressV4 = "10.241.0.3/32"
+            activeLeaseId = lease
+            localActiveLeaseId = lease
+            reserveEnabled = true
+            standbyDesired = true
+            fun member(slotName: String, id: String) = RedundantMemberArgs().apply {
+                slot = slotName
+                leaseId = id
+                healthProbe = RedundantHealthProbeArgs().apply {
+                    kind = "dns_a"; targetIpv4 = "10.8.0.1"; queryName = "test.invalid"; timeoutMs = 1500
+                }
+            }
+            primary = member(RedundantSlot.A.wireName, lease)
+            standby = RedundantStandbyArgs().apply {
+                member = member(RedundantSlot.B.wireName, java.util.UUID.randomUUID().toString())
+                configuration = args.configuration.copyOf()
+            }
+        } else null
+        service.onStartCommand(Intent(NelomaiVpnService.ACTION_CLIENT_START)
+            .putExtra(EXTRA_API_VERSION, TUNNEL_API_VERSION)
+            .putExtra(EXTRA_CLIENT_OPERATION_ID, operation)
+            .putExtra(EXTRA_START_SOURCE, "ui")
+            .putExtra(EXTRA_CONFIGURATION, args.configuration)
+            .putExtra(EXTRA_OPTIONS, args.options.toBundle())
+            .putExtra(EXTRA_QUICK_CONNECTION, quick.toBundle())
+            .apply { redundant?.let { putExtra(EXTRA_REDUNDANCY, it.toBundle()) } }
+            .putExtra(EXTRA_RESULT_RECEIVER, Receiver { code, data ->
+                assertEquals(data?.getString(EXTRA_ERROR_CODE), SERVICE_RESULT_OK, code)
+                assertEquals(SessionState.RUNNING.wireName, data?.getString(EXTRA_STATE))
+                onReply()
+                replies++
+            }), 0, 1)
+        drainImmediateWork()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+        drainImmediateWork()
+        assertEquals(1, replies)
+        return operation
+    }
+
+    @Test fun passiveReadFailureAfterNewUiStartKeepsUnretainedVpnRunning() {
+        val stoppedAt = System.currentTimeMillis() - 1_000
+        val record = Record().apply { storeTime = stoppedAt - 1_000 }
+        withTileRuntime(record) { it.startUi(false) }
+        record.storeTime = stoppedAt + 1_000
+        withTileRuntime(record, retainTunDescriptor = false) { f ->
+            f.startUi(false)
+            assertTrue(requireNotNull(f.envelope().armedAtMillis) > stoppedAt)
+            val host = ReflectionHelpers.getField<RuntimeVpnHostV1>(f.service, "runtimeHost").service
+            val before = f.envelope()
+            val replies = mutableListOf<Pair<Int, String?>>()
+            val command = Intent(NelomaiVpnService.ACTION_TAKE_STATE_CHANGE)
+                .putExtra(EXTRA_RESULT_RECEIVER, Receiver { code, data ->
+                    replies += code to data?.getString(EXTRA_ERROR_CODE)
+                })
+
+            f.publishSystemStop(stoppedAt)
+            record.failNextRead = true
+            f.service.onStartCommand(command, 0, 3)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+            assertEquals(listOf(SERVICE_RESULT_ERROR to "recovery_record_read_failed"), replies)
+            assertFalse("a failed observation must not stop the active service", shadowOf(host).isStoppedBySelf)
+            assertEquals(Tunnel.State.UP, f.backend.getState(f.tunnel))
+
+            f.service.onStartCommand(command, 0, 4)
+            f.drainImmediateWork()
+            assertEquals(listOf(SERVICE_RESULT_ERROR to "recovery_record_read_failed",
+                SERVICE_RESULT_OK to null), replies)
+            assertEquals(before, f.envelope())
+            assertEquals(Tunnel.State.UP, f.backend.getState(f.tunnel))
+        }
+    }
+
+    @Test fun failedFirstObservationCanFinishAnIdleService() = withTileRuntime { f ->
+        assertFalse(f.envelope().intent.desiredActive)
+        f.publishSystemStop(System.currentTimeMillis())
+        f.record.failNextRead = true
+        val command = Intent(NelomaiVpnService.ACTION_TAKE_STATE_CHANGE)
+        assertEquals(android.app.Service.START_NOT_STICKY, f.service.onStartCommand(command, 0, 1))
+        assertFalse(f.record.failNextRead)
+        val host = ReflectionHelpers.getField<RuntimeVpnHostV1>(f.service, "runtimeHost").service
+        assertEquals(1, shadowOf(host).stopSelfResultId)
+        assertTrue(CompletionNative.events.none { it == "up" })
+    }
+
+    @Test @Config(shadows = [StatusBrokerSelection::class])
+    fun boundStatusConsumesPublishedStopBeforeRecovery() = checkBoundStatusAfterSystemStop(false)
+
+    @Test @Config(shadows = [StatusBrokerSelection::class])
+    fun boundStatusRetriesFailedJournalReadOnSameEndpoint() = checkBoundStatusAfterSystemStop(true)
+
+    private fun checkBoundStatusAfterSystemStop(failFirstPoll: Boolean) {
+        val record = armedKillSwitchRecord { f ->
+            assertTrue(QuickTunnelController.updateState(f.context, SessionState.RUNNING))
+        }
+        record.failNextRead = true
+        withTileRuntime(record, retainTunDescriptor = true) { f ->
+            val looper = shadowOf(Looper.getMainLooper())
+            val poll = f.openStatusEndpoint()
+            looper.idleFor(Duration.ofSeconds(6))
+            assertNotNull(f.protectionNotice())
+            fun restoreRequests() = org.robolectric.shadows.ShadowLog.getLogs()
+                .count { it.msg.contains("service.restore_requested") }
+            val before = restoreRequests()
+            f.publishSystemStop(System.currentTimeMillis())
+            if (failFirstPoll) {
+                record.failNextRead = true
+                val (code, result) = poll()
+                assertEquals(SERVICE_RESULT_ERROR, code)
+                assertEquals("recovery_record_read_failed", result.getString(EXTRA_ERROR_CODE))
+                assertTrue(f.envelope().intent.desiredActive)
+                assertEquals(before, restoreRequests())
+            }
+            val (code, result) = poll()
+            assertEquals(SERVICE_RESULT_OK, code)
+            assertEquals(SessionState.STOPPED.wireName, result.getString(EXTRA_STATE))
+            assertFalse(f.envelope().intent.desiredActive)
+            assertNull(f.protectionNotice())
+            assertEquals(before, restoreRequests())
+            f.drainImmediateWork()
+            assertTrue(CompletionNative.events.none { it == "up" })
+        }
+    }
+
+    private fun Fixture.openStatusEndpoint(): () -> Pair<Int, Bundle> {
+        val looper = shadowOf(Looper.getMainLooper())
+        var bootstrap: Bundle? = null
+        service.onStartCommand(Intent(NelomaiVpnService.ACTION_CLIENT_STATUS)
+            .putExtra(EXTRA_API_VERSION, TUNNEL_API_VERSION)
+            .putExtra(EXTRA_RESULT_RECEIVER, Receiver { code, data ->
+                assertEquals(SERVICE_RESULT_OK, code)
+                bootstrap = data
+            }), 0, 1)
+        looper.idle()
+        val endpoint = requireNotNull(bootstrap)
+        val messenger = android.os.Messenger(requireNotNull(endpoint.getBinder(EXTRA_STATUS_ENDPOINT)))
+        return {
+            var reply: Pair<Int, Bundle>? = null
+            messenger.send(android.os.Message.obtain(null, STATUS_OBSERVE).apply {
+                data = Bundle().apply {
+                    putInt(EXTRA_API_VERSION, TUNNEL_API_VERSION)
+                    putLong(EXTRA_STATUS_GENERATION, endpoint.getLong(EXTRA_STATUS_GENERATION))
+                    putString(EXTRA_STATUS_RUNTIME, endpoint.getString(EXTRA_STATUS_RUNTIME))
+                    putParcelable(EXTRA_RESULT_RECEIVER, Receiver { code, result -> reply = code to requireNotNull(result) })
+                }
+            })
+            looper.idle()
+            requireNotNull(reply).also { (_, result) ->
+                assertEquals(endpoint.getLong(EXTRA_STATUS_GENERATION), result.getLong(EXTRA_STATUS_GENERATION))
+                assertEquals(endpoint.getString(EXTRA_STATUS_RUNTIME), result.getString(EXTRA_STATUS_RUNTIME))
+            }
+        }
+    }
+
+    @Test @Config(shadows = [StatusBrokerSelection::class])
+    fun boundStatusReflectsSystemStopWhileRestoredTransportCloses() =
+        checkBoundStatusUntilTransportCloses(repeatStopFromUi = false)
+
+    @Test @Config(shadows = [StatusBrokerSelection::class])
+    fun boundStatusKeepsStoppingWhenUiRepeatsSystemStop() =
+        checkBoundStatusUntilTransportCloses(repeatStopFromUi = true)
+
+    private fun checkBoundStatusUntilTransportCloses(repeatStopFromUi: Boolean) {
+        val record = Record()
+        withTileRuntime(record) { f ->
+            assertTrue(QuickTunnelController.updateState(f.context, SessionState.RUNNING, desiredActive = true))
+        }
+        withTileRuntime(record) { f ->
+            val poll = f.openStatusEndpoint()
+            fun assertStatus(expected: SessionState, transport: Tunnel.State) {
+                val (code, reply) = poll()
+                assertEquals(SERVICE_RESULT_OK, code)
+                assertEquals(transport, f.backend.getState(f.tunnel))
+                assertEquals(expected.wireName, reply.getString(EXTRA_STATE))
+                assertFalse(f.envelope().intent.desiredActive)
+            }
+            TunnelRuntime.start(f.context, args(), { _, _ -> }, { fail(it) }, keepForegroundServiceOnFailure = true)
+            f.work.runNext()
+            f.publishSystemStop(System.currentTimeMillis())
+            assertStatus(SessionState.STOPPING, Tunnel.State.UP)
+            if (repeatStopFromUi) {
+                var result: Int? = null
+                f.service.onStartCommand(Intent(NelomaiVpnService.ACTION_CANCEL_CURRENT_CONNECTION_INTENT)
+                    .putExtra(EXTRA_RESULT_RECEIVER, Receiver { code, _ -> result = code }), 0, 2)
+                shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(SERVICE_RESULT_OK, result)
+            }
+            repeat(2) { assertStatus(SessionState.STOPPING, Tunnel.State.UP) }
+            val repliesDuringNativeClose = mutableListOf<Pair<Int, String?>>()
+            CompletionNative.onDown = {
+                val (code, reply) = poll()
+                repliesDuringNativeClose += code to reply.getString(EXTRA_STATE)
+            }
+            f.work.runImmediately = true
+            f.drainImmediateWork()
+            assertEquals("Binder status inside awgTurnOff",
+                listOf(SERVICE_RESULT_OK to SessionState.STOPPING.wireName), repliesDuringNativeClose)
+            assertStatus(SessionState.STOPPED, Tunnel.State.DOWN)
+        }
+    }
+
+    @Test fun lateSystemStopKeepsNewUiStart() = verifyNewUiStart(false)
+
+    @Test @Config(shadows = [ConfirmedStandbyTransport::class, StandbyPhysicalNetwork::class])
+    fun lateSystemStopKeepsNewHotStandbyUiStart() = verifyNewUiStart(true)
+
+    private fun verifyNewUiStart(hotStandby: Boolean) {
+        val stoppedAt = System.currentTimeMillis() - 1_000
+        val record = Record().apply { storeTime = stoppedAt - 1_000 }
+        withTileRuntime(record) { it.startUi(false) }
+        record.storeTime = stoppedAt + 1_000
+        withTileRuntime(record, retainTunDescriptor = hotStandby) { f ->
+            val operation = f.startUi(hotStandby)
+            val before = f.envelope()
+            f.work.runImmediately = true
+            f.publishSystemStop(stoppedAt)
+            if (!hotStandby) f.service.onStartCommand(Intent(NelomaiVpnService.ACTION_TAKE_STATE_CHANGE), 0, 2)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(6))
+            f.drainImmediateWork()
+            assertTrue(f.envelope().intent.desiredActive)
+            if (hotStandby) {
+                assertEquals(operation, before.redundantTransaction?.startOperationId)
+                assertEquals(operation, f.envelope().redundantTransaction?.startOperationId)
+                assertEquals(RedundantStopState.NONE, f.envelope().redundantTransaction?.retry?.stopState)
+            } else assertEquals(Tunnel.State.UP, f.backend.getState(f.tunnel))
+            assertTrue(requireNotNull(f.envelope().armedAtMillis) > stoppedAt)
+            ReflectionHelpers.getField<android.os.Handler>(f.service, "restoreHandler").removeCallbacksAndMessages(null)
+        }
+        // After another process death, the durable start time must distinguish
+        // the two exit records even though the lease generation was reused.
+        withTileRuntime(record, retainTunDescriptor = hotStandby) { f ->
+            f.publishSystemStop(stoppedAt)
+            f.service.onStartCommand(Intent(NelomaiVpnService.ACTION_TAKE_STATE_CHANGE), 0, 1)
+            assertTrue(f.envelope().intent.desiredActive)
+            f.publishSystemStop(requireNotNull(f.envelope().armedAtMillis) + 1)
+            f.service.onStartCommand(Intent(NelomaiVpnService.ACTION_TAKE_STATE_CHANGE), 0, 2)
+            assertFalse(f.envelope().intent.desiredActive)
+            assertNull(f.protectionNotice())
+        }
+    }
+
+    @Test @Config(shadows = [ConfirmedStandbyTransport::class, StandbyPhysicalNetwork::class])
+    fun coldRestartFromHotStandbyStartReplyShowsProtectionLoss() = verifyStandbyLoss(false)
+
+    @Test @Config(shadows = [ConfirmedStandbyTransport::class, StandbyPhysicalNetwork::class])
+    fun coldRestartRetriesUnreadableStandbyCheckpointWithoutRpc() = verifyStandbyLoss(true)
+
+    private fun verifyStandbyLoss(failFirstRead: Boolean) {
+        val atReply = Record()
+        withTileRuntime(retainTunDescriptor = true) { f ->
+            f.startUi(true) { assertTrue(atReply.write(requireNotNull(f.record.read()))) }
+            // The dead process cannot deliver its queued health checks.
+            ReflectionHelpers.getField<android.os.Handler>(f.service, "restoreHandler").removeCallbacksAndMessages(null)
+        }
+        atReply.failNextRead = failFirstRead
+        withTileRuntime(atReply, retainTunDescriptor = true) { f ->
+            assertFalse(atReply.failNextRead)
+            if (failFirstRead) shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(6))
+            else shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(f.envelope().intent.armedHistory)
+            assertEquals("Защита прервана, восстанавливаем VPN",
+                f.protectionNotice()?.extras?.getCharSequence(Notification.EXTRA_TEXT))
+        }
+    }
+
+    @Test fun coldStatusAfterSystemStopDoesNotAnnounceProtectionLoss() {
+        val record = armedKillSwitchRecord { it.recordSystemStop(SessionState.RUNNING) }
+        withTileRuntime(record, retainTunDescriptor = true) { f ->
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNull(f.protectionNotice())
+            f.readStatusAfterSystemStop()
+        }
+    }
+
+    @Test fun coldStatusClearsProtectionLossWhenAndroidPublishesStopAfterCreation() {
+        val record = armedKillSwitchRecord()
+        withTileRuntime(record, retainTunDescriptor = true) { f ->
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNotNull(f.protectionNotice())
+            f.recordSystemStop(SessionState.RUNNING)
+            f.readStatusAfterSystemStop()
+        }
+    }
+
+    @Test fun firstTileStartAfterLateSystemStopClearsOldProtectionNotice() {
+        val record = armedKillSwitchRecord()
+        withTileRuntime(record, retainTunDescriptor = true) { f ->
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNotNull(f.protectionNotice())
+            f.prepareQuick()
+            f.firstTapAfterSystemStop(SessionState.RUNNING)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNull(f.protectionNotice())
+        }
+    }
+
+    @Test fun vpnProcessDeathAfterANewerStartReportsProtectionLoss() {
+        val record = armedKillSwitchRecord { f ->
+            val armedAt = requireNotNull(f.envelope().armedAtMillis)
+            val manager = shadowOf(f.context.getSystemService(ActivityManager::class.java))
+            fun exit(at: Long, reason: Int, description: String) = ShadowActivityManager.ApplicationExitInfoBuilder
+                .newBuilder().setPid(100).setProcessName(f.context.packageName + ":vpn")
+                .setTimestamp(at).setReason(reason).setDescription(description).build()
+            manager.addApplicationExitInfo(exit(armedAt - 1000, ApplicationExitInfo.REASON_USER_REQUESTED, "[STOP APP]"))
+            manager.addApplicationExitInfo(exit(armedAt + 1000, ApplicationExitInfo.REASON_LOW_MEMORY, "low memory"))
+        }
+        withTileRuntime(record, retainTunDescriptor = true) { f ->
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("Защита прервана, восстанавливаем VPN",
+                f.protectionNotice()?.extras?.getCharSequence(Notification.EXTRA_TEXT))
+            assertTrue(f.envelope().intent.desiredActive)
+        }
+    }
+
+    private fun armedKillSwitchRecord(beforeDeath: (Fixture) -> Unit = {}): Record = Record().also { record ->
+        withTileRuntime(record, retainTunDescriptor = true) { f ->
+            KillSwitchPreference(f.context).save(enabled = true, confirmed = true)
+            f.armCheckpoint()
+            beforeDeath(f)
+        }
+    }
+
+    private fun Fixture.protectionNotice(): Notification? =
+        context.getSystemService(NotificationManager::class.java).activeNotifications
+            .firstOrNull { it.id == 22 }?.notification
+
+    private fun Fixture.readStatusAfterSystemStop() {
+        service.onStartCommand(Intent(NelomaiVpnService.ACTION_CLIENT_STATUS)
+            .putExtra(EXTRA_API_VERSION, TUNNEL_API_VERSION), 0, 1)
+        drainImmediateWork()
+        assertFalse(envelope().intent.desiredActive)
+        assertNull(protectionNotice())
+    }
+
     private fun checkColdSystemStop(action: String?, lastPublished: SessionState = SessionState.RUNNING) {
         val record = Record()
         val operation = java.util.UUID.randomUUID().toString()
@@ -1431,14 +2122,14 @@ class NativeLocalRestartCompletionTest {
     }
 
     private fun withTileRuntime(record: Record = Record(), accountScope: String = "a".repeat(64),
-        credentialRecord: Record = Record(), test: (Fixture) -> Unit) {
+        credentialRecord: Record = Record(), retainTunDescriptor: Boolean = false, test: (Fixture) -> Unit) {
         val selection = RuntimeSelectionV1("latest", BuildConfig.RUNTIME_VERSION, BuildConfig.RUNTIME_VERSION,
             7L, null, "tile-test")
         val brokerReply = JSONObject(RuntimeSelectionStore.encode(selection)).put("vpn_authorization",
             JSONObject().put("scope", accountScope).put("blocked", false))
         RuntimeProcessSelection.rememberVpnOwner(RuntimeSelectionStore.decode(brokerReply.toString()))
         try {
-            withRuntime(record, credentialRecord) { fixture ->
+            withRuntime(record, credentialRecord, retainTunDescriptor) { fixture ->
                 fixture.service.onCreate()
                 test(fixture)
             }
@@ -1447,15 +2138,16 @@ class NativeLocalRestartCompletionTest {
         }
     }
 
-    private fun withRuntime(record: Record = Record(), credentialRecord: Record = Record(), test: (Fixture) -> Unit) {
+    private fun withRuntime(record: Record = Record(), credentialRecord: Record = Record(), retainTunDescriptor: Boolean = false, test: (Fixture) -> Unit) {
         val controller = Robolectric.buildService(VpnService::class.java).create()
         val host = controller.get()
-        val store = AndroidRecoveryStore(record, BootIdentityProvider { 1 }) { System.currentTimeMillis() - 2_000 }
+        if (retainTunDescriptor) OwnershipBuilder.directory = host.cacheDir
+        val store = AndroidRecoveryStore(record, BootIdentityProvider { 1 }) { record.storeTime ?: (System.currentTimeMillis() - 2_000) }
         val coordinator = AndroidConnectionIntentCoordinator(store)
         val service = NelomaiVpnService(object : RuntimeVpnHostV1 {
             override val service = host
             override fun builder(beforeEstablish: (VpnService.Builder) -> Unit) = host.Builder().also(beforeEstablish)
-        })
+        }, retainTunDescriptor)
         val saved = mutableListOf<() -> Unit>()
         fun field(target: Any, name: String, value: Any?) {
             val old = ReflectionHelpers.getField<Any?>(target, name)
@@ -1504,9 +2196,10 @@ class NativeLocalRestartCompletionTest {
             field(service, "backgroundLogoutLifecycle", BackgroundLogoutServiceLifecycle(
                 logoutState = { BackgroundLogoutReadState.NONE }, recovery = store::read,
                 beginRedundantStop = { error("unexpected logout") }, runLogout = {}, scheduleRetry = {}, stopIfIdle = {}))
+            val serviceGeneration = ReflectionHelpers.getField<Long>(service, "serviceGeneration")
             field(service, "redundantWork", RedundantVpnWorkDispatcher(lookupWork))
             field(service, "redundantTotalLossLifecycle", RedundantTotalLossLifecycle(
-                currentServiceGeneration = { 0L }, serviceActive = { false }, barrierPending = { false },
+                currentServiceGeneration = { serviceGeneration }, serviceActive = { false }, barrierPending = { false },
                 logoutState = { BackgroundLogoutReadState.NONE }, recovery = store::read, post = { it() },
                 retryCleanup = {}, publishRestartStarting = {}, resume = {}, scheduleLogout = {},
                 scheduleStateReadRetry = {}, stopIfIdle = {}))
@@ -1520,22 +2213,28 @@ class NativeLocalRestartCompletionTest {
             field(TunnelRuntime, "backgroundExecutor", backgroundWork)
             field(TunnelRuntime, "backgroundOperationGate", BackgroundOperationGate())
             field(TunnelRuntime, "watchdogExecutor", timers)
-            field(TunnelRuntime, "stateGate", TunnelStateGate())
+            // The JVM can inline a static final reference. Reset the gate itself so
+            // compiled state() and the native callbacks observe the same object.
+            val stateGate = ReflectionHelpers.getField<TunnelStateGate>(TunnelRuntime, "stateGate")
+            field(stateGate, "state", ReflectionHelpers.getField<Any>(TunnelStateGate(), "state"))
+            field(stateGate, "revision", 0L)
             field(TunnelRuntime, "activeSession", null)
             field(TunnelRuntime, "applicationContext", host.applicationContext)
             val backend = GoBackend(host.applicationContext)
             field(TunnelRuntime, "backend", backend)
             val tunnel = ReflectionHelpers.getField<Tunnel>(TunnelRuntime, "tunnel")
             try { test(Fixture(host.applicationContext, service, store, coordinator, backend, tunnel,
-                work, credentialsWork, backgroundWork, lookupWork, record)) }
+                work, credentialsWork, backgroundWork, lookupWork, record, timers)) }
             finally {
                 shadowOf(Looper.getMainLooper()).idle()
                 ReflectionHelpers.callInstanceMethod<Unit>(TunnelRuntime, "clearActiveSession")
                 backend.setState(tunnel, Tunnel.State.DOWN, null)
+                ReflectionHelpers.getField<ServiceTunRetention>(service, "tunRetention").stop(permanent = true)
             }
         } finally {
             saved.asReversed().forEach { it() }
             CompletionNative.onUp = {}
+            CompletionNative.onDown = {}
             CompletionQuickPlan.template = null
             CompletionPanel.onCapabilities = null
             CompletionPanel.onStart = null
@@ -1550,7 +2249,7 @@ class NativeLocalRestartCompletionTest {
     private class Fixture(val context: Context, val service: NelomaiVpnService,
         val store: AndroidRecoveryStore, val coordinator: AndroidConnectionIntentCoordinator,
         val backend: GoBackend, val tunnel: Tunnel, val work: Work,
-        val credentialsWork: Work, val backgroundWork: Work, val lookupWork: Work, val record: Record) {
+        val credentialsWork: Work, val backgroundWork: Work, val lookupWork: Work, val record: Record, val timers: DormantTimers) {
         fun envelope() = (store.read() as RecoveryStoreResult.Success).value
         fun beginHotStandby(startOperationId: String = java.util.UUID.randomUUID().toString()): AndroidRedundantTransaction {
             val transaction = AndroidRedundantTransaction(
@@ -1657,7 +2356,10 @@ class NativeLocalRestartCompletionTest {
         fun stopLegacyService(receiver: ResultReceiver) {
             ReflectionHelpers.callInstanceMethod<Unit>(service, "beginLegacyClientStop",
                 ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType!!, TUNNEL_API_VERSION),
-                ReflectionHelpers.ClassParameter.from(ResultReceiver::class.java, receiver))
+                ReflectionHelpers.ClassParameter.from(ResultReceiver::class.java, receiver),
+                ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType!!, true),
+                ReflectionHelpers.ClassParameter.from(String::class.java, null),
+                ReflectionHelpers.ClassParameter.from(String::class.java, null))
         }
         fun stopFromUi() {
             ReflectionHelpers.callInstanceMethod<Unit>(service, "handleCancelCurrentConnectionIntent",
@@ -1699,10 +2401,16 @@ class NativeLocalRestartCompletionTest {
     }
     private class Record : EncryptedRecordBackend {
         private var bytes: ByteArray? = null
+        var storeTime: Long? = null
+        var failNextRead = false
         var readFails = false
         var writeFails = false
         var onCommit: ((ByteArray) -> Unit)? = null
         override fun read(): ByteArray? {
+            if (failNextRead) {
+                failNextRead = false
+                error("temporary read failure")
+            }
             check(!readFails)
             return bytes?.copyOf()
         }
@@ -1715,7 +2423,10 @@ class NativeLocalRestartCompletionTest {
     }
     private class Work : AbstractExecutorService() {
         val jobs = ArrayDeque<Runnable>()
-        override fun execute(command: Runnable) { jobs.addLast(command) }
+        var runImmediately = false
+        override fun execute(command: Runnable) {
+            if (runImmediately) command.run() else jobs.addLast(command)
+        }
         fun runNext() {
             assertTrue("native worker must be queued", jobs.isNotEmpty())
             try { jobs.removeFirst().run() } catch (error: Throwable) {
@@ -1729,7 +2440,11 @@ class NativeLocalRestartCompletionTest {
         override fun awaitTermination(timeout: Long, unit: TimeUnit) = false
     }
     private class DormantTimers : ScheduledThreadPoolExecutor(1) {
-        override fun schedule(command: Runnable, delay: Long, unit: TimeUnit): ScheduledFuture<*> = DormantFuture()
+        val scheduled = mutableListOf<Pair<Runnable, Long>>()
+        override fun schedule(command: Runnable, delay: Long, unit: TimeUnit): ScheduledFuture<*> {
+            scheduled += command to unit.toMillis(delay)
+            return DormantFuture()
+        }
         override fun scheduleAtFixedRate(command: Runnable, delay: Long, period: Long, unit: TimeUnit): ScheduledFuture<*> = DormantFuture()
     }
     private class DormantFuture : ScheduledFuture<Unit> {
@@ -1743,6 +2458,7 @@ class NativeLocalRestartCompletionTest {
     }
     companion object {
         private fun args() = StartTunnelArgs().apply {
+            clientOperationId = "40000000-0000-4000-8000-000000000001"
             apiVersion = TUNNEL_API_VERSION; startSource = "local_restart"
             configuration = ("[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n" +
                 "Address = 10.241.0.3/32\n").toByteArray()
@@ -1803,13 +2519,17 @@ class CompletionNative {
     companion object {
         val events = mutableListOf<String>()
         var onUp: () -> Unit = {}
+        var onDown: () -> Unit = {}
         var failNextUp = false
         @JvmStatic @Implementation fun awgVersion() = "test-jni"
         @JvmStatic @Implementation fun awgTurnOn(name: String, fd: Int, config: String): Int {
             if (failNextUp) { failNextUp = false; events += "up-failed"; return -1 }
             events += "up"; onUp(); return 41
         }
-        @JvmStatic @Implementation fun awgTurnOff(handle: Int) { events += "down" }
+        @JvmStatic @Implementation fun awgTurnOff(handle: Int) {
+            onDown()
+            events += "down"
+        }
         @JvmStatic @Implementation fun awgPreparedSocketToken(handle: Int) = 1L
         @JvmStatic @Implementation fun awgAdmitSockets(handle: Int, token: Long) = 0
         @JvmStatic @Implementation fun awgGetSocketV4(handle: Int) = 101
@@ -1838,6 +2558,28 @@ class CompletionFileDescriptor : org.robolectric.shadows.ShadowParcelFileDescrip
     @Implementation fun detachFd() = 7
 }
 
+@Implements(ServiceRedundantConnectionNative::class)
+internal class ConfirmedStandbyTransport {
+    @Implementation fun start(leaseId: String, slot: RedundantSlot, configuration: ByteArray,
+        healthProbe: BackgroundRedundantHealthProbe?): Boolean = true
+    @Implementation fun activate(leaseId: String): Boolean = true
+    @Implementation fun isUsable(leaseId: String): Boolean = true
+    @Implementation fun confirmTunReady(): Boolean = true
+    @Implementation fun healthObservations(initialReadiness: Boolean, committedStandbyLeaseId: String?,
+        freshStart: Boolean, startupStandbyRetryDeadlineMs: Long?) = listOf(
+        SlotObservation(0, true, BackendHealth.READY, handshakeFresh = true, consecutiveProbeSuccesses = 2,
+            successfulProbeValidThroughElapsedMs = Long.MAX_VALUE),
+        SlotObservation(1, false, BackendHealth.READY, handshakeFresh = true, consecutiveProbeSuccesses = 2,
+            standbyProbeState = StandbyProbeState.SUCCEEDED, successfulProbeValidThroughElapsedMs = Long.MAX_VALUE),
+    )
+}
+
+@Implements(PhysicalNetworks::class)
+internal class StandbyPhysicalNetwork {
+    @Implementation fun snapshotState() = PhysicalNetworkState(emptyList(),
+        listOf(org.robolectric.shadows.ShadowNetwork.newInstance(1)), true, "test")
+}
+
 @Implements(ActivityManager::class)
 class CompletionExitHistory : ShadowActivityManager() {
     @Implementation
@@ -1857,4 +2599,11 @@ class DeferredFailureDiagnostics {
     }
 
     companion object { var finish: ((Throwable?) -> Unit)? = null }
+}
+
+@Implements(RuntimeSelectionStore::class)
+class StatusBrokerSelection {
+    @Implementation fun read(callback: (Result<RuntimeSelectionV1>) -> Unit) {
+        callback(Result.success(requireNotNull(RuntimeProcessSelection.vpnOwnerForStop())))
+    }
 }

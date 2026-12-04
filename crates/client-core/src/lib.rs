@@ -127,7 +127,16 @@ pub struct CoreLocalStop<T> {
     writers: Arc<RuntimeWriterGates>,
     stop_gate: Arc<Mutex<()>>,
     killswitch_requested: Arc<AtomicBool>,
+    user_stop_pending: Arc<AtomicBool>,
 }
+
+enum LocalStopKind {
+    Explicit,
+    User,
+    Disconnect,
+    PeerEof,
+}
+
 impl<T: TunnelController> CoreLocalStop<T> {
     pub fn new(tunnel: Arc<T>) -> Arc<Self> {
         Arc::new(Self {
@@ -139,6 +148,7 @@ impl<T: TunnelController> CoreLocalStop<T> {
             writers: Arc::new(RuntimeWriterGates::default()),
             stop_gate: Arc::new(Mutex::new(())),
             killswitch_requested: Arc::new(AtomicBool::new(false)),
+            user_stop_pending: Arc::new(AtomicBool::new(false)),
         })
     }
     pub fn runtime_writer_gates(&self) -> Arc<RuntimeWriterGates> {
@@ -148,7 +158,7 @@ impl<T: TunnelController> CoreLocalStop<T> {
     where
         T: 'static,
     {
-        self.stop_local_with_success_phase(Phase::SignedOut, false)
+        self.stop_local_with_success_phase(Phase::SignedOut, LocalStopKind::Explicit)
             .await
     }
     /// Channel loss stops native IO without claiming a confirmed logout.
@@ -156,39 +166,62 @@ impl<T: TunnelController> CoreLocalStop<T> {
     where
         T: 'static,
     {
-        self.stop_local_with_success_phase(Phase::Error, false)
+        self.stop_local_with_success_phase(Phase::Error, LocalStopKind::Disconnect)
             .await
     }
     pub async fn stop_local_for_transition(&self) -> Result<(), CoreError>
     where
         T: 'static,
     {
-        self.stop_local_with_success_phase(Phase::Ready, false)
+        self.stop_local_with_success_phase(Phase::Ready, LocalStopKind::Explicit)
             .await
     }
     pub async fn stop_local_on_peer_eof(&self) -> Result<(), CoreError>
     where
         T: 'static,
     {
-        self.stop_local_with_success_phase(Phase::Error, true).await
+        self.stop_local_with_success_phase(Phase::Error, LocalStopKind::PeerEof)
+            .await
+    }
+
+    /// Release local protection while retaining the legacy connection identity
+    /// for the pending Stop worker. This path does not wait on panel access.
+    pub async fn stop_local_for_user(&self) -> Result<(), CoreError>
+    where
+        T: 'static,
+    {
+        self.stop_local_with_success_phase(Phase::Ready, LocalStopKind::User)
+            .await
     }
 
     async fn stop_local_with_success_phase(
         &self,
         success_phase: Phase,
-        peer_eof: bool,
+        kind: LocalStopKind,
     ) -> Result<(), CoreError>
     where
         T: 'static,
     {
-        self.runtime_stop_epoch.fetch_add(1, Ordering::SeqCst);
+        let preserve_connection = matches!(kind, LocalStopKind::User);
+        if !preserve_connection {
+            self.runtime_stop_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         let epoch = {
             let mut state = self.state.lock().await;
             let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
             self.wake.notify_waiters();
+            let connection = if preserve_connection {
+                state.connection.clone()
+            } else {
+                None
+            };
+            self.user_stop_pending.store(
+                connection.as_ref().is_some_and(|c| c.session_id.is_none()),
+                Ordering::SeqCst,
+            );
             *state = CoreState {
                 phase: Phase::Stopping,
-                connection: None,
+                connection,
             };
             epoch
         };
@@ -204,14 +237,20 @@ impl<T: TunnelController> CoreLocalStop<T> {
             let _gate = gate;
             // An earlier stop may have completed while this caller waited.
             // The retained task now owns the stopping projection and native IO.
-            *state.lock().await = CoreState {
-                phase: Phase::Stopping,
-                connection: None,
-            };
-            let mut result = if peer_eof {
-                tunnel.stop_on_owner_eof().await
-            } else {
-                tunnel.stop().await
+            {
+                let mut state = state.lock().await;
+                state.phase = Phase::Stopping;
+                if !preserve_connection {
+                    state.connection = None;
+                }
+            }
+            let mut result = match kind {
+                LocalStopKind::PeerEof => tunnel.stop_on_owner_eof().await,
+                // An unavailable status cannot authorize dropping protection.
+                LocalStopKind::Disconnect if tunnel.retains_protection().await.unwrap_or(true) => {
+                    tunnel.stop_if_unowned().await
+                }
+                _ => tunnel.stop().await,
             };
             if result.is_ok() && success_phase == Phase::Ready && killswitch.load(Ordering::Acquire)
             {
@@ -225,10 +264,14 @@ impl<T: TunnelController> CoreLocalStop<T> {
                 || (state.phase == Phase::Stopping && state.connection.is_none())
             {
                 if result.is_ok() {
-                    *state = CoreState {
-                        phase: success_phase,
-                        connection: None,
-                    };
+                    if preserve_connection && state.connection.is_some() {
+                        state.phase = Phase::Stopping;
+                    } else {
+                        *state = CoreState {
+                            phase: success_phase,
+                            connection: None,
+                        };
+                    }
                 } else {
                     state.phase = Phase::Error;
                 }
@@ -1685,6 +1728,7 @@ pub struct ClientCore<A, S, T, L> {
     start_in_progress: AtomicBool,
     pending_start_active: AtomicBool,
     start_retry_wake: Arc<Notify>,
+    local_user_stop_pending: Arc<AtomicBool>,
     active_recovery_episode: Mutex<Option<ActiveRecoveryEpisode>>,
     connection_gate: Arc<Mutex<()>>,
     split_tunnel_store: Arc<dyn SplitTunnelStore>,
@@ -1765,6 +1809,7 @@ where
             start_in_progress: AtomicBool::new(false),
             pending_start_active: AtomicBool::new(pending_start_active),
             start_retry_wake: local.wake.clone(),
+            local_user_stop_pending: local.user_stop_pending.clone(),
             active_recovery_episode: Mutex::new(None),
             connection_gate: local.writers.connection.clone(),
             split_tunnel_store,
@@ -2387,7 +2432,18 @@ where
             }
             Ok(TunnelStatus::Stopping) => state.phase = Phase::Stopping,
             Ok(TunnelStatus::Stopped) if expected_stop => {
-                state.phase = Phase::Ready;
+                // A local user Stop may have finished before legacy panel cleanup.
+                // Keep its existing Stopping work visible until that worker ACKs;
+                // a native-owned pair retains its own durable cleanup instead.
+                let legacy_cleanup = self.local_user_stop_pending.load(Ordering::SeqCst)
+                    && state.phase == Phase::Stopping
+                    && state
+                        .connection
+                        .as_ref()
+                        .is_some_and(|connection| connection.session_id.is_none());
+                if !legacy_cleanup {
+                    state.phase = Phase::Ready;
+                }
                 if warnings.runtime.as_deref() == Some("tunnel_runtime_stopped") {
                     warnings.clear(SplitTunnelWarningKind::Runtime);
                 }
@@ -3826,7 +3882,7 @@ where
         #[cfg(target_os = "android")]
         let local_start_result = self
             .tunnel
-            .start(local_start_request)
+            .start_for_attempt(local_start_request, &operation_id)
             .await
             .map(|()| None)
             .map_err(CoreError::from);
@@ -4130,6 +4186,7 @@ where
     }
 
     pub fn begin_start_attempt(&self) -> StartCancellationEpoch {
+        self.local_user_stop_pending.store(false, Ordering::SeqCst);
         self.foreground_sequence.fetch_add(1, Ordering::SeqCst);
         self.start_in_progress.store(true, Ordering::SeqCst);
         StartCancellationEpoch(self.start_cancel_epoch.load(Ordering::SeqCst))
@@ -6874,27 +6931,31 @@ where
                 connection: Some(connection.clone()),
             };
         }
+        let operation_id = Uuid::new_v4().to_string();
         if let Err(error) = self
             .tunnel
-            .start(TunnelStartRequest {
-                configuration,
-                options: tunnel_options.clone(),
-                quick_reconnect: match (saved.kind, saved.valid_until_unix) {
-                    (StoredConnectionKind::DynamicWarm, Some(valid_until_unix)) => {
-                        QuickReconnect::Until(valid_until_unix)
-                    }
-                    _ => QuickReconnect::Persistent,
+            .start_for_attempt(
+                TunnelStartRequest {
+                    configuration,
+                    options: tunnel_options.clone(),
+                    quick_reconnect: match (saved.kind, saved.valid_until_unix) {
+                        (StoredConnectionKind::DynamicWarm, Some(valid_until_unix)) => {
+                            QuickReconnect::Until(valid_until_unix)
+                        }
+                        _ => QuickReconnect::Persistent,
+                    },
+                    quick_connection: Some(QuickConnection {
+                        lease_id: saved.lease_id.clone(),
+                        layer: saved.layer,
+                        tic_connection_mode: saved.tic_connection_mode,
+                        route_mode: saved.route_mode,
+                        egress_mode: saved.egress_mode,
+                        allow_alternate: false,
+                    }),
+                    redundancy: None,
                 },
-                quick_connection: Some(QuickConnection {
-                    lease_id: saved.lease_id.clone(),
-                    layer: saved.layer,
-                    tic_connection_mode: saved.tic_connection_mode,
-                    route_mode: saved.route_mode,
-                    egress_mode: saved.egress_mode,
-                    allow_alternate: false,
-                }),
-                redundancy: None,
-            })
+                &operation_id,
+            )
             .await
         {
             // Even an error may follow a partially dispatched platform start.
@@ -6919,7 +6980,14 @@ where
                 )
                 .await
             {
-                if let Err(stop_error) = self.tunnel.stop().await {
+                // Cancellation is the explicit local logout/Stop boundary; an
+                // ordinary reconnect failure only compensates this attempt.
+                let cleanup = if self.ensure_start_not_cancelled(cancel_epoch).is_err() {
+                    self.tunnel.stop().await
+                } else {
+                    self.tunnel.stop_failed_start(&operation_id).await
+                };
+                if let Err(stop_error) = cleanup {
                     let stop_error = CoreError::from(stop_error);
                     let mut state = self.state.lock().await;
                     if self.ensure_start_not_cancelled(cancel_epoch).is_err() {
@@ -8410,12 +8478,21 @@ where
                             .await;
                     }
                 }
+                #[cfg(not(target_os = "android"))]
                 if !matches!(self.tunnel.status().await, Ok(TunnelStatus::Stopped)) {
                     self.tunnel.stop_if_unowned().await?;
                 }
+                #[cfg(target_os = "android")]
+                self.tunnel.stop_failed_start(operation_id).await?;
                 Ok(())
             }
             .await;
+            #[cfg(target_os = "android")]
+            if native_stop.is_err() && self.tunnel.owns_redundant_session().await? {
+                // Native responsibility is a handoff, even if an old attempt's
+                // compensation arrived after execution moved to that owner.
+                return Ok(());
+            }
             let local_cleanup = match native_stop {
                 Ok(()) if initial_killswitch == Some(StartingKillSwitch::Off) => {
                     release_killswitch(self.tunnel.as_ref())
