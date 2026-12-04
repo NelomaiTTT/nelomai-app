@@ -845,7 +845,11 @@ impl nelomai_client_container::ipc::PrivateBackgroundDispatcher for NoNativeWork
 #[cfg(unix)]
 #[test]
 fn windows_runtime_handoff_fences_native_engine_creation_until_restart() {
-    use nelomai_client_container::host::{CommonHost, HostNativePorts};
+    use nelomai_client_container::{
+        host::{CommonHost, HostNativePorts},
+        CleanupEngineRoleV1, CleanupEnvelopeV1, LocalStopReceiptV1, SwitchJournalV1,
+    };
+    use nelomai_client_storage::RuntimeCleanupSnapshotV1;
 
     let data = tempfile::tempdir().unwrap();
     let resources = tempfile::tempdir().unwrap();
@@ -889,7 +893,70 @@ fn windows_runtime_handoff_fences_native_engine_creation_until_restart() {
             selection.to_persisted_bytes().unwrap(),
         )
         .unwrap();
-        assert_eq!(host.runtime_switch_blocks_native_start().unwrap(), blocked);
+        for version in [false, true] {
+            assert_eq!(
+                host.runtime_switch_blocks_native_start(version).unwrap(),
+                blocked
+            );
+        }
+    }
+
+    let operation_id = "11111111-1111-4111-8111-111111111111".to_owned();
+    let fingerprint = "a".repeat(64);
+    let snapshot = RuntimeCleanupSnapshotV1 {
+        slot: RuntimeSlot::Stable,
+        runtime_version: "0.2.15".into(),
+        auth_scope: None,
+        lease_ids: vec![],
+        redundant_session_ids: vec![],
+        operations: vec![],
+        cleanup_only: true,
+    };
+    let envelope =
+        CleanupEnvelopeV1::from_runtime_snapshot(&snapshot, CleanupEngineRoleV1::Primary, None)
+            .unwrap();
+    let mut journal = serde_json::to_value(SwitchJournalV1::requested(
+        operation_id.clone(),
+        "b".repeat(64),
+        None,
+        None,
+        fingerprint.clone(),
+        host.native_target().clone(),
+        None,
+        envelope,
+    ))
+    .unwrap();
+    let receipt = LocalStopReceiptV1 {
+        operation_id,
+        source_scope_fingerprint: fingerprint,
+        runtime_slot: snapshot.slot,
+        runtime_version: snapshot.runtime_version.clone(),
+        forced: true,
+    };
+    let journal_path = data.path().join("common/runtime-switch-v1.json");
+    journal["runtime_snapshot"] = serde_json::json!(snapshot);
+    for (phase, version_blocked) in [
+        ("requested", true),
+        ("cleanup_handed_off", true),
+        ("runtime_stopping", false),
+        ("local_stopped", true),
+    ] {
+        journal["phase"] = serde_json::json!(phase);
+        journal["force_stop_requested"] =
+            serde_json::json!(matches!(phase, "runtime_stopping" | "local_stopped"));
+        if phase == "local_stopped" {
+            journal["local_stop_receipt"] = serde_json::json!(receipt);
+        }
+        std::fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+        assert!(
+            host.runtime_switch_blocks_native_start(false).unwrap(),
+            "{phase}"
+        );
+        assert_eq!(
+            host.runtime_switch_blocks_native_start(true).unwrap(),
+            version_blocked,
+            "{phase}"
+        );
     }
 }
 

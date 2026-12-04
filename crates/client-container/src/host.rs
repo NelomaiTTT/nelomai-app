@@ -1573,11 +1573,16 @@ impl CommonHost {
     }
 
     #[cfg(not(target_os = "android"))]
-    pub fn runtime_switch_blocks_native_start(&self) -> Result<bool, HostError> {
+    pub fn runtime_switch_blocks_native_start(&self, version: bool) -> Result<bool, HostError> {
         let status = self
             .coordinator
             .status_for(self.installed.target())
             .map_err(|_| HostError::RecoveryRequired)?;
+        // A runtime with a cold capability cache needs Version to release
+        // Kill Switch and acknowledge Stop. Keep actual tunnel starts fenced.
+        if version && status.phase == Some(SwitchPhase::RuntimeStopping) {
+            return Ok(false);
+        }
         Ok(status.restart_required()
             || status
                 .phase

@@ -1609,7 +1609,7 @@ fn native_start_blocked(state: &CommonState, version: bool) -> io::Result<bool> 
         || (!(cfg!(target_os = "macos") && version)
             && state
                 .host
-                .runtime_switch_blocks_native_start()
+                .runtime_switch_blocks_native_start(version)
                 .map_err(|_| io::Error::other("runtime switch state unavailable"))?)
         || !runtime_is_alive(state))
 }
