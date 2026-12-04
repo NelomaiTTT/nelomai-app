@@ -113,6 +113,12 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
 impl<B: ServiceTunnelBackend, N: super::policy::PhysicalPolicyProvider, S: NetworkJournalStore>
     nelomai_client_tunnel::redundancy::control::PairControl for SessionNativePair<B, N, S>
 {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn arm_killswitch(&mut self, scope: &SessionScope) -> io::Result<()> {
+        self.check_scope(scope)?;
+        self.network.arm_killswitch(scope)
+    }
+
     fn metrics(&self, slot: Slot) -> io::Result<nelomai_client_tunnel::TunnelMetrics> {
         self.check_scope(&self.scope)?;
         if self.network.active() != Some(slot) {
@@ -266,6 +272,10 @@ impl<B: ServiceTunnelBackend, N: super::policy::PhysicalPolicyProvider, S: Netwo
             })?;
         self.options = Some(options.clone());
         Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    fn pf_retirement_pending(&self) -> bool {
+        self.network.pf_retirement_pending
     }
     fn cleanup_pending(&self) -> bool {
         self.network.cleanup_pending()
@@ -514,6 +524,9 @@ mod tests {
             if s.stop_incomplete_a && self.slot == TunnelSlot::A {
                 return Ok(ServiceTunnelState::Stopping);
             }
+            if s.failure == Some("standby_stop_pending") && self.slot == TunnelSlot::B {
+                return Ok(ServiceTunnelState::Stopping);
+            }
             // Model the backend's exact ownership fence, including safe cleanup
             // of an absent owned member, but never a replacement interface.
             if s.bad_identity || s.bad_identity_slot == Some(self.slot) {
@@ -654,6 +667,8 @@ mod tests {
                     vec![]
                 },
                 dns_services: vec!["private service".into()],
+                split_bypasses: Vec::new(),
+                lan_bypasses: Vec::new(),
                 metric: 10,
             })
         }
@@ -932,6 +947,8 @@ mod tests {
             existing: vec![],
             retained_routes: vec![],
             dns_services: vec![],
+            split_bypasses: Vec::new(),
+            lan_bypasses: Vec::new(),
             metric: 10,
         }
     }
@@ -1396,6 +1413,29 @@ mod tests {
         assert!(state.borrow().values.is_empty());
         assert!(pair.sample_at(Slot::A, NOW).is_none());
         assert!(pair.sample_at(Slot::B, NOW).is_none());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn pending_standby_stop_fences_promotion_and_keeps_active_a() {
+        let (mut pair, state) = setup();
+        pair.network_mut(&scope())
+            .unwrap()
+            .add_standby(&scope(), Slot::B, &config(), probe(), policy())
+            .unwrap();
+        state.borrow_mut().failure = Some("standby_stop_pending");
+        assert!(PairControl::remove_standby(&mut pair, &scope(), Slot::B).is_err());
+        assert!(pair.network.members().view(Slot::B).is_some());
+        assert!(pair.network.cleanup_pending());
+        assert!(pair.select_active(&scope(), Slot::B).is_err());
+        assert_eq!(pair.network.active(), Some(Slot::A));
+        assert!(pair.sample_at(Slot::A, NOW).is_some());
+
+        state.borrow_mut().failure = None;
+        PairControl::remove_standby(&mut pair, &scope(), Slot::B).unwrap();
+        assert!(pair.network.members().view(Slot::B).is_none());
+        assert!(!pair.network.cleanup_pending());
+        assert_eq!(pair.network.active(), Some(Slot::A));
     }
 
     #[test]

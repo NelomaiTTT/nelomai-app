@@ -37,6 +37,7 @@ pub(crate) struct WorkerPairFactory {
     execution: crate::install_recovery::RecoveryExecutable,
     preparation: FactoryPreparationSlot<SessionControl<Control, Store>>,
     recovery: Option<member_worker::SharedJournal>,
+    killswitch: Option<super::killswitch::Images>,
     recovery_guard: Option<
         Rc<super::member_carrier_guard::NativeColdStaticCleanup<RefCell<member_worker::Journal>>>,
     >,
@@ -72,20 +73,32 @@ impl WorkerPairFactory {
             preparation: FactoryPreparationSlot::default(),
             recovery: None,
             recovery_guard: None,
+            killswitch: None,
         }
     }
+
+    pub(crate) fn with_killswitch_images(
+        mut self,
+        images: Option<super::killswitch::Images>,
+    ) -> Self {
+        self.killswitch = images;
+        self
+    }
+
     fn parts(&mut self, runtime: RuntimeSlot, start: &Command) -> io::Result<(Control, Store)> {
         self.legacy.verify_worker_start_context(runtime)?;
         start.validate(runtime)?;
         self.recover(runtime)
             .map_err(|_| io::Error::other("worker_factory_recovery"))?;
         self.legacy.verify_worker_start_context(runtime)?;
-        member_worker::prepare(
+        let (mut control, store) = member_worker::prepare(
             &self.root,
             self.owner.clone(),
             self.files.clone(),
             start.scope().clone(),
-        )
+        )?;
+        control.set_killswitch_images(self.killswitch.clone());
+        Ok((control, store))
     }
 }
 impl PairFactory for WorkerPairFactory {

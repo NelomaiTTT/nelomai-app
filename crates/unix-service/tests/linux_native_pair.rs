@@ -12,6 +12,8 @@
 //! (1..64 ASCII alphanumeric/._- characters, starting with alphanumeric).
 //! Optional `binaries_directory: absolute path` is required for AWG3 and contains
 //! the real bundled root-owned amneziawg-go. Kernel WG needs no userspace binary.
+//! Optional `killswitch_direct_target: IPv4:port` enables protection checks with
+//! an independently installed physical-only route outside the local bypasses.
 //! Configurations contain real keys, distinct IPv4 UDP endpoints, the SAME
 //! Address=/32 and DNS, AllowedIPs=0.0.0.0/0, and the same transport. AWG3 peers
 //! use the same bundled binary and matching nonzero AWG3 parameters.
@@ -32,7 +34,7 @@ use nelomai_client_tunnel::redundancy::{
     session::SessionPhase,
     DnsProbe, NativeProbeSocket, ProbePoll, SessionScope, Slot,
 };
-use nelomai_client_tunnel::TunnelTransport;
+use nelomai_client_tunnel::{KillSwitchAction, KillSwitchState, TunnelTransport};
 use nelomai_contracts::RedundantRoleResponse;
 use nelomai_unix_service::{
     member_network::{actor::CompositeBackend, runtime::NativePairFactory},
@@ -42,7 +44,7 @@ use serde::Deserialize;
 use std::{
     fs,
     io::Read,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket},
     os::unix::fs::PermissionsExt,
     process::Command as Process,
     thread,
@@ -65,6 +67,7 @@ struct Fixture {
     traffic_response: String,
     primary_peer_namespace: String,
     binaries_directory: Option<std::path::PathBuf>,
+    killswitch_direct_target: Option<SocketAddrV4>,
 }
 
 fn run(program: &str, args: &[&str]) -> String {
@@ -265,6 +268,29 @@ fn native_pair_promotes_with_real_evidence_and_leaves_no_network_state_after_res
     };
     let single = PlatformBackend::new(binaries.join("amneziawg-go"), &single_root).unwrap();
     let factory = NativePairFactory::new(&pair_root, fixture.scope.runtime, binaries).unwrap();
+    let (single, factory) = if fixture.killswitch_direct_target.is_some() {
+        (
+            single.with_killswitch_control(1000).unwrap(),
+            factory.with_killswitch(&single_root, 1000),
+        )
+    } else {
+        (single, factory)
+    };
+    let direct = || {
+        fixture.killswitch_direct_target.map(|target| {
+            UdpSocket::bind("0.0.0.0:0")
+                .unwrap()
+                .send_to(b"direct", target)
+        })
+    };
+    let check_blocked = || {
+        if let Some(result) = direct() {
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        }
+    };
+    if let Some(result) = direct() {
+        result.unwrap();
+    }
     let mut backend = CompositeBackend::new(fixture.scope.runtime, single, factory).unwrap();
     let clock = Instant::now();
     let table = format!("nlm_native_{}", std::process::id());
@@ -308,6 +334,13 @@ fn native_pair_promotes_with_real_evidence_and_leaves_no_network_state_after_res
             "{primary_interface} lacks IFF_UP: {link}"
         );
         wait_for(&mut backend, clock, |s| s.primary_ready);
+        if fixture.killswitch_direct_target.is_some() {
+            assert_eq!(
+                backend.killswitch(KillSwitchAction::Arm).unwrap(),
+                KillSwitchState::Enforced
+            );
+            check_blocked();
+        }
         eprintln!(
             "stage=Start primary_ready_ms={}",
             started.elapsed().as_millis()
@@ -342,6 +375,7 @@ fn native_pair_promotes_with_real_evidence_and_leaves_no_network_state_after_res
             "{standby_interface} lacks IFF_UP: {link}"
         );
         wait_for(&mut backend, clock, |s| s.primary_ready && s.standby_ready);
+        check_blocked();
         eprintln!(
             "stage=Attach standby_ready_ms={}",
             started.elapsed().as_millis()
@@ -483,6 +517,7 @@ fn native_pair_promotes_with_real_evidence_and_leaves_no_network_state_after_res
                 response: fixture.role_response.clone(),
             },
         );
+        check_blocked();
         assert!(confirmed.session.role_confirmed);
         assert_eq!(
             confirmed.session.role_generation,
@@ -498,6 +533,7 @@ fn native_pair_promotes_with_real_evidence_and_leaves_no_network_state_after_res
         );
         assert_eq!(stopped.session.phase, SessionPhase::Stopped);
         assert!(!stopped.cleanup_pending);
+        check_blocked();
         eprintln!("stage=Stop clean_ack_ms={}", started.elapsed().as_millis());
         assert_eq!(
             network_state(),
@@ -511,6 +547,7 @@ fn native_pair_promotes_with_real_evidence_and_leaves_no_network_state_after_res
         let started = Instant::now();
         execute(&mut backend, start(next.clone()));
         wait_for(&mut backend, clock, |s| s.primary_ready);
+        check_blocked();
         eprintln!(
             "stage=RepeatStart primary_ready_ms={}",
             started.elapsed().as_millis()
@@ -528,6 +565,7 @@ fn native_pair_promotes_with_real_evidence_and_leaves_no_network_state_after_res
         let stopped = execute(&mut backend, Command::Stop { scope: next });
         assert_eq!(stopped.session.phase, SessionPhase::Stopped);
         assert!(!stopped.cleanup_pending);
+        check_blocked();
         eprintln!(
             "stage=RepeatStop clean_ack_ms={}",
             started.elapsed().as_millis()
@@ -540,12 +578,21 @@ fn native_pair_promotes_with_real_evidence_and_leaves_no_network_state_after_res
     }));
     // Preserve journals and still request exact production cleanup after RED.
     let cleanup = backend.shutdown();
+    let released = if fixture.killswitch_direct_target.is_some() {
+        backend.killswitch(KillSwitchAction::Release)
+    } else {
+        Ok(KillSwitchState::Off)
+    };
     if fault_installed {
         nft(&["delete", "table", "inet", &table]);
     }
     if let Err(panic) = result {
         eprintln!("cleanup after failed native lifecycle: {cleanup:?}");
         std::panic::resume_unwind(panic);
+    }
+    assert_eq!(released.unwrap(), KillSwitchState::Off);
+    if let Some(result) = direct() {
+        result.unwrap();
     }
     cleanup.unwrap();
     assert_eq!(network_state(), baseline);

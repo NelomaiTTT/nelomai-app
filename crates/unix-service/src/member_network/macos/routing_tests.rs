@@ -77,7 +77,7 @@ fn change_message_preserves_prefix_and_uses_interface_as_direct_gateway() {
     );
 }
 
-fn ipv4_row(ip: &str, flags: i32, gateway: &[u8], mask: Option<&[u8]>) -> Vec<u8> {
+fn route_row(ip: &str, flags: i32, gateway: &[u8], mask: Option<&[u8]>) -> Vec<u8> {
     let mut row = vec![0; size_of::<libc::rt_msghdr2>()];
     row[2] = libc::RTM_VERSION as u8;
     row[3] = libc::RTM_GET2 as u8;
@@ -109,14 +109,46 @@ fn ipv4_row(ip: &str, flags: i32, gateway: &[u8], mask: Option<&[u8]>) -> Vec<u8
 }
 
 #[test]
+fn lan_proof_reads_native_ipv6_masks_and_preserves_opaque_gateways() {
+    let link = [8, libc::AF_LINK as u8, 8, 0, 0, 0, 0, 0];
+    let gateway = address("fe80::1".parse().unwrap());
+    let mut mask = vec![16, 0, 0, 0, 0, 0, 0, 0];
+    mask.extend_from_slice(&[255; 8]);
+    let mut dump = route_row("fd42:23:abcd:9876::", libc::RTF_UP, &link, Some(&mask));
+    mask[0] = 18;
+    mask.extend_from_slice(&[0, 255]);
+    dump.extend(route_row(
+        "fd42:23:abcd:9876::",
+        libc::RTF_UP | libc::RTF_GATEWAY | libc::RTF_IFSCOPE,
+        &gateway,
+        Some(&mask),
+    ));
+    assert_eq!(
+        lan_routes(&dump, false).unwrap(),
+        [
+            LanRouteRow {
+                network: Some("fd42:23:abcd:9876::/64".parse().unwrap()),
+                ifindex: 8,
+                kind: LanRouteKind::Connected,
+            },
+            LanRouteRow {
+                network: None,
+                ifindex: 8,
+                kind: LanRouteKind::Conflict { scoped: true },
+            },
+        ]
+    );
+}
+
+#[test]
 fn non_cidr_kernel_route_does_not_block_exact_lookup() {
     let link = [8, libc::AF_LINK as u8, 8, 0, 0, 0, 0, 0];
     let foreign_mask = [7, 0, 0, 0, 255, 255, 253];
-    let mut dump = ipv4_row("198.19.136.0", libc::RTF_UP, &link, Some(&foreign_mask));
+    let mut dump = route_row("198.19.136.0", libc::RTF_UP, &link, Some(&foreign_mask));
     let destination = "198.19.250.1/32".parse().unwrap();
     let key = [(destination, RouteScope::Global)];
     assert_eq!(find_routes(&dump, &key).unwrap(), vec![None]);
-    dump.extend(ipv4_row(
+    dump.extend(route_row(
         "198.19.250.1",
         libc::RTF_UP | libc::RTF_HOST,
         &link,
@@ -150,7 +182,7 @@ fn explicit_link_layer_gateway_cannot_compare_as_direct() {
         0xe5,
     ];
     let key = [("198.19.241.94/32".parse().unwrap(), RouteScope::Global)];
-    let dump = ipv4_row(
+    let dump = route_row(
         "198.19.241.94",
         libc::RTF_UP | libc::RTF_HOST,
         &gateway,
@@ -195,14 +227,14 @@ fn ignores_protocol_clones_with_the_same_key_as_a_static_route() {
     let link = [8, libc::AF_LINK as u8, 8, 0, 0, 0, 0, 0];
     let key = [("198.19.237.100/32".parse().unwrap(), RouteScope::Member(8))];
     let flags = libc::RTF_UP | libc::RTF_HOST | libc::RTF_IFSCOPE;
-    let mut clone = ipv4_row("198.19.237.100", flags | libc::RTF_WASCLONED, &link, None);
+    let mut clone = route_row("198.19.237.100", flags | libc::RTF_WASCLONED, &link, None);
     put(
         &mut clone,
         offset_of!(libc::rt_msghdr2, rtm_parentflags),
         libc::RTF_PRCLONING.to_ne_bytes(),
     );
     assert_eq!(find_routes(&clone, &key).unwrap(), vec![None]);
-    clone.extend(ipv4_row(
+    clone.extend(route_row(
         "198.19.237.100",
         flags | libc::RTF_STATIC,
         &link,
@@ -335,16 +367,32 @@ fn rejects_a_lookup_answer_for_a_different_prefix_or_interface() {
         destination: "198.19.244.32/30".parse().unwrap(),
         ..owned.clone()
     };
-    for other in [other_interface, other_prefix] {
-        let reply = get_reply(&other, 0);
-        assert!(validate_get_reply(&reply, REPLY_PID, REPLY_SEQUENCE, &owned).is_err());
+    let mut nonstatic = get_reply(&owned, 0);
+    let flags_at = offset_of!(libc::rt_msghdr, rtm_flags);
+    let flags = get_i32(&nonstatic, flags_at) & !libc::RTF_STATIC;
+    put(&mut nonstatic, flags_at, flags.to_ne_bytes());
+    for (reply, lost) in [
+        (get_reply(&other_interface, 0), true),
+        (nonstatic, true),
+        (get_reply(&other_prefix, 0), false),
+        (get_reply(&other_interface, libc::RTF_IFSCOPE), false),
+        (get_reply(&other_interface, libc::RTF_WASCLONED), false),
+    ] {
+        let error = validate_get_reply(&reply, REPLY_PID, REPLY_SEQUENCE, &owned).unwrap_err();
+        assert_eq!(
+            error
+                .get_ref()
+                .is_some_and(|e| e.is::<NetworkPreconditionChanged>()),
+            lost,
+            "only a proven change at the original global key consumes ownership"
+        );
     }
 }
 
 #[test]
 fn unexpected_maskless_row_blocks_only_its_native_key() {
     let link = [8, libc::AF_LINK as u8, 8, 0, 0, 0, 0, 0];
-    let dump = ipv4_row("198.19.241.94", libc::RTF_UP, &link, None);
+    let dump = route_row("198.19.241.94", libc::RTF_UP, &link, None);
     let other = [("198.19.241.95/32".parse().unwrap(), RouteScope::Global)];
     let exact = [("198.19.241.94/32".parse().unwrap(), RouteScope::Global)];
     assert_eq!(find_routes(&dump, &other).unwrap(), vec![None]);
@@ -365,7 +413,7 @@ fn native_host_replacement_cannot_be_changed_or_deleted_as_an_owned_ipv4_host_pr
         gateway: None,
         metric: 0,
     };
-    let replacement = ipv4_row(
+    let replacement = route_row(
         ip,
         libc::RTF_UP | libc::RTF_STATIC | libc::RTF_HOST,
         &link,
@@ -378,7 +426,7 @@ fn native_host_replacement_cannot_be_changed_or_deleted_as_an_owned_ipv4_host_pr
     );
 
     let mask = [8, 0, 0, 0, 255, 255, 255, 255];
-    let original = ipv4_row(ip, libc::RTF_UP | libc::RTF_STATIC, &link, Some(&mask));
+    let original = route_row(ip, libc::RTF_UP | libc::RTF_STATIC, &link, Some(&mask));
     check_delete_owner(&original, &owned).unwrap();
     assert!(check_delete_owner(&replacement, &owned).is_err());
 
@@ -410,8 +458,8 @@ fn delete_requires_the_static_flag_for_explicit_ipv4_masks() {
             metric: 0,
         };
         let mask = [8, 0, 0, 0, 255, 255, 255, mask_tail];
-        let original = ipv4_row(ip, libc::RTF_UP | libc::RTF_STATIC, &link, Some(&mask));
-        let replacement = ipv4_row(ip, libc::RTF_UP, &link, Some(&mask));
+        let original = route_row(ip, libc::RTF_UP | libc::RTF_STATIC, &link, Some(&mask));
+        let replacement = route_row(ip, libc::RTF_UP, &link, Some(&mask));
         check_delete_owner(&original, &owned).unwrap();
         assert_eq!(
             find_routes(&replacement, &[(owned.destination, owned.scope)]).unwrap(),
@@ -421,5 +469,154 @@ fn delete_requires_the_static_flag_for_explicit_ipv4_masks() {
             check_delete_owner(&replacement, &owned).is_err(),
             "a nonstatic /{prefix_len} must be preserved"
         );
+    }
+}
+
+#[test]
+fn second_delete_read_retires_confirmed_loss_but_keeps_unread_custody() {
+    use super::super::{MacNetwork, MacNetworkCommands};
+    use crate::member_network::diagnostic::DiagnosticNetwork;
+    use nelomai_client_tunnel::redundancy::{
+        network::{NetworkJournal, NetworkJournalStore, NetworkOwner, NetworkValue},
+        Slot,
+    };
+
+    #[derive(Default)]
+    struct Store(NetworkJournal);
+    impl NetworkJournalStore for Store {
+        fn save(&mut self, journal: &NetworkJournal) -> io::Result<()> {
+            self.0 = journal.clone();
+            Ok(())
+        }
+    }
+
+    struct RoutingCommands {
+        row: Vec<u8>,
+        present: bool,
+        delete_snapshot: Vec<u8>,
+    }
+    impl MacNetworkCommands for RoutingCommands {
+        fn run(&mut self, program: &str, args: &[String]) -> io::Result<String> {
+            assert_eq!(program, "/sbin/route");
+            assert_eq!(args[1], "add", "the foreign row must never be deleted");
+            self.present = true;
+            Ok(String::new())
+        }
+        fn interface_name(&self, index: u32) -> io::Result<String> {
+            assert_eq!(index, 8);
+            Ok("utun8".into())
+        }
+        fn interface_index(&self, name: &str) -> io::Result<u32> {
+            assert_eq!(name, "utun8");
+            Ok(8)
+        }
+        fn read_routes(
+            &mut self,
+            _: bool,
+            keys: &[(IpNet, RouteScope)],
+        ) -> io::Result<Vec<Option<RouteValue>>> {
+            let snapshot = if self.present { &self.row[..] } else { &[] };
+            find_routes(snapshot, keys)
+        }
+        fn read_route_receipts(
+            &mut self,
+            _: bool,
+            keys: &[(IpNet, RouteScope)],
+        ) -> io::Result<Vec<RouteReceipt>> {
+            let snapshot = if self.present { &self.row[..] } else { &[] };
+            find_route_receipts(snapshot, keys)
+        }
+        fn check_route_before(
+            &mut self,
+            action: RouteAction,
+            previous: &RouteValue,
+        ) -> io::Result<()> {
+            assert!(matches!(action, RouteAction::Delete));
+            // After this isolated observation, the exact row is again visible
+            // to every normal read, including the rollback and a later reload.
+            check_delete_owner(&self.delete_snapshot, previous)
+        }
+    }
+
+    let route = RouteValue {
+        destination: "198.19.244.11/32".parse().unwrap(),
+        scope: RouteScope::Global,
+        interface: 8,
+        gateway: None,
+        metric: 0,
+    };
+    let row = route_row(
+        "198.19.244.11",
+        libc::RTF_UP | libc::RTF_STATIC,
+        &[8, libc::AF_LINK as u8, 8, 0, 0, 0, 0, 0],
+        Some(&[8, 0, 0, 0, 255, 255, 255, 255]),
+    );
+    for replacement in [
+        route_row(
+            "198.19.244.11",
+            libc::RTF_UP | libc::RTF_STATIC | libc::RTF_REJECT,
+            &[8, libc::AF_LINK as u8, 8, 0, 0, 0, 0, 0],
+            Some(&[8, 0, 0, 0, 255, 255, 255, 255]),
+        ),
+        route_row(
+            "198.19.244.11",
+            libc::RTF_UP,
+            &[8, libc::AF_LINK as u8, 8, 0, 0, 0, 0, 0],
+            Some(&[8, 0, 0, 0, 255, 255, 255, 255]),
+        ),
+        route_row(
+            "198.19.244.11",
+            libc::RTF_UP | libc::RTF_STATIC | libc::RTF_HOST,
+            &[8, libc::AF_LINK as u8, 8, 0, 0, 0, 0, 0],
+            None,
+        ),
+    ] {
+        let system = DiagnosticNetwork(MacNetwork {
+            commands: RoutingCommands {
+                row: row.clone(),
+                present: false,
+                delete_snapshot: row.clone(),
+            },
+        });
+        let mut owner = NetworkOwner::fresh(system, Store::default());
+        let plan = vec![NetworkValue::Route(route.clone())];
+        owner.select(Slot::A, plan.clone()).unwrap();
+        owner.system_mut().0.commands.row = replacement;
+        assert!(
+            owner.verify_unix_owned_routes(&plan).is_err(),
+            "native form changed"
+        );
+        owner.system_mut().0.commands.row = row.clone();
+        let (system, store) = owner.into_parts();
+        let journal = store.0.clone();
+        assert_eq!(journal.read_view().unwrap().recorded_routes().count(), 0);
+        let mut owner = NetworkOwner::recover(system, store, journal).unwrap();
+        owner.select(Slot::A, vec![]).unwrap();
+        assert!(owner.system_mut().0.commands.present);
+    }
+    for (delete_snapshot, expected) in [(vec![], 0), (vec![1], 1)] {
+        let system = DiagnosticNetwork(MacNetwork {
+            commands: RoutingCommands {
+                row: row.clone(),
+                present: false,
+                delete_snapshot,
+            },
+        });
+        let mut owner = NetworkOwner::fresh(system, Store::default());
+        owner
+            .select(Slot::A, vec![NetworkValue::Route(route.clone())])
+            .unwrap();
+        assert!(owner.select_with_outcome(Slot::A, vec![]).is_err());
+        let (system, store) = owner.into_parts();
+        let journal = store.0.clone();
+        assert_eq!(
+            journal.read_view().unwrap().recorded_routes().count(),
+            expected
+        );
+        let mut owner = NetworkOwner::recover(system, store, journal).unwrap();
+        if expected == 0 {
+            owner.select(Slot::A, vec![]).unwrap();
+            assert!(owner.system_mut().0.commands.present);
+        }
     }
 }

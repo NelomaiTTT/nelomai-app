@@ -9,7 +9,7 @@ use nelomai_client_tunnel::{
         protocol::{Command, Snapshot},
         session::SessionPhase,
     },
-    DesktopTunnelOptions, TunnelMetrics, TunnelTransport,
+    DesktopTunnelOptions, KillSwitchAction, KillSwitchState, TunnelMetrics, TunnelTransport,
 };
 use nelomai_contracts::RuntimeSlot;
 use std::io;
@@ -194,6 +194,53 @@ impl<B: ServiceTunnelBackend, F: PairFactory> CompositeBackend<B, F> {
     }
 }
 impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for CompositeBackend<B, F> {
+    fn supports_live_split_refresh(&self) -> bool {
+        self.single.supports_live_split_refresh()
+    }
+
+    fn refresh_live_split(&mut self, options: &DesktopTunnelOptions) -> Result<(), ServiceError> {
+        if self.pair_blocks_single() {
+            return Err(ServiceError::Backend("desktop_live_split_busy".into()));
+        }
+        self.single.refresh_live_split(options)
+    }
+
+    fn supports_blocked_split_refresh(&self) -> bool {
+        self.single.supports_blocked_split_refresh()
+    }
+
+    fn update_blocked_split(
+        &mut self,
+        options: DesktopTunnelOptions,
+    ) -> Result<KillSwitchState, ServiceError> {
+        if self.pair_blocks_single() {
+            return Err(ServiceError::Backend(
+                "desktop_killswitch_split_busy".into(),
+            ));
+        }
+        self.single.update_blocked_split(options)
+    }
+
+    fn supports_killswitch(&self) -> bool {
+        self.single.supports_killswitch()
+    }
+
+    fn killswitch(&mut self, action: KillSwitchAction) -> Result<KillSwitchState, ServiceError> {
+        if action == KillSwitchAction::Arm {
+            if let Some(pair) = self.pair.as_mut() {
+                if !self.single.supports_killswitch() {
+                    return Err(ServiceError::Backend(
+                        "desktop_killswitch_unsupported".into(),
+                    ));
+                }
+                pair.arm_killswitch()
+                    .map_err(|_| ServiceError::Backend("desktop_killswitch_unconfirmed".into()))?;
+                return Ok(KillSwitchState::Enforced);
+            }
+        }
+        self.single.killswitch(action)
+    }
+
     // Only an explicitly constructed composite opts in. No production factory
     // or ordinary Windows backend is changed by this module's registration.
     fn supports_redundancy(&self) -> bool {

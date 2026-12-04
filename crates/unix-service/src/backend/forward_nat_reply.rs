@@ -7,7 +7,7 @@ trait ReplyPathIo {
     fn enable(&mut self) -> io::Result<()>;
 }
 
-fn owned_name(name: &str) -> bool {
+pub(super) fn owned_name(name: &str) -> bool {
     matches!(
         name,
         "nlm-wg0" | "nlm-awg0" | "nlm-wga" | "nlm-wgb" | "nlm-awga" | "nlm-awgb"

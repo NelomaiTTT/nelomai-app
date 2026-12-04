@@ -171,6 +171,17 @@ pub fn open_mac_pair(
     wireguard_go: &Path,
     amneziawg_go: &Path,
 ) -> Result<MacPair, crate::ServiceError> {
+    open_mac_pair_with_killswitch(root, scope, wireguard_go, amneziawg_go, None)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn open_mac_pair_with_killswitch(
+    root: &Path,
+    scope: SessionScope,
+    wireguard_go: &Path,
+    amneziawg_go: &Path,
+    killswitch_state: Option<(&Path, u32)>,
+) -> Result<MacPair, crate::ServiceError> {
     use crate::backend::PlatformBackend;
     use nelomai_contracts::dispatcher::TunnelSlot;
     let saved = SessionDirectory::open(
@@ -180,22 +191,15 @@ pub fn open_mac_pair(
         0,
     )
     .map_err(|_| crate::ServiceError::Backend("member_session_recovery_failed".into()))?;
-    let backends = [
-        PlatformBackend::new_member(
-            wireguard_go,
-            amneziawg_go,
-            root,
-            TunnelSlot::A,
-            scope.clone(),
-        )?,
-        PlatformBackend::new_member(
-            wireguard_go,
-            amneziawg_go,
-            root,
-            TunnelSlot::B,
-            scope.clone(),
-        )?,
-    ];
+    let open = |slot| {
+        let backend =
+            PlatformBackend::new_member(wireguard_go, amneziawg_go, root, slot, scope.clone())?;
+        if let Some((root, uid)) = killswitch_state {
+            return backend.with_killswitch_state(root, uid);
+        }
+        Ok(backend)
+    };
+    let backends = [open(TunnelSlot::A)?, open(TunnelSlot::B)?];
     let system = super::macos::MacNetwork {
         commands: super::macos::NativeMacCommands,
     };

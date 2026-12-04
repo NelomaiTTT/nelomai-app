@@ -1,12 +1,15 @@
 use async_trait::async_trait;
 use nelomai_client_tunnel::redundancy::{protocol as redundant_protocol, session::SessionPhase};
 use nelomai_client_tunnel::{
-    detect_configuration_transport, DesktopTunnelOptions, TunnelCapabilities, TunnelController,
-    TunnelError, TunnelMetrics, TunnelPlatform, TunnelStartRequest, TunnelStatus, TunnelTransport,
+    detect_configuration_transport, DesktopTunnelOptions, KillSwitchAction, KillSwitchState,
+    TunnelCapabilities, TunnelController, TunnelError, TunnelMetrics, TunnelPlatform,
+    TunnelStartRequest, TunnelStatus, TunnelTransport,
 };
 pub use nelomai_contracts::dispatcher;
 #[cfg(any(windows, test))]
 pub mod broker_diagnostics;
+#[cfg(any(windows, test))]
+mod endpoint_pin;
 #[cfg(any(windows, test))]
 mod install_recovery;
 pub mod member_actor;
@@ -18,6 +21,8 @@ mod member_carrier_creator;
 mod member_carrier_guard;
 #[cfg(any(windows, test))]
 mod member_cold_deadline;
+#[cfg(any(windows, test))]
+mod split_bypasses;
 // Exercise the actual native guard codec/cleanup policy in normal host Cargo
 // tests. Native BFE effects remain cfg(windows); this is not a second algorithm.
 #[cfg(all(test, not(windows)))]
@@ -199,6 +204,9 @@ pub fn exchange_selected(
     if request.protocol_version() != PROTOCOL_VERSION {
         return Err(ServiceError::UnsupportedProtocol);
     }
+    if matches!(request, Request::ReleaseStoppedKillSwitch { .. }) && expected.is_none() {
+        return Err(ServiceError::UnauthorizedClient);
+    }
     let ready = lifecycle(&dispatcher::DispatcherRequest::Version {
         contract_version: 1,
     })?;
@@ -213,6 +221,29 @@ pub fn exchange_selected(
             || (ready.running || recovery_pending) && expected != &reported
     }) {
         return Err(ServiceError::UnauthorizedClient);
+    }
+    if let Request::KillSwitch {
+        action: KillSwitchAction::Status | KillSwitchAction::Release,
+        identity,
+        ..
+    } = &mut request
+    {
+        *identity = Some(expected.unwrap_or(&reported).clone());
+        return private(request);
+    }
+    if let Request::ReleaseStoppedKillSwitch { identity, .. } = &mut request {
+        if ready.running || expected != Some(&reported) {
+            return Err(ServiceError::UnauthorizedClient);
+        }
+        *identity = Some(reported);
+        return private(request);
+    }
+    if let Request::UpdateBlockedSplit { identity, .. } = &mut request {
+        if recovery_pending {
+            return Ok(Response::failure(dispatcher::DISPATCHER_RECOVERY_PENDING));
+        }
+        *identity = Some(expected.unwrap_or(&reported).clone());
+        return private(request);
     }
     // Carry known cleanup through Common as a product response. Transport
     // failure would look like a broken IPC channel to the runtime.
@@ -253,6 +284,7 @@ pub fn exchange_selected(
                     Ok(response)
                 }
                 Request::DefenderStatus { .. } if expected.is_some() => private(request),
+                Request::UpdateLiveSplit { .. } => Ok(Response::failure("desktop_live_split_busy")),
                 _ => Err(ServiceError::Backend("engine_not_running".into())),
             };
         }
@@ -288,6 +320,357 @@ mod selected_transport_tests {
             container_version: "0.3.3".into(),
             manifest_sha256: "a".repeat(64),
         }
+    }
+
+    #[test]
+    fn stopped_killswitch_release_requires_bound_scope_and_never_starts_an_engine() {
+        let expected = identity();
+        let request = Request::release_stopped_killswitch();
+        assert_eq!(
+            decode_request(&encode_request(&request).unwrap()).unwrap(),
+            request
+        );
+        assert!(matches!(
+            exchange_selected(
+                request,
+                None,
+                |_| panic!("unbound recovery release must not query the dispatcher"),
+                |_| panic!("unbound recovery release must not reach the manager"),
+            ),
+            Err(ServiceError::UnauthorizedClient)
+        ));
+
+        for (running, pending, matching) in [
+            (false, true, true),
+            (false, false, true),
+            (true, false, true),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            let mut observed = expected.clone();
+            if !matching {
+                observed.runtime_version = "0.3.2".into();
+            }
+            let result = exchange_selected(
+                Request::release_stopped_killswitch(),
+                Some(&expected),
+                |command| {
+                    assert!(matches!(
+                        command,
+                        dispatcher::DispatcherRequest::Version { .. }
+                    ));
+                    Ok(if pending {
+                        dispatcher::DispatcherResponse {
+                            identity: Some(observed.clone()),
+                            error: Some(dispatcher::DISPATCHER_RECOVERY_PENDING.into()),
+                            ..dispatcher::DispatcherResponse::failure()
+                        }
+                    } else {
+                        dispatcher::DispatcherResponse::success(observed.clone(), running)
+                    })
+                },
+                |request| {
+                    assert!(!running && matching);
+                    assert!(matches!(
+                        request,
+                        Request::ReleaseStoppedKillSwitch {
+                            identity: Some(identity),
+                            ..
+                        } if identity == expected
+                    ));
+                    let mut response = Response::success(None);
+                    response.killswitch = Some(KillSwitchState::Off);
+                    Ok(response)
+                },
+            );
+            if !running && matching {
+                let response = result.unwrap();
+                assert_eq!(response.killswitch, Some(KillSwitchState::Off));
+                assert!(response.state.is_none());
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_killswitch_status_does_not_cache_runtime_capabilities() {
+        struct StatusDuringRecovery(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl ServiceTransport for StatusDuringRecovery {
+            async fn exchange(&self, request: Request) -> Result<Response, ServiceError> {
+                use std::sync::atomic::Ordering;
+                Ok(match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        assert_eq!(request, Request::version());
+                        Response::failure(dispatcher::DISPATCHER_RECOVERY_PENDING)
+                    }
+                    1 => {
+                        assert_eq!(request, Request::killswitch(KillSwitchAction::Status));
+                        let mut response = Response::success(None);
+                        response.killswitch = Some(KillSwitchState::Off);
+                        response.desktop_killswitch_split_v1 = true;
+                        response
+                    }
+                    2 => {
+                        assert_eq!(request, Request::version());
+                        Response::success(None)
+                    }
+                    _ => panic!("unexpected capability request"),
+                })
+            }
+        }
+
+        let controller = WindowsTunnelController::new(StatusDuringRecovery(Default::default()));
+        assert!(controller.desktop_killswitch_supported().await.unwrap());
+        assert!(!controller
+            .blocked_split_supported
+            .load(std::sync::atomic::Ordering::Acquire));
+        assert!(!controller.desktop_killswitch_supported().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn stopped_killswitch_release_requires_a_dedicated_off_receipt() {
+        struct RecoveryRelease(Option<KillSwitchState>, Option<ServiceTunnelState>);
+        #[async_trait]
+        impl ServiceTransport for RecoveryRelease {
+            async fn exchange(&self, request: Request) -> Result<Response, ServiceError> {
+                assert_eq!(request, Request::release_stopped_killswitch());
+                let mut response = Response::success(self.1);
+                response.killswitch = self.0;
+                Ok(response)
+            }
+        }
+
+        for (guard, engine, expected) in [
+            (Some(KillSwitchState::Off), None, true),
+            (Some(KillSwitchState::Enforced), None, false),
+            (None, None, false),
+            (
+                Some(KillSwitchState::Off),
+                Some(ServiceTunnelState::Stopped),
+                false,
+            ),
+        ] {
+            let controller = WindowsTunnelController::new(RecoveryRelease(guard, engine));
+            assert_eq!(
+                controller.release_stopped_killswitch().await.is_ok(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn live_split_never_starts_an_engine_and_preserves_wire_options() {
+        let expected = identity();
+        let options = DesktopTunnelOptions {
+            excluded_ipv4_cidrs: vec!["192.0.2.10/32".into()],
+            policy_hash: Some("approved-policy".into()),
+            ..Default::default()
+        };
+        for running in [false, true] {
+            let request = Request::update_live_split(options.clone());
+            assert_eq!(
+                decode_request(&encode_request(&request).unwrap()).unwrap(),
+                request
+            );
+            let result = exchange_selected(
+                request,
+                Some(&expected),
+                |command| {
+                    assert!(matches!(
+                        command,
+                        dispatcher::DispatcherRequest::Version { .. }
+                    ));
+                    Ok(dispatcher::DispatcherResponse::success(
+                        expected.clone(),
+                        running,
+                    ))
+                },
+                |request| {
+                    assert!(running);
+                    assert_eq!(request, Request::update_live_split(options.clone()));
+                    Ok(Response::success(Some(ServiceTunnelState::Running)))
+                },
+            );
+            let response = result.unwrap();
+            if running {
+                assert_eq!(response.state, Some(ServiceTunnelState::Running));
+            } else {
+                assert_eq!(
+                    response.error_code.as_deref(),
+                    Some("desktop_live_split_busy")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn supporting_wireguard_start_prepares_full_tunnel_for_later_split_edits() {
+        let original = "[Peer]\nAllowedIPs = 0.0.0.0/0, ::/0\n";
+        let options = DesktopTunnelOptions::default();
+        let old = prepare_windows_tunnel_configuration(
+            original,
+            &options,
+            TunnelTransport::WireGuard,
+            false,
+        );
+        assert_eq!(old.as_str(), original);
+        let prepared = prepare_windows_tunnel_configuration(
+            original,
+            &options,
+            TunnelTransport::WireGuard,
+            true,
+        );
+        assert_eq!(
+            prepared.as_str(),
+            "[Peer]\nAllowedIPs = 0.0.0.0/1, 128.0.0.0/1, ::/1, 8000::/1\n"
+        );
+    }
+
+    #[test]
+    fn wireguard_rewrites_commented_defaults_without_losing_configuration_text() {
+        let original = "[Interface]\r\n# AllowedIPs = 0.0.0.0/0\r\n[Peer] # server\r\n\tAllowedIPs =\t0.0.0.0/0, ::/0  # full tunnel\r\n";
+        let prepared = prepare_windows_tunnel_configuration(
+            original,
+            &DesktopTunnelOptions::default(),
+            TunnelTransport::WireGuard,
+            true,
+        );
+        assert_eq!(
+            prepared.as_str(),
+            "[Interface]\r\n# AllowedIPs = 0.0.0.0/0\r\n[Peer] # server\r\n\tAllowedIPs =\t0.0.0.0/1, 128.0.0.0/1, ::/1, 8000::/1  # full tunnel\r\n"
+        );
+    }
+
+    #[test]
+    fn wireguard_handshake_expects_only_the_configured_single_peer() {
+        let public_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let original = format!(
+            "[Interface]\nPrivateKey = synthetic\n[Peer] # server\n  publicKey = {public_key} # key\n"
+        );
+        assert_eq!(wireguard_handshake_peer(&original), Some([1; 32]));
+        assert_eq!(
+            wireguard_handshake_peer(&format!("{original}[Peer] # alternate\n")),
+            None
+        );
+        assert_eq!(
+            wireguard_handshake_peer(&format!("{original}PublicKey = {public_key}\n")),
+            None
+        );
+    }
+
+    #[test]
+    fn authenticated_killswitch_release_reaches_the_manager_without_starting_an_engine() {
+        let expected = identity();
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "command": "kill_switch",
+            "protocolVersion": PROTOCOL_VERSION,
+            "action": "release",
+        }))
+        .unwrap();
+        let response = exchange_selected(
+            request,
+            Some(&expected),
+            |command| {
+                assert!(matches!(
+                    command,
+                    dispatcher::DispatcherRequest::Version { .. }
+                ));
+                Ok(dispatcher::DispatcherResponse::success(
+                    expected.clone(),
+                    false,
+                ))
+            },
+            |request| {
+                let wire = serde_json::to_value(request).unwrap();
+                assert_eq!(wire["identity"], serde_json::to_value(&expected).unwrap());
+                serde_json::from_value(serde_json::json!({
+                    "protocolVersion": PROTOCOL_VERSION, "ok": true, "killswitch": "off",
+                }))
+                .map_err(|_| ServiceError::InvalidRequest)
+            },
+        )
+        .unwrap();
+        assert_eq!(serde_json::to_value(response).unwrap()["killswitch"], "off");
+    }
+
+    #[test]
+    fn killswitch_release_cannot_access_another_running_engine_owner() {
+        let expected = identity();
+        let mut running = expected.clone();
+        running.slot = nelomai_contracts::RuntimeSlot::Stable;
+        let result = exchange_selected(
+            Request::killswitch(KillSwitchAction::Release),
+            Some(&expected),
+            |_| {
+                Ok(dispatcher::DispatcherResponse::success(
+                    running.clone(),
+                    true,
+                ))
+            },
+            |_| panic!("different owner must never reach the native release"),
+        );
+        assert_eq!(result, Err(ServiceError::UnauthorizedClient));
+    }
+
+    #[test]
+    fn blocked_split_reaches_cold_manager_with_exact_binding() {
+        let expected = identity();
+        let options = DesktopTunnelOptions {
+            excluded_ipv4_cidrs: vec!["203.0.113.0/24".into()],
+            policy_hash: Some("test".into()),
+            ..Default::default()
+        };
+        let response = exchange_selected(
+            Request::update_blocked_split(options.clone()),
+            Some(&expected),
+            |command| {
+                assert!(matches!(
+                    command,
+                    dispatcher::DispatcherRequest::Version { .. }
+                ));
+                Ok(dispatcher::DispatcherResponse::success(
+                    expected.clone(),
+                    false,
+                ))
+            },
+            |request| {
+                assert_eq!(
+                    request,
+                    Request::UpdateBlockedSplit {
+                        protocol_version: PROTOCOL_VERSION,
+                        options,
+                        identity: Some(expected.clone()),
+                    }
+                );
+                let mut response = Response::success(None);
+                response.killswitch = Some(KillSwitchState::Enforced);
+                Ok(response)
+            },
+        )
+        .unwrap();
+        assert_eq!(response.killswitch, Some(KillSwitchState::Enforced));
+    }
+
+    #[tokio::test]
+    async fn old_killswitch_capability_does_not_send_unknown_split_mutation() {
+        struct OldEngine;
+        #[async_trait]
+        impl ServiceTransport for OldEngine {
+            async fn exchange(&self, request: Request) -> Result<Response, ServiceError> {
+                assert_eq!(request, Request::version());
+                let mut response = Response::success(None);
+                response.desktop_killswitch_v1 = true;
+                Ok(response)
+            }
+        }
+        assert!(matches!(
+            WindowsTunnelController::new(OldEngine)
+                .refresh_blocked_killswitch_split(DesktopTunnelOptions::default())
+                .await,
+            Err(TunnelError::Backend(code)) if code == "desktop_killswitch_unsupported"
+        ));
     }
 
     #[test]
@@ -798,6 +1181,14 @@ pub struct Response {
     pub redundancy: Option<redundant_protocol::Snapshot>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub desktop_redundancy_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desktop_killswitch_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desktop_killswitch_split_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desktop_live_split_v1: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub killswitch: Option<KillSwitchState>,
     pub error_code: Option<String>,
 }
 
@@ -814,6 +1205,10 @@ impl Response {
             defender_status: None,
             redundancy: None,
             desktop_redundancy_v1: false,
+            desktop_killswitch_v1: false,
+            desktop_killswitch_split_v1: false,
+            desktop_live_split_v1: false,
+            killswitch: None,
             error_code: None,
         }
     }
@@ -830,12 +1225,34 @@ impl Response {
             defender_status: None,
             redundancy: None,
             desktop_redundancy_v1: false,
+            desktop_killswitch_v1: false,
+            desktop_killswitch_split_v1: false,
+            desktop_live_split_v1: false,
+            killswitch: None,
             error_code: Some(error_code.into()),
         }
     }
 }
 
 pub enum Request {
+    UpdateBlockedSplit {
+        protocol_version: u16,
+        options: DesktopTunnelOptions,
+        identity: Option<dispatcher::EngineIdentity>,
+    },
+    UpdateLiveSplit {
+        protocol_version: u16,
+        options: DesktopTunnelOptions,
+    },
+    KillSwitch {
+        protocol_version: u16,
+        action: KillSwitchAction,
+        identity: Option<dispatcher::EngineIdentity>,
+    },
+    ReleaseStoppedKillSwitch {
+        protocol_version: u16,
+        identity: Option<dispatcher::EngineIdentity>,
+    },
     Redundant {
         protocol_version: u16,
         request: redundant_protocol::Command,
@@ -879,6 +1296,10 @@ pub enum Request {
 impl Request {
     pub fn diagnostic_name(&self) -> &'static str {
         match self {
+            Self::KillSwitch { .. } => "kill_switch",
+            Self::ReleaseStoppedKillSwitch { .. } => "release_stopped_kill_switch",
+            Self::UpdateBlockedSplit { .. } => "update_blocked_split",
+            Self::UpdateLiveSplit { .. } => "update_live_split",
             Self::Redundant { .. } => "redundant",
             Self::Start { .. } => "start",
             Self::Stop { .. } => "stop",
@@ -899,11 +1320,48 @@ impl Request {
         }
         matches!(
             self,
-            Self::Start { .. }
+            Self::UpdateBlockedSplit { .. }
+                | Self::UpdateLiveSplit { .. }
+                | Self::KillSwitch {
+                    action: KillSwitchAction::Arm | KillSwitchAction::Release,
+                    ..
+                }
+                | Self::ReleaseStoppedKillSwitch { .. }
+                | Self::Start { .. }
                 | Self::Stop { .. }
                 | Self::StopIfUnowned { .. }
                 | Self::RebindUdp { .. }
         )
+    }
+
+    pub fn update_blocked_split(options: DesktopTunnelOptions) -> Self {
+        Self::UpdateBlockedSplit {
+            protocol_version: PROTOCOL_VERSION,
+            options,
+            identity: None,
+        }
+    }
+
+    pub fn update_live_split(options: DesktopTunnelOptions) -> Self {
+        Self::UpdateLiveSplit {
+            protocol_version: PROTOCOL_VERSION,
+            options,
+        }
+    }
+
+    pub fn killswitch(action: KillSwitchAction) -> Self {
+        Self::KillSwitch {
+            protocol_version: PROTOCOL_VERSION,
+            action,
+            identity: None,
+        }
+    }
+
+    pub fn release_stopped_killswitch() -> Self {
+        Self::ReleaseStoppedKillSwitch {
+            protocol_version: PROTOCOL_VERSION,
+            identity: None,
+        }
     }
 
     pub fn start(configuration: String) -> Self {
@@ -982,6 +1440,18 @@ impl Request {
             Self::Start {
                 protocol_version, ..
             }
+            | Self::UpdateBlockedSplit {
+                protocol_version, ..
+            }
+            | Self::UpdateLiveSplit {
+                protocol_version, ..
+            }
+            | Self::KillSwitch {
+                protocol_version, ..
+            }
+            | Self::ReleaseStoppedKillSwitch {
+                protocol_version, ..
+            }
             | Self::Stop { protocol_version }
             | Self::StopIfUnowned { protocol_version }
             | Self::Status { protocol_version }
@@ -1002,6 +1472,50 @@ impl Request {
 impl PartialEq for Request {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
+            (
+                Self::UpdateBlockedSplit {
+                    protocol_version: lv,
+                    options: lo,
+                    identity: li,
+                },
+                Self::UpdateBlockedSplit {
+                    protocol_version: rv,
+                    options: ro,
+                    identity: ri,
+                },
+            ) => (lv, lo, li) == (rv, ro, ri),
+            (
+                Self::UpdateLiveSplit {
+                    protocol_version: lv,
+                    options: lo,
+                },
+                Self::UpdateLiveSplit {
+                    protocol_version: rv,
+                    options: ro,
+                },
+            ) => (lv, lo) == (rv, ro),
+            (
+                Self::KillSwitch {
+                    protocol_version: lv,
+                    action: la,
+                    identity: li,
+                },
+                Self::KillSwitch {
+                    protocol_version: rv,
+                    action: ra,
+                    identity: ri,
+                },
+            ) => (lv, la, li) == (rv, ra, ri),
+            (
+                Self::ReleaseStoppedKillSwitch {
+                    protocol_version: lv,
+                    identity: li,
+                },
+                Self::ReleaseStoppedKillSwitch {
+                    protocol_version: rv,
+                    identity: ri,
+                },
+            ) => (lv, li) == (rv, ri),
             (
                 Self::Redundant {
                     protocol_version: left_version,
@@ -1303,6 +1817,38 @@ fn redundant_command_eq(
 impl fmt::Debug for Request {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UpdateBlockedSplit {
+                protocol_version,
+                options,
+                ..
+            } => formatter
+                .debug_struct("UpdateBlockedSplit")
+                .field("protocol_version", protocol_version)
+                .field("options", options)
+                .finish(),
+            Self::UpdateLiveSplit {
+                protocol_version,
+                options,
+            } => formatter
+                .debug_struct("UpdateLiveSplit")
+                .field("protocol_version", protocol_version)
+                .field("options", options)
+                .finish(),
+            Self::KillSwitch {
+                protocol_version,
+                action,
+                ..
+            } => formatter
+                .debug_struct("KillSwitch")
+                .field("protocol_version", protocol_version)
+                .field("action", action)
+                .finish(),
+            Self::ReleaseStoppedKillSwitch {
+                protocol_version, ..
+            } => formatter
+                .debug_struct("ReleaseStoppedKillSwitch")
+                .field("protocol_version", protocol_version)
+                .finish(),
             Self::Redundant {
                 protocol_version, ..
             } => formatter
@@ -1369,6 +1915,31 @@ impl fmt::Debug for Request {
 #[derive(Serialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum RequestRef<'a> {
+    UpdateBlockedSplit {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+        options: &'a DesktopTunnelOptions,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        identity: Option<&'a dispatcher::EngineIdentity>,
+    },
+    UpdateLiveSplit {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+        options: &'a DesktopTunnelOptions,
+    },
+    KillSwitch {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+        action: KillSwitchAction,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        identity: Option<&'a dispatcher::EngineIdentity>,
+    },
+    ReleaseStoppedKillSwitch {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        identity: Option<&'a dispatcher::EngineIdentity>,
+    },
     Redundant {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
@@ -1427,6 +1998,38 @@ impl Serialize for Request {
         S: serde::Serializer,
     {
         match self {
+            Self::UpdateBlockedSplit {
+                protocol_version,
+                options,
+                identity,
+            } => RequestRef::UpdateBlockedSplit {
+                protocol_version: *protocol_version,
+                options,
+                identity: identity.as_ref(),
+            },
+            Self::UpdateLiveSplit {
+                protocol_version,
+                options,
+            } => RequestRef::UpdateLiveSplit {
+                protocol_version: *protocol_version,
+                options,
+            },
+            Self::KillSwitch {
+                protocol_version,
+                action,
+                identity,
+            } => RequestRef::KillSwitch {
+                protocol_version: *protocol_version,
+                action: *action,
+                identity: identity.as_ref(),
+            },
+            Self::ReleaseStoppedKillSwitch {
+                protocol_version,
+                identity,
+            } => RequestRef::ReleaseStoppedKillSwitch {
+                protocol_version: *protocol_version,
+                identity: identity.as_ref(),
+            },
             Self::Redundant {
                 protocol_version,
                 request,
@@ -1488,6 +2091,31 @@ impl Serialize for Request {
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum RequestOwned {
+    UpdateBlockedSplit {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+        options: DesktopTunnelOptions,
+        #[serde(default)]
+        identity: Option<dispatcher::EngineIdentity>,
+    },
+    UpdateLiveSplit {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+        options: DesktopTunnelOptions,
+    },
+    KillSwitch {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+        action: KillSwitchAction,
+        #[serde(default)]
+        identity: Option<dispatcher::EngineIdentity>,
+    },
+    ReleaseStoppedKillSwitch {
+        #[serde(rename = "protocolVersion")]
+        protocol_version: u16,
+        #[serde(default)]
+        identity: Option<dispatcher::EngineIdentity>,
+    },
     Redundant {
         #[serde(rename = "protocolVersion")]
         protocol_version: u16,
@@ -1547,6 +2175,38 @@ impl<'de> Deserialize<'de> for Request {
         D: serde::Deserializer<'de>,
     {
         Ok(match RequestOwned::deserialize(deserializer)? {
+            RequestOwned::UpdateBlockedSplit {
+                protocol_version,
+                options,
+                identity,
+            } => Self::UpdateBlockedSplit {
+                protocol_version,
+                options,
+                identity,
+            },
+            RequestOwned::UpdateLiveSplit {
+                protocol_version,
+                options,
+            } => Self::UpdateLiveSplit {
+                protocol_version,
+                options,
+            },
+            RequestOwned::KillSwitch {
+                protocol_version,
+                action,
+                identity,
+            } => Self::KillSwitch {
+                protocol_version,
+                action,
+                identity,
+            },
+            RequestOwned::ReleaseStoppedKillSwitch {
+                protocol_version,
+                identity,
+            } => Self::ReleaseStoppedKillSwitch {
+                protocol_version,
+                identity,
+            },
             RequestOwned::Redundant {
                 protocol_version,
                 request,
@@ -1645,6 +2305,9 @@ impl ServiceError {
 
 fn stable_route_error_code(code: &str) -> Option<&'static str> {
     Some(match code {
+        "desktop_live_split_busy" => "desktop_live_split_busy",
+        "desktop_live_split_unsupported" => "desktop_live_split_unsupported",
+        "desktop_live_split_unconfirmed" => "desktop_live_split_unconfirmed",
         "service_timeout" => "service_timeout",
         "route_plan_too_large" => "route_plan_too_large",
         "route_conflict" => "route_conflict",
@@ -1670,6 +2333,10 @@ fn stable_route_error_code(code: &str) -> Option<&'static str> {
         "multiple_tunnel_services_detected" => "multiple_tunnel_services_detected",
         "udp_rebind_failed" => "udp_rebind_failed",
         "udp_rebind_unsupported" => "udp_rebind_unsupported",
+        "desktop_killswitch_split_busy" => "desktop_killswitch_split_busy",
+        "desktop_killswitch_unconfirmed" => "desktop_killswitch_unconfirmed",
+        "desktop_killswitch_unavailable" => "desktop_killswitch_unavailable",
+        "desktop_killswitch_unsupported" => "desktop_killswitch_unsupported",
         "redundancy_unsupported" => "redundancy_unsupported",
         "member_runtime_factory_failed" => "member_runtime_factory_failed",
         "redundant_actor_failed" => "redundant_actor_failed",
@@ -1680,6 +2347,36 @@ fn stable_route_error_code(code: &str) -> Option<&'static str> {
 }
 
 pub trait ServiceTunnelBackend {
+    fn supports_live_split_refresh(&self) -> bool {
+        false
+    }
+
+    fn refresh_live_split(&mut self, _: &DesktopTunnelOptions) -> Result<(), ServiceError> {
+        Err(ServiceError::Backend(
+            "desktop_live_split_unsupported".into(),
+        ))
+    }
+
+    fn supports_blocked_split_refresh(&self) -> bool {
+        false
+    }
+    fn update_blocked_split(
+        &mut self,
+        _: DesktopTunnelOptions,
+    ) -> Result<KillSwitchState, ServiceError> {
+        Err(ServiceError::Backend(
+            "desktop_killswitch_unsupported".into(),
+        ))
+    }
+    fn supports_killswitch(&self) -> bool {
+        false
+    }
+    fn killswitch(&mut self, _: KillSwitchAction) -> Result<KillSwitchState, ServiceError> {
+        Err(ServiceError::Backend(
+            "desktop_killswitch_unsupported".into(),
+        ))
+    }
+
     /// Opt in only once a native composite factory owns the full lifecycle.
     fn supports_redundancy(&self) -> bool {
         false
@@ -1760,6 +2457,24 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
         }
 
         let result = match request {
+            Request::UpdateLiveSplit { options, .. } => options
+                .validate()
+                .map_err(|_| ServiceError::InvalidRequest)
+                .and_then(|_| self.backend.refresh_live_split(&options))
+                .map(|()| Response::success(Some(ServiceTunnelState::Running))),
+            Request::UpdateBlockedSplit { options, .. } => {
+                self.backend.update_blocked_split(options).map(|state| {
+                    let mut response = Response::success(None);
+                    response.killswitch = Some(state);
+                    response
+                })
+            }
+            Request::KillSwitch { action, .. } => self.backend.killswitch(action).map(|state| {
+                let mut response = Response::success(None);
+                response.killswitch = Some(state);
+                response
+            }),
+            Request::ReleaseStoppedKillSwitch { .. } => Err(ServiceError::UnauthorizedClient),
             Request::Redundant { request, .. } => self.backend.redundant(request).map(|snapshot| {
                 // Readiness and cleanup come from the scoped owner. This layer
                 // must not infer runtime/layout authority or rewrite the scope.
@@ -1794,6 +2509,7 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
                         configuration.as_str(),
                         &options,
                         transport,
+                        self.backend.supports_live_split_refresh(),
                     );
                     self.backend
                         .start(configuration.as_str(), &options, transport)
@@ -1806,12 +2522,17 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
             Request::Status { .. } => self.backend.status().map(|state| {
                 let mut response = Response::success(Some(state));
                 response.redundancy = self.backend.current_redundancy_snapshot();
+                response.desktop_live_split_v1 = self.backend.supports_live_split_refresh();
                 response
             }),
             Request::Version { .. } => {
                 let mut response = Response::success(None);
                 response.service_version = Some(self.service_version.clone());
                 response.desktop_redundancy_v1 = self.backend.supports_redundancy();
+                response.desktop_killswitch_v1 = self.backend.supports_killswitch();
+                response.desktop_killswitch_split_v1 =
+                    self.backend.supports_blocked_split_refresh();
+                response.desktop_live_split_v1 = self.backend.supports_live_split_refresh();
                 Ok(response)
             }
             Request::PhysicalNetworkFingerprint { .. } => self
@@ -1847,12 +2568,57 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
     }
 }
 
+fn tunnel_configuration_content(line: &str) -> &str {
+    line.split_once('#').map_or(line, |(content, _)| content)
+}
+
+fn tunnel_configuration_value<'a>(
+    line: &'a str,
+    field: &str,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    let (key, value) = tunnel_configuration_content(line).split_once('=')?;
+    if !key.trim().eq_ignore_ascii_case(field) {
+        return None;
+    }
+    let start = key.len() + 1 + value.len() - value.trim_start().len();
+    let value = value.trim();
+    Some((&line[..start], value, &line[start + value.len()..]))
+}
+
+#[cfg(any(windows, test))]
+fn wireguard_handshake_peer(configuration: &str) -> Option<[u8; 32]> {
+    let mut in_peer = false;
+    let mut peer_seen = false;
+    let mut public_key = None;
+    for line in configuration.lines() {
+        let content = tunnel_configuration_content(line).trim();
+        if content.starts_with('[') {
+            in_peer = content.eq_ignore_ascii_case("[Peer]");
+            if in_peer && std::mem::replace(&mut peer_seen, true) {
+                return None;
+            }
+        } else if in_peer {
+            if let Some((_, value, _)) = tunnel_configuration_value(line, "PublicKey") {
+                let key = member_pair::decode_peer(value).ok()?;
+                if public_key.replace(key).is_some() {
+                    return None;
+                }
+            }
+        }
+    }
+    public_key
+}
+
 fn prepare_windows_tunnel_configuration(
     configuration: &str,
     options: &DesktopTunnelOptions,
     transport: TunnelTransport,
+    supports_live_split: bool,
 ) -> Zeroizing<String> {
-    let address_split_active = options.exclude_local_networks
+    // WireGuard's implicit /0 firewall is fixed at service Start and cannot
+    // follow split edits. Paired /1 prefixes keep the same tunnel reachability.
+    let address_split_active = supports_live_split
+        || options.exclude_local_networks
         || (options.policy_hash.is_some() && !options.excluded_ipv4_cidrs.is_empty());
     if !address_split_active && transport != TunnelTransport::AmneziaWg3 {
         return Zeroizing::new(configuration.to_string());
@@ -1860,52 +2626,39 @@ fn prepare_windows_tunnel_configuration(
 
     let mut in_peer = false;
     let mut output = String::with_capacity(configuration.len() + 32);
-    for segment in configuration.split_inclusive('\n') {
-        let (line_with_optional_cr, newline) = segment
-            .strip_suffix('\n')
-            .map_or((segment, ""), |line| (line, "\n"));
-        let (line, carriage_return) = line_with_optional_cr
-            .strip_suffix('\r')
-            .map_or((line_with_optional_cr, ""), |line| (line, "\r"));
-        let trimmed = line.trim();
+    for line in configuration.split_inclusive('\n') {
+        let trimmed = tunnel_configuration_content(line).trim();
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             in_peer = trimmed.eq_ignore_ascii_case("[Peer]");
         }
 
         if in_peer {
-            if let Some((key, value)) = line.split_once('=') {
-                if key.trim().eq_ignore_ascii_case("AllowedIPs") {
-                    let mut changed = false;
-                    let mut values = Vec::new();
-                    for value in value.split(',').map(str::trim) {
-                        match value {
-                            "0.0.0.0/0" => {
-                                changed = true;
-                                values.extend(["0.0.0.0/1", "128.0.0.0/1"]);
-                            }
-                            "::/0" => {
-                                changed = true;
-                                values.extend(["::/1", "8000::/1"]);
-                            }
-                            value => values.push(value),
+            if let Some((prefix, value, suffix)) = tunnel_configuration_value(line, "AllowedIPs") {
+                let mut changed = false;
+                let mut values = Vec::new();
+                for value in value.split(',').map(str::trim) {
+                    match value {
+                        "0.0.0.0/0" => {
+                            changed = true;
+                            values.extend(["0.0.0.0/1", "128.0.0.0/1"]);
                         }
+                        "::/0" => {
+                            changed = true;
+                            values.extend(["::/1", "8000::/1"]);
+                        }
+                        value => values.push(value),
                     }
-                    if changed {
-                        output.push_str(key);
-                        output.push('=');
-                        output.push(' ');
-                        output.push_str(&values.join(", "));
-                        output.push_str(carriage_return);
-                        output.push_str(newline);
-                        continue;
-                    }
+                }
+                if changed {
+                    output.push_str(prefix);
+                    output.push_str(&values.join(", "));
+                    output.push_str(suffix);
+                    continue;
                 }
             }
         }
 
         output.push_str(line);
-        output.push_str(carriage_return);
-        output.push_str(newline);
     }
     Zeroizing::new(output)
 }
@@ -1917,11 +2670,19 @@ pub trait ServiceTransport: Send + Sync {
 
 pub struct WindowsTunnelController<T> {
     transport: T,
+    killswitch_supported: std::sync::atomic::AtomicBool,
+    blocked_split_supported: std::sync::atomic::AtomicBool,
+    live_split_supported: std::sync::atomic::AtomicBool,
 }
 
 impl<T> WindowsTunnelController<T> {
     pub fn new(transport: T) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            killswitch_supported: Default::default(),
+            blocked_split_supported: Default::default(),
+            live_split_supported: Default::default(),
+        }
     }
 
     pub fn transport(&self) -> &T {
@@ -1997,6 +2758,128 @@ impl<T: ServiceTransport> WindowsTunnelController<T> {
 
 #[async_trait]
 impl<T: ServiceTransport> TunnelController for WindowsTunnelController<T> {
+    async fn desktop_live_split_supported(&self) -> Result<bool, TunnelError> {
+        use std::sync::atomic::Ordering;
+        if self.live_split_supported.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let response = self
+            .transport
+            .exchange(Request::status())
+            .await
+            .map_err(to_tunnel_error)?;
+        validate_response(&response)?;
+        if response.desktop_live_split_v1 {
+            self.live_split_supported.store(true, Ordering::Release);
+        }
+        Ok(response.desktop_live_split_v1)
+    }
+
+    async fn refresh_live_split(&self, options: DesktopTunnelOptions) -> Result<(), TunnelError> {
+        options
+            .validate()
+            .map_err(|error| TunnelError::InvalidOptions {
+                code: error.stable_code(),
+            })?;
+        if !self.desktop_live_split_supported().await? {
+            return Err(TunnelError::Backend(
+                "desktop_live_split_unsupported".into(),
+            ));
+        }
+        let response = self
+            .transport
+            .exchange(Request::update_live_split(options))
+            .await
+            .map_err(to_tunnel_error)?;
+        require_state(response, ServiceTunnelState::Running)
+    }
+
+    async fn desktop_killswitch_supported(&self) -> Result<bool, TunnelError> {
+        use std::sync::atomic::Ordering;
+        if self.killswitch_supported.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        let response = self
+            .transport
+            .exchange(Request::version())
+            .await
+            .map_err(to_tunnel_error)?;
+        if response.protocol_version == PROTOCOL_VERSION
+            && !response.ok
+            && response.error_code.as_deref() == Some(dispatcher::DISPATCHER_RECOVERY_PENDING)
+        {
+            // The bound manager can still attest its WFP state. This receipt
+            // carries no capability information for the eventual engine.
+            self.desktop_killswitch(KillSwitchAction::Status).await?;
+            return Ok(true);
+        }
+        validate_response(&response)?;
+        if response.desktop_killswitch_v1 {
+            self.blocked_split_supported
+                .store(response.desktop_killswitch_split_v1, Ordering::Release);
+            self.killswitch_supported.store(true, Ordering::Release);
+        }
+        Ok(response.desktop_killswitch_v1)
+    }
+
+    async fn desktop_killswitch(
+        &self,
+        action: KillSwitchAction,
+    ) -> Result<KillSwitchState, TunnelError> {
+        let response = self
+            .transport
+            .exchange(Request::killswitch(action))
+            .await
+            .map_err(to_tunnel_error)?;
+        validate_response(&response)?;
+        response
+            .killswitch
+            .ok_or_else(|| TunnelError::Backend("missing_killswitch_receipt".into()))
+    }
+
+    async fn release_stopped_killswitch(&self) -> Result<(), TunnelError> {
+        let response = self
+            .transport
+            .exchange(Request::release_stopped_killswitch())
+            .await
+            .map_err(to_tunnel_error)?;
+        validate_response(&response)?;
+        if response.killswitch != Some(KillSwitchState::Off) || response.state.is_some() {
+            return Err(TunnelError::Backend(
+                "desktop_killswitch_unconfirmed".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn refresh_blocked_killswitch_split(
+        &self,
+        options: DesktopTunnelOptions,
+    ) -> Result<KillSwitchState, TunnelError> {
+        use std::sync::atomic::Ordering;
+        if !self.desktop_killswitch_supported().await?
+            || !self.blocked_split_supported.load(Ordering::Acquire)
+        {
+            return Err(TunnelError::Backend(
+                "desktop_killswitch_unsupported".into(),
+            ));
+        }
+        options
+            .validate()
+            .map_err(|error| TunnelError::InvalidOptions {
+                code: error.stable_code(),
+            })?;
+        let response = self
+            .transport
+            .exchange(Request::update_blocked_split(options))
+            .await
+            .map_err(to_tunnel_error)?;
+        validate_response(&response)?;
+        response
+            .killswitch
+            .ok_or_else(|| TunnelError::Backend("missing_killswitch_receipt".into()))
+    }
+
     async fn desktop_redundancy_absent(&self) -> Result<bool, TunnelError> {
         let response = self
             .transport

@@ -2592,6 +2592,26 @@ fn require_completed_worker(files: &mut dyn PrivateRecords) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(super) fn verify_stopped_worker_ownership() -> io::Result<()> {
+    let mut store = super::member_files::MemberFiles::new().map_err(|_| failed())?;
+    store.transaction(verify_stopped_worker_records)
+}
+
+#[cfg(windows)]
+fn verify_stopped_worker_records(files: &mut dyn PrivateRecords) -> io::Result<()> {
+    let (_, index) = load_index(files)?;
+    if index.active.is_some() {
+        return Err(failed());
+    }
+    require_retired_records(files, &index)?;
+    require_completed_worker(files)?;
+    if let Some(bytes) = files.read(PrivateFile::Worker)? {
+        super::member_worker::verify_terminal_record(&bytes)?;
+    }
+    Ok(())
+}
+
 fn read_completed(
     files: &mut dyn PrivateRecords,
     scope: &SessionScope,
@@ -5465,6 +5485,24 @@ mod tests {
     fn files(disk: &Disk) -> ProtectedSessionFiles<Disk> {
         ProtectedSessionFiles::new(disk.clone(), runtime(), [7; 16]).unwrap()
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn stopped_release_requires_inactive_authenticated_member_records() {
+        let mut disk = Disk::default();
+        verify_stopped_worker_records(&mut disk).unwrap();
+
+        let mut ledger = files(&disk);
+        save_initial(&mut ledger);
+        assert!(verify_stopped_worker_records(&mut disk).is_err());
+        disk.0.borrow_mut().bytes.remove(&PrivateFile::Index);
+        assert!(verify_stopped_worker_records(&mut disk).is_err());
+
+        let mut disk = Disk::default();
+        disk.0.borrow_mut().fail_read = Some(PrivateFile::Worker);
+        assert!(verify_stopped_worker_records(&mut disk).is_err());
+    }
+
     #[test]
     fn original_backend_comparison_accepts_alias_not_equal_independent_reopen() {
         let disk = Disk::default();

@@ -4,13 +4,15 @@
 
 use super::wide;
 use crate::member_metrics::{
-    decode_awg_uapi, decode_wireguard_nt, query_awg_uapi, query_wireguard_nt, SecretNtConfiguration,
+    decode_awg_uapi_peer, decode_wireguard_nt, decode_wireguard_nt_peer, query_awg_uapi,
+    query_wireguard_nt, PeerMetrics, SecretNtConfiguration,
 };
 use crate::redundancy::slot_service_name;
 use nelomai_client_tunnel::{TunnelMetrics, TunnelTransport};
 use nelomai_contracts::dispatcher::TunnelSlot;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows_service::service::{ServiceAccess, ServiceState};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
@@ -60,7 +62,7 @@ fn service_pid(slot: TunnelSlot, transport: TunnelTransport) -> io::Result<u32> 
         .ok_or_else(rejected)
 }
 
-fn process_stamp(pid: u32) -> io::Result<u64> {
+pub(super) fn process_stamp(pid: u32) -> io::Result<u64> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         return Err(rejected());
@@ -210,19 +212,11 @@ impl MemberMetrics {
                 decode_wireguard_nt(data.bytes(), &self.peer, self.started, epoch_millis()?)?
             }
             TunnelTransport::AmneziaWg3 => {
-                let path = format!(r"\\.\pipe\ProtectedPrefix\Administrators\AmneziaWG\{name}");
-                let mut pipe = tokio::net::windows::named_pipe::ClientOptions::new()
-                    .open(path)
-                    .map_err(|_| rejected())?;
-                let mut server = 0;
-                if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server) } == 0
-                    || server != self.pid
-                {
-                    return Err(rejected());
-                }
-                self.verify()?;
-                let bytes = query_awg_uapi(&mut pipe, Duration::from_secs(1)).await?;
-                decode_awg_uapi(&bytes, &self.peer, self.started, epoch_millis()?)?
+                read_awg_peer(name, self.pid, &self.peer, self.started, || {
+                    self.verify().map(drop)
+                })
+                .await?
+                .metrics
             }
         };
         let row = self.verify()?;
@@ -271,6 +265,43 @@ fn epoch_millis() -> io::Result<u64> {
         .map_err(|_| rejected())
 }
 
+pub(super) fn read_wireguard_peer(
+    payload: &super::member_files::PinnedPayload,
+    name: &str,
+    luid: u64,
+    peer: &[u8; 32],
+    started: u64,
+) -> io::Result<PeerMetrics> {
+    payload.verify_original().map_err(|_| rejected())?;
+    let driver = NtAdapter::open_path(payload.path(), name, luid)?;
+    let configuration = driver.configuration()?;
+    let observed = decode_wireguard_nt_peer(configuration.bytes(), peer, started, epoch_millis()?)?;
+    payload.verify_original().map_err(|_| rejected())?;
+    Ok(observed)
+}
+
+pub(super) async fn read_awg_peer(
+    name: &str,
+    pid: u32,
+    peer: &[u8; 32],
+    started: u64,
+    verify: impl FnOnce() -> io::Result<()>,
+) -> io::Result<PeerMetrics> {
+    let path = format!(r"\\.\pipe\ProtectedPrefix\Administrators\AmneziaWG\{name}");
+    let mut pipe = tokio::net::windows::named_pipe::ClientOptions::new()
+        .open(path)
+        .map_err(|_| rejected())?;
+    let mut server = 0;
+    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut server) } == 0
+        || server != pid
+    {
+        return Err(rejected());
+    }
+    verify()?;
+    let bytes = query_awg_uapi(&mut pipe, Duration::from_secs(1)).await?;
+    decode_awg_uapi_peer(&bytes, peer, started, epoch_millis()?)
+}
+
 type OpenAdapter = unsafe extern "system" fn(*const u16) -> HANDLE;
 type CloseAdapter = unsafe extern "system" fn(HANDLE);
 type AdapterLuid = unsafe extern "system" fn(HANDLE, *mut NET_LUID_LH);
@@ -307,6 +338,10 @@ impl NtAdapter {
         let executable =
             crate::windows::member_carrier_factory_test_os::executable().unwrap_or(executable);
         let path = executable.with_file_name("wireguard.dll");
+        Self::open_path(&path, name, expected_luid)
+    }
+
+    fn open_path(path: &Path, name: &str, expected_luid: u64) -> io::Result<Self> {
         let library = unsafe {
             LoadLibraryExW(
                 wide(path).as_ptr(),

@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 pub mod redundancy;
 mod routes;
 
-pub use routes::{Ipv4RoutePlan, RoutePlanError};
+pub use routes::{intersect_route_prefixes, Ipv4RoutePlan, RoutePlanError};
 
 const MAX_PACKAGE_IDS: usize = 512;
 const MAX_IPV4_CIDRS: usize = 16_384;
@@ -440,6 +440,27 @@ pub struct TunnelCapabilities {
     pub application_split_tunnel: bool,
 }
 
+/// Additive commands on the authenticated local service channel.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KillSwitchAction {
+    Status,
+    Arm,
+    Release,
+}
+
+/// Native enforcement receipt. Application readiness is tracked separately.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KillSwitchState {
+    Off,
+    Enforced,
+}
+
+/// Authenticated Linux status found an owned legacy policy that Start can repair.
+pub const LEGACY_LINUX_OIF_POLICY: &str = "legacy_linux_oif_policy_unconfirmed";
+pub const LEGACY_LINUX_LAN_POLICY: &str = "legacy_linux_lan_policy_unconfirmed";
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TunnelStatus {
     #[default]
@@ -585,6 +606,64 @@ impl StallRebindGuard {
 
 #[async_trait]
 pub trait TunnelController: Send + Sync {
+    /// Capability negotiated with the authenticated, selected native owner.
+    async fn desktop_killswitch_supported(&self) -> Result<bool, TunnelError> {
+        Ok(false)
+    }
+    async fn desktop_killswitch(
+        &self,
+        _: KillSwitchAction,
+    ) -> Result<KillSwitchState, TunnelError> {
+        Err(TunnelError::Backend(
+            "desktop_killswitch_unsupported".into(),
+        ))
+    }
+    /// Release protection after the native owner verifies all its tunnel transports stopped.
+    async fn release_stopped_killswitch(&self) -> Result<(), TunnelError> {
+        Err(TunnelError::Backend(
+            "desktop_killswitch_unsupported".into(),
+        ))
+    }
+    async fn refresh_blocked_killswitch_split(
+        &self,
+        _: DesktopTunnelOptions,
+    ) -> Result<KillSwitchState, TunnelError> {
+        Err(TunnelError::Backend(
+            "desktop_killswitch_unsupported".into(),
+        ))
+    }
+    /// Capability of the selected native owner to replace a running
+    /// ordinary tunnel's split policy in place.
+    async fn desktop_live_split_supported(&self) -> Result<bool, TunnelError> {
+        Ok(false)
+    }
+    async fn refresh_live_split(&self, _: DesktopTunnelOptions) -> Result<(), TunnelError> {
+        Err(TunnelError::Backend(
+            "desktop_live_split_unsupported".into(),
+        ))
+    }
+    #[cfg(target_os = "macos")]
+    async fn refresh_live_split_guarded(
+        &self,
+        options: DesktopTunnelOptions,
+        guard: WakeDispatchGuard,
+    ) -> Result<(), TunnelError> {
+        if !guard.is_current() {
+            return Err(TunnelError::Backend(WAKE_DISPATCH_DEFERRED.into()));
+        }
+        self.refresh_live_split(options).await
+    }
+    #[cfg(target_os = "macos")]
+    async fn refresh_blocked_killswitch_split_guarded(
+        &self,
+        options: DesktopTunnelOptions,
+        guard: WakeDispatchGuard,
+    ) -> Result<KillSwitchState, TunnelError> {
+        if !guard.is_current() {
+            return Err(TunnelError::Backend(WAKE_DISPATCH_DEFERRED.into()));
+        }
+        self.refresh_blocked_killswitch_split(options).await
+    }
     /// Positive, authenticated proof that desktop cleanup left no pair and the
     /// helper is stopped. Unknown/unsupported is never absence or Stop authority.
     async fn desktop_redundancy_absent(&self) -> Result<bool, TunnelError> {

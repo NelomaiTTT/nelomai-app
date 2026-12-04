@@ -15,7 +15,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{ip_command, LinuxOrdinaryRoutes, SystemRouteBackend};
+pub(crate) use linux::{
+    ip_command, LinuxOrdinaryRoutes, OrdinaryRouteDevice, OrdinaryRouteFilter, SystemRouteBackend,
+};
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{endpoint_route_summary, verify_endpoint_routes, SystemRouteBackend};
 

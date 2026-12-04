@@ -1140,7 +1140,7 @@ impl Installation {
                         .join(&slot.manifest.runtime_version)
                         .join(&entry.path);
                     let destination = stage.join(&path);
-                    fs::create_dir_all(destination.parent().ok_or_else(blocked)?)?;
+                    create_release_subdirectories(destination.parent().ok_or_else(blocked)?)?;
                     operations.copy(&source.join(&path), &destination)?;
                     protect(&destination, entry.role == RuntimeFileRole::Executable)?;
                 }
@@ -1151,7 +1151,7 @@ impl Installation {
             }
             let engine = self.verify_files(&stage, &copied_manifest)?;
             let dispatcher_dir = stage.join("dispatcher/1");
-            fs::create_dir_all(&dispatcher_dir)?;
+            create_release_subdirectories(&dispatcher_dir)?;
             let dispatcher_path = dispatcher_dir.join(self.engine_name());
             operations.copy(&engine, &dispatcher_path)?;
             protect(&dispatcher_path, true)?;
@@ -1277,6 +1277,19 @@ impl Installation {
         }
     }
 }
+fn create_release_subdirectories(directory: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o755)
+            .recursive(true)
+            .create(directory)
+    }
+    #[cfg(not(target_os = "linux"))]
+    fs::create_dir_all(directory)
+}
+
 fn sync_directory(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -1444,6 +1457,7 @@ pub struct ProcessDispatcher {
     #[cfg(unix)]
     tree_owner: Option<std::os::unix::net::UnixStream>,
     channel_failed: bool,
+    stop_pending: bool,
     supports_idle_tick: bool,
     broker_authorization: BrokerAuthorizationCache,
 }
@@ -1480,6 +1494,7 @@ impl ProcessDispatcher {
             #[cfg(unix)]
             tree_owner: None,
             channel_failed: false,
+            stop_pending: false,
             supports_idle_tick: false,
             broker_authorization: BrokerAuthorizationCache::default(),
         })
@@ -1502,7 +1517,7 @@ impl ProcessDispatcher {
             // an unacknowledged absence. The next request will see the exit.
             Ok(()) => DispatcherResponse::success(
                 self.layout.identity.clone(),
-                !self.channel_failed && self.child.is_some(),
+                !self.channel_failed && !self.stop_pending && self.child.is_some(),
             ),
             Err(DispatchError::RecoveryPending) => DispatcherResponse {
                 identity: Some(self.layout.identity.clone()),
@@ -1524,6 +1539,7 @@ impl ProcessDispatcher {
             // The native tunnel may outlive its engine. Recover the verified
             // owner and require cleanup acknowledgement before reporting absence.
             if self.channel_failed
+                || self.stop_pending
                 || self
                     .child
                     .as_mut()
@@ -1583,7 +1599,7 @@ impl ProcessDispatcher {
                 self.stop(primitive)?;
             }
         }
-        if self.channel_failed {
+        if self.channel_failed || self.stop_pending {
             return Err(blocked());
         }
         if let Some(child) = self.child.as_mut() {
@@ -1651,6 +1667,7 @@ impl ProcessDispatcher {
                     self.tree_owner = Some(tree_owner);
                 }
                 self.channel_failed = false;
+                self.stop_pending = false;
             }
             Err(error) => {
                 // A failed recovery launch cannot clear the old owner's record.
@@ -1688,10 +1705,20 @@ impl ProcessDispatcher {
     ) -> io::Result<()> {
         let marker = self.installation.root.join(ACTIVE_ENGINE_NAME);
         if self.channel_failed {
+            #[cfg(target_os = "macos")]
+            if let Some(child) = self.child.as_mut() {
+                // The verified child can still need its utuns until PF
+                // retirement succeeds. Keep the guardian and marker while
+                // its closed channel is finishing cleanup.
+                if !close_engine_channel(child)? {
+                    return Err(blocked());
+                }
+            }
             #[cfg(unix)]
             {
                 self.tree_owner = None;
             }
+            #[cfg(not(target_os = "macos"))]
             if let Some(child) = self.child.as_mut() {
                 if child.try_wait()?.is_none() {
                     child.kill()?;
@@ -1727,28 +1754,25 @@ impl ProcessDispatcher {
             &encode_frame(&serde_json::json!({"dispatcher_control":"stop"}))?,
             primitive,
         )?;
-        // A live recovery child is not reusable until owned cleanup completes.
+        // A valid refusal leaves the channel usable for another Stop. The
+        // engine may still hold resources that must survive this retry.
         self.channel_failed = true;
         let response: serde_json::Value =
             serde_json::from_slice(frame_body(&response, MAX_ENGINE_FRAME)?)
                 .map_err(|_| blocked())?;
-        if response.get("engine_stopped") != Some(&serde_json::Value::Bool(true)) {
-            return Err(blocked());
-        }
-        let child = self.child.as_mut().ok_or_else(blocked)?;
-        drop(child.stdin.take());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            if child.try_wait()?.is_some() {
-                break;
+        match response
+            .get("engine_stopped")
+            .and_then(serde_json::Value::as_bool)
+        {
+            Some(false) => {
+                self.stop_pending = true;
+                self.channel_failed = false;
+                return Err(blocked());
             }
-            if std::time::Instant::now() >= deadline {
-                child.kill()?;
-                child.wait()?;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            Some(true) => {}
+            None => return Err(blocked()),
         }
+        finish_engine_exit(self.child.as_mut().ok_or_else(blocked)?)?;
         self.child = None;
         #[cfg(unix)]
         {
@@ -1756,10 +1780,14 @@ impl ProcessDispatcher {
         }
         fs::remove_file(marker)?;
         self.channel_failed = false;
+        self.stop_pending = false;
         Ok(())
     }
     pub fn supports_idle_tick(&self) -> bool {
-        self.child.is_some() && self.supports_idle_tick && !self.channel_failed
+        self.child.is_some()
+            && self.supports_idle_tick
+            && !self.channel_failed
+            && !self.stop_pending
     }
 
     /// An opt-in engine may request SCM cleanup from its idle timer. Exchange a
@@ -1773,7 +1801,7 @@ impl ProcessDispatcher {
         if self.child.is_none() || !self.supports_idle_tick {
             return Ok(());
         }
-        if self.channel_failed {
+        if self.channel_failed || self.stop_pending {
             return Err(blocked());
         }
         let _guard = MutationGuard::acquire(&self.installation.root)?;
@@ -1804,7 +1832,7 @@ impl ProcessDispatcher {
     ) -> io::Result<Vec<u8>> {
         frame_body(frame, MAX_ENGINE_FRAME)?;
         let _guard = MutationGuard::acquire(&self.installation.root)?;
-        if self.child.is_none() || self.channel_failed {
+        if self.child.is_none() || self.channel_failed || self.stop_pending {
             return Err(blocked());
         }
         self.exchange(frame, primitive)
@@ -1851,8 +1879,74 @@ impl Drop for ProcessDispatcher {
     fn drop(&mut self) {
         // EOF asks the engine to stop. The persistent marker deliberately stays
         // until a future dispatcher obtains explicit stop acknowledgement.
+        #[cfg(target_os = "macos")]
+        if let Some(mut child) = self.child.take() {
+            if !matches!(close_engine_channel(&mut child), Ok(true)) {
+                reap_engine_with_guardian(child, self.tree_owner.take());
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         if let Some(child) = self.child.as_mut() {
             drop(child.stdin.take());
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn close_engine_channel(child: &mut std::process::Child) -> io::Result<bool> {
+    let input = child.stdin.take();
+    let output = child.stdout.take();
+    if input.is_none() && output.is_none() {
+        return child.try_wait().map(|status| status.is_some());
+    }
+    drop((input, output));
+    wait_for_engine_exit(child)
+}
+
+#[cfg(target_os = "macos")]
+fn reap_engine_with_guardian(
+    child: std::process::Child,
+    guardian: Option<std::os::unix::net::UnixStream>,
+) {
+    // Keep the existing guardian until the original child exits. Its owner
+    // endpoint still closes on process death, even while this waiter runs.
+    let owner = std::sync::Arc::new(std::sync::Mutex::new(Some((child, guardian))));
+    let reap = move || {
+        let owned = owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((mut child, _guardian)) = owned {
+            let _ = child.wait();
+        }
+    };
+    if std::thread::Builder::new()
+        .name("nelomai-engine-reaper".into())
+        .spawn(reap.clone())
+        .is_err()
+    {
+        reap();
+    }
+}
+
+fn finish_engine_exit(child: &mut std::process::Child) -> io::Result<()> {
+    drop(child.stdin.take());
+    if !wait_for_engine_exit(child)? {
+        child.kill()?;
+        child.wait()?;
+    }
+    Ok(())
+}
+
+fn wait_for_engine_exit(child: &mut std::process::Child) -> io::Result<bool> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(true);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }

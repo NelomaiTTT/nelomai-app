@@ -336,6 +336,8 @@ pub(crate) fn run_product(
         .invoke_handler(tauri::generate_handler![
             commands::app_state,
             commands::app_preferences,
+            commands::app_killswitch,
+            commands::app_set_killswitch,
             commands::app_set_close_to_tray,
             commands::app_set_dns_provider,
             commands::app_set_tic_egress_mode,

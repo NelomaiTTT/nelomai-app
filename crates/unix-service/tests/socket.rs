@@ -9,6 +9,77 @@ use tempfile::tempdir;
 mod support;
 use support::{owned_dispatcher, owned_dispatcher_with_slots};
 
+#[tokio::test]
+async fn bound_killswitch_reads_and_release_reach_the_private_dispatcher_after_engine_exit() {
+    use nelomai_client_tunnel::{KillSwitchAction, KillSwitchState};
+    use nelomai_contracts::dispatcher as d;
+    use nelomai_unix_service::{
+        decode_request, encode_response, Request, Response, ServiceTransport,
+    };
+    use std::{io::Write, thread};
+    let (root, owner) = owned_dispatcher();
+    let lifecycle_path = root.path().join("life.sock");
+    let private_path = root.path().join("native.sock");
+    let uid = unsafe { libc::geteuid() };
+    let lifecycle = bind_listener(&lifecycle_path, uid).unwrap();
+    let private = bind_listener(&private_path, uid).unwrap();
+    let identity = owner.lock().unwrap().layout.identity.clone();
+    let binding = d::CommonEngineBinding::default();
+    binding.bind(identity.clone()).unwrap();
+
+    let manager = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut socket, _) = lifecycle.accept().unwrap();
+            let frame = d::read_frame(&mut socket, d::MAX_DISPATCHER_FRAME).unwrap();
+            let request: d::DispatcherRequest =
+                serde_json::from_slice(d::frame_body(&frame, d::MAX_DISPATCHER_FRAME).unwrap())
+                    .unwrap();
+            assert!(matches!(request, d::DispatcherRequest::Version { .. }));
+            socket
+                .write_all(
+                    &d::encode_frame(&d::DispatcherResponse::success(identity.clone(), false))
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+    });
+    let guard = thread::spawn(move || {
+        for expected in [KillSwitchAction::Status, KillSwitchAction::Release] {
+            let (mut socket, _) = private.accept().unwrap();
+            let frame = d::read_frame(&mut socket, nelomai_unix_service::MAX_FRAME_SIZE).unwrap();
+            assert!(
+                matches!(decode_request(&frame).unwrap(), Request::KillSwitch { action, .. } if action == expected)
+            );
+            let mut receipt = Response::success(None);
+            receipt.killswitch = Some(if expected == KillSwitchAction::Status {
+                KillSwitchState::Enforced
+            } else {
+                KillSwitchState::Off
+            });
+            socket
+                .write_all(&encode_response(&receipt).unwrap())
+                .unwrap();
+        }
+    });
+    let transport =
+        UnixSocketTransport::with_dispatcher(private_path, lifecycle_path).for_common(binding);
+    for (action, expected) in [
+        (KillSwitchAction::Status, KillSwitchState::Enforced),
+        (KillSwitchAction::Release, KillSwitchState::Off),
+    ] {
+        assert_eq!(
+            transport
+                .exchange(Request::killswitch(action))
+                .await
+                .unwrap()
+                .killswitch,
+            Some(expected)
+        );
+    }
+    manager.join().unwrap();
+    guard.join().unwrap();
+}
+
 #[test]
 fn production_dispatcher_socket_uses_verified_identity_and_rejects_foreign_peer() {
     use nelomai_contracts::dispatcher as d;

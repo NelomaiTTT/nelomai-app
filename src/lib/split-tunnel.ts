@@ -79,6 +79,8 @@ export function splitTunnelWarningMessage(code: string): string {
       return "Подключение занято восстановлением. Новые настройки сохранены, но пока не применены; предыдущие настройки не изменены. После восстановления нажмите «Принудительная синхронизация».";
     case "split_tunnel_apply_failed":
       return "Новые настройки не применились. Продолжаем использовать предыдущие.";
+    case "split_tunnel_refresh_unconfirmed":
+      return "Настройки сохранены. Не удалось подтвердить применение правил split-tunnel. Повторите сохранение.";
     case "split_tunnel_default_routes_restored":
       return "Новые правила не применились. VPN снова подключён без пользовательских исключений.";
     case "split_tunnel_stop_failed":

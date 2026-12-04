@@ -19,10 +19,16 @@ const ast = ts.createSourceFile("page.ts", script, ts.ScriptTarget.Latest, true)
 const callback = ast.statements.find((node) => ts.isFunctionDeclaration(node)
   && node.name?.text === "synchronizeRuntimeState")!;
 const sharedFunctions = ast.statements.filter((node) => ts.isFunctionDeclaration(node)
-  && ["applyRuntimeChannelClosure", "requireRuntimeChannelOpen", "observeUpdateStatus", "finishLogout", "readDesktopTunnelBackend", "defenderRepairStatusMessage", "changeSplitTunnelAddressRule", "isAndroidRuntime",
+  && ["applyRuntimeChannelClosure", "requireRuntimeChannelOpen", "observeUpdateStatus", "finishLogout", "readDesktopTunnelBackend", "defenderRepairStatusMessage", "changeSplitTunnelAddressRule", "isAndroidRuntime", "applyConnectionActionSnapshot",
     "updateViewFromRuntimeState"].includes(node.name?.text ?? ""))
   .map((node) => node.getText(ast)).join("\n");
 const executable = ts.transpile(sharedFunctions + callback.getText(ast), { target: ts.ScriptTarget.ES2022 });
+const stopCondition = ast.statements.flatMap((statement) => ts.isVariableStatement(statement)
+  ? [...statement.declarationList.declarations] : [])
+  .find((declaration) => declaration.name.getText(ast) === "killSwitchNeedsStop")!
+  .initializer as ts.CallExpression;
+const showKillSwitchStop = new Function("killSwitch", "phase",
+  `return ${stopCondition.arguments[0].getText(ast)};`);
 const synchronize = new Function("context", "foreground = true", `with (context) { ${executable}; return synchronizeRuntimeState(foreground); }`);
 const toggleCallback = ast.statements.find((node) => ts.isFunctionDeclaration(node)
   && node.name?.text === "toggleConnection")!;
@@ -72,7 +78,11 @@ function fixture() {
   let reject!: (reason: unknown) => void;
   const response = new Promise((resolve, fail) => { reply = resolve; reject = fail; });
   const context = {
-    busy: false, bootstrapPending: false, restoringLogout: false, runtimeStateSync: initialRuntimeStateSync(), bootstrap: { binding: {} },
+    pageBusy: false,
+    get busy() { return this.pageBusy || this.connectionActionState.startBusy || this.connectionActionState.cancelBusy; },
+    set busy(value: boolean) { this.pageBusy = value; },
+    supportAvailable: false, killSwitchMutation: null, connectionObservationRevision: 0,
+    bootstrapPending: false, restoringLogout: false, runtimeStateSync: initialRuntimeStateSync(), bootstrap: { binding: {} },
     phase: "ready", connection: null, runtimeWarning: "tunnel_runtime_stopped" as string | null,
     runtimeChannelClosed: false, runtimeSelectionBusy: false, runtimeStateUnavailable: false, startupConnection: false,
     startupRetry: { cancel: () => {}, checkpoint: () => () => true },
@@ -106,6 +116,91 @@ function logoutFixture() {
   });
   return result;
 }
+
+describe("confirmed Kill Switch disable", () => {
+  const durabilityWarning = {
+    code: "killswitch_preference_not_durable",
+    message: "Настройка Kill Switch применена. Сохранение после перезагрузки не подтверждено",
+  };
+
+  function disableFixture() {
+    const result = fixture();
+    const { context } = result;
+    const activeConnection = { layer: "stray", lease_id: "active" };
+    const observations: Promise<void>[] = [];
+    Object.assign(context, {
+      phase: "connected", connection: activeConnection,
+      killSwitchBusy: false, killSwitchRevision: 0, killSwitch: { enabled: true },
+      refreshKillSwitch: async () => {},
+      refreshProtectionConnection: (epoch: number) => {
+        observations.push(executePageFunction("refreshProtectionConnection", context, epoch));
+      },
+    });
+    return { ...result, activeConnection, observations };
+  }
+
+  it.each([null, durabilityWarning])("reads the stopped connection with result %j", async (warning) => {
+    const { context, observations, reply, state } = disableFixture();
+    Object.assign(context.nativeClient, {
+      setKillSwitch: async () => {
+        if (warning) throw warning;
+        return { enabled: false };
+      },
+    });
+
+    await executePageFunction("applyKillSwitch", context, false, true);
+    reply({ ...state, phase: "ready" });
+    await Promise.all(observations);
+
+    expect(context.phase).toBe("ready");
+    expect(context.connection).toBeNull();
+    expect(context.killSwitchMutation).toBeNull();
+    expect(context.error).toBe(warning?.message ?? null);
+  });
+
+  it("discards a disable observation superseded by a new connection action", async () => {
+    const { context, activeConnection, observations, reply, state } = disableFixture();
+    Object.assign(context.nativeClient, {
+      setKillSwitch: async () => { throw durabilityWarning; },
+    });
+
+    await executePageFunction("applyKillSwitch", context, false, true);
+    expect(observations).toHaveLength(1);
+    context.connectionActionState = beginConnectionStart(context.connectionActionState).state;
+    context.phase = "connecting";
+    reply({ ...state, phase: "ready" });
+    await Promise.all(observations);
+
+    expect(context.phase).toBe("connecting");
+    expect(context.connection).toBe(activeConnection);
+  });
+
+  it("observes the Stop after a live disable could not restore protection", async () => {
+    const { context, observations, reply, state } = disableFixture();
+    const restorationError = {
+      code: "desktop_killswitch_restore_unconfirmed",
+      message: "Не удалось восстановить Kill Switch",
+    };
+    Object.assign(context.nativeClient, {
+      setKillSwitch: async () => { throw restorationError; },
+    });
+
+    await executePageFunction("applyKillSwitch", context, false, false);
+    expect(observations).toHaveLength(1);
+    reply({ ...state, phase: "ready" });
+    await Promise.all(observations);
+
+    expect(context.phase).toBe("ready");
+    expect(context.connection).toBeNull();
+    expect(context.error).toBe(restorationError.message);
+  });
+
+  it.each(["connected", "stopping"])("keeps Stop available when the enabled guard is off in %s", (phase) => {
+    expect(showKillSwitchStop({ enabled: true, state: "off" }, phase)).toBe(true);
+    expect(showKillSwitchStop({ enabled: false, state: "off" }, phase)).toBe(false);
+    expect(showKillSwitchStop({ enabled: true, state: "off" }, "ready")).toBe(false);
+  });
+});
 
 describe("split-tunnel address rule changes", () => {
   const emptyRules: SplitTunnelState = {
@@ -400,6 +495,22 @@ describe("retired Start cancellation", () => {
 });
 
 describe("async Stop presentation", () => {
+  it("keeps a late Stray pin from replacing the stopped connection", async () => {
+    const { context } = fixture();
+    let finishPin!: (value: unknown) => void;
+    const pinned = { lease_id: "old-lease", layer: "stray", pinned: true };
+    Object.assign(context.nativeClient, {
+      pinStray: () => new Promise((resolve) => { finishPin = resolve; }),
+    });
+    const pending = executePageFunction("toggleSavedStray", context);
+    context.connectionActionState = beginConnectionStop(context.connectionActionState).state;
+    finishPin(pinned);
+    await pending;
+    expect(context.connection).toBeNull();
+    expect(context.pinnedStray).toEqual(pinned);
+    expect(context.busy).toBe(true);
+  });
+
   function stopFixture() {
     const result = fixture();
     const { context } = result;

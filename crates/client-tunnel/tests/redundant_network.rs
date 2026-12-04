@@ -66,6 +66,16 @@ impl NetworkSystem for System {
         }
         Ok(observed)
     }
+    fn read_many_observed(
+        &mut self,
+        keys: &[ResourceKey],
+        observe: &mut dyn FnMut(&ResourceKey, Option<NetworkValue>),
+    ) -> io::Result<()> {
+        for key in keys {
+            observe(key, self.read(key)?);
+        }
+        Ok(())
+    }
     fn compare_exchange(
         &mut self,
         key: &ResourceKey,
@@ -942,6 +952,7 @@ struct GroupedSystem {
     batches: Vec<Vec<ResourceKey>>,
     truncate: bool,
     replace_after_batch: Option<NetworkValue>,
+    remove_after_batch: Option<(usize, ResourceKey)>,
 }
 impl NetworkSystem for GroupedSystem {
     fn read(&mut self, key: &ResourceKey) -> io::Result<Option<NetworkValue>> {
@@ -965,6 +976,14 @@ impl NetworkSystem for GroupedSystem {
             self.inner
                 .values
                 .insert(format!("{:?}", value.key()), value);
+        }
+        if self
+            .remove_after_batch
+            .as_ref()
+            .is_some_and(|(batch, _)| *batch == self.batches.len())
+        {
+            let (_, key) = self.remove_after_batch.take().unwrap();
+            self.inner.values.remove(&format!("{key:?}"));
         }
         Ok(values)
     }
@@ -1018,6 +1037,93 @@ fn unix_recovery_checks_missing_tunnel_routes_in_one_snapshot_and_preserves_a_ma
     sys.inner.values.clear();
     recovered.cleanup().unwrap();
     assert!(!recovered.has_resources());
+}
+
+fn assert_unix_snapshot_retires_missing_route(later_read_fails: bool) {
+    let a = route("192.0.2.1/32", 10);
+    let b = route("192.0.2.2/32", 10);
+    let mut owner = NetworkOwner::fresh(System::default(), Journal::default());
+    owner.select(Slot::A, vec![a.clone(), b.clone()]).unwrap();
+    let native = owner.system_mut();
+    native.values.remove(&format!("{:?}", a.key()));
+    if later_read_fails {
+        native.unreadable = Some(b.key());
+    } else {
+        native
+            .values
+            .insert(format!("{:?}", b.key()), route("192.0.2.2/32", 20));
+    }
+    assert!(owner
+        .select_with_outcome(Slot::A, vec![a.clone(), b.clone()])
+        .is_err());
+
+    let (mut native, store) = owner.into_parts();
+    // Both rows now look like the original tuples. Their earlier observations
+    // are the only evidence that either old ownership may have ended.
+    native.unreadable = None;
+    native.values.insert(format!("{:?}", a.key()), a.clone());
+    native.values.insert(format!("{:?}", b.key()), b.clone());
+    let persisted = store.saved.clone().unwrap();
+    assert!(!persisted
+        .read_view()
+        .unwrap()
+        .current()
+        .any(|value| value == &a));
+    let mut recovered = NetworkOwner::recover(native, store, persisted).unwrap();
+    recovered.cleanup().unwrap();
+    assert_eq!(recovered.system_mut().read(&a.key()).unwrap(), Some(a));
+    assert_eq!(
+        recovered.system_mut().read(&b.key()).unwrap(),
+        (!later_read_fails).then_some(b)
+    );
+}
+
+#[test]
+fn unix_observed_missing_route_stays_foreign_after_a_later_mismatch() {
+    assert_unix_snapshot_retires_missing_route(false);
+}
+
+#[test]
+fn unix_observed_missing_route_stays_foreign_after_a_later_read_error() {
+    assert_unix_snapshot_retires_missing_route(true);
+}
+
+#[test]
+fn unix_observed_missing_route_during_prepared_delete_stays_foreign() {
+    let value = NetworkValue::Route(RouteValue {
+        destination: "192.0.2.1/32".parse().unwrap(),
+        scope: RouteScope::LinuxMainPriority(52),
+        interface: 10,
+        gateway: None,
+        metric: 52,
+    });
+    let mut owner = NetworkOwner::fresh(GroupedSystem::default(), Journal::default());
+    owner.select(Slot::A, vec![value.clone()]).unwrap();
+    let native = owner.system_mut();
+    native.remove_after_batch = Some((native.batches.len() + 2, value.key()));
+    assert!(matches!(
+        owner.select_with_outcome(Slot::A, vec![]),
+        Err(RouteRefreshError::Uncertain(_))
+    ));
+    assert_eq!(owner.system_mut().inner.writes, 1);
+
+    let (mut native, store) = owner.into_parts();
+    native
+        .inner
+        .values
+        .insert(format!("{:?}", value.key()), value.clone());
+    let saved = store.saved.clone().unwrap();
+    assert!(!saved
+        .read_view()
+        .unwrap()
+        .current()
+        .any(|entry| entry == &value));
+    let mut recovered = NetworkOwner::recover(native, store, saved).unwrap();
+    recovered.cleanup().unwrap();
+    assert_eq!(
+        recovered.system_mut().read(&value.key()).unwrap(),
+        Some(value)
+    );
 }
 
 #[test]

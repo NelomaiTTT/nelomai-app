@@ -290,6 +290,13 @@ export interface AppPreferences {
   useReserveConnection: boolean;
 }
 
+export interface KillSwitchStatus {
+  enabled: boolean;
+  disclosed: boolean;
+  supported: boolean;
+  state: "off" | "armed" | "blocked" | "unknown" | "unavailable";
+}
+
 export function defaultAppPreferences(platform: Platform): AppPreferences {
   return {
     closeToTraySupported: false,

@@ -3,15 +3,26 @@
 use crate::member_network::{
     journal::ScopedJournal,
     macos::{
-        physical_endpoint, physical_interface, table_destination, MacNetwork, MacNetworkCommands,
+        physical_endpoint, table_destination, AssignedLanPrefixes, MacNetwork, MacNetworkCommands,
+        MacSplitBypasses,
     },
+    policy::LanBypass,
 };
 use ipnet::IpNet;
-use nelomai_client_tunnel::redundancy::{driver::RouteRefreshError, network::*, SessionScope};
+use nelomai_client_tunnel::{
+    intersect_route_prefixes,
+    redundancy::{driver::RouteRefreshError, network::*, SessionScope, Slot},
+    Ipv4RoutePlan,
+};
 use nelomai_contracts::RuntimeSlot;
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::{fs, io, net::IpAddr, path::Path};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fs, io,
+    net::IpAddr,
+    path::Path,
+};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +68,20 @@ impl<C: MacNetworkCommands> NetworkSystem for RoutesOnly<C> {
             return Err(invalid());
         }
         self.0.read_many(keys)
+    }
+
+    fn read_many_observed(
+        &mut self,
+        keys: &[ResourceKey],
+        observe: &mut dyn FnMut(&ResourceKey, Option<NetworkValue>),
+    ) -> io::Result<()> {
+        if keys
+            .iter()
+            .any(|key| !matches!(key, ResourceKey::Route(_, RouteScope::Global)))
+        {
+            return Err(invalid());
+        }
+        self.0.read_many_observed(keys, observe)
     }
     fn compare_exchange(
         &mut self,
@@ -120,6 +145,28 @@ pub(super) fn ordinary_journal_location(
 
 pub(super) struct OrdinaryRoutes<C> {
     owner: Option<NetworkOwner<RoutesOnly<C>, Store>>,
+    installed: Option<Installed>,
+}
+
+struct Installed {
+    interface: String,
+    index: u32,
+    allowed: Vec<IpNet>,
+    endpoints: Vec<IpAddr>,
+    plan: RoutePlan,
+    rollback: Option<PendingRollback>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct RoutePlan {
+    values: Vec<NetworkValue>,
+    bypass: MacSplitBypasses,
+}
+
+struct PendingRollback {
+    restricted: MacSplitBypasses,
+    retired_on_restore: Vec<ResourceKey>,
+    routes_applied: bool,
 }
 impl<C: MacNetworkCommands> OrdinaryRoutes<C> {
     pub(super) fn open(root: &Path, boot: &str, uid: u32, commands: C) -> io::Result<Self> {
@@ -150,7 +197,10 @@ impl<C: MacNetworkCommands> OrdinaryRoutes<C> {
             None => NetworkJournal::default(),
         };
         let owner = NetworkOwner::recover(RoutesOnly(MacNetwork { commands }), store, network)?;
-        Ok(Self { owner: Some(owner) })
+        Ok(Self {
+            owner: Some(owner),
+            installed: None,
+        })
     }
 
     pub(super) fn install(
@@ -158,8 +208,8 @@ impl<C: MacNetworkCommands> OrdinaryRoutes<C> {
         interface: &str,
         allowed: &[IpNet],
         endpoints: &[IpAddr],
-        split: &nelomai_client_tunnel::Ipv4RoutePlan,
-    ) -> io::Result<()> {
+        split: &Ipv4RoutePlan,
+    ) -> io::Result<MacSplitBypasses> {
         if self.has_resources() {
             return Err(io::Error::other("ordinary_route_cleanup_pending"));
         }
@@ -167,6 +217,7 @@ impl<C: MacNetworkCommands> OrdinaryRoutes<C> {
         // attempt may start only after that owner's resources are all gone.
         let (system, store) = self.owner.take().expect("route owner").into_parts();
         self.owner = Some(NetworkOwner::fresh(system, store));
+        self.installed = None;
         let owner = self.owner.as_mut().expect("route owner");
         let native = &mut owner.system_mut().0;
         if !interface
@@ -187,91 +238,149 @@ impl<C: MacNetworkCommands> OrdinaryRoutes<C> {
             .iter()
             .map(|ip| physical_endpoint(&mut native.commands, *ip))
             .collect::<io::Result<Vec<_>>>()?;
-        let mut holes: Vec<_> = split
-            .excluded_networks
-            .iter()
-            .copied()
-            .map(IpNet::V4)
-            .collect();
-        holes.extend(endpoints.iter().copied().map(IpNet::from));
-        crate::member_network::macos::preserve_scoped_defaults(&mut holes);
-        let mut existing = Vec::new();
-        for (ipv4, family) in [(true, "inet"), (false, "inet6")] {
-            if !allowed.iter().any(|net| net.addr().is_ipv4() == ipv4) {
-                continue;
-            }
-            let table = native.commands.run(
-                "/usr/sbin/netstat",
-                &["-rn".into(), "-f".into(), family.into()],
-            )?;
-            for row in table.lines() {
-                let mut fields = row.split_whitespace();
-                if let (Some(dst), Some(gateway), Some(flags), Some(interface)) =
-                    (fields.next(), fields.next(), fields.next(), fields.next())
-                {
-                    if !flags.contains('I') {
-                        if let Some(net) = table_destination(dst, ipv4) {
-                            existing.push(net);
-                            if split.exclude_local_networks
-                                && physical_interface(interface)
-                                && gateway.starts_with("link#")
-                                && net.prefix_len() > 0
-                                && net.prefix_len() < if ipv4 { 32 } else { 128 }
-                            {
-                                holes.push(net);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let destinations =
-            nelomai_client_tunnel::redundancy::route_plan::tunnel_destinations_preserving(
-                allowed, &holes, &existing,
-            )?;
-        let values: Vec<_> = destinations
-            .into_iter()
-            .map(|destination| {
-                NetworkValue::Route(RouteValue {
-                    destination,
-                    scope: RouteScope::Global,
-                    interface: index,
-                    gateway: None,
-                    metric: 0,
-                })
-            })
-            .collect();
+        let mut installed = Installed {
+            interface: interface.to_owned(),
+            index,
+            allowed: allowed.to_vec(),
+            endpoints,
+            plan: RoutePlan::default(),
+            rollback: None,
+        };
+        let plan = plan_routes(&mut native.commands, &installed, split)?;
         // NetworkOwner rejects every preexisting data-route key (even an
         // identical utun row), before writing intent or changing any route.
-        owner.prepare(values.clone())?;
-        (|| {
-            let native = &mut owner.system_mut().0;
-            let keys: Vec<_> = values.iter().map(NetworkValue::key).collect();
-            let current = native.read_many(&keys)?;
-            if current.len() != keys.len()
-                || current
-                    .iter()
-                    .map(Option::as_ref)
-                    .ne(values.iter().map(Some))
+        owner.select_with_outcome(Slot::A, plan.values.clone())?;
+        verify_plan(owner, &installed, &plan, &physical)?;
+        let bypass = plan.bypass.clone();
+        installed.plan = plan;
+        self.installed = Some(installed);
+        Ok(bypass)
+    }
+
+    pub(super) fn refresh(
+        &mut self,
+        interface: &str,
+        index: u32,
+        split: &Ipv4RoutePlan,
+        apply_guard: &mut impl FnMut(&MacSplitBypasses) -> io::Result<()>,
+        verify_peers: &impl Fn() -> io::Result<()>,
+    ) -> io::Result<MacSplitBypasses> {
+        let installed = self.installed.as_mut().ok_or(io::ErrorKind::WouldBlock)?;
+        if installed.interface != interface || installed.index != index {
+            return Err(invalid());
+        }
+        let owner = self.owner.as_mut().expect("route owner");
+        let commands = &mut owner.system_mut().0.commands;
+        // A successful network rebind can legitimately move the endpoint
+        // between physical interfaces. Pin the verified path for this change.
+        let physical = installed
+            .endpoints
+            .iter()
+            .map(|&endpoint| physical_endpoint(commands, endpoint))
+            .collect::<io::Result<Vec<_>>>()?;
+        if let Some(mut pending) = installed.rollback.take() {
+            if let Err(error) = restore_previous(
+                owner,
+                installed,
+                &physical,
+                &mut pending,
+                apply_guard,
+                verify_peers,
+            ) {
+                installed.rollback = Some(pending);
+                return Err(error);
+            }
+        }
+        let previous = &installed.plan;
+        verify_routes(owner, installed, previous)?;
+        let commands = &mut owner.system_mut().0.commands;
+        let proposed = plan_routes(commands, installed, split)?;
+        if proposed == *previous {
+            verify_plan(owner, installed, &proposed, &physical)?;
+            verify_peers()?;
+            apply_guard(&proposed.bypass)?;
+            verify_peers()?;
+            verify_plan(owner, installed, &proposed, &physical)?;
+            return Ok(proposed.bypass);
+        }
+        let restricted = MacSplitBypasses {
+            explicit: intersect_route_prefixes(
+                previous.bypass.explicit.iter().copied(),
+                proposed.bypass.explicit.iter().copied(),
+            ),
+            lan: proposed
+                .bypass
+                .lan
+                .iter()
+                .filter(|lan| previous.bypass.lan.binary_search(lan).is_ok())
+                .cloned()
+                .collect(),
+        };
+        let mut pending = PendingRollback {
+            restricted,
+            retired_on_restore: retired_keys(&proposed, previous),
+            routes_applied: false,
+        };
+        verify_peers()?;
+        let retired = retired_keys(previous, &proposed);
+        let confirm = |owner: &mut NetworkOwner<RoutesOnly<C>, Store>| {
+            verify_projection(owner, installed, &proposed, &physical, &retired)?;
+            verify_peers()
+        };
+        let result = (|| {
+            // Narrow before changing routes. Reopen requested exceptions only
+            // after confirming their new FIB and the original peer endpoints.
+            apply_guard(&pending.restricted)?;
+            if proposed.values != previous.values {
+                owner.select_guarded(Slot::A, proposed.values.clone(), true, verify_peers)?;
+                pending.routes_applied = true;
+            }
+            confirm(owner)?;
+            apply_guard(&proposed.bypass)?;
+            confirm(owner)?;
+            // The final UAPI round trip can outlast the FIB observation.
+            // Read the installed and retired keys again before publishing.
+            verify_projection(owner, installed, &proposed, &physical, &retired)
+        })();
+        if let Err(error) = result {
+            if restore_previous(
+                owner,
+                installed,
+                &physical,
+                &mut pending,
+                apply_guard,
+                verify_peers,
+            )
+            .is_err()
             {
-                return Err(io::Error::other("ordinary_route_readback_failed"));
+                installed.rollback = Some(pending);
             }
-            for (ip, expected) in endpoints.into_iter().zip(physical) {
-                if physical_endpoint(&mut native.commands, ip)? != expected {
-                    return Err(io::Error::other("ordinary_endpoint_route_changed"));
-                }
-            }
-            Ok(())
-        })()
+            return Err(error);
+        }
+        let bypass = proposed.bypass.clone();
+        installed.plan = proposed;
+        Ok(bypass)
     }
 
     pub(super) fn cleanup(&mut self) -> io::Result<()> {
+        self.installed = None;
         if self.has_resources() {
             self.owner.as_mut().expect("route owner").cleanup()?;
         }
         Ok(())
     }
+
+    pub(super) fn verify_live_projection(&mut self) -> io::Result<()> {
+        let installed = self.installed.as_ref().ok_or_else(invalid)?;
+        if installed.rollback.is_some() {
+            return Err(io::Error::other("ordinary_route_rollback_pending"));
+        }
+        let owner = self.owner.as_mut().expect("route owner");
+        verify_routes(owner, installed, &installed.plan)
+    }
+
     pub(super) fn confirm_link_closed(&mut self) -> io::Result<()> {
+        self.installed = None;
         self.owner
             .as_mut()
             .expect("route owner")
@@ -280,6 +389,221 @@ impl<C: MacNetworkCommands> OrdinaryRoutes<C> {
     pub(super) fn has_resources(&self) -> bool {
         self.owner.as_ref().expect("route owner").has_resources()
     }
+}
+
+fn plan_routes<C: MacNetworkCommands>(
+    commands: &mut C,
+    installed: &Installed,
+    split: &Ipv4RoutePlan,
+) -> io::Result<RoutePlan> {
+    let explicit: BTreeSet<_> = split
+        .excluded_networks
+        .iter()
+        .copied()
+        .map(IpNet::V4)
+        .collect();
+    let owned: std::collections::HashSet<_> = installed
+        .plan
+        .values
+        .iter()
+        .filter_map(|value| match value {
+            NetworkValue::Route(route) => Some(route.destination),
+            _ => None,
+        })
+        .collect();
+    let owned_gateway = format!("link#{}", installed.index);
+    let lan = AssignedLanPrefixes::read(commands, split.exclude_local_networks)?;
+    let mut existing = Vec::new();
+    let mut holes = explicit.clone();
+    let mut lan_bypasses = BTreeSet::new();
+    for (ipv4, family) in [(true, "inet"), (false, "inet6")] {
+        let routes_required = installed
+            .allowed
+            .iter()
+            .any(|net| net.addr().is_ipv4() == ipv4);
+        if !routes_required && !split.exclude_local_networks {
+            continue;
+        }
+        let table = match commands.run(
+            "/usr/sbin/netstat",
+            &["-rn".into(), "-f".into(), family.into()],
+        ) {
+            Ok(table) => table,
+            Err(error) if routes_required => return Err(error),
+            // With no tunnel routes in this family, missing proof means no LAN exception.
+            Err(_) => continue,
+        };
+        for row in table.lines() {
+            let mut fields = row.split_whitespace();
+            if let (Some(dst), Some(gateway), Some(flags), Some(interface)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            {
+                if !flags.contains('I') {
+                    if let Some(net) = table_destination(dst, ipv4) {
+                        // Darwin can render the same AF_LINK gateway by
+                        // interface name, notably for IPv6.
+                        if interface == installed.interface
+                            && (gateway == owned_gateway || gateway == interface)
+                            && !flags.contains('G')
+                            && owned.contains(&net)
+                        {
+                            continue;
+                        }
+                        if routes_required {
+                            existing.push(net);
+                        }
+                        if lan.contains_route(interface, gateway, flags, net) {
+                            let ifindex = match commands.interface_index(interface) {
+                                Ok(ifindex) => ifindex,
+                                Err(error) if routes_required => return Err(error),
+                                Err(_) => continue,
+                            };
+                            if routes_required {
+                                holes.insert(net);
+                            }
+                            lan_bypasses.insert(LanBypass {
+                                network: net,
+                                interface: interface.to_owned(),
+                                ifindex,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut holes: Vec<_> = holes.into_iter().collect();
+    holes.extend(installed.endpoints.iter().copied().map(IpNet::from));
+    crate::member_network::macos::preserve_scoped_defaults(&mut holes);
+    let destinations =
+        nelomai_client_tunnel::redundancy::route_plan::tunnel_destinations_preserving(
+            &installed.allowed,
+            &holes,
+            &existing,
+        )?;
+    let values = destinations
+        .into_iter()
+        .map(|destination| {
+            NetworkValue::Route(RouteValue {
+                destination,
+                scope: RouteScope::Global,
+                interface: installed.index,
+                gateway: None,
+                metric: 0,
+            })
+        })
+        .collect();
+    Ok(RoutePlan {
+        values,
+        bypass: MacSplitBypasses {
+            explicit: explicit.into_iter().collect(),
+            lan: lan_bypasses.into_iter().collect(),
+        },
+    })
+}
+
+fn verify_plan<C: MacNetworkCommands>(
+    owner: &mut NetworkOwner<RoutesOnly<C>, Store>,
+    installed: &Installed,
+    plan: &RoutePlan,
+    physical: &[RouteValue],
+) -> io::Result<()> {
+    verify_routes(owner, installed, plan)?;
+    let commands = &mut owner.system_mut().0.commands;
+    for expected in physical {
+        if physical_endpoint(commands, expected.destination.addr())? != *expected {
+            return Err(io::Error::other("ordinary_endpoint_route_changed"));
+        }
+    }
+    Ok(())
+}
+
+fn restore_previous<C: MacNetworkCommands>(
+    owner: &mut NetworkOwner<RoutesOnly<C>, Store>,
+    installed: &Installed,
+    physical: &[RouteValue],
+    pending: &mut PendingRollback,
+    apply_guard: &mut impl FnMut(&MacSplitBypasses) -> io::Result<()>,
+    verify_peers: &impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    // Keep only shared permits until the previous route and peer projection
+    // has been proved. A roamed peer may use a prefix that this would restore.
+    apply_guard(&pending.restricted)?;
+    owner.resume_guarded_rollback(verify_peers)?;
+    verify_peers()?;
+    let previous = &installed.plan;
+    if pending.routes_applied {
+        owner.select_guarded(Slot::A, previous.values.clone(), true, verify_peers)?;
+        pending.routes_applied = false;
+    }
+    let check_routes = |owner: &mut NetworkOwner<RoutesOnly<C>, Store>| {
+        verify_projection(
+            owner,
+            installed,
+            previous,
+            physical,
+            &pending.retired_on_restore,
+        )
+    };
+    check_routes(owner)?;
+    verify_peers()?;
+    let restored = (|| {
+        apply_guard(&previous.bypass)?;
+        check_routes(owner)?;
+        verify_peers()?;
+        check_routes(owner)
+    })();
+    if restored.is_err() {
+        // The old permits may already have reached PF. Shrink the scope
+        // again while readback or the guarded endpoint remains uncertain.
+        let _ = apply_guard(&pending.restricted);
+    }
+    restored
+}
+
+fn retired_keys(before: &RoutePlan, after: &RoutePlan) -> Vec<ResourceKey> {
+    let remaining: HashSet<_> = after.values.iter().map(NetworkValue::key).collect();
+    before
+        .values
+        .iter()
+        .map(NetworkValue::key)
+        .filter(|key| !remaining.contains(key))
+        .collect()
+}
+
+fn verify_projection<C: MacNetworkCommands>(
+    owner: &mut NetworkOwner<RoutesOnly<C>, Store>,
+    installed: &Installed,
+    plan: &RoutePlan,
+    physical: &[RouteValue],
+    retired: &[ResourceKey],
+) -> io::Result<()> {
+    verify_plan(owner, installed, plan, physical)?;
+    if !retired.is_empty()
+        && owner
+            .system_mut()
+            .read_many(retired)?
+            .iter()
+            .any(Option::is_some)
+    {
+        return Err(io::Error::other("ordinary_route_readback_failed"));
+    }
+    Ok(())
+}
+
+fn verify_routes<C: MacNetworkCommands>(
+    owner: &mut NetworkOwner<RoutesOnly<C>, Store>,
+    installed: &Installed,
+    plan: &RoutePlan,
+) -> io::Result<()> {
+    if owner.active() != Some(Slot::A) {
+        return Err(invalid());
+    }
+    let native = &mut owner.system_mut().0;
+    if native.commands.interface_index(&installed.interface)? != installed.index {
+        return Err(invalid());
+    }
+    owner.verify_unix_owned_routes(&plan.values)
 }
 
 fn valid_boot(value: &str) -> bool {

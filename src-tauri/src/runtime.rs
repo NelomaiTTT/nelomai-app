@@ -55,6 +55,7 @@ pub(crate) enum NativeControl {
     #[cfg(target_os = "macos")]
     OpenStorage,
     Prepare,
+    ForceTunnelStop,
     Poll {
         presentation: TraySnapshot,
     },
@@ -235,6 +236,27 @@ impl NativeClient {
         let body = self.exchange(2, serde_json::to_vec(&request)?).await?;
         serde_json::from_slice(&body).map_err(Into::into)
     }
+
+    pub async fn force_tunnel_stop(&self) -> io::Result<()> {
+        let body = serde_json::to_vec(&NativeControl::ForceTunnelStop)?;
+        let lifetime = Arc::new(());
+        let dispatch = Arc::downgrade(&lifetime);
+        let response = self
+            .exchange_frame(2, move |stream| {
+                if dispatch.upgrade().is_none() {
+                    return Ok(false);
+                }
+                stream.set_read_timeout(Some(Duration::from_secs(45)))?;
+                write_native_frame(stream, 2, &body)?;
+                Ok(true)
+            })
+            .await;
+        drop(lifetime);
+        match serde_json::from_slice::<NativeReply>(&response?)? {
+            NativeReply::Done => Ok(()),
+            _ => Err(io::Error::other("missing native Stop receipt")),
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -376,6 +398,46 @@ mod native_tests {
             encoded,
             serde_json::json!({"command":"exit","reason":"runtime_switch"}),
         );
+    }
+
+    #[test]
+    fn a_forced_stop_that_expires_before_dispatch_cannot_stop_a_later_connection() {
+        let (client, mut peer) = NativeStream::pair().unwrap();
+        let client = Arc::new(NativeClient::new(client).unwrap());
+        let receiver = std::thread::spawn(move || {
+            let (tag, body) = read_native_frame(&mut peer).unwrap();
+            assert_eq!(tag, 2);
+            assert!(matches!(
+                serde_json::from_slice::<NativeControl>(&body).unwrap(),
+                NativeControl::ForceTunnelStop
+            ));
+            write_native_frame(
+                &mut peer,
+                2,
+                &serde_json::to_vec(&NativeReply::Done).unwrap(),
+            )
+            .unwrap();
+        });
+        let (ready, held) = std::sync::mpsc::channel();
+        let (done, release) = std::sync::mpsc::channel();
+        let blocked_client = client.clone();
+        let holder = std::thread::spawn(move || {
+            let _busy = blocked_client.stream.lock().unwrap();
+            ready.send(()).unwrap();
+            release.recv().unwrap();
+        });
+        held.recv().unwrap();
+        tauri::async_runtime::block_on(async {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), client.force_tunnel_stop())
+                    .await
+                    .is_err()
+            );
+            done.send(()).unwrap();
+            client.force_tunnel_stop().await.unwrap();
+        });
+        holder.join().unwrap();
+        receiver.join().unwrap();
     }
 
     #[test]
@@ -1113,6 +1175,11 @@ fn setup_desktop(
         port.clone(),
     ));
     application.set_dns_servers(preferences.get().dns_provider.servers());
+    let killswitch = Arc::new(preferences::KillSwitchStore::open(
+        bootstrap.data_root.join("killswitch.json"),
+    )?);
+    application.set_killswitch_preference(killswitch.get().enabled);
+    app.manage(killswitch);
     let split = Arc::new(SplitTunnelScheduler::new());
     let push = Arc::new(PushRegistrationScheduler::new());
     let metrics = Arc::new(connection_metrics::ConnectionMetricsTracker::new());

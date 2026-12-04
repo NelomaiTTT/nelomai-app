@@ -163,6 +163,7 @@ pub trait NetworkSystem {
         &mut self,
         _present: &[&RouteValue],
         _target: &[&RouteValue],
+        _observe_lost: &mut dyn FnMut(&RouteValue),
     ) -> io::Result<()> {
         Ok(())
     }
@@ -232,6 +233,24 @@ pub trait NetworkSystem {
     /// post-write reads must still inspect the current native state separately.
     fn read_many(&mut self, keys: &[ResourceKey]) -> io::Result<Vec<Option<NetworkValue>>> {
         keys.iter().map(|key| self.read(key)).collect()
+    }
+    /// Publish complete per-key observations even if a later read fails.
+    /// Adapters may emit them in native batch order. An unread key is omitted.
+    /// A proven foreign row may be reported as absence of the expected native
+    /// form, followed by an error so callers cannot plan a write against it.
+    fn read_many_observed(
+        &mut self,
+        keys: &[ResourceKey],
+        observe: &mut dyn FnMut(&ResourceKey, Option<NetworkValue>),
+    ) -> io::Result<()> {
+        let current = self.read_many(keys)?;
+        if current.len() != keys.len() {
+            return Err(invalid());
+        }
+        for (key, value) in keys.iter().zip(current) {
+            observe(key, value);
+        }
+        Ok(())
     }
     /// Compare against already-owned rows. A proven foreign replacement is
     /// absence of the owned row. WindowsRouteNotRead must cover the whole
@@ -497,6 +516,24 @@ impl NetworkJournal {
         }
     }
 
+    fn forget_unix_routes(&mut self, lost: &HashSet<ResourceKey>) {
+        self.owned
+            .retain(|entry| !lost.contains(&entry.current.key()));
+        if let Some(pending) = &mut self.pending {
+            pending
+                .target
+                .retain(|entry| !lost.contains(&entry.current.key()));
+        }
+        if lost.iter().any(|key| {
+            matches!(
+                key,
+                ResourceKey::Route(_, RouteScope::Global | RouteScope::LinuxMainPriority(_))
+            )
+        }) {
+            self.active = None;
+        }
+    }
+
     fn clear_route_intent(&mut self, key: &ResourceKey) {
         self.route_intents.retain(|intent| &intent.key() != key);
     }
@@ -645,6 +682,14 @@ pub struct NetworkOwner<B, S> {
     system: B,
     store: S,
     journal: NetworkJournal,
+    deferred_rollback: Option<DeferredRollback>,
+}
+
+struct DeferredRollback {
+    changes: Vec<Change>,
+    attempted: usize,
+    staged: usize,
+    journal_each_write: bool,
 }
 
 impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
@@ -653,6 +698,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             system,
             store,
             journal: NetworkJournal::default(),
+            deferred_rollback: None,
         }
     }
 
@@ -664,6 +710,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             system,
             store,
             journal,
+            deferred_rollback: None,
         };
         // Loading state is not permission to resume traffic or recreate old
         // interfaces. The enclosing lifecycle chooses reconciliation or Stop.
@@ -740,12 +787,107 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
     pub fn system_mut(&mut self) -> &mut B {
         &mut self.system
     }
+
+    /// Verify the current route plan without restoring custody of a lost row.
+    pub fn verify_unix_owned_routes(&mut self, expected: &[NetworkValue]) -> io::Result<()> {
+        let keys: Vec<_> = expected.iter().map(NetworkValue::key).collect();
+        let owned: HashMap<_, _> = self
+            .journal
+            .owned
+            .iter()
+            .map(|entry| (entry.current.key(), &entry.current))
+            .collect();
+        if expected
+            .iter()
+            .zip(&keys)
+            .any(|(value, key)| !is_unix_route(key) || owned.get(key).copied() != Some(value))
+        {
+            return Err(conflict());
+        }
+        let (_, lost) = self.read_for_unix_custody(&keys)?;
+        if lost {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+
+    fn read_for_unix_custody(
+        &mut self,
+        keys: &[ResourceKey],
+    ) -> Result<(Vec<Option<NetworkValue>>, bool), RouteRefreshError> {
+        use RouteRefreshError::{Uncertain, Unchanged};
+
+        let owned: HashMap<_, _> = self
+            .journal
+            .owned
+            .iter()
+            .filter(|entry| matches!(entry.current, NetworkValue::Route(_)))
+            .map(|entry| (entry.current.key(), &entry.current))
+            .collect();
+        let mut current = HashMap::new();
+        let mut lost = HashSet::new();
+        let read = self.system.read_many_observed(keys, &mut |key, value| {
+            if is_unix_route(key)
+                && owned
+                    .get(key)
+                    .is_some_and(|expected| value.as_ref() != Some(*expected))
+            {
+                lost.insert(key.clone());
+            }
+            current.insert(key.clone(), value);
+        });
+        let lost = self.forget_unix_route_receipts(&lost)?;
+        read.map_err(|error| {
+            if lost {
+                Uncertain(error)
+            } else {
+                Unchanged(error)
+            }
+        })?;
+        let values = keys
+            .iter()
+            .map(|key| current.remove(key).ok_or_else(invalid))
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(|error| {
+                if lost {
+                    Uncertain(error)
+                } else {
+                    Unchanged(error)
+                }
+            })?;
+        Ok((values, lost))
+    }
+
+    fn forget_unix_route_receipts(&mut self, lost: &HashSet<ResourceKey>) -> io::Result<bool> {
+        if lost.is_empty() {
+            return Ok(false);
+        }
+        self.journal.forget_unix_routes(lost);
+        // A later matching tuple can be foreign. Revoke in memory before
+        // saving so a storage error cannot leave this process able to delete it.
+        self.store.save(&self.journal)?;
+        Ok(true)
+    }
+
+    fn check_linux_main_routes(&mut self, target: &[&RouteValue]) -> io::Result<()> {
+        let mut lost = HashSet::new();
+        let result = self.system.check_main_routes(
+            &main_route_values(&self.journal.owned),
+            target,
+            &mut |route| {
+                lost.insert(ResourceKey::Route(route.destination, route.scope));
+            },
+        );
+        self.forget_unix_route_receipts(&lost)?;
+        result
+    }
+
     pub fn into_parts(self) -> (B, S) {
         (self.system, self.store)
     }
 
     pub fn select(&mut self, active: Slot, values: Vec<NetworkValue>) -> io::Result<()> {
-        self.select_plan(active, values, self.system.journal_each_write())
+        self.select_plan(active, values, self.system.journal_each_write(), None)
             .map_err(Into::into)
     }
 
@@ -755,7 +897,48 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         active: Slot,
         values: Vec<NetworkValue>,
     ) -> Result<(), RouteRefreshError> {
-        self.select_plan(active, values, true)
+        self.select_plan(active, values, true, None)
+    }
+
+    /// Require current tunnel proof before compensating a partial live route
+    /// change. A refused proof leaves the exact pending journal available.
+    pub fn select_guarded(
+        &mut self,
+        active: Slot,
+        values: Vec<NetworkValue>,
+        journal_each_write: bool,
+        verify_rollback: &dyn Fn() -> io::Result<()>,
+    ) -> Result<(), RouteRefreshError> {
+        self.select_plan(
+            active,
+            values,
+            journal_each_write || self.system.journal_each_write(),
+            Some(verify_rollback),
+        )
+    }
+
+    pub fn resume_guarded_rollback(
+        &mut self,
+        verify: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.deferred_rollback.is_none() {
+            return Ok(());
+        }
+        if self.journal.stopping || self.journal.pending.is_none() {
+            return Err(conflict());
+        }
+        verify()?;
+        let pending = self.deferred_rollback.take().expect("pending rollback");
+        let result = self.rollback(
+            &pending.changes,
+            pending.attempted,
+            pending.staged,
+            pending.journal_each_write,
+        );
+        if result.is_err() {
+            self.deferred_rollback = Some(pending);
+        }
+        result
     }
 
     fn select_plan(
@@ -763,11 +946,18 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         active: Slot,
         values: Vec<NetworkValue>,
         journal_each_write: bool,
+        verify_rollback: Option<&dyn Fn() -> io::Result<()>>,
     ) -> Result<(), RouteRefreshError> {
         if self.journal.stopping || self.cleanup_pending() {
             return Err(io::Error::other("network_cleanup_pending").into());
         }
-        self.transition(Some(active), values, journal_each_write, None)
+        self.transition(
+            Some(active),
+            values,
+            journal_each_write,
+            None,
+            verify_rollback,
+        )
     }
 
     /// Switch an independent crypto slot while retaining the exact shared
@@ -1202,7 +1392,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         if self.journal.active.is_some() || self.journal.stopping || self.cleanup_pending() {
             return Err(io::Error::other("network_prepare_fenced"));
         }
-        self.transition(None, values, self.system.journal_each_write(), None)
+        self.transition(None, values, self.system.journal_each_write(), None, None)
             .map_err(Into::into)
     }
 
@@ -1219,6 +1409,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
     fn cleanup_with_deadline(&mut self, deadline: Option<Instant>) -> io::Result<()> {
         // Local Stop fences any promotion even if persistence or cleanup fails.
         self.journal.stopping = true;
+        self.deferred_rollback = None;
         check_deadline(deadline)?;
         if self.system.observe_routes_on_close() {
             self.journal = self.journal.clone().unix_recovery()?;
@@ -1226,7 +1417,13 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         self.store.save(&self.journal)?;
         check_deadline(deadline)?;
         self.prepare_pending_cleanup(deadline)?;
-        self.transition(None, Vec::new(), self.system.journal_each_write(), deadline)?;
+        self.transition(
+            None,
+            Vec::new(),
+            self.system.journal_each_write(),
+            deadline,
+            None,
+        )?;
         self.settle_route_intents(deadline)
     }
 
@@ -1238,6 +1435,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             let next = self.journal.persistent_dns_cleanup()?;
             self.store.save(&next)?;
             self.journal = next;
+            self.deferred_rollback = None;
         }
         Ok(())
     }
@@ -1368,6 +1566,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         values: Vec<NetworkValue>,
         journal_each_write: bool,
         deadline: Option<Instant>,
+        verify_rollback: Option<&dyn Fn() -> io::Result<()>>,
     ) -> Result<(), RouteRefreshError> {
         check_deadline(deadline)?;
         if values.len() > 32768 {
@@ -1440,8 +1639,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             // makes rollback restore removed prefixes before dropping their
             // replacements. Linux can stage the same prefix at a new priority.
             if linux_routes {
-                self.system
-                    .check_main_routes(&main_route_values(&self.journal.owned), &linux_target)?;
+                self.check_linux_main_routes(&linux_target)?;
             }
             let stage_route = |change: &Change| {
                 matches!(change.key, ResourceKey::Route(..)) && change.before.is_none()
@@ -1458,13 +1656,24 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             .collect();
         if !preflight.is_empty() {
             let keys: Vec<_> = preflight.iter().map(|change| change.key.clone()).collect();
-            let current = self.system.read_many(&keys).map_err(preflight_error)?;
+            let current = if preflight
+                .iter()
+                .any(|change| change.before.is_some() && is_unix_route(&change.key))
+            {
+                let (current, lost) = self.read_for_unix_custody(&keys)?;
+                if lost {
+                    return Err(conflict().into());
+                }
+                current
+            } else {
+                self.system.read_many(&keys).map_err(preflight_error)?
+            };
             if current.len() != preflight.len() {
                 return Err(preflight_error(invalid()));
             }
             for (change, current) in preflight.into_iter().zip(current) {
                 if current != change.before {
-                    if owned_by_key.contains_key(&change.key) {
+                    if find(&self.journal.owned, &change.key).is_some() {
                         return Err(conflict().into());
                     }
                     return Err(preflight_error(conflict()));
@@ -1503,10 +1712,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             loop {
                 check_deadline(deadline)?;
                 if linux_routes && staged != 0 && attempted == staged {
-                    self.system.check_main_routes(
-                        &main_route_values(&self.journal.owned),
-                        &linux_target,
-                    )?;
+                    self.check_linux_main_routes(&linux_target)?;
                 }
                 let Some(change) = changes.get(attempted) else {
                     break;
@@ -1563,8 +1769,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                 }
             }
             if linux_routes && !self.journal.stopping && staged < changes.len() {
-                self.system
-                    .check_main_routes(&main_route_values(&self.journal.owned), &linux_target)?;
+                self.check_linux_main_routes(&linux_target)?;
             }
             Ok(())
         })();
@@ -1580,7 +1785,15 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                 check_deadline(deadline)?;
                 self.store.save(&self.journal)?;
             } else if self
-                .rollback(&changes, attempted, staged, journal_each_write)
+                .rollback_or_defer(
+                    DeferredRollback {
+                        changes,
+                        attempted,
+                        staged,
+                        journal_each_write,
+                    },
+                    verify_rollback,
+                )
                 .is_ok()
                 && matches!(error, RouteRefreshError::Unchanged(_))
                 && !reconciled
@@ -1603,12 +1816,39 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             if !journal_each_write {
                 // The save may already have published the new record. Rollback
                 // republishes pending before making any compensating changes.
-                let _ = self.rollback(&changes, attempted, staged, false);
+                let _ = self.rollback_or_defer(
+                    DeferredRollback {
+                        changes,
+                        attempted,
+                        staged,
+                        journal_each_write,
+                    },
+                    verify_rollback,
+                );
             }
             return Err(error.into());
         }
         self.journal = committed;
         Ok(())
+    }
+
+    fn rollback_or_defer(
+        &mut self,
+        pending: DeferredRollback,
+        verify: Option<&dyn Fn() -> io::Result<()>>,
+    ) -> io::Result<()> {
+        if pending.attempted != 0 {
+            if let Some(Err(error)) = verify.map(|verify| verify()) {
+                self.deferred_rollback = Some(pending);
+                return Err(error);
+            }
+        }
+        self.rollback(
+            &pending.changes,
+            pending.attempted,
+            pending.staged,
+            pending.journal_each_write,
+        )
     }
 
     fn committed_resources_match(&mut self) -> bool {
@@ -1745,6 +1985,18 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             (!prejournaled && !windows_owned)
                 .then_some(&mut prepare as &mut dyn FnMut() -> io::Result<()>),
         );
+        if before.is_some()
+            && is_unix_route(key)
+            && matches!(&outcome, Err(RouteRefreshError::Unchanged(error))
+                if error.get_ref().is_some_and(|source| source.is::<NetworkPreconditionChanged>()))
+        {
+            journal.forget_unix_routes(&HashSet::from([key.clone()]));
+            journal.clear_route_intent(key);
+            store.save(journal)?;
+            // This is a definite no-write, but the prior FIB was not intact.
+            // An Unchanged outcome would permit restoring stale ownership.
+            return Err(conflict().into());
+        }
         let replaced = windows_owned
             && matches!(&outcome, Err(RouteRefreshError::Unchanged(error))
             if is_replaced_windows_route(key, error)
@@ -1989,7 +2241,15 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             return Err(unconfirmed_route());
         }
         let keys: Vec<_> = old_routes.iter().map(|change| change.key.clone()).collect();
-        let current = self.system.read_many(&keys)?;
+        let current = if keys.iter().any(is_unix_route) {
+            let (current, lost) = self.read_for_unix_custody(&keys)?;
+            if lost {
+                return Err(unconfirmed_route());
+            }
+            current
+        } else {
+            self.system.read_many(&keys)?
+        };
         if current.len() != keys.len()
             || current
                 .iter()
@@ -2063,8 +2323,8 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
     }
 
     fn prepare_route_rollback(&mut self, change: &Change) -> io::Result<Option<Change>> {
-        let owned = find(&self.journal.owned, &change.key);
         if change.key.is_windows_route() {
+            let owned = find(&self.journal.owned, &change.key);
             if self
                 .journal
                 .route_intents
@@ -2082,10 +2342,11 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                 after: change.before.clone(),
             }));
         }
-        let current = self.system.read(&change.key)?;
+        let (current, _) = self.read_for_unix_custody(std::slice::from_ref(&change.key))?;
+        let current = current.into_iter().next().ok_or_else(invalid)?;
+        let owned = find(&self.journal.owned, &change.key);
         if current.is_some() && current.as_ref() != owned.map(|entry| &entry.current) {
             // An exact copy of the retired before-value is also a foreign row.
-            self.journal.forget_route(&change.key);
             return Err(conflict());
         }
         if current == change.before {
@@ -2116,49 +2377,37 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                 .collect();
             reconciled = !self.observe_owned_routes(&windows, false)?;
         }
-        let keys: Vec<_> = self
+        let expected: Vec<_> = self
             .journal
             .owned
             .iter()
-            .map(|entry| entry.current.key())
-            .filter(|key| !key.is_windows_route())
+            .filter(|entry| !entry.current.key().is_windows_route())
+            .map(|entry| entry.current.clone())
             .collect();
-        if keys.is_empty() {
+        if expected.is_empty() {
             return Ok(reconciled);
         }
-        let current = self
-            .system
-            .read_many(&keys)
-            .map_err(RouteRefreshError::Unchanged)?;
-        if current.len() != keys.len() {
-            return Err(RouteRefreshError::Unchanged(invalid()));
-        }
-        let mut next = self.journal.clone();
-        next.owned.clear();
-        let mut current = current.into_iter();
-        for entry in &self.journal.owned {
-            if entry.current.key().is_windows_route() {
-                next.owned.push(entry.clone());
-                continue;
-            }
-            match current.next().ok_or_else(invalid)? {
-                Some(value) if value == entry.current => next.owned.push(entry.clone()),
-                None if !matches!(entry.current, NetworkValue::Dns(_)) => {
-                    if matches!(&entry.current, NetworkValue::Route(r)
-                        if matches!(r.scope, RouteScope::Global | RouteScope::LinuxMainPriority(_)))
-                    {
-                        next.active = None;
-                    }
+        let keys: Vec<_> = expected.iter().map(NetworkValue::key).collect();
+        let (current, lost) = self.read_for_unix_custody(&keys)?;
+        let mut absent_other = HashSet::new();
+        for (expected, observed) in expected.iter().zip(current) {
+            match observed {
+                Some(value) if value == *expected => (),
+                None if matches!(expected, NetworkValue::Route(_)) => (),
+                None if !matches!(expected, NetworkValue::Dns(_)) => {
+                    absent_other.insert(expected.key());
                 }
                 _ => return Err(conflict().into()),
             }
         }
-        if next.owned != self.journal.owned {
-            self.store.save(&next)?;
-            self.journal = next;
+        if !absent_other.is_empty() {
+            self.journal
+                .owned
+                .retain(|entry| !absent_other.contains(&entry.current.key()));
+            self.store.save(&self.journal)?;
             return Ok(true);
         }
-        Ok(reconciled)
+        Ok(reconciled || lost)
     }
 
     fn prepare_pending_cleanup(&mut self, deadline: Option<Instant>) -> io::Result<()> {
@@ -2375,9 +2624,13 @@ fn is_replaced_windows_route(key: &ResourceKey, error: &io::Error) -> bool {
             .is_some_and(|e| e.is::<WindowsRouteReplaced>())
 }
 
+fn is_unix_route(key: &ResourceKey) -> bool {
+    matches!(key, ResourceKey::Route(_, scope) if !matches!(scope, RouteScope::WindowsInterface(_)))
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("network_resource_changed")]
-struct NetworkPreconditionChanged;
+pub struct NetworkPreconditionChanged;
 
 fn conflict() -> io::Error {
     io::Error::new(io::ErrorKind::AlreadyExists, "network_resource_changed")

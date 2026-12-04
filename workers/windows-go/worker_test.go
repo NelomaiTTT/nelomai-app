@@ -25,6 +25,52 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
 )
 
+func TestWorkerPeerEndpointUsesLiveSocket(t *testing.T) {
+	tunnel, err := NewRedundantTunnel(newTestPeer("endpoint-proof"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tunnel.Close()
+	attachment, err := tunnel.AttachSlot(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bind := conn.NewStdNetBind()
+	slot := device.NewDevice(attachment, bind, device.NewLogger(device.LogLevelSilent, ""))
+	defer slot.Close()
+	publicKey := device.NoisePublicKey{7}
+	configured := "192.0.2.2:51820"
+	if err := slot.IpcSet(fmt.Sprintf("public_key=%x\nendpoint=%s\n", publicKey[:], configured)); err != nil {
+		t.Fatal(err)
+	}
+	w := &worker{session: 1, tunnel: tunnel, slots: [2]*device.Device{slot}}
+	request := request{
+		Session: 1, Op: "peer_endpoint", Slot: 0, Generation: tunnel.SlotStats()[0].Generation,
+		PeerKey: base64.StdEncoding.EncodeToString(publicKey[:]),
+	}
+	read := func(want string) {
+		t.Helper()
+		var reply response
+		if err := w.command(request, &reply); err != nil || reply.PeerEndpoint == nil || reply.PeerEndpoint.Socket != want {
+			t.Fatalf("expected exact live socket %s, got %+v, error %v", want, reply.PeerEndpoint, err)
+		}
+	}
+	read(configured)
+	roamed := "192.0.2.3:51821"
+	packetEndpoint, err := bind.ParseEndpoint(roamed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This is the endpoint update the AWG receive path applies to an authenticated packet.
+	slot.LookupPeer(publicKey).SetEndpointFromPacket(packetEndpoint)
+	read(roamed)
+	request.Session++
+	var invalid response
+	if w.command(request, &invalid) == nil || invalid.PeerEndpoint != nil {
+		t.Fatal("an unrelated worker session obtained endpoint evidence")
+	}
+}
+
 // One complete scenario. Native OS effects are real on Windows; on the build
 // host only nativeOwner is substituted. Crypto, dispatcher and RPC remain real.
 func TestWorkerLifecycle(t *testing.T) {
@@ -172,6 +218,22 @@ func TestWorkerLifecycle(t *testing.T) {
 		attached := call(request{Op: "attach", Slot: uint32(slot), Configuration: config, Physical: physical})
 		if !attached.OK {
 			t.Fatalf("Attach %d: %+v", slot, attached)
+		}
+		generation := attached.SlotStats[slot].Generation
+		key := base64.StdEncoding.EncodeToString(remote.PublicKey().Bytes())
+		observed := call(request{Op: "peer_endpoint", Slot: uint32(slot), Generation: generation, PeerKey: key})
+		want := peerEndpointObservation{Slot: uint32(slot), Generation: generation, Socket: net.JoinHostPort(endpoint, port)}
+		if !observed.OK || observed.PeerEndpoint == nil || *observed.PeerEndpoint != want {
+			t.Fatalf("peer endpoint readback for slot %d: %+v", slot, observed)
+		}
+		wrongKey := base64.StdEncoding.EncodeToString(private.PublicKey().Bytes())
+		for _, stale := range []request{
+			{Op: "peer_endpoint", Slot: uint32(slot), Generation: generation + 1, PeerKey: key},
+			{Op: "peer_endpoint", Slot: uint32(slot), Generation: generation, PeerKey: wrongKey},
+		} {
+			if rejected := call(stale); rejected.OK || rejected.PeerEndpoint != nil {
+				t.Fatalf("invalid peer endpoint readback for slot %d: %+v", slot, rejected)
+			}
 		}
 	}
 	deadline := time.Now().Add(15 * time.Second)

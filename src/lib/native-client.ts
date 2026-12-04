@@ -5,6 +5,7 @@ import type {
   AppState,
   AppPreferences,
   EgressMode,
+  KillSwitchStatus,
   BindPeerRequest,
   Bootstrap,
   Connection,
@@ -152,6 +153,9 @@ export function createNativeClient(
     releaseHistory: () => invoke("app_release_history"),
     state: () => invoke("app_state") as Promise<AppState>,
     preferences: () => invoke("app_preferences") as Promise<AppPreferences>,
+    killSwitch: () => invoke("app_killswitch") as Promise<KillSwitchStatus>,
+    setKillSwitch: (enabled: boolean, confirmed: boolean) =>
+      invoke("app_set_killswitch", { enabled, confirmed }) as Promise<KillSwitchStatus>,
     setCloseToTray: (enabled: boolean) =>
       invoke("app_set_close_to_tray", { enabled }) as Promise<AppPreferences>,
     setDnsProvider: (provider: DnsProvider) =>

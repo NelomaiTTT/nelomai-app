@@ -4,6 +4,8 @@ mod defender_layout;
 mod elevation;
 mod install;
 mod ipc;
+mod killswitch;
+mod lan_watch;
 pub(crate) mod member_boot;
 mod member_carrier_assembly;
 mod member_carrier_bootstrap;

@@ -1,5 +1,6 @@
 //! Selected one-TUN worker ownership. IPC DATA never replaces original handles.
 use super::{
+    killswitch::{self, Images, Link},
     member_carrier_payload::native::WorkerSource,
     member_files::{MemberFiles, PrivateFile, SessionFileIo},
     member_session::{NativeSessionFiles, SessionFiles, WindowsSessionStore},
@@ -37,7 +38,7 @@ use sha2::{Digest, Sha256};
 use std::{
     cell::{Cell, RefCell},
     io::{self, BufRead, BufReader, Write},
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
@@ -1528,6 +1529,7 @@ pub(crate) struct Control {
     physical: Rc<RefCell<Vec<crate::member_physical::PhysicalRoute>>>,
     options: Option<DesktopTunnelOptions>,
     dns_policy: Option<super::member_dns::DnsPolicyOwner>,
+    killswitch: Option<Images>,
 }
 pub(crate) struct WorkerIdentity {
     pub(crate) original: Option<Rc<Original>>,
@@ -1540,6 +1542,92 @@ struct WorkerRoutePlan {
     physical: Vec<crate::member_physical::PhysicalRoute>,
     common_routes: Vec<RouteValue>,
     common_physical: Vec<crate::member_physical::PhysicalRoute>,
+}
+
+fn publish_worker_killswitch(
+    include_link: bool,
+    authorize: impl Fn() -> io::Result<()>,
+    publish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    if !include_link {
+        return publish();
+    }
+    authorize()?;
+    publish()?;
+    // WFP can accept the stored LUID after the authenticated adapter is gone.
+    authorize()
+}
+
+fn verify_worker_peer_reply(
+    reply: &Value,
+    identity: InterfaceProof,
+    slot: usize,
+    generation: u64,
+    expected: SocketAddr,
+) -> io::Result<()> {
+    let adapter = &reply["identity"];
+    let stats = &reply["slot_stats"][slot];
+    let peer = &reply["peer_endpoint"];
+    if reply["closed"].as_bool() != Some(false)
+        || adapter["index"].as_u64() != Some(u64::from(identity.index))
+        || adapter["luid"].as_u64() != Some(identity.luid)
+        || !adapter["guid"]
+            .as_str()
+            .is_some_and(|guid| guid.eq_ignore_ascii_case(&guid_text(identity.guid)))
+        || stats["closed"].as_bool() != Some(false)
+        || stats["generation"].as_u64() != Some(generation)
+        || peer["slot"].as_u64() != Some(slot as u64)
+        || peer["generation"].as_u64() != Some(generation)
+        || peer["socket"]
+            .as_str()
+            .and_then(|socket| socket.parse().ok())
+            != Some(expected)
+    {
+        return Err(failed());
+    }
+    Ok(())
+}
+
+fn verify_worker_peer_endpoints(
+    original: &Original,
+    journal: &SharedJournal,
+    rpc: &RefCell<Option<Rpc>>,
+    parameters: &[Option<MemberParameters>; 2],
+    generations: [Option<u64>; 2],
+) -> io::Result<()> {
+    let authorize = || {
+        original.verify_live()?;
+        journal.borrow_mut().verify()
+    };
+    authorize()?;
+    let identity = original.interface.get().ok_or_else(failed)?;
+    if parameters.iter().all(Option::is_none) {
+        return Err(failed());
+    }
+    for (slot, (parameters, generation)) in parameters.iter().zip(generations).enumerate() {
+        let (parameters, generation) = match (parameters, generation) {
+            (None, None) => continue,
+            (Some(parameters), Some(generation)) if generation != 0 => (parameters, generation),
+            _ => return Err(failed()),
+        };
+        let reply = rpc.borrow_mut().as_mut().ok_or_else(failed)?.call(
+            json!({
+                "op": "peer_endpoint",
+                "slot": slot,
+                "generation": generation,
+                "peer_key": STANDARD.encode(parameters.peer),
+            }),
+            Duration::from_secs(2),
+        )?;
+        verify_worker_peer_reply(
+            &reply,
+            identity,
+            slot,
+            generation,
+            SocketAddr::new(parameters.endpoint, parameters.endpoint_port),
+        )?;
+    }
+    authorize()
 }
 
 fn verify_bound_path(
@@ -1953,6 +2041,7 @@ pub(crate) fn prepare(
             physical: Rc::new(RefCell::new(Vec::new())),
             options: None,
             dns_policy: None,
+            killswitch: None,
         },
         Store {
             session,
@@ -1964,6 +2053,78 @@ pub(crate) fn prepare(
 }
 
 impl Control {
+    pub(crate) fn set_killswitch_images(&mut self, images: Option<Images>) {
+        self.killswitch = images;
+    }
+
+    fn update_killswitch(
+        &self,
+        include_link: bool,
+        bypasses: impl FnOnce() -> io::Result<crate::split_bypasses::Bypasses>,
+        additional: Option<&MemberParameters>,
+        arm: bool,
+    ) -> io::Result<()> {
+        let Some(images) = &self.killswitch else {
+            return if arm {
+                Err(io::ErrorKind::Unsupported.into())
+            } else {
+                Ok(())
+            };
+        };
+        if !arm && !killswitch::present()? {
+            return Ok(());
+        }
+        let mut peers = self
+            .parameters
+            .iter()
+            .flatten()
+            .chain(additional)
+            .map(|params| SocketAddr::new(params.endpoint, params.endpoint_port))
+            .collect::<Vec<_>>();
+        peers.sort_unstable();
+        peers.dedup();
+        let bypasses = bypasses()?;
+        publish_worker_killswitch(
+            include_link,
+            || self.verify_killswitch_peer_endpoints(),
+            || {
+                let link = if include_link {
+                    let proof = self.original.interface.get().ok_or_else(failed)?;
+                    Some(Link {
+                        luid: proof.luid,
+                        index: proof.index,
+                    })
+                } else {
+                    None
+                };
+                killswitch::replace_scoped(
+                    images,
+                    link,
+                    &bypasses,
+                    &peers,
+                    Some(checked(self.original.source.path())?),
+                    arm,
+                    None,
+                )
+            },
+        )
+    }
+
+    fn verify_killswitch_peer_endpoints(&self) -> io::Result<()> {
+        verify_worker_peer_endpoints(
+            &self.original,
+            &self.journal,
+            &self.rpc,
+            &self.parameters,
+            self.generations,
+        )
+    }
+
+    fn current_bypasses(&self) -> io::Result<crate::split_bypasses::Bypasses> {
+        let options = self.options.as_ref().ok_or_else(failed)?;
+        crate::split_bypasses::resolve_windows(options).map_err(io::Error::other)
+    }
+
     fn call(&self, value: Value, budget: Duration) -> io::Result<Value> {
         self.rpc
             .borrow_mut()
@@ -2379,6 +2540,9 @@ impl Control {
         options: &DesktopTunnelOptions,
     ) -> io::Result<()> {
         self.authorize()?;
+        if self.killswitch.is_some() && killswitch::present()? {
+            self.verify_killswitch_peer_endpoints()?;
+        }
         if dns_attempted {
             self.dns_policy
                 .as_mut()
@@ -2388,6 +2552,9 @@ impl Control {
         self.check_integrity()?;
         if dns_attempted {
             self.replace_dns_policy(options, None)?;
+        }
+        if self.killswitch.is_some() && killswitch::present()? {
+            self.verify_killswitch_peer_endpoints()?;
         }
         self.routes
             .as_mut()
@@ -2455,7 +2622,7 @@ impl Control {
             .map(|s| s.parse::<ipnet::IpNet>().map_err(|_| failed()))
             .collect::<io::Result<Vec<_>>>()?;
         if options.exclude_local_networks {
-            exclusions.extend(physical.lan_prefixes());
+            exclusions.extend(super::member_physical::connected_lan_prefixes(&physical)?);
         }
         let common = exclusions.clone();
         exclusions.push(ipnet::IpNet::from(params.endpoint));
@@ -2739,6 +2906,14 @@ fn uapi(configuration: &str, mtu: u32) -> io::Result<Zeroizing<String>> {
 }
 
 impl PairControl for Control {
+    fn arm_killswitch(&mut self, scope: &SessionScope) -> io::Result<()> {
+        if scope != &self.scope || !self.ready || self.fenced || self.stopped {
+            return Err(failed());
+        }
+        self.check_integrity()?;
+        self.update_killswitch(true, || self.current_bypasses(), None, true)
+    }
+
     fn metrics(&self, slot: Slot) -> io::Result<TunnelMetrics> {
         let index = slot_index(slot);
         if !self.ready
@@ -2848,6 +3023,16 @@ impl PairControl for Control {
         options.validate().map_err(|_| failed())?;
         let params = MemberParameters::parse(member.configuration.expose())?;
         let _validated = uapi(member.configuration.expose(), params.mtu)?;
+        // An existing policy remains installed across recovery. Keep its split
+        // exclusions while the replacement adapter and route plan are staged.
+        if self.killswitch.is_some() && killswitch::present()? {
+            self.update_killswitch(
+                false,
+                || crate::split_bypasses::resolve_windows(options).map_err(io::Error::other),
+                Some(&params),
+                false,
+            )?;
+        }
         let session = u64::from_be_bytes(
             self.original.requested[..8]
                 .try_into()
@@ -2988,6 +3173,7 @@ impl PairControl for Control {
             return Err(failed());
         }
         self.check_integrity()?;
+        self.update_killswitch(true, || self.current_bypasses(), None, false)?;
         self.ready = true;
         self.fenced = false;
         Ok(())
@@ -3092,13 +3278,18 @@ impl PairControl for Control {
         let mut attach_dispatched = false;
         let prepared = (|| {
             verify_bound_path(&mut self.routes, &path, &owned)?;
+            self.update_killswitch(true, || self.current_bypasses(), Some(&params), false)?;
             self.routes
                 .as_mut()
                 .ok_or_else(failed)?
                 .stage_candidate_route(active, added_route.as_ref())?;
             dns_attempted = true;
             self.replace_dns_policy(&options, Some((&params, &path)))?;
-            self.attach_device(member, params, &path, || attach_dispatched = true)
+            self.attach_device(member, params, &path, || attach_dispatched = true)?;
+            if self.killswitch.is_some() && killswitch::present()? {
+                self.verify_killswitch_peer_endpoints()?;
+            }
+            Ok::<_, io::Error>(())
         })();
         if prepared.is_err()
             && !attach_dispatched
@@ -3114,6 +3305,7 @@ impl PairControl for Control {
                     dns_attempted,
                     &options,
                 )
+                .and_then(|_| self.update_killswitch(true, || self.current_bypasses(), None, false))
                 .is_ok()
             {
                 self.fenced = false;
@@ -3189,9 +3381,43 @@ impl PairControl for Control {
             self.fenced = false;
             return Err(RouteRefreshError::Unchanged(error));
         }
-        routes.select(active, values)?;
+        // A removed exclusion must be protected before the route changes.
+        // Newly excluded traffic is authorized after the new route succeeds.
+        self.update_killswitch(
+            true,
+            || {
+                let old = self.current_bypasses()?;
+                let requested =
+                    crate::split_bypasses::resolve_windows(options).map_err(io::Error::other)?;
+                Ok(old.restricted_to(&requested))
+            },
+            None,
+            false,
+        )?;
+        let routes = self.routes.as_mut().ok_or_else(failed)?;
+        if self.killswitch.is_some() && killswitch::present()? {
+            routes
+                .select_guarded(active, values, false, &|| {
+                    verify_worker_peer_endpoints(
+                        &self.original,
+                        &self.journal,
+                        &self.rpc,
+                        &self.parameters,
+                        self.generations,
+                    )
+                })
+                .map_err(io::Error::from)?;
+        } else {
+            routes.select(active, values)?;
+        }
         self.check_integrity()?;
         self.replace_dns_policy(options, None)?;
+        self.update_killswitch(
+            true,
+            || crate::split_bypasses::resolve_windows(options).map_err(io::Error::other),
+            None,
+            false,
+        )?;
         self.common_routes = common_routes;
         self.common_physical = common_physical;
         self.options = Some(options.clone());
@@ -3285,6 +3511,7 @@ impl PairControl for Control {
         self.generations[index] = None;
         self.bindings[index] = None;
         self.replace_dns_policy(&self.options.clone().ok_or_else(failed)?, None)?;
+        self.update_killswitch(true, || self.current_bypasses(), None, false)?;
         if !self
             .bindings
             .iter()
@@ -3985,5 +4212,68 @@ impl Drop for WorkerProbe {
             // no reconnect, replacement process, synthetic ACK or retry socket.
             let _ = self.call(json!({"op":"probe_cancel","probe":probe}));
         }
+    }
+}
+
+#[cfg(test)]
+mod killswitch_publication_tests {
+    use super::*;
+
+    #[test]
+    fn peer_receipt_requires_the_original_adapter_generation_and_socket() {
+        let identity = InterfaceProof {
+            guid: [7; 16],
+            luid: 41,
+            index: 42,
+        };
+        let socket = "192.0.2.10:51820".parse().unwrap();
+        let reply = json!({
+            "closed": false,
+            "identity": identity_value(identity),
+            "slot_stats": [{}, {"closed": false, "generation": 3}],
+            "peer_endpoint": {"slot": 1, "generation": 3, "socket": socket},
+        });
+        verify_worker_peer_reply(&reply, identity, 1, 3, socket).unwrap();
+        for (path, changed) in [
+            ("/peer_endpoint/socket", json!("192.0.2.10:51821")),
+            ("/peer_endpoint/socket", json!("192.0.2.11:51820")),
+            ("/peer_endpoint/socket", json!("not-a-socket")),
+            ("/peer_endpoint/slot", json!(0)),
+            ("/peer_endpoint/generation", json!(2)),
+            ("/slot_stats/1/generation", json!(4)),
+            ("/slot_stats/1/closed", json!(true)),
+            ("/identity/luid", json!(44)),
+            ("/closed", json!(true)),
+        ] {
+            let mut disputed = reply.clone();
+            *disputed.pointer_mut(path).unwrap() = changed;
+            assert!(verify_worker_peer_reply(&disputed, identity, 1, 3, socket).is_err());
+        }
+    }
+
+    #[test]
+    fn link_publication_requires_live_worker_on_both_sides() {
+        let live = Cell::new(true);
+        let writes = Cell::new(0);
+        let authorize = || {
+            if live.get() {
+                Ok(())
+            } else {
+                Err(io::Error::other("worker exited"))
+            }
+        };
+        let publish = || {
+            writes.set(writes.get() + 1);
+            live.set(false);
+            Ok(())
+        };
+
+        let error = publish_worker_killswitch(true, authorize, publish).unwrap_err();
+        assert_eq!(error.to_string(), "worker exited");
+        assert_eq!(writes.get(), 1);
+        assert!(publish_worker_killswitch(true, authorize, publish).is_err());
+        assert_eq!(writes.get(), 1);
+        assert!(publish_worker_killswitch(false, authorize, publish).is_ok());
+        assert_eq!(writes.get(), 2);
     }
 }

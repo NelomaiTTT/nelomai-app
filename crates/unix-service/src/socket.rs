@@ -181,16 +181,21 @@ impl UnixSocketTransport {
             let version = dispatcher_exchange(&d::DispatcherRequest::Version {
                 contract_version: 1,
             })?;
+            let recovery_pending = version.is_recovery_pending();
             let reported = version
                 .identity
-                .filter(|_| version.ok && version.contract_version == 1)
+                .filter(|_| (version.ok || recovery_pending) && version.contract_version == 1)
                 .ok_or(ServiceError::UnauthorizedClient)?;
             if expected.is_some_and(|expected| {
                 expected.manifest_sha256 != reported.manifest_sha256
                     || expected.container_version != reported.container_version
-                    || version.running && expected != &reported
+                    || (version.running || recovery_pending) && expected != &reported
             }) {
                 return Err(ServiceError::UnauthorizedClient);
+            }
+            if recovery_pending {
+                // Version already attempted cleanup on the retained engine.
+                return Ok(Response::failure(d::DISPATCHER_RECOVERY_PENDING));
             }
             let identity = expected.unwrap_or(&reported).clone();
             if matches!(request, Request::Stop { .. }) {
@@ -232,6 +237,17 @@ impl UnixSocketTransport {
                         // diagnostics without creating a tunnel engine.
                         #[cfg(any(target_os = "linux", test))]
                         Request::Diagnostics { .. } => {}
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        Request::KillSwitch {
+                            action:
+                                nelomai_client_tunnel::KillSwitchAction::Status
+                                | nelomai_client_tunnel::KillSwitchAction::Release,
+                            ..
+                        } => {}
+                        Request::UpdateBlockedSplit { .. } => {}
+                        Request::UpdateLiveSplit { .. } => {
+                            return Ok(Response::failure("desktop_live_split_busy"));
+                        }
                         _ => return Err(ServiceError::Backend("engine_not_running".into())),
                     }
                 }
@@ -620,6 +636,84 @@ fn serve_dispatcher_stream(
     )
     .map_err(transport_error)?;
     let output = if private {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Ok(request) = decode_request(&frame) {
+            use nelomai_client_tunnel::{KillSwitchAction, KillSwitchState};
+            if request.protocol_version() == crate::PROTOCOL_VERSION
+                && matches!(
+                    request,
+                    Request::KillSwitch {
+                        action: KillSwitchAction::Status | KillSwitchAction::Release,
+                        ..
+                    } | Request::UpdateBlockedSplit { .. }
+                )
+            {
+                let lifecycle = dispatcher.handle(
+                    d::DispatcherRequest::Status {
+                        contract_version: 1,
+                    },
+                    &mut |_, _| Err(d::blocked()),
+                );
+                if lifecycle.ok && !lifecycle.running {
+                    let operation = (|| -> Result<_, ServiceError> {
+                        let _engine = d::MutationGuard::at(
+                            &dispatcher.installation.root.join("engine-owner.lock"),
+                        )
+                        .map_err(transport_error)?;
+                        let boot = crate::backend::platform_boot_identity()?;
+                        let mut guard = crate::backend::platform_killswitch::Guard::open(
+                            _runtime_directory,
+                            &boot,
+                            identity.uid,
+                        )
+                        .map_err(transport_error)?;
+                        match request {
+                            Request::KillSwitch {
+                                action: KillSwitchAction::Release,
+                                ..
+                            } => {
+                                guard.release().map_err(transport_error)?;
+                                Ok(KillSwitchState::Off)
+                            }
+                            Request::KillSwitch {
+                                action: KillSwitchAction::Status,
+                                ..
+                            } => {
+                                #[cfg(target_os = "linux")]
+                                let status_error =
+                                    crate::backend::platform_killswitch::status_error;
+                                #[cfg(target_os = "macos")]
+                                let status_error = transport_error;
+                                guard.status().map_err(status_error)
+                            }
+                            Request::UpdateBlockedSplit { options, .. } => {
+                                options
+                                    .validate()
+                                    .map_err(|_| ServiceError::InvalidRequest)?;
+                                guard
+                                    .refresh_blocked_split(&options)
+                                    .map_err(crate::blocked_split_error)
+                            }
+                            _ => Err(ServiceError::InvalidRequest),
+                        }
+                    })();
+                    let mut response = match operation {
+                        Ok(state) => {
+                            let mut response = Response::success(None);
+                            response.killswitch = Some(state);
+                            response
+                        }
+                        Err(error) => Response::failure(error.code()),
+                    };
+                    response.desktop_killswitch_v1 = true;
+                    response.desktop_killswitch_split_v1 = true;
+                    let output = encode_response(&response)?;
+                    drop(dispatcher);
+                    stream.write_all(&output).map_err(transport_error)?;
+                    return stream.flush().map_err(transport_error);
+                }
+            }
+        }
         #[cfg(any(target_os = "linux", test))]
         if matches!(
             decode_request(&frame),
@@ -658,12 +752,20 @@ fn serve_dispatcher_stream(
     stream.flush().map_err(transport_error)
 }
 
+/// Try the initial Stop after a dispatcher restart. A pending cleanup keeps
+/// the same verified owner available for subsequent lifecycle requests.
 pub fn recover_dispatcher(
     owner: &mut nelomai_contracts::dispatcher::ProcessDispatcher,
-) -> Result<(), ServiceError> {
+) -> Result<bool, ServiceError> {
     use nelomai_contracts::dispatcher as d;
-    if !owner.installation.root.join(d::ACTIVE_ENGINE_NAME).exists() {
-        return Ok(());
+    if !owner
+        .installation
+        .root
+        .join(d::ACTIVE_ENGINE_NAME)
+        .try_exists()
+        .map_err(transport_error)?
+    {
+        return Ok(true);
     }
     let watchdog = RequestWatchdog::arm()?;
     let response = owner.handle(
@@ -674,11 +776,9 @@ pub fn recover_dispatcher(
         &mut |_, _| Err(d::blocked()),
     );
     watchdog.complete();
-    if response.ok {
-        Ok(())
-    } else {
-        Err(ServiceError::Backend("dispatcher_recovery_pending".into()))
-    }
+    Ok(response.ok
+        && !response.running
+        && response.identity.as_ref() == Some(&owner.layout.identity))
 }
 
 fn configure_stream(stream: &UnixStream) -> Result<(), ServiceError> {
@@ -737,6 +837,193 @@ mod dispatcher_response_tests {
     use super::*;
     use nelomai_contracts::dispatcher as d;
     use std::sync::mpsc;
+
+    #[test]
+    fn bound_unix_transport_reports_pending_cleanup_until_the_same_engine_stops() {
+        check_pending_cleanup(false);
+    }
+
+    #[test]
+    fn cold_dispatcher_can_serve_pending_cleanup_and_retry_the_same_engine() {
+        check_pending_cleanup(true);
+    }
+
+    fn check_pending_cleanup(cold: bool) {
+        let (root, owner) = super::dispatcher_test_support::owned_dispatcher();
+        fs::write(root.path().join("observe-test-stops"), []).unwrap();
+        let refuse = root.path().join("refuse-test-stop");
+        fs::write(&refuse, []).unwrap();
+        let expected = {
+            let mut dispatcher = owner.lock().unwrap();
+            let expected = dispatcher.layout.identity.clone();
+            if cold {
+                fs::write(
+                    root.path().join(d::ACTIVE_ENGINE_NAME),
+                    serde_json::to_vec(&expected).unwrap(),
+                )
+                .unwrap();
+                // This is the startup step that precedes binding the sockets.
+                assert!(!recover_dispatcher(&mut dispatcher).unwrap());
+                assert!(root.path().join(d::ACTIVE_ENGINE_NAME).exists());
+            } else {
+                let started = dispatcher.handle(
+                    d::DispatcherRequest::Start {
+                        contract_version: 1,
+                        identity: expected.clone(),
+                    },
+                    &mut |_, _| Err(d::blocked()),
+                );
+                assert!(started.ok && started.running);
+            }
+            expected
+        };
+        let lifecycle_path = root.path().join("lifecycle.sock");
+        let lifecycle = bind_listener(&lifecycle_path, unsafe { libc::geteuid() }).unwrap();
+        lifecycle.set_nonblocking(true).unwrap();
+        let (done, finished) = mpsc::channel();
+        let server_owner = owner.clone();
+        let server = std::thread::spawn(move || {
+            let broker = server_owner.lock().unwrap().layout.broker.clone();
+            while matches!(finished.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                match serve_dispatcher_lifecycle_one(&lifecycle, &server_owner, &broker) {
+                    Ok(()) => (),
+                    Err(ServiceError::Backend(_)) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(error) => panic!("unexpected lifecycle server error: {error:?}"),
+                }
+            }
+        });
+        let binding = d::CommonEngineBinding::default();
+        binding.bind(expected).unwrap();
+        // There is no private socket. Pending requests must end in preflight.
+        let transport = UnixSocketTransport::with_dispatcher(
+            root.path().join("missing-private.sock"),
+            lifecycle_path,
+        )
+        .for_common(binding);
+        let exchange = |request| transport.exchange_blocking(request, || Ok(()));
+        let first = exchange(Request::stop());
+        let pending = [
+            Request::status(),
+            Request::version(),
+            Request::stop(),
+            Request::stop_if_unowned(),
+            Request::start("unused".into()),
+        ]
+        .map(&exchange);
+        let retained_marker = root.path().join(d::ACTIVE_ENGINE_NAME).exists();
+        fs::remove_file(refuse).unwrap();
+        let stopped = exchange(Request::stop());
+        done.send(()).unwrap();
+        server.join().unwrap();
+
+        if cold {
+            let first = first.unwrap();
+            assert!(!first.ok);
+            assert_eq!(
+                first.error_code.as_deref(),
+                Some(d::DISPATCHER_RECOVERY_PENDING)
+            );
+        } else {
+            assert!(
+                matches!(first, Err(ServiceError::Backend(code)) if code == "dispatcher_stop_failed")
+            );
+        }
+        for reply in pending {
+            let reply = reply.unwrap();
+            assert!(!reply.ok);
+            assert_eq!(
+                reply.error_code.as_deref(),
+                Some(d::DISPATCHER_RECOVERY_PENDING)
+            );
+            assert_eq!(reply.state, None);
+        }
+        assert!(retained_marker);
+        let stopped = stopped.unwrap();
+        assert!(stopped.ok);
+        assert_eq!(stopped.state, Some(crate::ServiceTunnelState::Stopped));
+        assert!(!root.path().join(d::ACTIVE_ENGINE_NAME).exists());
+        let pids = fs::read_to_string(root.path().join("test-stop-pids")).unwrap();
+        let pids: Vec<_> = pids.lines().collect();
+        assert_eq!(pids.len(), if cold { 8 } else { 7 });
+        assert!(pids.iter().all(|pid| *pid == pids[0]));
+    }
+
+    #[test]
+    fn unix_transport_rejects_pending_cleanup_from_an_unverified_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let expected = d::EngineIdentity {
+            slot: nelomai_contracts::RuntimeSlot::Latest,
+            runtime_version: "0.5.0".into(),
+            runtime_contract_version: 1,
+            container_version: "0.5.0".into(),
+            manifest_sha256: "a".repeat(64),
+        };
+        let pending = d::DispatcherResponse {
+            contract_version: 1,
+            ok: false,
+            identity: Some(expected.clone()),
+            running: false,
+            error: Some(d::DISPATCHER_RECOVERY_PENDING.into()),
+        };
+        for (index, response) in [
+            d::DispatcherResponse {
+                identity: Some(d::EngineIdentity {
+                    slot: nelomai_contracts::RuntimeSlot::Stable,
+                    ..expected.clone()
+                }),
+                ..pending.clone()
+            },
+            d::DispatcherResponse {
+                identity: Some(d::EngineIdentity {
+                    manifest_sha256: "b".repeat(64),
+                    ..expected.clone()
+                }),
+                ..pending.clone()
+            },
+            d::DispatcherResponse {
+                identity: None,
+                ..pending.clone()
+            },
+            d::DispatcherResponse {
+                contract_version: 2,
+                ..pending.clone()
+            },
+            d::DispatcherResponse {
+                running: true,
+                ..pending.clone()
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let lifecycle_path = root.path().join(format!("lifecycle-{index}.sock"));
+            let lifecycle = UnixListener::bind(&lifecycle_path).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = lifecycle.accept().unwrap();
+                configure_stream(&stream).unwrap();
+                let frame = d::read_frame(&mut stream, d::MAX_DISPATCHER_FRAME).unwrap();
+                assert!(matches!(
+                    d::decode_request(&frame).unwrap(),
+                    d::DispatcherRequest::Version {
+                        contract_version: 1
+                    }
+                ));
+                stream
+                    .write_all(&d::encode_frame(&response).unwrap())
+                    .unwrap();
+            });
+            let binding = d::CommonEngineBinding::default();
+            binding.bind(expected.clone()).unwrap();
+            let transport = UnixSocketTransport::with_dispatcher(
+                root.path().join("missing-private.sock"),
+                lifecycle_path,
+            )
+            .for_common(binding);
+            let result = transport.exchange_blocking(Request::stop_if_unowned(), || Ok(()));
+            server.join().unwrap();
+            assert!(matches!(result, Err(ServiceError::UnauthorizedClient)));
+        }
+    }
 
     #[tokio::test]
     async fn stopped_linux_diagnostics_read_private_logs_without_starting_engine() {

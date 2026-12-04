@@ -1188,9 +1188,29 @@ fn previous_android_transition(
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn common_owner_is_ready_without_loading_product_runtime_and_rejects_foreign_uid() {
-    use nelomai_client_container::host::{CommonHost, HostNativePorts, RuntimeAttachRequest};
+    use nelomai_client_container::host::{
+        CommonHost, DesktopShutdownAction, DesktopShutdownConsent, HostNativePorts, HostRequestV1,
+        HostResponseV1, RuntimeAttachRequest, UpdateRequestV2,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    #[derive(Default)]
+    struct DeclineShutdown {
+        actions: Mutex<Vec<DesktopShutdownAction>>,
+        ignore_dialog: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl DesktopShutdownConsent for DeclineShutdown {
+        async fn confirm(&self, action: DesktopShutdownAction) -> bool {
+            self.actions.lock().unwrap().push(action);
+            if self.ignore_dialog.load(Ordering::Relaxed) {
+                std::future::pending().await
+            } else {
+                false
+            }
+        }
+    }
     let data = tempfile::tempdir().unwrap();
     let resources = tempfile::tempdir().unwrap();
     let key = install_manifest_platform(resources.path(), "0.2.16", false, "android", "aarch64");
@@ -1322,6 +1342,88 @@ async fn common_owner_is_ready_without_loading_product_runtime_and_rejects_forei
     // Fresh/unauthenticated startup is permitted to display login, but must not
     // fabricate an access generation or grant the child start admission.
     assert_eq!(host.selection().await.unwrap().session_generation, None);
+
+    let consent = Arc::new(DeclineShutdown::default());
+    host.set_desktop_shutdown_consent(consent.clone()).unwrap();
+    let selection_before = std::fs::read(selection_path(data.path())).unwrap();
+    let preferences_before = std::fs::read(data.path().join("updates/preferences.json")).unwrap();
+    for (id, request) in [
+        (
+            4,
+            HostRequestV1::RuntimeSelect {
+                slot: RuntimeSlot::Stable,
+            },
+        ),
+        (
+            5,
+            HostRequestV1::UpdateV2 {
+                request: UpdateRequestV2::Confirm {
+                    offer_id: "old-runtime-offer".into(),
+                },
+            },
+        ),
+        (
+            6,
+            HostRequestV1::RuntimeSelect {
+                slot: RuntimeSlot::Stable,
+            },
+        ),
+        (7, HostRequestV1::RuntimeStatus),
+        (
+            8,
+            HostRequestV1::RuntimeSelect {
+                slot: RuntimeSlot::Latest,
+            },
+        ),
+    ] {
+        consent.ignore_dialog.store(id == 6, Ordering::Relaxed);
+        let deadline = tokio::time::Instant::now() + REQUEST_BUDGET;
+        write_frame(
+            &mut accepted_peer,
+            FrameV1::new(id, MessageV1::Request(AuthRequestV1::Owner { request })),
+            deadline,
+        )
+        .await
+        .unwrap();
+        let response = read_frame(&mut accepted_peer, deadline).await.unwrap();
+        assert_eq!(response.id, id);
+        match (id, response.message) {
+            (
+                4 | 6 | 7 | 8,
+                MessageV1::Response(AuthResponseV1::Owner {
+                    response: HostResponseV1::RuntimeStatus { status },
+                }),
+            ) => {
+                assert_eq!(status.selected_slot, RuntimeSlot::Latest);
+                assert_eq!(status.pending_slot, None);
+            }
+            (
+                5,
+                MessageV1::Response(AuthResponseV1::Owner {
+                    response: HostResponseV1::UpdateV2 { status },
+                }),
+            ) => {
+                assert_eq!(status.phase, "idle");
+            }
+            (_, other) => panic!("expected unchanged V1 owner state, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        *consent.actions.lock().unwrap(),
+        [
+            DesktopShutdownAction::RuntimeSwitch,
+            DesktopShutdownAction::Update,
+            DesktopShutdownAction::RuntimeSwitch,
+        ]
+    );
+    assert_eq!(
+        std::fs::read(selection_path(data.path())).unwrap(),
+        selection_before
+    );
+    assert_eq!(
+        std::fs::read(data.path().join("updates/preferences.json")).unwrap(),
+        preferences_before
+    );
 }
 
 #[test]
@@ -1357,31 +1459,45 @@ fn first_start_persists_latest_only_after_real_storage_startup_succeeds() {
 #[cfg(unix)]
 #[tokio::test]
 async fn common_host_admits_real_private_child_and_preserves_generation_without_access() {
-    common_host_restart_case(false, false, false, false, None).await;
+    common_host_restart_case(
+        false,
+        false,
+        false,
+        false,
+        None,
+        Some(ConsentTiming::Immediate),
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn common_host_finishes_an_approved_runtime_switch_past_the_v1_reply_deadline() {
+    common_host_restart_case(false, false, false, false, None, Some(ConsentTiming::Late)).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn common_host_cancels_prepared_apply_before_restart_without_resurrecting_stable() {
-    common_host_restart_case(true, false, false, false, None).await;
+    common_host_restart_case(true, false, false, false, None, None).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn common_host_retries_selected_binding_when_exact_old_source_clear_failed() {
-    common_host_restart_case(false, true, false, false, None).await;
+    common_host_restart_case(false, true, false, false, None, None).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn common_host_rejects_changed_source_before_binding_selected_empty_runtime() {
-    common_host_restart_case(false, false, true, false, None).await;
+    common_host_restart_case(false, false, true, false, None, None).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn common_host_recovers_pending_refresh_before_real_runtime_ready_admission() {
-    common_host_restart_case(false, false, false, true, None).await;
+    common_host_restart_case(false, false, false, true, None, None).await;
 }
 
 #[cfg(unix)]
@@ -1402,6 +1518,7 @@ async fn common_host_pending_reconcile_after_restart_keeps_ipc_and_start_barrier
         false,
         false,
         Some(PendingRuntimeReadyHttp::Reconcile),
+        None,
     )
     .await;
 }
@@ -1415,6 +1532,7 @@ async fn common_host_pending_resume_after_restart_keeps_ipc_and_replays_exact_ti
         false,
         false,
         Some(PendingRuntimeReadyHttp::Resume),
+        None,
     )
     .await;
 }
@@ -1428,6 +1546,7 @@ async fn common_host_pending_reconcile_leaves_time_for_native_completion() {
         false,
         false,
         Some(PendingRuntimeReadyHttp::ReconcileThenNative),
+        None,
     )
     .await;
 }
@@ -1441,8 +1560,16 @@ async fn common_host_runtime_ready_while_selection_holds_execution_keeps_channel
         false,
         false,
         Some(PendingRuntimeReadyHttp::ConcurrentSelection),
+        None,
     )
     .await;
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum ConsentTiming {
+    Immediate,
+    Late,
 }
 
 #[cfg(unix)]
@@ -1452,6 +1579,7 @@ async fn common_host_restart_case(
     change_source: bool,
     pending_refresh: bool,
     pending_http: Option<PendingRuntimeReadyHttp>,
+    consent_timing: Option<ConsentTiming>,
 ) {
     use axum::{routing::post, Json, Router};
     use nelomai_client_container::{host::*, ipc::*};
@@ -1459,6 +1587,42 @@ async fn common_host_restart_case(
     use nelomai_client_storage::*;
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    struct ApproveRuntimeSwitch {
+        coordinator: std::sync::Weak<nelomai_client_container::SwitchCoordinator>,
+        calls: AtomicUsize,
+        timing: ConsentTiming,
+    }
+    #[async_trait::async_trait]
+    impl DesktopShutdownConsent for ApproveRuntimeSwitch {
+        async fn confirm(&self, action: DesktopShutdownAction) -> bool {
+            assert_eq!(action, DesktopShutdownAction::RuntimeSwitch);
+            assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0);
+            if matches!(self.timing, ConsentTiming::Late) {
+                tokio::time::sleep(Duration::from_secs(7)).await;
+            }
+            let coordinator = self.coordinator.upgrade().unwrap();
+            assert!(coordinator.snapshot().unwrap().is_none());
+            true
+        }
+    }
+    struct SwitchStop(Option<Arc<tokio::sync::Notify>>);
+    #[async_trait::async_trait]
+    impl nelomai_client_container::LocalAuthStop for SwitchStop {
+        async fn stop_local(&self) -> Result<(), nelomai_client_container::BrokerError> {
+            Ok(())
+        }
+        async fn stop_local_for_transition(
+            &self,
+        ) -> Result<(), nelomai_client_container::BrokerError> {
+            if let Some(release) = &self.0 {
+                release.notified().await;
+            }
+            Ok(())
+        }
+    }
+    let delayed_switch = matches!(consent_timing, Some(ConsentTiming::Late));
+    let release_stop = delayed_switch.then(|| Arc::new(tokio::sync::Notify::new()));
     let data = tempfile::tempdir().unwrap();
     let resources = tempfile::tempdir().unwrap();
     let key = install_manifest_platform(resources.path(), "0.2.16", true, "android", "aarch64");
@@ -1565,7 +1729,7 @@ async fn common_host_restart_case(
             architecture: "aarch64".into(),
         },
         HostNativePorts {
-            stop: Arc::new(NoNativeWork),
+            stop: Arc::new(SwitchStop(release_stop.clone())),
             force: Arc::new(nelomai_client_container::UnavailableRuntimeForceStop),
             background: Arc::new(NoNativeWork),
             updater: None,
@@ -1736,12 +1900,54 @@ async fn common_host_restart_case(
         http_phase.store(1, Ordering::SeqCst);
     }
     let installed = host.native_target().clone();
-    let _reply = client
+    let consent = consent_timing.map(|timing| {
+        let consent = Arc::new(ApproveRuntimeSwitch {
+            coordinator: Arc::downgrade(host.coordinator()),
+            calls: AtomicUsize::new(0),
+            timing,
+        });
+        host.set_desktop_shutdown_consent(consent.clone()).unwrap();
+        consent
+    });
+    if delayed_switch {
+        tokio::time::pause();
+    }
+    let reply = client
         .owner_request(HostRequestV1::RuntimeSelect {
             slot: RuntimeSlot::Stable,
         })
+        .await;
+    if let Some(consent) = consent {
+        assert_eq!(consent.calls.load(Ordering::SeqCst), 1);
+    }
+    if let Some(release_stop) = release_stop {
+        assert!(
+            matches!(reply, Err(PrivateError::RecoveryRequired)),
+            "{reply:?}"
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(matches!(
+            client.owner_request(HostRequestV1::RuntimeStatus).await.unwrap(),
+            HostResponseV1::RuntimeStatus { status }
+                if status.phase == Some(nelomai_client_container::SwitchPhase::RuntimeStopping)
+        ));
+        release_stop.notify_one();
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while !host
+                .coordinator()
+                .status_for(&installed)
+                .unwrap()
+                .local_stop_confirmed()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
         .await
         .unwrap();
+        tokio::time::resume();
+    } else {
+        reply.unwrap();
+    }
     assert_eq!(
         resume_calls.load(Ordering::SeqCst),
         0,

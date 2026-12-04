@@ -27,6 +27,33 @@ pub struct SessionMembers<B> {
     pub(crate) failure: FailureSlot,
 }
 impl<B: ServiceTunnelBackend> SessionMembers<B> {
+    pub(super) fn prepare_killswitch(&mut self, scope: &SessionScope) -> Result<(), ServiceError> {
+        self.check(scope)?;
+        for (backend, owns_member) in self.backends.iter_mut().zip(self.needs_cleanup) {
+            if owns_member {
+                backend.prepare_killswitch()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn verify_guard_endpoints(
+        &self,
+        scope: &SessionScope,
+        expected: &[Option<std::net::SocketAddr>; 2],
+        slots: impl IntoIterator<Item = Slot>,
+    ) -> Result<(), ServiceError> {
+        for slot in slots {
+            self.check_live(scope, slot)?;
+            let endpoint = expected[index(slot)]
+                .ok_or_else(|| ServiceError::Backend("member_endpoint_unconfirmed".into()))?;
+            self.backends[index(slot)].verify_member_endpoint(endpoint)?;
+            self.check_live(scope, slot)?;
+        }
+        Ok(())
+    }
+
     pub fn new(scope: SessionScope, backends: [B; 2]) -> Result<Self, ServiceError> {
         if backends
             .iter()
@@ -106,6 +133,13 @@ impl<B: ServiceTunnelBackend> SessionMembers<B> {
 
     pub fn cleanup_needed(&self, slot: Slot) -> bool {
         self.needs_cleanup[index(slot)]
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn holds_utun_custody(&self) -> bool {
+        self.backends
+            .iter()
+            .any(ServiceTunnelBackend::holds_utun_custody)
     }
     pub fn view(&self, slot: Slot) -> Option<&MemberView> {
         self.views[index(slot)].as_ref()

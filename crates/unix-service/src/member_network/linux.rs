@@ -10,6 +10,9 @@ pub mod bindings;
 mod dns;
 mod physical;
 pub use physical::PhysicalRoutes;
+pub(crate) use physical::{ipv6_ra_lan_route, kernel_lan_route};
+#[cfg(target_os = "linux")]
+pub(crate) use physical::{optional_ipv6_lan, retain_current_ipv6_lan, SplitBypasses};
 
 #[cfg(test)]
 mod allocator_tests;
@@ -52,6 +55,8 @@ impl<C: LinuxNetworkCommands> LinuxNetwork<C> {
         let physical = self.resolve_physical_routes(options, endpoints, owned)?;
         Ok(super::session::NetworkPolicy {
             exclusions: physical.exclusions,
+            split_bypasses: physical.split_bypasses,
+            lan_bypasses: physical.lan_bypasses,
             existing: physical.existing,
             retained_routes: physical.retained_routes,
             dns_services: Vec::new(),
@@ -193,6 +198,7 @@ impl<C: LinuxNetworkCommands> LinuxNetwork<C> {
     ) -> io::Result<Option<NetworkValue>> {
         let table = self.table(scope)?;
         let mut result = None;
+        let mut static_protocol = true;
         for row in rows {
             let row = row.as_object().ok_or_else(invalid)?;
             // A table-specific dump can fail when the table has never existed.
@@ -245,11 +251,14 @@ impl<C: LinuxNetworkCommands> LinuxNetwork<C> {
                 physical::validate_metadata(row, destination)?;
             }
             only_keys(row, &accepted)?;
-            if (!retained && number(row, "protocol")? != 4)
-                || row.get("type").is_some_and(|v| v != "unicast")
+            if !retained {
+                static_protocol = number(row, "protocol")? == 4;
+            }
+            if row.get("type").is_some_and(|v| v != "unicast")
                 || row
                     .get("flags")
                     .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+                    && !(retained && ipv6_ra_lan_route(row, destination))
                 || row.get("pref").is_some_and(|v| v != "medium")
                 || (row.contains_key("table") && number(row, "table")? != table)
             {
@@ -296,6 +305,14 @@ impl<C: LinuxNetworkCommands> LinuxNetwork<C> {
                 gateway,
                 metric,
             }));
+        }
+        if !static_protocol {
+            // A single, completely decoded native row with another protocol
+            // proves that the static receipt has lost its precondition.
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                NetworkPreconditionChanged,
+            ));
         }
         Ok(result)
     }
@@ -426,6 +443,7 @@ impl<C: LinuxNetworkCommands> NetworkSystem for LinuxNetwork<C> {
         &mut self,
         present: &[&RouteValue],
         target: &[&RouteValue],
+        observe_lost: &mut dyn FnMut(&RouteValue),
     ) -> io::Result<()> {
         use std::collections::{HashMap, HashSet};
         let prefixes: HashSet<_> = present
@@ -433,11 +451,12 @@ impl<C: LinuxNetworkCommands> NetworkSystem for LinuxNetwork<C> {
             .chain(target)
             .map(|r| r.destination)
             .collect();
-        let mut remaining: HashMap<_, _> = present
+        let owned: HashMap<_, _> = present
             .iter()
             .map(|&r| ((r.destination, r.metric), r))
             .collect();
         let conflict = || io::Error::other("foreign_route_conflict");
+        let mut conflicted = false;
         for ipv6 in [false, true] {
             if !prefixes
                 .iter()
@@ -457,6 +476,7 @@ impl<C: LinuxNetworkCommands> NetworkSystem for LinuxNetwork<C> {
                 "table".into(),
                 "main".into(),
             ])?;
+            let mut matching = HashMap::new();
             for row in rows(&text)? {
                 let object = row.as_object().ok_or_else(invalid)?;
                 let prefix = physical::destination(object, ipv6)?;
@@ -468,23 +488,57 @@ impl<C: LinuxNetworkCommands> NetworkSystem for LinuxNetwork<C> {
                     .map(|_| number(object, "metric"))
                     .transpose()?
                     .unwrap_or(0);
-                let expected = remaining.remove(&(prefix, metric)).ok_or_else(conflict)?;
-                if self.route_from_rows(
-                    prefix,
-                    expected.scope,
-                    false,
-                    std::slice::from_ref(&row),
-                    true,
-                )? != Some(NetworkValue::Route(expected.clone()))
-                {
-                    return Err(conflict());
+                let key = (prefix, metric);
+                if !owned.contains_key(&key) {
+                    conflicted = true;
+                    continue;
+                }
+                matching
+                    .entry(key)
+                    .and_modify(|row| *row = None)
+                    .or_insert(Some(row));
+            }
+            for (&(prefix, metric), &expected) in &owned {
+                if prefix.addr().is_ipv6() != ipv6 {
+                    continue;
+                }
+                let lost = match matching.remove(&(prefix, metric)) {
+                    None => true,
+                    Some(None) => {
+                        conflicted = true;
+                        continue;
+                    }
+                    Some(Some(row)) => match self.route_from_rows(
+                        prefix,
+                        expected.scope,
+                        false,
+                        std::slice::from_ref(&row),
+                        true,
+                    ) {
+                        Ok(value) => value != Some(NetworkValue::Route(expected.clone())),
+                        Err(error)
+                            if error
+                                .get_ref()
+                                .is_some_and(|error| error.is::<NetworkPreconditionChanged>()) =>
+                        {
+                            true
+                        }
+                        Err(_) => {
+                            conflicted = true;
+                            continue;
+                        }
+                    },
+                };
+                if lost {
+                    observe_lost(expected);
+                    conflicted = true;
                 }
             }
         }
-        if remaining.is_empty() {
-            Ok(())
-        } else {
+        if conflicted {
             Err(conflict())
+        } else {
+            Ok(())
         }
     }
 
@@ -722,10 +776,19 @@ impl<C: LinuxNetworkCommands> NetworkSystem for LinuxNetwork<C> {
         }
     }
     fn read_many(&mut self, keys: &[ResourceKey]) -> io::Result<Vec<Option<NetworkValue>>> {
+        let mut values = Vec::with_capacity(keys.len());
+        self.read_many_observed(keys, &mut |_, value| values.push(value))?;
+        Ok(values)
+    }
+
+    fn read_many_observed(
+        &mut self,
+        keys: &[ResourceKey],
+        observe: &mut dyn FnMut(&ResourceKey, Option<NetworkValue>),
+    ) -> io::Result<()> {
         // These dumps belong only to this read-only call. In particular, CAS
         // and each post-write read continue to issue fresh exact native reads.
         let mut snapshots: [Option<Vec<Value>>; 2] = [None, None];
-        let mut values = Vec::with_capacity(keys.len());
         for key in keys {
             let value = if let ResourceKey::Route(destination, scope) = key {
                 self.table(*scope)?;
@@ -749,13 +812,24 @@ impl<C: LinuxNetworkCommands> NetworkSystem for LinuxNetwork<C> {
                     false,
                     snapshot.as_ref().ok_or_else(invalid)?,
                     false,
-                )?
+                )
             } else {
-                self.read(key)?
+                self.read(key)
             };
-            values.push(value);
+            match value {
+                Ok(value) => observe(key, value),
+                Err(error) => {
+                    if error
+                        .get_ref()
+                        .is_some_and(|source| source.is::<NetworkPreconditionChanged>())
+                    {
+                        observe(key, None);
+                    }
+                    return Err(error);
+                }
+            }
         }
-        Ok(values)
+        Ok(())
     }
     fn compare_exchange(
         &mut self,
@@ -876,6 +950,7 @@ fn only_keys(row: &Map<String, Value>, keys: &[&str]) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 pub struct NativeLinuxCommands {
     ip: std::path::PathBuf,
+    ip_deadline: Option<std::time::Instant>,
 }
 #[cfg(target_os = "linux")]
 impl NativeLinuxCommands {
@@ -883,7 +958,13 @@ impl NativeLinuxCommands {
         Ok(Self {
             ip: crate::routes::ip_command()
                 .map_err(|_| io::Error::other("ip_command_unavailable"))?,
+            ip_deadline: None,
         })
+    }
+
+    fn with_ip_budget(mut self, budget: std::time::Duration) -> Self {
+        self.ip_deadline = Some(std::time::Instant::now() + budget);
+        self
     }
 }
 #[cfg(target_os = "linux")]
@@ -918,12 +999,20 @@ impl LinuxNetworkCommands for NativeLinuxCommands {
         String::from_utf8(output.stdout).map_err(|_| invalid())
     }
     fn ip(&mut self, args: &[String]) -> io::Result<String> {
+        let timeout = self
+            .ip_deadline
+            .map_or(crate::process::COMMAND_TIMEOUT, |deadline| {
+                deadline.saturating_duration_since(std::time::Instant::now())
+            });
+        if timeout.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         let output = crate::process::output_with_timeout(
             std::process::Command::new(&self.ip)
                 .args(args)
                 .env("LANG", "C")
                 .env("LC_ALL", "C"),
-            crate::process::COMMAND_TIMEOUT,
+            timeout,
         )?;
         if !output.status.success()
             && args.get(1).is_some_and(|resource| resource == "route")

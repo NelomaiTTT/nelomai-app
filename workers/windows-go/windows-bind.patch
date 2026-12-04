@@ -46,3 +46,26 @@
 +	if uint32(actual) != interfaceIndex { return windows.ERROR_INVALID_DATA }
 +	return nil
 +}
+diff --git a/device/nelomai_peer_endpoint.go b/device/nelomai_peer_endpoint.go
+new file mode 100644
+--- /dev/null
++++ b/device/nelomai_peer_endpoint.go
+@@ -0,0 +1,18 @@
++package device
++
++// SinglePeerEndpoint returns only the current transport tuple of the exact key.
++// The Windows worker uses it without serializing the device's private config.
++func (device *Device) SinglePeerEndpoint(pk NoisePublicKey) string {
++	device.peers.RLock()
++	defer device.peers.RUnlock()
++	peer := device.peers.keyMap[pk]
++	if len(device.peers.keyMap) != 1 || peer == nil {
++		return ""
++	}
++	peer.endpoint.Lock()
++	defer peer.endpoint.Unlock()
++	if peer.endpoint.val == nil {
++		return ""
++	}
++	return peer.endpoint.val.DstToString()
++}

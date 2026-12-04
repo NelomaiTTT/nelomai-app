@@ -113,6 +113,17 @@ pub struct HostNativePorts {
     pub relaunch: Option<Arc<dyn NativeRuntimeRelaunch>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DesktopShutdownAction {
+    RuntimeSwitch,
+    Update,
+}
+
+#[async_trait::async_trait]
+pub trait DesktopShutdownConsent: Send + Sync {
+    async fn confirm(&self, action: DesktopShutdownAction) -> bool;
+}
+
 #[async_trait::async_trait]
 pub trait NativeRuntimeRelaunch: Send + Sync {
     async fn relaunch_runtime(&self, runtime_pid: u32) -> Result<(), BrokerError>;
@@ -414,6 +425,32 @@ struct HostCommands {
     runtime_pid: Option<u32>,
     ui_generation: u64,
 }
+impl HostCommands {
+    async fn confirm_desktop_shutdown(
+        &self,
+        action: DesktopShutdownAction,
+        deadline: Instant,
+    ) -> Result<Option<bool>, PrivateError> {
+        let bridge = self.bridge.upgrade().ok_or(PrivateError::Closed)?;
+        let Some(consent) = bridge.desktop_shutdown_consent.get() else {
+            return Ok(None);
+        };
+        let peer = bridge.peer().map_err(|_| PrivateError::Closed)?;
+        // A retained desktop V1 runtime closes IPC at its original deadline.
+        // Leave time to send its unchanged state if a dialog is left open.
+        let approved = timeout_at(deadline - AUTH_REPLY_MARGIN, consent.confirm(action))
+            .await
+            .unwrap_or(false);
+        if !peer.is_connected()
+            || !bridge
+                .peer()
+                .is_ok_and(|current| Arc::ptr_eq(&peer, &current))
+        {
+            return Err(PrivateError::Cancelled);
+        }
+        Ok(Some(approved))
+    }
+}
 #[async_trait::async_trait]
 impl PrivateOwnerCommands for HostCommands {
     fn check_fenced_login(&self) -> Result<(), PrivateError> {
@@ -540,6 +577,16 @@ impl PrivateOwnerCommands for HostCommands {
                 return Ok(HostResponseV1::Done);
             }
             HostRequestV1::UpdateV2 { request } => {
+                if matches!(request, UpdateRequestV2::Confirm { .. })
+                    && self
+                        .confirm_desktop_shutdown(DesktopShutdownAction::Update, deadline)
+                        .await?
+                        == Some(false)
+                {
+                    return Ok(HostResponseV1::UpdateV2 {
+                        status: self.updater.status_v2()?,
+                    });
+                }
                 return Ok(HostResponseV1::UpdateV2 {
                     status: self
                         .updater
@@ -568,7 +615,32 @@ impl PrivateOwnerCommands for HostCommands {
             }
             HostRequestV1::RuntimeStatus => {}
             HostRequestV1::RuntimeSelect { slot } => {
-                if self.coordinator.request(slot).await.is_err() {
+                let current = self
+                    .coordinator
+                    .status_for(target)
+                    .map_err(|_| PrivateError::RecoveryRequired)?;
+                if current.active_slot == slot && !current.restart_required() {
+                    return Ok(HostResponseV1::RuntimeStatus { status: current });
+                }
+                let consent = self
+                    .confirm_desktop_shutdown(DesktopShutdownAction::RuntimeSwitch, deadline)
+                    .await?;
+                let complete = match consent {
+                    Some(false) => true,
+                    None => self.coordinator.request(slot).await.is_ok(),
+                    Some(true) => {
+                        // The native Stop and its fallback may outlive the
+                        // remaining V1 budget after the user responds. Common
+                        // owns the confirmed operation through its durable result.
+                        let coordinator = self.coordinator.clone();
+                        let request = tokio::spawn(async move { coordinator.request(slot).await });
+                        matches!(
+                            timeout_at(deadline - AUTH_REPLY_MARGIN / 2, request).await,
+                            Ok(Ok(Ok(_)))
+                        )
+                    }
+                };
+                if !complete {
                     let status = self
                         .coordinator
                         .status_for(target)
@@ -874,6 +946,7 @@ impl<R: ProtectedRecordStore> LegacyRuntimeRecords for LegacyRecords<R> {
 struct HostBridge {
     peer: Mutex<Option<HostPeer>>,
     native: HostNativePorts,
+    desktop_shutdown_consent: std::sync::OnceLock<Arc<dyn DesktopShutdownConsent>>,
     broker: std::sync::OnceLock<std::sync::Weak<AuthBroker>>,
     updater: std::sync::OnceLock<std::sync::Weak<HostUpdater>>,
     push_gate: Arc<tokio::sync::Mutex<()>>,
@@ -913,6 +986,10 @@ impl HostBridge {
 }
 #[async_trait::async_trait]
 impl LocalAuthStop for HostBridge {
+    fn completes_logout_locally(&self) -> bool {
+        cfg!(not(target_os = "android"))
+    }
+
     fn revoke_runtime(&self) {
         if let Some(updater) = self.updater.get().and_then(std::sync::Weak::upgrade) {
             updater.auth_revoked();
@@ -959,6 +1036,16 @@ impl LocalAuthStop for HostBridge {
             Err(_) => Ok(()),
         };
         let native = self.native.stop.stop_local_until(deadline).await;
+        runtime.and(native)
+    }
+    async fn stop_local_for_logout(&self) -> Result<(), BrokerError> {
+        // Keep the existing private runtime frame compatible with older
+        // runtimes. The Common native owner independently releases protection.
+        let runtime = match self.peer() {
+            Ok(peer) => peer.stop_local().await,
+            Err(_) => Ok(()),
+        };
+        let native = self.native.stop.stop_local_for_logout().await;
         runtime.and(native)
     }
 }
@@ -1149,6 +1236,7 @@ impl CommonHost {
         let bridge = Arc::new(HostBridge {
             peer: Mutex::new(None),
             native,
+            desktop_shutdown_consent: std::sync::OnceLock::new(),
             broker: std::sync::OnceLock::new(),
             updater: std::sync::OnceLock::new(),
             push_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -1274,6 +1362,16 @@ impl CommonHost {
     }
     pub fn broker(&self) -> &Arc<AuthBroker> {
         &self.broker
+    }
+
+    pub fn set_desktop_shutdown_consent(
+        &self,
+        consent: Arc<dyn DesktopShutdownConsent>,
+    ) -> Result<(), HostError> {
+        self.bridge
+            .desktop_shutdown_consent
+            .set(consent)
+            .map_err(|_| HostError::RecoveryRequired)
     }
     /// The admitted target of this common incarnation, never pending preference.
     pub fn native_target(&self) -> &RuntimeTarget {

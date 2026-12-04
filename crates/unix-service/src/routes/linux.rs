@@ -1,4 +1,6 @@
 use super::{OwnedRoute, RouteBackend, RouteScope};
+#[cfg(target_os = "linux")]
+use crate::member_network::{linux::SplitBypasses, policy::LanBypass};
 use crate::process::{output_with_timeout, COMMAND_TIMEOUT};
 use crate::ServiceError;
 #[cfg(target_os = "linux")]
@@ -8,9 +10,11 @@ use nelomai_client_tunnel::redundancy::route_plan::tunnel_destinations_preservin
 #[cfg(target_os = "linux")]
 use nelomai_client_tunnel::{DesktopTunnelOptions, Ipv4RoutePlan};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::IpAddr;
+#[cfg(target_os = "linux")]
+use std::net::SocketAddr;
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -82,6 +86,137 @@ pub(crate) struct LinuxOrdinaryRoutes {
     ip: PathBuf,
     state_path: PathBuf,
     state: Option<UserspaceRouteState>,
+    #[cfg(target_os = "linux")]
+    live: Option<LiveRouteReceipt>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OrdinaryRouteDevice<'a> {
+    pub index: u32,
+    pub name: &'a str,
+    pub priority: u32,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(crate) enum OrdinaryRouteFilter<'a> {
+    Narrow(&'a SplitBypasses),
+    Apply(&'a SplitBypasses),
+    Restore,
+    ConfirmPeers,
+}
+
+#[cfg(target_os = "linux")]
+struct LiveRouteReceipt {
+    index: u32,
+    priority: u32,
+    destinations: Vec<IpNet>,
+    changes: native::RouteChanges,
+    rollback: Option<RouteRollback>,
+}
+
+#[cfg(target_os = "linux")]
+struct RouteRollback {
+    writer: native::RoutingSocket,
+    bypass: SplitBypasses,
+    added: Vec<IpNet>,
+    removed: Vec<IpNet>,
+    retired_additions: Vec<IpNet>,
+}
+
+#[cfg(target_os = "linux")]
+type EndpointPath = (String, Option<IpAddr>);
+
+#[cfg(target_os = "linux")]
+impl LiveRouteReceipt {
+    fn restore(
+        &mut self,
+        device: OrdinaryRouteDevice<'_>,
+        endpoints: &HashSet<IpAddr>,
+        mut read_main: impl FnMut() -> Result<Vec<MainRoute>, ServiceError>,
+        mut verify_device: impl FnMut() -> Result<(), ServiceError>,
+        mut read_endpoint_paths: impl FnMut() -> Result<HashMap<IpAddr, EndpointPath>, ServiceError>,
+        mut update_filter: impl FnMut(OrdinaryRouteFilter<'_>) -> Result<(), ServiceError>,
+    ) -> Result<(), ServiceError> {
+        let Some(rollback) = &mut self.rollback else {
+            return Ok(());
+        };
+        let previous = &self.destinations;
+        let changes = &mut self.changes;
+        // A final filter update could have succeeded before its failure was
+        // observed. Keep the shared direct scope while restoring coverage.
+        verify_device()?;
+        update_filter(OrdinaryRouteFilter::Narrow(&rollback.bypass))?;
+        // The current attempt's peer snapshot must still describe the live
+        // interface before any potentially overlapping routes are restored.
+        update_filter(OrdinaryRouteFilter::ConfirmPeers)?;
+        // A peer may have roamed while its retired prefix used physical egress.
+        // Reinstalling that prefix would route the endpoint into its own tunnel.
+        if rollback
+            .removed
+            .iter()
+            .any(|net| endpoints.iter().any(|address| net.contains(address)))
+        {
+            return Err(ServiceError::Backend(
+                "ordinary_endpoint_route_changed".into(),
+            ));
+        }
+        let removed: HashSet<_> = rollback.removed.iter().copied().collect();
+        let still_owned: Vec<_> = previous
+            .iter()
+            .filter(|net| !removed.contains(net))
+            .chain(&rollback.added)
+            .copied()
+            .collect();
+        let current = without_owned_rows(read_main()?, device, &still_owned)?;
+        changes.confirm(&still_owned)?;
+        if current.iter().any(|row| removed.contains(&row.net)) {
+            return Err(route_conflict());
+        }
+        while let Some(&destination) = rollback.removed.last() {
+            verify_device()?;
+            changes.begin_add(&mut rollback.writer, device, destination)?;
+            rollback.removed.pop();
+            changes.confirm(&[destination])?;
+        }
+        if !rollback.added.is_empty() {
+            let restored: Vec<_> = previous.iter().chain(&rollback.added).copied().collect();
+            without_owned_rows(read_main()?, device, &restored)?;
+            changes.confirm(&restored)?;
+            while let Some(&destination) = rollback.added.last() {
+                verify_device()?;
+                changes.before_delete(destination)?;
+                rollback.writer.change_route(device, destination, false)?;
+                rollback.added.pop();
+                rollback.retired_additions.push(destination);
+            }
+        }
+        without_owned_rows(read_main()?, device, previous)?;
+        verify_device()?;
+        changes.confirm_after_filter(previous, device.index, &rollback.retired_additions)?;
+        let paths = read_endpoint_paths()?;
+        let restored = (|| {
+            update_filter(OrdinaryRouteFilter::Restore)?;
+            without_owned_rows(read_main()?, device, previous)?;
+            if read_endpoint_paths()? != paths {
+                return Err(ServiceError::Backend(
+                    "ordinary_endpoint_route_changed".into(),
+                ));
+            }
+            verify_device()?;
+            update_filter(OrdinaryRouteFilter::ConfirmPeers)?;
+            changes.confirm_after_filter(previous, device.index, &rollback.retired_additions)
+        })();
+        if let Err(error) = restored {
+            // Restore may have opened the previous scope before its receipt
+            // failed. Keep the route witness and narrow before reporting failure.
+            update_filter(OrdinaryRouteFilter::Narrow(&rollback.bypass))?;
+            return Err(error);
+        }
+        self.rollback = None;
+        Ok(())
+    }
 }
 
 impl LinuxOrdinaryRoutes {
@@ -92,12 +227,20 @@ impl LinuxOrdinaryRoutes {
             ip: ip_command()?,
             state_path,
             state,
+            #[cfg(target_os = "linux")]
+            live: None,
         })
     }
 
     /// Old AWG journals were written before route/rule creation. Even an
     /// exact live value could have been installed independently after a crash.
     pub(crate) fn cleanup(&mut self) -> Result<(), ServiceError> {
+        #[cfg(target_os = "linux")]
+        {
+            // The caller has proved that the exact original interface is
+            // gone. Linux has already retired its routes with it.
+            self.live = None;
+        }
         let Some(state) = &self.state else {
             return Ok(());
         };
@@ -170,13 +313,139 @@ impl LinuxOrdinaryRoutes {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn apply(
+    pub(crate) fn poll_changes(&mut self) {
+        if let Some(live) = &mut self.live {
+            live.changes.poll();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn rollback_pending(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|live| live.rollback.is_some())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn peer_paths<'a>(
         &self,
-        index: u32,
         interface: &str,
+        peers: impl IntoIterator<Item = &'a Peer>,
+    ) -> Result<HashMap<SocketAddr, EndpointPath>, ServiceError> {
+        let paths: HashMap<_, _> = peers
+            .into_iter()
+            .map(|peer| {
+                let endpoint = peer.endpoint.ok_or(ServiceError::InvalidConfiguration)?;
+                Self::endpoint_path(&self.ip, interface, endpoint.ip()).map(|path| (endpoint, path))
+            })
+            .collect::<Result<_, _>>()?;
+        if paths.is_empty() {
+            return Err(ServiceError::InvalidConfiguration);
+        }
+        Ok(paths)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn endpoint_path(
+        ip: &Path,
+        interface: &str,
+        endpoint: IpAddr,
+    ) -> Result<EndpointPath, ServiceError> {
+        let family = if endpoint.is_ipv4() { "-4" } else { "-6" };
+        let text = query_ip(ip, &["-j", family, "route", "get", &endpoint.to_string()])?;
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(&text).map_err(|_| invalid_table())?;
+        let [row] = rows.as_slice() else {
+            return Err(invalid_table());
+        };
+        let name = row["dev"]
+            .as_str()
+            .filter(|s| !s.is_empty() && *s != interface)
+            .ok_or_else(invalid_table)?;
+        let gateway = row
+            .get("gateway")
+            .map(|v| {
+                v.as_str()
+                    .and_then(|ip| ip.parse().ok())
+                    .ok_or_else(invalid_table)
+            })
+            .transpose()?;
+        Ok((name.into(), gateway))
+    }
+
+    #[cfg(all(target_os = "linux", test))]
+    pub(crate) fn enlarge_test_route_queue(&self) {
+        native::enlarge_test_route_queue(&self.live.as_ref().unwrap().changes);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn apply(
+        &mut self,
+        device: OrdinaryRouteDevice<'_>,
         peers: &[Peer],
         options: &DesktopTunnelOptions,
+        verify_device: impl FnMut() -> Result<(), ServiceError>,
+    ) -> Result<SplitBypasses, ServiceError> {
+        if self.live.is_some() {
+            return Err(route_conflict());
+        }
+        let mut live = LiveRouteReceipt {
+            index: device.index,
+            priority: device.priority,
+            destinations: Vec::new(),
+            changes: native::RouteChanges::new(device.priority)?,
+            rollback: None,
+        };
+        let bypass = Self::change(
+            &self.ip,
+            device,
+            peers,
+            options,
+            &mut live,
+            verify_device,
+            |_| Ok(()),
+        )?;
+        self.live = Some(live);
+        Ok(bypass)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn refresh(
+        &mut self,
+        device: OrdinaryRouteDevice<'_>,
+        peers: &[Peer],
+        options: &DesktopTunnelOptions,
+        verify_device: impl FnMut() -> Result<(), ServiceError>,
+        update_filter: impl FnMut(OrdinaryRouteFilter<'_>) -> Result<(), ServiceError>,
     ) -> Result<(), ServiceError> {
+        let live = self
+            .live
+            .as_mut()
+            .filter(|old| old.index == device.index && old.priority == device.priority)
+            .ok_or_else(|| ServiceError::Backend("desktop_live_split_busy".into()))?;
+        Self::change(
+            &self.ip,
+            device,
+            peers,
+            options,
+            live,
+            verify_device,
+            update_filter,
+        )?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn change(
+        ip: &Path,
+        device: OrdinaryRouteDevice<'_>,
+        peers: &[Peer],
+        options: &DesktopTunnelOptions,
+        live: &mut LiveRouteReceipt,
+        mut verify_device: impl FnMut() -> Result<(), ServiceError>,
+        mut update_filter: impl FnMut(OrdinaryRouteFilter<'_>) -> Result<(), ServiceError>,
+    ) -> Result<SplitBypasses, ServiceError> {
+        let interface = device.name;
         let policy = Ipv4RoutePlan::from_options(options)
             .map_err(|error| ServiceError::Backend(error.stable_code().into()))?;
         let endpoints: HashSet<_> = peers
@@ -189,7 +458,8 @@ impl LinuxOrdinaryRoutes {
             .collect::<Result<_, _>>()?;
         let mut holes: Vec<_> = policy
             .excluded_networks
-            .into_iter()
+            .iter()
+            .copied()
             .map(IpNet::V4)
             .collect();
         holes.extend(endpoints.iter().copied().map(IpNet::from));
@@ -202,28 +472,48 @@ impl LinuxOrdinaryRoutes {
                     .map_err(|_| ServiceError::InvalidConfiguration)
             })
             .collect::<Result<Vec<_>, _>>()?;
+        // A retry can carry a different allowed set. Read every family that
+        // still has a route to prove, even if the new plan drops that family.
+        let route_families: HashSet<_> = allowed
+            .iter()
+            .chain(&live.destinations)
+            .chain(
+                live.rollback
+                    .iter()
+                    .flat_map(|rollback| rollback.added.iter().chain(&rollback.retired_additions)),
+            )
+            .map(|net| {
+                if net.addr().is_ipv4() {
+                    RouteFamily::Ipv4
+                } else {
+                    RouteFamily::Ipv6
+                }
+            })
+            .collect();
+        let optional_lan = |required_count| {
+            if policy.exclude_local_networks && allowed.iter().all(|route| route.addr().is_ipv4()) {
+                let capacity =
+                    crate::backend::linux_killswitch::MAX_PREFIXES.saturating_sub(required_count);
+                crate::member_network::linux::optional_ipv6_lan(capacity)
+            } else {
+                Vec::new()
+            }
+        };
         let mut network = crate::member_network::linux::LinuxNetwork::new(
             crate::member_network::linux::NativeLinuxCommands::new()
                 .map_err(|_| invalid_table())?,
             [],
         )
         .map_err(|_| invalid_table())?;
-        let mut read_routes = || -> Result<(Vec<MainRoute>, HashSet<String>), ServiceError> {
+        let mut read_routes = || -> Result<(Vec<MainRoute>, HashMap<String, u32>), ServiceError> {
             let local_interfaces = if policy.exclude_local_networks {
-                network
-                    .physical_links()
-                    .map_err(|_| invalid_table())?
-                    .into_keys()
-                    .collect()
+                network.physical_links().map_err(|_| invalid_table())?
             } else {
-                HashSet::new()
+                HashMap::new()
             };
             let mut routes = Vec::new();
             for family in [RouteFamily::Ipv4, RouteFamily::Ipv6] {
-                if !allowed
-                    .iter()
-                    .any(|net| net.addr().is_ipv4() == (family == RouteFamily::Ipv4))
-                {
+                if !route_families.contains(&family) {
                     continue;
                 }
                 // A higher-priority policy table could defeat all of our data
@@ -232,81 +522,146 @@ impl LinuxOrdinaryRoutes {
                     .verify_main_rules(family == RouteFamily::Ipv6)
                     .map_err(|_| invalid_table())?;
                 let rows = query_ip(
-                    &self.ip,
+                    ip,
                     &["-j", family.ip_argument(), "route", "show", "table", "main"],
                 )?;
-                routes.extend(parse_main_routes(&rows, family)?);
+                let mut rows = parse_main_routes(&rows, family)?;
+                if policy.exclude_local_networks && rows.iter().any(|row| row.ra_candidate) {
+                    let assigned = network
+                        .assigned_ipv6_lans(&local_interfaces)
+                        .unwrap_or_default();
+                    for row in &mut rows {
+                        if row.ra_candidate
+                            && row
+                                .device
+                                .as_ref()
+                                .and_then(|name| local_interfaces.get(name))
+                                .is_some_and(|&index| assigned.contains(&(index, row.net)))
+                        {
+                            row.connected = true;
+                        }
+                    }
+                }
+                routes.extend(rows);
             }
             Ok((routes, local_interfaces))
         };
+        let read_endpoint_paths = || {
+            endpoints
+                .iter()
+                .map(|&address| {
+                    Self::endpoint_path(ip, interface, address).map(|path| (address, path))
+                })
+                .collect::<Result<HashMap<_, _>, _>>()
+        };
+        live.restore(
+            device,
+            &endpoints,
+            || Ok(read_routes()?.0),
+            &mut verify_device,
+            read_endpoint_paths,
+            &mut update_filter,
+        )?;
+        let previous = &live.destinations;
+        let changes = &mut live.changes;
+        verify_device()?;
         let (main, local_interfaces) = read_routes()?;
+        let main = without_owned_rows(main, device, previous)?;
+        changes.confirm(previous)?;
         let destinations =
             ordinary_destinations(&allowed, &holes, &main, interface, &local_interfaces)?;
-        let egress = |endpoint: &IpAddr| -> Result<(String, Option<IpAddr>), ServiceError> {
-            let family = if endpoint.is_ipv4() { "-4" } else { "-6" };
-            let text = query_ip(
-                &self.ip,
-                &["-j", family, "route", "get", &endpoint.to_string()],
-            )?;
-            let rows: Vec<serde_json::Value> =
-                serde_json::from_str(&text).map_err(|_| invalid_table())?;
-            let [row] = rows.as_slice() else {
-                return Err(invalid_table());
-            };
-            let name = row["dev"]
-                .as_str()
-                .filter(|s| !s.is_empty() && *s != interface)
-                .ok_or_else(invalid_table)?;
-            let gateway = row
-                .get("gateway")
-                .map(|v| {
-                    v.as_str()
-                        .and_then(|ip| ip.parse().ok())
-                        .ok_or_else(invalid_table)
-                })
-                .transpose()?;
-            Ok((name.into(), gateway))
+        let bypass = ordinary_bypass(&policy, &main, &local_interfaces);
+        let ipv6_lan = optional_lan(bypass.explicit.len() + bypass.lan.len());
+        let mut proposed_bypass = bypass.clone();
+        proposed_bypass.lan.extend(ipv6_lan.iter().cloned());
+        let paths = read_endpoint_paths()?;
+        let mut rollback = RouteRollback {
+            writer: native::RoutingSocket::new()?,
+            bypass: proposed_bypass,
+            added: Vec::new(),
+            removed: Vec::new(),
+            retired_additions: Vec::new(),
         };
-        let paths: Vec<_> = endpoints
-            .iter()
-            .map(|ip| egress(ip).map(|path| (ip, path)))
-            .collect::<Result<_, _>>()?;
-        let mut socket = native::RoutingSocket::new()?;
-        for &destination in &destinations {
-            socket.add(index, destination)?;
-        }
-        // A foreign route with another metric can coexist even after an
-        // exclusive netlink add. Verify the whole plan in two family dumps.
-        let expected: HashSet<_> = destinations.iter().copied().collect();
-        let mut confirmed = HashSet::new();
-        let mut others = Vec::new();
-        let (current_main, local_interfaces) = read_routes()?;
-        for row in current_main {
-            if expected.contains(&row.net) {
-                if row.device.as_deref() != Some(interface)
-                    || !row.static_direct
-                    || !confirmed.insert(row.net)
+        let result = (|| {
+            update_filter(OrdinaryRouteFilter::Narrow(&rollback.bypass))?;
+            let old: HashSet<_> = previous.iter().copied().collect();
+            let target: HashSet<_> = destinations.iter().copied().collect();
+            for &destination in destinations.iter().filter(|net| !old.contains(net)) {
+                verify_device()?;
+                changes.begin_add(&mut rollback.writer, device, destination)?;
+                rollback.added.push(destination);
+                changes.confirm(&[destination])?;
+            }
+            if old.iter().any(|net| !target.contains(net)) {
+                let retiring = previous.iter().copied().filter(|net| !target.contains(net));
+                let staged: Vec<_> = previous.iter().chain(&rollback.added).copied().collect();
+                without_owned_rows(read_routes()?.0, device, &staged)?;
+                changes.confirm(&staged)?;
+                // Install all replacement coverage before retiring any old
+                // route. Only the shared direct scope remains open here.
+                for destination in retiring {
+                    verify_device()?;
+                    changes.before_delete(destination)?;
+                    rollback.writer.change_route(device, destination, false)?;
+                    rollback.removed.push(destination);
+                }
+            }
+            let mut verify_projection = || {
+                let (current_main, local_interfaces) = read_routes()?;
+                let others = without_owned_rows(current_main, device, &destinations)?;
+                if ordinary_destinations(&allowed, &holes, &others, interface, &local_interfaces)?
+                    != destinations
+                    || ordinary_bypass(&policy, &others, &local_interfaces) != bypass
                 {
                     return Err(route_conflict());
                 }
-            } else {
-                others.push(row);
+                if read_endpoint_paths()? != paths {
+                    return Err(ServiceError::Backend(
+                        "ordinary_endpoint_route_changed".into(),
+                    ));
+                }
+                verify_device()
+            };
+            verify_projection()?;
+            let mut committed_bypass = bypass.clone();
+            if !ipv6_lan.is_empty() {
+                let verified_ipv6_lan = optional_lan(bypass.explicit.len() + bypass.lan.len());
+                committed_bypass.lan.extend(
+                    ipv6_lan
+                        .iter()
+                        .filter(|prefix| verified_ipv6_lan.binary_search(prefix).is_ok())
+                        .cloned(),
+                );
+            }
+            changes.confirm(&destinations)?;
+            update_filter(OrdinaryRouteFilter::Apply(&committed_bypass))?;
+            // Confirm removals as well as additions after the filter round-trip.
+            // A foreign route can reuse a retired tuple without an owned witness.
+            verify_projection()?;
+            update_filter(OrdinaryRouteFilter::ConfirmPeers)?;
+            changes.confirm_after_filter(&destinations, device.index, &rollback.removed)?;
+            Ok(committed_bypass)
+        })();
+        match result {
+            Ok(bypass) => {
+                live.destinations = destinations;
+                Ok(bypass)
+            }
+            Err(error) => {
+                // Narrow may already have applied before its reply failed.
+                // Keep the receipt and writer alive until restoration is proven.
+                live.rollback = Some(rollback);
+                live.restore(
+                    device,
+                    &endpoints,
+                    || Ok(read_routes()?.0),
+                    verify_device,
+                    read_endpoint_paths,
+                    update_filter,
+                )
+                .and(Err(error))
             }
         }
-        if confirmed != expected
-            || ordinary_destinations(&allowed, &holes, &others, interface, &local_interfaces)?
-                != destinations
-        {
-            return Err(route_conflict());
-        }
-        for (ip, path) in paths {
-            if egress(ip)? != path {
-                return Err(ServiceError::Backend(
-                    "ordinary_endpoint_route_changed".into(),
-                ));
-            }
-        }
-        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -325,6 +680,39 @@ impl LinuxOrdinaryRoutes {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn ordinary_bypass(
+    policy: &Ipv4RoutePlan,
+    rows: &[MainRoute],
+    local_interfaces: &HashMap<String, u32>,
+) -> SplitBypasses {
+    // Foreign routes and peer-IP routing holes are not firewall exceptions.
+    let explicit = policy
+        .excluded_networks
+        .iter()
+        .copied()
+        .map(IpNet::V4)
+        .collect();
+    let mut lan: Vec<_> = rows
+        .iter()
+        .filter(|row| row.connected)
+        .filter_map(|row| {
+            let interface = row.device.as_ref()?;
+            if !crate::forward_nat::valid_name(interface) {
+                return None;
+            }
+            Some(LanBypass {
+                network: row.net,
+                ifindex: *local_interfaces.get(interface)?,
+                interface: interface.clone(),
+            })
+        })
+        .collect();
+    lan.sort_unstable();
+    lan.dedup();
+    SplitBypasses { explicit, lan }
+}
+
 fn invalid_table() -> ServiceError {
     ServiceError::Backend("route_table_unavailable".into())
 }
@@ -337,7 +725,40 @@ struct MainRoute {
     net: IpNet,
     device: Option<String>,
     connected: bool,
+    ra_candidate: bool,
     static_direct: bool,
+    metric: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+fn without_owned_rows(
+    rows: Vec<MainRoute>,
+    device: OrdinaryRouteDevice<'_>,
+    owned: &[IpNet],
+) -> Result<Vec<MainRoute>, ServiceError> {
+    let expected: HashSet<_> = owned.iter().copied().collect();
+    let mut confirmed = HashSet::new();
+    let mut others = Vec::new();
+    for row in rows {
+        let matches = row.device.as_deref() == Some(device.name)
+            && row.static_direct
+            && row.metric == Some(device.priority);
+        if expected.contains(&row.net) {
+            if !matches || !confirmed.insert(row.net) {
+                return Err(route_conflict());
+            }
+        } else if matches {
+            // A matching tuple without a local exclusive-create ACK is not
+            // ours. Its presence prevents replacing this projection.
+            return Err(route_conflict());
+        } else {
+            others.push(row);
+        }
+    }
+    if confirmed != expected {
+        return Err(route_conflict());
+    }
+    Ok(others)
 }
 
 fn parse_main_routes(text: &str, family: RouteFamily) -> Result<Vec<MainRoute>, ServiceError> {
@@ -361,8 +782,40 @@ fn parse_main_routes(text: &str, family: RouteFamily) -> Result<Vec<MainRoute>, 
         routes.push(MainRoute {
             net,
             device: row["dev"].as_str().map(str::to_owned),
-            connected: direct && (row["scope"] == "link" || row["protocol"] == "kernel"),
-            static_direct: direct && row["protocol"] == "static",
+            connected: row
+                .as_object()
+                .is_some_and(|fields| crate::member_network::linux::kernel_lan_route(fields, net)),
+            ra_candidate: row
+                .as_object()
+                .is_some_and(|fields| crate::member_network::linux::ipv6_ra_lan_route(fields, net)),
+            static_direct: direct
+                && row["protocol"] == "static"
+                && row.as_object().is_some_and(|fields| {
+                    fields.keys().all(|key| {
+                        matches!(
+                            key.as_str(),
+                            "dst"
+                                | "dev"
+                                | "protocol"
+                                | "scope"
+                                | "metric"
+                                | "flags"
+                                | "type"
+                                | "pref"
+                        )
+                    })
+                })
+                && row.get("type").is_none_or(|value| value == "unicast")
+                && row.get("scope").is_none_or(|value| {
+                    value == "link" || family == RouteFamily::Ipv6 && value == "global"
+                })
+                && row.get("pref").is_none_or(|value| value == "medium")
+                && row
+                    .get("flags")
+                    .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty)),
+            metric: row["metric"]
+                .as_u64()
+                .and_then(|value| value.try_into().ok()),
         });
     }
     Ok(routes)
@@ -373,7 +826,7 @@ fn ordinary_destinations(
     excluded: &[IpNet],
     routes: &[MainRoute],
     interface: &str,
-    local_interfaces: &HashSet<String>,
+    local_interfaces: &HashMap<String, u32>,
 ) -> Result<Vec<IpNet>, ServiceError> {
     let mut holes = excluded.to_vec();
     let mut tunnel_connected = Vec::new();
@@ -396,7 +849,7 @@ fn ordinary_destinations(
                 && row
                     .device
                     .as_ref()
-                    .is_some_and(|name| local_interfaces.contains(name)))
+                    .is_some_and(|name| local_interfaces.contains_key(name)))
         {
             holes.push(row.net);
         }
@@ -430,19 +883,285 @@ mod native {
     };
     use netlink_packet_route::{
         link::{InfoKind, LinkAttribute, LinkFlags, LinkInfo, LinkMessage},
-        route::{RouteAddress, RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType},
+        route::{
+            RouteAddress, RouteAttribute, RouteMessage, RouteMetric, RouteProtocol, RouteScope,
+            RouteType,
+        },
         AddressFamily, RouteNetlinkMessage,
     };
     use netlink_sys::{constants::NETLINK_ROUTE, Socket, SocketAddr};
     use std::os::fd::AsRawFd;
 
+    const ROUTE_EVENT_BUDGET: usize = 256;
+
+    enum DrainState {
+        Empty,
+        Pending,
+    }
+
+    /// Keep ownership from exclusive creation through retirement, including
+    /// rollback and retries. Linux has no atomic route-instance delete.
+    pub(super) struct RouteChanges {
+        socket: Socket,
+        priority: u32,
+        candidates: HashSet<IpNet>,
+        creation: Option<(IpNet, u32, u32)>,
+        #[cfg(test)]
+        after_add: Option<Box<dyn FnOnce() + Send>>,
+    }
+
+    impl RouteChanges {
+        pub(super) fn new(priority: u32) -> Result<Self, ServiceError> {
+            let mut socket = Socket::new(NETLINK_ROUTE).map_err(|_| invalid_table())?;
+            socket.bind_auto().map_err(|_| invalid_table())?;
+            socket
+                .add_membership(libc::RTNLGRP_IPV4_ROUTE)
+                .map_err(|_| invalid_table())?;
+            socket
+                .add_membership(libc::RTNLGRP_IPV6_ROUTE)
+                .map_err(|_| invalid_table())?;
+            socket.set_non_blocking(true).map_err(|_| invalid_table())?;
+            Ok(Self {
+                socket,
+                priority,
+                candidates: HashSet::new(),
+                creation: None,
+                #[cfg(test)]
+                after_add: None,
+            })
+        }
+
+        pub(super) fn poll(&mut self) {
+            // Route notices accumulate even while no split update is requested.
+            // A receive failure invalidates receipts without stopping the link.
+            let _ = self.drain(|_, _| {});
+        }
+
+        pub(super) fn begin_add(
+            &mut self,
+            writer: &mut RoutingSocket,
+            device: OrdinaryRouteDevice<'_>,
+            destination: IpNet,
+        ) -> Result<(), ServiceError> {
+            // A caller can record the acknowledged write before waiting for
+            // its creation notice. Until confirmation, the writer stays open.
+            self.require_empty()?;
+            writer.change_route(device, destination, true)?;
+            self.creation = Some((destination, writer.port, writer.sequence));
+            #[cfg(test)]
+            if let Some(after_add) = self.after_add.take() {
+                after_add();
+            }
+            Ok(())
+        }
+
+        pub(super) fn confirm(&mut self, expected: &[IpNet]) -> Result<(), ServiceError> {
+            self.require_empty()?;
+            self.check_candidates(expected)
+        }
+
+        pub(super) fn confirm_after_filter(
+            &mut self,
+            expected: &[IpNet],
+            interface: u32,
+            retired: &[IpNet],
+        ) -> Result<(), ServiceError> {
+            if retired.is_empty() {
+                return self.confirm(expected);
+            }
+            let retired: HashSet<_> = retired.iter().copied().collect();
+            let mut recreated = false;
+            // The final FIB snapshot cannot see a later add. Prove retirement
+            // through the same bounded drain that confirms the retained rows.
+            match self.drain(|route, net| {
+                recreated |= retired.contains(&net)
+                    && route.attributes.contains(&RouteAttribute::Oif(interface));
+            })? {
+                DrainState::Pending => Err(invalid_table()),
+                DrainState::Empty if recreated => Err(route_conflict()),
+                DrainState::Empty => self.check_candidates(expected),
+            }
+        }
+
+        fn check_candidates(&self, expected: &[IpNet]) -> Result<(), ServiceError> {
+            if expected.iter().all(|net| self.candidates.contains(net)) {
+                Ok(())
+            } else {
+                Err(route_conflict())
+            }
+        }
+
+        pub(super) fn before_delete(&mut self, destination: IpNet) -> Result<(), ServiceError> {
+            self.require_empty()?;
+            if self.candidates.remove(&destination) {
+                Ok(())
+            } else {
+                Err(route_conflict())
+            }
+        }
+
+        fn require_empty(&mut self) -> Result<(), ServiceError> {
+            match self.drain(|_, _| {})? {
+                DrainState::Empty => Ok(()),
+                DrainState::Pending => Err(invalid_table()),
+            }
+        }
+
+        fn drain(
+            &mut self,
+            on_add: impl FnMut(&RouteMessage, IpNet),
+        ) -> Result<DrainState, ServiceError> {
+            let result = self.read_events(on_add);
+            if result.is_err() {
+                // A notification gap permanently invalidates the receipts.
+                self.creation = None;
+                self.candidates.clear();
+            }
+            result
+        }
+
+        fn read_events(
+            &mut self,
+            mut on_add: impl FnMut(&RouteMessage, IpNet),
+        ) -> Result<DrainState, ServiceError> {
+            let mut buffer = [0u8; 8192];
+            let mut remaining = ROUTE_EVENT_BUDGET;
+            loop {
+                // Distinguish an empty queue at the budget boundary from
+                // work that can be drained on a later pass.
+                let peek = remaining == 0;
+                let flags = if peek {
+                    libc::MSG_TRUNC | libc::MSG_PEEK
+                } else {
+                    libc::MSG_TRUNC
+                };
+                let (length, sender) = match self.socket.recv_from(&mut &mut buffer[..], flags) {
+                    Ok(_) if peek => return Ok(DrainState::Pending),
+                    Ok(packet) => packet,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        return if self.creation.is_none() {
+                            Ok(DrainState::Empty)
+                        } else {
+                            Err(invalid_table())
+                        };
+                    }
+                    // ENOBUFS and other socket errors invalidate the snapshot.
+                    Err(_) => return Err(invalid_table()),
+                };
+                remaining -= 1;
+                if length == 0 || length > buffer.len() || sender.port_number() != 0 {
+                    return Err(invalid_table());
+                }
+                let mut packet = &buffer[..length];
+                while !packet.is_empty() {
+                    let event = NetlinkMessage::<RouteNetlinkMessage>::deserialize(packet)
+                        .map_err(|_| invalid_table())?;
+                    packet = packet
+                        .get((event.header.length as usize).next_multiple_of(4)..)
+                        .ok_or_else(invalid_table)?;
+                    let (route, added) = match event.payload {
+                        NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(route)) => {
+                            (route, true)
+                        }
+                        NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelRoute(route)) => {
+                            (route, false)
+                        }
+                        _ => return Err(invalid_table()),
+                    };
+                    if !route
+                        .attributes
+                        .contains(&RouteAttribute::Priority(self.priority))
+                    {
+                        continue;
+                    }
+                    if let Some(net) = main_route_destination(&route)? {
+                        if added {
+                            on_add(&route, net);
+                        }
+                        if added
+                            && self.creation
+                                == Some((
+                                    net,
+                                    event.header.port_number,
+                                    event.header.sequence_number,
+                                ))
+                        {
+                            self.creation = None;
+                            self.candidates.insert(net);
+                        } else {
+                            self.candidates.remove(&net);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn enlarge_test_route_queue(changes: &RouteChanges) {
+        let size: libc::c_int = 1_048_576;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    changes.socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUFFORCE,
+                    (&size as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&size) as _,
+                )
+            },
+            0,
+            "{}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    fn main_route_destination(route: &RouteMessage) -> Result<Option<IpNet>, ServiceError> {
+        let table = route
+            .attributes
+            .iter()
+            .find_map(|attribute| match attribute {
+                RouteAttribute::Table(table) => Some(*table),
+                _ => None,
+            })
+            .unwrap_or(u32::from(route.header.table));
+        if table != 254 || route.header.destination_prefix_length == 0 {
+            return Ok(None);
+        }
+        let address = route
+            .attributes
+            .iter()
+            .find_map(|attribute| match (route.header.address_family, attribute) {
+                (AddressFamily::Inet, RouteAttribute::Destination(RouteAddress::Inet(address))) => {
+                    Some(IpAddr::V4(*address))
+                }
+                (
+                    AddressFamily::Inet6,
+                    RouteAttribute::Destination(RouteAddress::Inet6(address)),
+                ) => Some(IpAddr::V6(*address)),
+                _ => None,
+            })
+            .ok_or_else(invalid_table)?;
+        let destination = IpNet::new(address, route.header.destination_prefix_length)
+            .map_err(|_| invalid_table())?;
+        if destination.trunc() != destination {
+            return Err(invalid_table());
+        }
+        Ok(Some(destination))
+    }
+
     pub(super) struct RoutingSocket {
         socket: Socket,
+        port: u32,
         sequence: u32,
     }
     impl RoutingSocket {
         pub(super) fn new() -> Result<Self, ServiceError> {
-            let socket = Socket::new(NETLINK_ROUTE).map_err(|_| invalid_table())?;
+            let mut socket = Socket::new(NETLINK_ROUTE).map_err(|_| invalid_table())?;
+            let port = socket
+                .bind_auto()
+                .map_err(|_| invalid_table())?
+                .port_number();
             socket
                 .connect(&SocketAddr::new(0, 0))
                 .map_err(|_| invalid_table())?;
@@ -464,11 +1183,17 @@ mod native {
             }
             Ok(Self {
                 socket,
+                port,
                 sequence: 0,
             })
         }
-        pub(super) fn add(&mut self, index: u32, net: IpNet) -> Result<(), ServiceError> {
-            if index == 0 || net.prefix_len() == 0 {
+        pub(super) fn change_route(
+            &mut self,
+            device: OrdinaryRouteDevice<'_>,
+            net: IpNet,
+            add: bool,
+        ) -> Result<(), ServiceError> {
+            if device.index == 0 || device.priority == 0 || net.prefix_len() == 0 {
                 return Err(invalid_table());
             }
             let mut route = RouteMessage::default();
@@ -486,11 +1211,26 @@ mod native {
                 IpAddr::V4(ip) => RouteAddress::Inet(ip),
                 IpAddr::V6(ip) => RouteAddress::Inet6(ip),
             };
-            route.attributes = vec![RouteAttribute::Oif(index), RouteAttribute::Destination(dst)];
-            self.request(
-                RouteNetlinkMessage::NewRoute(route),
-                NLM_F_CREATE | NLM_F_EXCL,
-            )
+            route.attributes = vec![
+                RouteAttribute::Oif(device.index),
+                RouteAttribute::Destination(dst),
+                RouteAttribute::Priority(device.priority),
+            ];
+            if add {
+                self.request(
+                    RouteNetlinkMessage::NewRoute(route),
+                    NLM_F_CREATE | NLM_F_EXCL,
+                )
+            } else {
+                if net.addr().is_ipv4() {
+                    // IPv4 checks supplied metrics in the kernel. IPv6
+                    // ignores them on delete. Our routes have no MTU override.
+                    route
+                        .attributes
+                        .push(RouteAttribute::Metrics(vec![RouteMetric::Mtu(0)]));
+                }
+                self.request(RouteNetlinkMessage::DelRoute(route), 0)
+            }
         }
         pub(super) fn create_wireguard_link(
             &mut self,
@@ -561,6 +1301,559 @@ mod native {
                     "ordinary_route_change_rejected".into(),
                 )),
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn ip(arguments: &[&str]) -> String {
+            query_ip(&ip_command().unwrap(), arguments).unwrap()
+        }
+
+        fn test_device() -> OrdinaryRouteDevice<'static> {
+            assert_eq!(
+                unsafe { libc::unshare(libc::CLONE_NEWNET) },
+                0,
+                "{}",
+                std::io::Error::last_os_error()
+            );
+            ip(&["link", "add", "route-proof", "type", "dummy"]);
+            ip(&["link", "set", "route-proof", "up"]);
+            OrdinaryRouteDevice {
+                index: unsafe { libc::if_nametoindex(c"route-proof".as_ptr()) },
+                name: "route-proof",
+                priority: 40_001,
+            }
+        }
+
+        fn receive_buffer(changes: &RouteChanges, option: libc::c_int, size: libc::c_int) {
+            assert_eq!(
+                unsafe {
+                    libc::setsockopt(
+                        changes.socket.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        option,
+                        (&size as *const libc::c_int).cast(),
+                        std::mem::size_of_val(&size) as _,
+                    )
+                },
+                0,
+                "{}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        fn unrelated_route_changes(
+            writer: &mut RoutingSocket,
+            device: OrdinaryRouteDevice<'_>,
+            pairs: usize,
+        ) {
+            let other = OrdinaryRouteDevice {
+                priority: device.priority + 1,
+                ..device
+            };
+            let net = "198.18.6.11/32".parse().unwrap();
+            for _ in 0..pairs {
+                writer.change_route(other, net, true).unwrap();
+                writer.change_route(other, net, false).unwrap();
+            }
+        }
+
+        fn create_owned_route(
+            changes: &mut RouteChanges,
+            writer: &mut RoutingSocket,
+            device: OrdinaryRouteDevice<'_>,
+            net: IpNet,
+        ) {
+            changes.begin_add(writer, device, net).unwrap();
+            changes.confirm(&[net]).unwrap();
+        }
+
+        const LIVE_TEST_ROUTE: &str = "10.207.0.2/32";
+        const FOREIGN_TEST_ROUTE: &str = "198.18.6.10/32";
+
+        fn live_route_fixture() -> (tempfile::TempDir, OrdinaryRouteDevice<'static>, [Peer; 1]) {
+            let device = test_device();
+            ip(&["link", "add", "route-lan", "type", "dummy"]);
+            ip(&["link", "set", "route-lan", "up"]);
+            ip(&["addr", "add", "198.18.5.1/24", "dev", "route-lan"]);
+            ip(&["route", "add", FOREIGN_TEST_ROUTE, "dev", "route-lan"]);
+            let peers = [Peer {
+                endpoint: Some("198.18.5.2:49218".parse().unwrap()),
+                allowed_ips: vec![LIVE_TEST_ROUTE.parse().unwrap()],
+                ..Peer::default()
+            }];
+            (tempfile::tempdir().unwrap(), device, peers)
+        }
+
+        fn exclude_live_test_route() -> DesktopTunnelOptions {
+            DesktopTunnelOptions {
+                policy_hash: Some("route-watch-test-exclusion".into()),
+                excluded_ipv4_cidrs: vec![LIVE_TEST_ROUTE.into()],
+                ..Default::default()
+            }
+        }
+
+        #[test]
+        #[ignore = "requires Linux with ip, CAP_SYS_ADMIN and CAP_NET_ADMIN for a fresh network namespace"]
+        fn failed_initial_narrow_retains_restore_across_route_backlog() {
+            let (root, device, peers) = live_route_fixture();
+            let mut routes = LinuxOrdinaryRoutes::new(root.path()).unwrap();
+            let normal = DesktopTunnelOptions::default();
+            routes.apply(device, &peers, &normal, || Ok(())).unwrap();
+            routes.enlarge_test_route_queue();
+            let mut attempted = false;
+            assert!(routes
+                .refresh(
+                    device,
+                    &peers,
+                    &exclude_live_test_route(),
+                    || Ok(()),
+                    |stage| {
+                        if matches!(stage, OrdinaryRouteFilter::ConfirmPeers) {
+                            return Ok(());
+                        }
+                        assert!(matches!(stage, OrdinaryRouteFilter::Narrow(_)));
+                        if !attempted {
+                            attempted = true;
+                            unrelated_route_changes(&mut RoutingSocket::new()?, device, 384);
+                            return Err(ServiceError::Backend("lost_narrow_readback".into()));
+                        }
+                        Ok(())
+                    }
+                )
+                .is_err());
+            let route = || ip(&["route", "show", "exact", LIVE_TEST_ROUTE]);
+            let original = route();
+            assert!(original.contains(device.name));
+            assert!(
+                routes.rollback_pending(),
+                "Arm must be fenced until filter restoration"
+            );
+            for _ in 0..4 {
+                routes.poll_changes();
+            }
+            let mut restored = false;
+            routes
+                .refresh(
+                    device,
+                    &peers,
+                    &normal,
+                    || Ok(()),
+                    |stage| {
+                        if matches!(stage, OrdinaryRouteFilter::Restore) {
+                            restored = true;
+                        }
+                        if matches!(stage, OrdinaryRouteFilter::Apply(_)) {
+                            assert!(restored, "restore must precede applying this request");
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(route(), original);
+            assert!(!routes.rollback_pending());
+        }
+
+        #[test]
+        #[ignore = "requires Linux with ip and CAP_SYS_ADMIN for a fresh network namespace"]
+        fn live_split_refuses_ack_if_retired_route_is_recreated_at_filter_apply() {
+            let (root, device, peers) = live_route_fixture();
+            let mut routes = LinuxOrdinaryRoutes::new(root.path()).unwrap();
+            routes
+                .apply(device, &peers, &DesktopTunnelOptions::default(), || Ok(()))
+                .unwrap();
+            let read = || ip(&["route", "show", "exact", LIVE_TEST_ROUTE]);
+            let original = read();
+            assert!(original.contains(device.name));
+            let mut recreated = false;
+            let result = routes.refresh(
+                device,
+                &peers,
+                &exclude_live_test_route(),
+                || Ok(()),
+                |stage| {
+                    if matches!(stage, OrdinaryRouteFilter::Apply(_)) {
+                        assert!(read().is_empty());
+                        RoutingSocket::new()?.change_route(
+                            device,
+                            LIVE_TEST_ROUTE.parse().unwrap(),
+                            true,
+                        )?;
+                        recreated = true;
+                    }
+                    Ok(())
+                },
+            );
+            assert!(recreated);
+            assert!(result.is_err(), "foreign route cannot acknowledge removal");
+            assert_eq!(read(), original);
+            assert!(routes
+                .refresh(
+                    device,
+                    &peers,
+                    &DesktopTunnelOptions::default(),
+                    || Ok(()),
+                    |_| Ok(())
+                )
+                .is_err());
+            assert_eq!(
+                read(),
+                original,
+                "a retry cannot adopt the matching foreign route"
+            );
+        }
+
+        #[test]
+        #[ignore = "requires Linux with ip and CAP_SYS_ADMIN for a fresh network namespace"]
+        fn live_split_final_drain_refuses_a_recreated_retired_route() {
+            use std::cell::Cell;
+
+            let (root, device, peers) = live_route_fixture();
+            let mut routes = LinuxOrdinaryRoutes::new(root.path()).unwrap();
+            let normal = DesktopTunnelOptions::default();
+            routes.apply(device, &peers, &normal, || Ok(())).unwrap();
+            let read = || ip(&["route", "show", "exact", LIVE_TEST_ROUTE]);
+            let original = read();
+            assert!(original.contains(device.name));
+            let applied = Cell::new(false);
+            let mut recreated = false;
+            let result = routes.refresh(
+                device,
+                &peers,
+                &exclude_live_test_route(),
+                || {
+                    // This proof runs after the final FIB snapshot. The add
+                    // ACK precedes the last witness drain on a separate socket.
+                    if applied.replace(false) {
+                        assert!(read().is_empty());
+                        RoutingSocket::new()?.change_route(
+                            device,
+                            LIVE_TEST_ROUTE.parse().unwrap(),
+                            true,
+                        )?;
+                        recreated = true;
+                    }
+                    Ok(())
+                },
+                |stage| {
+                    if matches!(stage, OrdinaryRouteFilter::Apply(_)) {
+                        applied.set(true);
+                    }
+                    Ok(())
+                },
+            );
+            assert!(recreated);
+            assert!(
+                result.is_err(),
+                "late foreign recreation cannot acknowledge removal"
+            );
+            assert_eq!(read(), original);
+            assert!(routes
+                .refresh(device, &peers, &normal, || Ok(()), |_| Ok(()))
+                .is_err());
+            assert_eq!(read(), original);
+        }
+
+        #[test]
+        #[ignore = "requires Linux with ip and CAP_SYS_ADMIN for a fresh network namespace"]
+        fn live_split_restore_retains_receipt_if_removed_target_is_recreated() {
+            use std::cell::Cell;
+
+            let (root, device, peers) = live_route_fixture();
+            let mut routes = LinuxOrdinaryRoutes::new(root.path()).unwrap();
+            let excluded = exclude_live_test_route();
+            let normal = DesktopTunnelOptions::default();
+            routes.apply(device, &peers, &excluded, || Ok(())).unwrap();
+            let read = || ip(&["route", "show", "exact", LIVE_TEST_ROUTE]);
+            let restore_applied = Cell::new(false);
+            let recreated = Cell::new(false);
+            let narrow_after_add = Cell::new(false);
+            let result = routes.refresh(
+                device,
+                &peers,
+                &normal,
+                || {
+                    // This proof runs after the final FIB snapshot. The add
+                    // ACK precedes the final witness drain on a separate socket.
+                    if restore_applied.replace(false) {
+                        assert!(read().is_empty());
+                        RoutingSocket::new()?.change_route(
+                            device,
+                            LIVE_TEST_ROUTE.parse().unwrap(),
+                            true,
+                        )?;
+                        recreated.set(true);
+                    }
+                    Ok(())
+                },
+                |stage| match stage {
+                    OrdinaryRouteFilter::Apply(_) => {
+                        assert!(read().contains(device.name));
+                        Err(ServiceError::Backend("lost_apply_receipt".into()))
+                    }
+                    OrdinaryRouteFilter::Restore => {
+                        assert!(read().is_empty());
+                        restore_applied.set(true);
+                        Ok(())
+                    }
+                    OrdinaryRouteFilter::Narrow(_) => {
+                        if recreated.get() {
+                            narrow_after_add.set(true);
+                        }
+                        Ok(())
+                    }
+                    OrdinaryRouteFilter::ConfirmPeers => Ok(()),
+                },
+            );
+            assert!(result.is_err());
+            assert!(routes.rollback_pending());
+            assert!(recreated.get());
+            assert!(narrow_after_add.get());
+            let foreign = read();
+            assert!(foreign.contains(device.name));
+            let mut peers = peers;
+            peers[0].allowed_ips.clear();
+            assert!(routes
+                .refresh(device, &peers, &excluded, || Ok(()), |_| Ok(()))
+                .is_err());
+            assert!(routes.rollback_pending());
+            assert_eq!(read(), foreign);
+        }
+
+        #[test]
+        #[ignore = "requires Linux with ip, CAP_SYS_ADMIN and CAP_NET_ADMIN for a fresh network namespace"]
+        fn live_split_recovers_after_route_write_backlog() {
+            let (root, device, peers) = live_route_fixture();
+            let mut routes = LinuxOrdinaryRoutes::new(root.path()).unwrap();
+            let excluded = exclude_live_test_route();
+            let normal = DesktopTunnelOptions::default();
+            routes.apply(device, &peers, &excluded, || Ok(())).unwrap();
+            let watch = &mut routes.live.as_mut().unwrap().changes;
+            receive_buffer(watch, libc::SO_RCVBUFFORCE, 1_048_576);
+            watch.after_add = Some(Box::new(move || {
+                unrelated_route_changes(&mut RoutingSocket::new().unwrap(), device, 512);
+            }));
+            assert!(routes
+                .refresh(device, &peers, &normal, || Ok(()), |_| Ok(()))
+                .is_err());
+            let tunnel_route = || ip(&["route", "show", "exact", LIVE_TEST_ROUTE]);
+            assert!(tunnel_route().contains(device.name));
+            assert!(routes
+                .refresh(device, &peers, &excluded, || Ok(()), |_| Ok(()))
+                .is_err());
+            assert!(tunnel_route().contains(device.name));
+            for _ in 0..4 {
+                routes.poll_changes();
+            }
+            routes
+                .refresh(device, &peers, &excluded, || Ok(()), |_| Ok(()))
+                .unwrap();
+            assert!(tunnel_route().is_empty());
+
+            routes
+                .refresh(device, &peers, &normal, || Ok(()), |_| Ok(()))
+                .unwrap();
+            let original_route = tunnel_route();
+            assert!(routes
+                .refresh(
+                    device,
+                    &peers,
+                    &excluded,
+                    || Ok(()),
+                    |stage| {
+                        if matches!(stage, OrdinaryRouteFilter::Apply(_)) {
+                            unrelated_route_changes(&mut RoutingSocket::new()?, device, 384);
+                        }
+                        Ok(())
+                    }
+                )
+                .is_err());
+            assert!(tunnel_route().is_empty());
+            ip(&["addr", "add", "10.207.0.1/24", "dev", "route-lan"]);
+            let endpoint_egress = || ip(&["route", "get", "10.207.0.2"]);
+            let expected_egress = endpoint_egress();
+            assert!(expected_egress.contains("dev route-lan"));
+            for _ in 0..4 {
+                routes.poll_changes();
+            }
+            let mut roaming = peers.clone();
+            roaming[0].endpoint = Some("10.207.0.2:49218".parse().unwrap());
+            assert!(routes
+                .refresh(device, &roaming, &normal, || Ok(()), |_| Ok(()))
+                .is_err());
+            assert!(tunnel_route().is_empty());
+            assert_eq!(endpoint_egress(), expected_egress);
+            routes
+                .refresh(device, &peers, &normal, || Ok(()), |_| Ok(()))
+                .unwrap();
+            assert_eq!(tunnel_route(), original_route);
+            LinuxOrdinaryRoutes::delete_link(device.index).unwrap();
+            routes.cleanup().unwrap();
+            assert!(ip(&["route", "show", "exact", FOREIGN_TEST_ROUTE]).contains("route-lan"));
+        }
+
+        fn post_add_backlog_keeps_unproven_route(replace: bool) {
+            let (root, device, peers) = live_route_fixture();
+            let mut routes = LinuxOrdinaryRoutes::new(root.path()).unwrap();
+            let excluded = exclude_live_test_route();
+            routes.apply(device, &peers, &excluded, || Ok(())).unwrap();
+            let watch = &mut routes.live.as_mut().unwrap().changes;
+            if replace {
+                receive_buffer(watch, libc::SO_RCVBUFFORCE, 1_048_576);
+            } else {
+                receive_buffer(watch, libc::SO_RCVBUF, 4096);
+            }
+            watch.after_add = Some(Box::new(move || {
+                let mut other_writer = RoutingSocket::new().unwrap();
+                unrelated_route_changes(&mut other_writer, device, 384);
+                if replace {
+                    let net = LIVE_TEST_ROUTE.parse().unwrap();
+                    other_writer.change_route(device, net, false).unwrap();
+                    other_writer.change_route(device, net, true).unwrap();
+                }
+            }));
+            let tunnel_route = || ip(&["route", "show", "exact", LIVE_TEST_ROUTE]);
+            fn check_filter(stage: OrdinaryRouteFilter<'_>) -> Result<(), ServiceError> {
+                assert!(!matches!(stage, OrdinaryRouteFilter::Restore));
+                Ok(())
+            }
+            assert!(routes
+                .refresh(
+                    device,
+                    &peers,
+                    &DesktopTunnelOptions::default(),
+                    || Ok(()),
+                    check_filter
+                )
+                .is_err());
+            let unproven = tunnel_route();
+            assert!(unproven.contains(device.name));
+            for _ in 0..4 {
+                routes.poll_changes();
+            }
+            assert!(routes
+                .refresh(device, &peers, &excluded, || Ok(()), check_filter)
+                .is_err());
+            assert_eq!(tunnel_route(), unproven);
+        }
+
+        #[test]
+        #[ignore = "requires Linux with ip, CAP_SYS_ADMIN and CAP_NET_ADMIN for a fresh network namespace"]
+        fn live_split_keeps_foreign_replacement_after_route_write_backlog() {
+            post_add_backlog_keeps_unproven_route(true);
+        }
+
+        #[test]
+        #[ignore = "requires Linux with ip and CAP_SYS_ADMIN for a fresh network namespace"]
+        fn live_split_keeps_unproven_route_after_post_write_notice_loss() {
+            post_add_backlog_keeps_unproven_route(false);
+        }
+
+        #[test]
+        #[ignore = "requires Linux with ip, CAP_SYS_ADMIN and CAP_NET_ADMIN for a fresh network namespace"]
+        fn drain_budget_preserves_witnesses_but_defers_deletion_until_queue_is_empty() {
+            let device = test_device();
+            let net = "198.18.6.10/32".parse().unwrap();
+            let mut writer = RoutingSocket::new().unwrap();
+            let mut changes = RouteChanges::new(device.priority).unwrap();
+            receive_buffer(&changes, libc::SO_RCVBUFFORCE, 1_048_576);
+            create_owned_route(&mut changes, &mut writer, device, net);
+
+            unrelated_route_changes(&mut writer, device, 128);
+            changes.confirm(&[net]).unwrap();
+            unrelated_route_changes(&mut writer, device, 129);
+            assert!(changes.before_delete(net).is_err());
+            changes.confirm(&[net]).unwrap();
+
+            unrelated_route_changes(&mut writer, device, 128);
+            writer.change_route(device, net, false).unwrap();
+            writer.change_route(device, net, true).unwrap();
+            assert!(changes.before_delete(net).is_err());
+            assert!(changes.before_delete(net).is_err());
+            assert!(ip(&["route", "show", "exact", "198.18.6.10/32"]).contains(device.name));
+        }
+
+        #[test]
+        #[ignore = "requires Linux with ip and CAP_SYS_ADMIN for a fresh network namespace"]
+        fn receive_overflow_invalidates_existing_route_witnesses() {
+            let device = test_device();
+            let net = "198.18.6.10/32".parse().unwrap();
+            let mut writer = RoutingSocket::new().unwrap();
+            let mut changes = RouteChanges::new(device.priority).unwrap();
+            create_owned_route(&mut changes, &mut writer, device, net);
+            receive_buffer(&changes, libc::SO_RCVBUF, 4096);
+
+            unrelated_route_changes(&mut writer, device, 128);
+            assert!(changes.confirm(&[]).is_err());
+            assert!(changes.before_delete(net).is_err());
+            assert!(ip(&["route", "show", "exact", "198.18.6.10/32"]).contains(device.name));
+        }
+
+        #[test]
+        #[ignore = "requires Linux with ip and CAP_SYS_ADMIN for a fresh network namespace"]
+        fn ipv6_route_changes_ignore_retired_destinations_and_fence_replacements() {
+            let device = test_device();
+            let destinations = [
+                "2001:db8:4::1/128",
+                "2001:db8:4::2/128",
+                "2001:db8:4::3/128",
+            ];
+            let routes = destinations.map(|destination| destination.parse().unwrap());
+            let mut socket = RoutingSocket::new().unwrap();
+            let mut changed = RouteChanges::new(device.priority).unwrap();
+            for destination in routes {
+                create_owned_route(&mut changed, &mut socket, device, destination);
+            }
+            for &destination in &routes[..2] {
+                changed.before_delete(destination).unwrap();
+                socket.change_route(device, destination, false).unwrap();
+            }
+            ip(&[
+                "-6",
+                "route",
+                "replace",
+                destinations[2],
+                "dev",
+                "route-proof",
+                "proto",
+                "static",
+                "metric",
+                "40001",
+                "mtu",
+                "1300",
+            ]);
+            assert!(changed.before_delete(routes[2]).is_err());
+            assert!(ip(&["-6", "route", "show", "exact", destinations[2]]).contains("mtu 1300"));
+        }
+
+        #[test]
+        #[ignore = "requires Linux with ip and CAP_SYS_ADMIN for a fresh network namespace"]
+        fn ipv4_route_delete_checks_the_mtu_in_the_kernel() {
+            let device = test_device();
+            let destination = "198.18.6.10/32";
+            let net = destination.parse().unwrap();
+            let mut socket = RoutingSocket::new().unwrap();
+            socket.change_route(device, net, true).unwrap();
+            socket.change_route(device, net, false).unwrap();
+            ip(&[
+                "-4",
+                "route",
+                "add",
+                destination,
+                "dev",
+                "route-proof",
+                "proto",
+                "static",
+                "metric",
+                "40001",
+                "mtu",
+                "1200",
+            ]);
+            assert!(socket.change_route(device, net, false).is_err());
+            assert!(ip(&["-4", "route", "show", "exact", destination]).contains("mtu 1200"));
         }
     }
 }
@@ -913,7 +2206,7 @@ mod tests {
             &holes,
             &main,
             "nlm-wg0",
-            &HashSet::from(["eth0".into()]),
+            &HashMap::from([("eth0".into(), 5)]),
         )
         .unwrap();
         let tunneled = |s: &str| {
@@ -939,7 +2232,7 @@ mod tests {
             &[],
             &main,
             "nlm-awg0",
-            &HashSet::new()
+            &HashMap::new()
         )
         .is_err());
     }
@@ -956,7 +2249,7 @@ mod tests {
             &["10.2.0.19/32".parse().unwrap()],
             &main,
             "nlm-wg0",
-            &HashSet::new()
+            &HashMap::new()
         )
         .is_err());
     }
@@ -975,11 +2268,22 @@ mod tests {
                 &[],
                 &main,
                 "nlm-wg0",
-                &HashSet::from(["eth0".into()])
+                &HashMap::from([("eth0".into(), 5)])
             )
             .unwrap(),
             allowed
         );
+    }
+
+    #[test]
+    fn ordinary_lan_scope_excludes_foreign_static_on_link_routes() {
+        let main = parse_main_routes(
+            r#"[{"dst":"192.168.1.0/24","dev":"eth0","protocol":"kernel","scope":"link"},{"dst":"198.18.0.0/15","dev":"eth0","protocol":"static","scope":"link"}]"#,
+            RouteFamily::Ipv4,
+        )
+        .unwrap();
+        assert!(main[0].connected);
+        assert!(!main[1].connected);
     }
 
     #[test]
@@ -1002,6 +2306,8 @@ mod tests {
             ip,
             state_path: dir.path().join("state"),
             state: Some(state),
+            #[cfg(target_os = "linux")]
+            live: None,
         };
         assert!(manager.cleanup().is_err());
         assert!(!fs::read_to_string(calls).unwrap().contains("route del"));

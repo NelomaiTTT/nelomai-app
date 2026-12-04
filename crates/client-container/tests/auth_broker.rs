@@ -1097,6 +1097,92 @@ async fn fresh_owner_retries_pending_logout_with_same_proof_and_no_issuance() {
 }
 
 #[tokio::test]
+async fn desktop_logout_finishes_locally_while_panel_is_stalled() {
+    struct DesktopStop;
+    #[async_trait]
+    impl LocalAuthStop for DesktopStop {
+        fn completes_logout_locally(&self) -> bool {
+            true
+        }
+        async fn stop_local(&self) -> Result<(), BrokerError> {
+            Ok(())
+        }
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = ClientApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let (mut connection, _) = listener.accept().await.unwrap();
+        request_tx
+            .send(read_logout_request(&mut connection).await)
+            .unwrap();
+        reply_rx.await.unwrap();
+        let body = r#"{"code":"already_inactive"}"#;
+        connection
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(), body
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    let store = auth_store();
+    let broker = AuthBroker::new(api, store.clone(), Arc::new(DesktopStop)).unwrap();
+    let original = store.load().unwrap().unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), broker.logout())
+        .await
+        .expect("local logout must return while the panel is stalled")
+        .unwrap();
+    let auth = store.load().unwrap().unwrap();
+    assert_eq!(auth.logout_state, LogoutState::LoggedOut);
+    assert_eq!(auth.auth_epoch, original.auth_epoch + 1);
+    assert!(auth.access_token.is_none());
+    assert!(auth.refresh_token.is_none());
+    assert!(auth.completed_runtime_logout.is_none());
+    let pending = auth.broker.unwrap().pending_logout.unwrap();
+    assert_eq!(
+        Some(&pending.refresh_proof),
+        original.refresh_token.as_ref()
+    );
+    assert!(broker.access_token(None).await.is_err());
+    assert!(matches!(
+        broker
+            .login(
+                &login_request(),
+                &RuntimeTarget::from_identity(&identity(8))
+            )
+            .await,
+        Err(BrokerError::RecoveryRequired)
+    ));
+
+    let request = tokio::time::timeout(std::time::Duration::from_secs(2), request_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request["operation_id"], pending.operation_id);
+    assert_eq!(request["refresh_token"], pending.refresh_proof);
+    reply_tx.send(()).unwrap();
+    server.await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Some(receipt) = broker.completed_runtime_logout().await.unwrap() {
+                assert_eq!(receipt.operation_id, pending.operation_id);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("exact deferred revocation receipt must be durable");
+}
+
+#[tokio::test]
 async fn accepted_resume_commits_server_identity_and_cannot_be_replayed_over_newer_auth() {
     let state = Arc::new(Panel::default());
     let (api, server) = panel(state.clone()).await;

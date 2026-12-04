@@ -2,9 +2,31 @@
 //! adapter/pipe; its transport counters are NOT independent decrypted progress.
 
 use nelomai_client_tunnel::TunnelMetrics;
-use std::io;
+use std::{
+    io,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6},
+};
 
 pub const MAX_METRICS_BYTES: usize = 1024 * 1024;
+
+pub(crate) struct PeerMetrics {
+    pub(crate) metrics: TunnelMetrics,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    endpoint: Option<SocketAddr>,
+}
+
+impl PeerMetrics {
+    #[cfg(windows)]
+    pub(crate) fn endpoint(&self) -> Option<SocketAddr> {
+        self.endpoint
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn recovery_handshake(&self) -> Option<(SocketAddr, u64)> {
+        self.endpoint
+            .zip(self.metrics.latest_handshake_epoch_millis)
+    }
+}
 
 // Deliberately no Debug: the native configuration includes private keys.
 pub struct SecretNtConfiguration {
@@ -120,6 +142,15 @@ pub fn decode_wireguard_nt(
     started: u64,
     now: u64,
 ) -> io::Result<TunnelMetrics> {
+    decode_wireguard_nt_peer(bytes, peer, started, now).map(|observation| observation.metrics)
+}
+
+pub(crate) fn decode_wireguard_nt_peer(
+    bytes: &[u8],
+    peer: &[u8; 32],
+    started: u64,
+    now: u64,
+) -> io::Result<PeerMetrics> {
     if bytes.len() < 216 || bytes.len() > MAX_METRICS_BYTES {
         return Err(invalid());
     }
@@ -155,7 +186,34 @@ pub fn decode_wireguard_nt(
                 / 10_000,
         )
     };
-    metrics(u64_at(184), u64_at(192), handshake, started, now)
+    let endpoint = if u32_at(80) & (1 << 3) != 0 {
+        // WIREGUARD_PEER_HAS_ENDPOINT
+        // The aligned peer's SOCKADDR_INET is immediately before TxBytes.
+        let family = u16::from_le_bytes(bytes[156..158].try_into().expect("bounded family"));
+        let port = u16::from_be_bytes(bytes[158..160].try_into().expect("bounded port"));
+        match family {
+            2 => Some(SocketAddr::new(
+                Ipv4Addr::new(bytes[160], bytes[161], bytes[162], bytes[163]).into(),
+                port,
+            )), // AF_INET
+            23 => Some(SocketAddr::V6(SocketAddrV6::new(
+                // AF_INET6
+                Ipv6Addr::from(
+                    <[u8; 16]>::try_from(&bytes[164..180]).expect("bounded IPv6 address"),
+                ),
+                port,
+                u32_at(160),
+                u32_at(180),
+            ))),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok(PeerMetrics {
+        metrics: metrics(u64_at(184), u64_at(192), handshake, started, now)?,
+        endpoint,
+    })
 }
 
 /// UAPI get response from the exact owned AmneziaWG pipe. Only a complete single
@@ -166,6 +224,15 @@ pub fn decode_awg_uapi(
     started: u64,
     now: u64,
 ) -> io::Result<TunnelMetrics> {
+    decode_awg_uapi_peer(bytes, peer, started, now).map(|observation| observation.metrics)
+}
+
+pub(crate) fn decode_awg_uapi_peer(
+    bytes: &[u8],
+    peer: &[u8; 32],
+    started: u64,
+    now: u64,
+) -> io::Result<PeerMetrics> {
     if bytes.len() > MAX_METRICS_BYTES {
         return Err(invalid());
     }
@@ -174,6 +241,8 @@ pub fn decode_awg_uapi(
         .strip_suffix("errno=0\n\n")
         .ok_or_else(invalid)?;
     let (mut found, mut tx, mut rx, mut sec, mut ns) = (false, None, None, None, None);
+    let mut endpoint_seen = false;
+    let mut endpoint = None;
     for line in body.lines() {
         let (key, value) = line.split_once('=').ok_or_else(invalid)?;
         if key.is_empty()
@@ -203,6 +272,14 @@ pub fn decode_awg_uapi(
                 }
                 found = true;
             }
+            "endpoint" => {
+                endpoint = if found && !endpoint_seen {
+                    value.parse().ok()
+                } else {
+                    None
+                };
+                endpoint_seen = true;
+            }
             "tx_bytes" | "rx_bytes" | "last_handshake_time_sec" | "last_handshake_time_nsec" => {
                 if !found || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(invalid());
@@ -219,7 +296,7 @@ pub fn decode_awg_uapi(
                 }
             }
             "errno" => return Err(invalid()),
-            _ => {} // Native keys/endpoint/AllowedIPs/AWG fields are not telemetry.
+            _ => {} // Native keys, AllowedIPs and AWG options are not telemetry.
         }
     }
     if !found {
@@ -239,13 +316,14 @@ pub fn decode_awg_uapi(
                 .ok_or_else(invalid)?,
         )
     };
-    metrics(
+    let metrics = metrics(
         tx.ok_or_else(invalid)?,
         rx.ok_or_else(invalid)?,
         handshake,
         started,
         now,
-    )
+    )?;
+    Ok(PeerMetrics { metrics, endpoint })
 }
 
 #[cfg(test)]
@@ -281,6 +359,37 @@ mod tests {
         assert_eq!(
             metrics.latest_handshake_epoch_millis,
             Some(1_700_000_000_123)
+        );
+    }
+
+    #[test]
+    fn wireguard_nt_reports_the_exact_roaming_socket_without_changing_metrics() {
+        let mut bytes = nt(116444736000000000 + 2500 * 10_000);
+        bytes[80..84].copy_from_slice(&9u32.to_le_bytes());
+        bytes[156..158].copy_from_slice(&2u16.to_le_bytes());
+        bytes[158..160].copy_from_slice(&51820u16.to_be_bytes());
+        bytes[160..164].copy_from_slice(&[192, 0, 2, 43]);
+        let peer = decode_wireguard_nt_peer(&bytes, &PEER, 2000, 3000).unwrap();
+        assert_eq!(
+            peer.recovery_handshake(),
+            Some(("192.0.2.43:51820".parse().unwrap(), 2500))
+        );
+        bytes[156..158].copy_from_slice(&23u16.to_le_bytes());
+        bytes[160..164].copy_from_slice(&0u32.to_be_bytes());
+        bytes[164..180].copy_from_slice(&"fe80::43".parse::<Ipv6Addr>().unwrap().octets());
+        bytes[180..184].copy_from_slice(&17u32.to_le_bytes());
+        let peer = decode_wireguard_nt_peer(&bytes, &PEER, 2000, 3000).unwrap();
+        assert_eq!(
+            peer.recovery_handshake(),
+            Some(("[fe80::43%17]:51820".parse().unwrap(), 2500))
+        );
+        bytes[80..84].copy_from_slice(&1u32.to_le_bytes());
+        let peer = decode_wireguard_nt_peer(&bytes, &PEER, 2000, 3000).unwrap();
+        assert_eq!(peer.recovery_handshake(), None);
+        assert_eq!(peer.metrics.latest_handshake_epoch_millis, Some(2500));
+        assert_eq!(
+            (peer.metrics.sent_bytes, peer.metrics.received_bytes),
+            (1234, 5678)
         );
     }
     #[test]
@@ -331,6 +440,32 @@ mod tests {
             format!("{text}rx_bytes=9999\n"),
         ] {
             assert!(decode_awg_uapi(malformed.as_bytes(), &PEER, 0, u64::MAX).is_err());
+        }
+    }
+
+    #[test]
+    fn awg_socket_evidence_is_optional_and_rejects_ambiguous_endpoint_fields() {
+        let basic = uapi("2", "500000000");
+        let peer = basic.replace(
+            "last_handshake_time_sec",
+            "endpoint=[2001:db8::43]:51821\nlast_handshake_time_sec",
+        );
+        let observed = decode_awg_uapi_peer(peer.as_bytes(), &PEER, 2000, 3000).unwrap();
+        assert_eq!(
+            observed.recovery_handshake(),
+            Some(("[2001:db8::43]:51821".parse().unwrap(), 2500))
+        );
+        for text in [
+            basic,
+            peer.replace("[2001:db8::43]:51821", "unresolved.example:51821"),
+            peer.replace("errno=0", "endpoint=192.0.2.43:51820\nerrno=0"),
+        ] {
+            let observed = decode_awg_uapi_peer(text.as_bytes(), &PEER, 2000, 3000).unwrap();
+            assert_eq!(observed.recovery_handshake(), None);
+            assert_eq!(
+                observed.metrics,
+                decode_awg_uapi(text.as_bytes(), &PEER, 2000, 3000).unwrap()
+            );
         }
     }
     #[test]

@@ -3,6 +3,7 @@ import ts from "typescript";
 import { parse } from "svelte/compiler";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StartupRetry } from "./startup-retry";
+import { RuntimeStatusRefresher } from "./runtime-status-refresher";
 import { beginConnectionStop, beginRuntimeStateSync, initialConnectionActionState,
   initialRuntimeStateSync, isCurrentConnectionAction } from "./connection-action";
 import { clearOwnedConnectionIntentNotice } from "./connection-intent-notice";
@@ -66,7 +67,11 @@ const installedUpdate: UpdateStatus = { protocol: 2, supported: true, automatic:
 
 function fixture(bootstrap: () => Promise<unknown>) {
   const context: Record<string, any> = {
-    navigator: {userAgent: "Android"}, busy: false, bootstrap: null, runtimeChannelClosed: false, runtimeSelectionBusy: false,
+    pageBusy: false,
+    get busy() { return this.pageBusy || this.connectionActionState.startBusy || this.connectionActionState.cancelBusy; },
+    set busy(value: boolean) { this.pageBusy = value; },
+    navigator: {userAgent: "Android"}, bootstrap: null, runtimeChannelClosed: false, runtimeSelectionBusy: false,
+    connectionObservationRevision: 0,
     connectionActionState: initialConnectionActionState(), startupRetry: new StartupRetry(),
     runtimeStateUnavailable: false, runtimeStateSync: initialRuntimeStateSync(), beginRuntimeStateSync, initialRuntimeStateSync,
     clearOwnedConnectionIntentNotice,
@@ -75,20 +80,20 @@ function fixture(bootstrap: () => Promise<unknown>) {
     phase: "server_unavailable", pinnedStray: null, selectedLayer: "tic", ticConnectionMode: "personal",
     routeMode: "via_tak", connection: null, connectionIntentStatus: "none", nextRetryAtUnix: null,
     connectionMetrics: null, reserveState: null, runtimeWarning: null, splitTunnelOpen: false,
-    ownedConnectionIntentNotice: null, runtimeStatus: null,
+    ownedConnectionIntentNotice: null, runtimeStatus: null, killSwitch: null,
     desktopActiveSlot: null, desktopTunnelBackend: null, logoutRecoveryRequired: false,
     readDesktopActiveSlot: () => null, splitTunnelRequestId: 0, splitTunnelBusy: false,
     updateUiVisible: true, updateBusy: false, updateTimer: null, lastRecordedUpdateState: null,
     canConfirmUpdate, updatePrompt, updateDiagnosticStage, updateRefreshDiagnosticStage, updateStatusNeedsPolling,
     phaseLabels: { server_unavailable: "Сервер недоступен", error: "Ошибка" },
-    window: { setTimeout, clearTimeout }, commandCode, commandMessage, isCurrentConnectionAction,
+    window: { setTimeout, clearTimeout, confirm: () => true }, commandCode, commandMessage, isCurrentConnectionAction,
     viewForAppState, loadSplitTunnel: async () => {}, refreshProbes: async () => {},
     refreshUpdateOffer: async () => {}, refreshNotifications: () => {}, refreshRuntimeStatus: async () => {},
-    scheduleRuntimeStatusRefresh: () => {}, runtimeStatusRefresher: { commit: () => {} },
+    scheduleRuntimeStatusRefresh: () => {}, runtimeStatusRefresher: new RuntimeStatusRefresher(),
     nativeClient: { bootstrap, state: async () => ({ phase: "ready", connection: null, warning: null,
       metrics: null, reserveState: null, connectionIntentStatus: "none", nextRetryAtUnix: null,
       localStopPendingCleanup: false }),
-      recordStartupStage: () => {}, runtimeSelect: async () => ({}), restartRuntime: async () => {},
+      recordStartupStage: () => {}, runtimeSelect: async () => ({ selectedSlot: "stable", pendingSlot: "stable" }), restartRuntime: async () => {},
       logout: async () => {},
       updateStatus: vi.fn(async () => ({ ...installedUpdate, phase: "idle", version: null, updateAvailable: false })),
       restartForUpdate: vi.fn(async () => {}) },
@@ -393,6 +398,23 @@ describe("bounded bootstrap recovery", () => {
     finish({ phase: "ready" });
     await running;
     expect(f.context.view).toBe("unavailable");
+  });
+
+  it("keeps the active runtime when the user declines temporary release", async () => {
+    let calls = 0;
+    const f = fixture(async () => { calls++; throw { code: "temporarily_unavailable" }; });
+    f.context.navigator.userAgent = "Macintosh";
+    f.context.window.confirm = vi.fn();
+    const current = { activeSlot: "latest", selectedSlot: "latest", pendingSlot: null };
+    f.context.runtimeStatus = current;
+    f.context.nativeClient.runtimeSelect = vi.fn(async () => current);
+    await f.page.restore();
+    await f.page.selectRuntime(true);
+    expect(f.context.window.confirm).not.toHaveBeenCalled();
+    expect(f.context.nativeClient.runtimeSelect).toHaveBeenCalledExactlyOnceWith(true);
+    expect(f.context.runtimeStatus).toEqual(current);
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(calls).toBeGreaterThan(1);
   });
 
   it("does not rearm or apply a late response after runtime selection", async () => {

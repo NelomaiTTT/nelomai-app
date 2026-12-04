@@ -217,7 +217,7 @@ fn load(path: &Path) -> io::Result<AppPreferences> {
     }
 }
 
-fn save(path: &Path, preferences: AppPreferences) -> io::Result<()> {
+fn save(path: &Path, preferences: impl Serialize) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent path"))?;
@@ -237,9 +237,315 @@ fn save(path: &Path, preferences: AppPreferences) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(desktop)]
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct KillSwitchPreference {
+    pub enabled: bool,
+    pub disclosed: bool,
+}
+
+#[cfg(all(desktop, windows))]
+fn save_windows_killswitch(path: &Path, preference: KillSwitchPreference) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing parent path"))?;
+    fs::create_dir_all(parent)?;
+    // The replacement must not inherit FILE_ATTRIBUTE_TEMPORARY.
+    let mut temporary = tempfile::Builder::new().make_in(parent, |candidate| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(candidate)
+    })?;
+    serde_json::to_writer(temporary.as_file_mut(), &preference).map_err(io::Error::other)?;
+    temporary.as_file_mut().flush()?;
+    temporary.as_file().sync_all()?;
+    let mut temporary_path = temporary.into_temp_path();
+    nelomai_contracts::dispatcher::atomic_replace(&temporary_path, path)?;
+    temporary_path.disable_cleanup(true);
+    Ok(())
+}
+
+#[cfg(desktop)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum KillSwitchCommit {
+    Superseded,
+    Durable,
+    VisibleOnly,
+}
+
+#[cfg(desktop)]
+pub(crate) struct KillSwitchStore {
+    path: PathBuf,
+    value: Mutex<KillSwitchStoreState>,
+    pub operation: tokio::sync::Mutex<()>,
+}
+
+#[cfg(desktop)]
+struct KillSwitchStoreState {
+    preference: KillSwitchPreference,
+    stop_revision: u64,
+}
+
+#[cfg(desktop)]
+impl KillSwitchStore {
+    pub fn open(path: PathBuf) -> io::Result<Self> {
+        let value = match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() <= 4096 => {
+                serde_json::from_slice(&fs::read(&path)?).map_err(io::Error::other)?
+            }
+            Ok(_) => return Err(io::Error::other("invalid killswitch preferences")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                KillSwitchPreference::default()
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            path,
+            value: Mutex::new(KillSwitchStoreState {
+                preference: value,
+                stop_revision: 0,
+            }),
+            operation: tokio::sync::Mutex::new(()),
+        })
+    }
+
+    pub fn get(&self) -> KillSwitchPreference {
+        self.value
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .preference
+    }
+
+    pub fn stop_revision(&self) -> u64 {
+        self.value
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stop_revision
+    }
+
+    pub fn note_user_stop(&self) {
+        // Stop waits only for a durable commit already in progress, never for
+        // the async operation that is still checking or modifying the tunnel.
+        let mut current = self
+            .value
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        current.stop_revision = current.stop_revision.wrapping_add(1);
+    }
+
+    pub fn set_if_current(
+        &self,
+        stop_revision: u64,
+        preference: KillSwitchPreference,
+        publish: impl FnOnce(bool),
+    ) -> io::Result<KillSwitchCommit> {
+        #[cfg(not(windows))]
+        let write_preference = save;
+        #[cfg(windows)]
+        let write_preference = save_windows_killswitch;
+        self.set_if_current_with_io(
+            stop_revision,
+            preference,
+            publish,
+            write_preference,
+            |path| {
+                #[cfg(unix)]
+                fs::File::open(
+                    path.parent()
+                        .ok_or_else(|| io::Error::other("missing killswitch preference parent"))?,
+                )?
+                .sync_all()?;
+                #[cfg(not(unix))]
+                let _ = path;
+                Ok(())
+            },
+        )
+    }
+
+    fn set_if_current_with_io(
+        &self,
+        stop_revision: u64,
+        preference: KillSwitchPreference,
+        publish: impl FnOnce(bool),
+        write_preference: impl Fn(&Path, KillSwitchPreference) -> io::Result<()>,
+        sync_directory: impl Fn(&Path) -> io::Result<()>,
+    ) -> io::Result<KillSwitchCommit> {
+        let mut current = self
+            .value
+            .lock()
+            .map_err(|_| io::Error::other("killswitch preferences unavailable"))?;
+        if current.stop_revision != stop_revision {
+            return Ok(KillSwitchCommit::Superseded);
+        }
+        write_preference(&self.path, preference)?;
+        let commit = if let Err(error) = sync_directory(&self.path) {
+            // The new value is already visible after rename. Only report an
+            // uncommitted change if the previous value was put back on disk.
+            if write_preference(&self.path, current.preference).is_ok() {
+                let _ = sync_directory(&self.path);
+                return Err(error);
+            }
+            KillSwitchCommit::VisibleOnly
+        } else {
+            KillSwitchCommit::Durable
+        };
+        current.preference = preference;
+        publish(preference.enabled);
+        Ok(commit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(desktop)]
+    #[test]
+    fn killswitch_double_storage_fault_is_distinct_from_durable_commit() {
+        use std::cell::Cell;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("killswitch.json");
+        let store = KillSwitchStore::open(path.clone()).unwrap();
+        let enabled = KillSwitchPreference {
+            enabled: true,
+            disclosed: true,
+        };
+        let durable = store.set_if_current(0, enabled, |_| {}).unwrap();
+        let published = Cell::new(None);
+        let uncertain = store.set_if_current_with_io(
+            0,
+            KillSwitchPreference {
+                enabled: false,
+                ..enabled
+            },
+            |enabled| published.set(Some(enabled)),
+            |path, value| {
+                if value.enabled {
+                    Err(io::Error::other("preference rollback failed"))
+                } else {
+                    save(path, value)
+                }
+            },
+            |_| {
+                assert!(!KillSwitchStore::open(path.clone()).unwrap().get().enabled);
+                Err(io::Error::other("parent directory sync failed"))
+            },
+        );
+        assert_eq!(durable, KillSwitchCommit::Durable);
+        assert_eq!(uncertain.unwrap(), KillSwitchCommit::VisibleOnly);
+        assert_eq!(published.get(), Some(false));
+        assert!(!KillSwitchStore::open(path).unwrap().get().enabled);
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn killswitch_replacement_failure_leaves_no_temporary_file_and_does_not_publish() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("killswitch.json");
+        let store = KillSwitchStore::open(path.clone()).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        let result = store.set_if_current(
+            0,
+            KillSwitchPreference {
+                enabled: true,
+                disclosed: true,
+            },
+            |_| panic!("a failed replacement must not be published"),
+        );
+
+        assert!(result.is_err());
+        assert!(!store.get().enabled);
+        assert!(path.is_dir());
+        let entries = root
+            .path()
+            .read_dir()
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, [path]);
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn failed_directory_sync_restores_the_prior_killswitch_preference_on_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("killswitch.json");
+        let store = KillSwitchStore::open(path.clone()).unwrap();
+        let enabled = KillSwitchPreference {
+            enabled: true,
+            disclosed: true,
+        };
+        assert_eq!(
+            store.set_if_current(0, enabled, |_| {}).unwrap(),
+            KillSwitchCommit::Durable
+        );
+        let sync_calls = std::cell::Cell::new(0);
+        let result = store.set_if_current_with_io(
+            0,
+            KillSwitchPreference {
+                enabled: false,
+                ..enabled
+            },
+            |_| panic!("a restored preference must not be published"),
+            save,
+            |path| {
+                let attempt = sync_calls.get();
+                sync_calls.set(attempt + 1);
+                let visible = KillSwitchStore::open(path.to_owned()).unwrap().get();
+                if attempt == 0 {
+                    assert!(!visible.enabled, "the failure must follow the rename");
+                    Err(io::Error::other("injected directory sync failure"))
+                } else {
+                    assert!(visible.enabled);
+                    Ok(())
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert!(store.get().enabled);
+        assert!(KillSwitchStore::open(path).unwrap().get().enabled);
+        assert_eq!(sync_calls.get(), 2);
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn killswitch_preference_and_first_confirmation_survive_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("killswitch.json");
+        let store = KillSwitchStore::open(path.clone()).unwrap();
+        assert!(!store.get().enabled);
+        assert!(!store.get().disclosed);
+        store
+            .set_if_current(
+                0,
+                KillSwitchPreference {
+                    enabled: true,
+                    disclosed: true,
+                },
+                |_| {},
+            )
+            .unwrap();
+        let reopened = KillSwitchStore::open(path.clone()).unwrap();
+        assert!(reopened.get().enabled);
+        assert!(reopened.get().disclosed);
+        reopened
+            .set_if_current(
+                0,
+                KillSwitchPreference {
+                    enabled: false,
+                    disclosed: true,
+                },
+                |_| {},
+            )
+            .unwrap();
+        let saved = KillSwitchStore::open(path).unwrap().get();
+        assert!(!saved.enabled);
+        assert!(saved.disclosed);
+    }
 
     #[test]
     fn runtime_preferences_import_legacy_once_and_preserve_existing_destination() {

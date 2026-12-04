@@ -39,7 +39,7 @@ fn carrier_factory_selects_new_path_for_supported_pair() {
     // whole-case aperture must span these calls, not truncate the fourth stage.
     // Every individual call still has the production 30s watchdog; this bound
     // only terminates this fixture's OWN child and never attests cleanup.
-    let case_budget =
+    let default_case_budget =
         std::time::Duration::from_millis(crate::member_native_deadline::HARD_BUDGET_MS * 96);
     let cases = [
         "primary",
@@ -105,6 +105,14 @@ fn carrier_factory_selects_new_path_for_supported_pair() {
         // calls and a second session. This outer bound is not a native Calling
         // budget: every actual call keeps its unchanged 30s watchdog. Owned
         // files also prevent a full pipe from blocking the child before exit.
+        // Standby includes two Stop lifecycles and A→B→A. Observed timings
+        // on slower hosted runners project about 52 minutes. Leave
+        // time for the SYSTEM harness to collect results before its limit.
+        let case_budget = if case == "standby" {
+            std::time::Duration::from_secs(53 * 60)
+        } else {
+            default_case_budget
+        };
         let output_dir = tempfile::tempdir().unwrap();
         let stdout_path = output_dir.path().join("stdout");
         let stderr_path = output_dir.path().join("stderr");

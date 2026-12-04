@@ -158,6 +158,35 @@ with its owner before changing shared contracts or choosing a new abstraction.
 Exit evidence: reviewed platform design and actual platform acceptance, including
 unchanged unrelated firewall objects. Android tests cannot accept desktop behavior.
 
+### Implementation on the unified 0.5.x baseline
+
+The desktop branch starts at main `defe217`. Keep the protection lifetime
+independent of an ordinary tunnel or pair engine. In the current Unix engine,
+channel EOF requests tunnel shutdown. Exercise that path alongside explicit
+local Stop and runtime transition before attaching any firewall removal to it.
+
+- Linux starts with the local-output nftables transaction in
+  `crates/unix-service/src/backend/linux_killswitch.rs`. The current NAT owner is
+  a useful reference for scoped mutation and its write-ahead journal. Feed the
+  killswitch the protected destinations before route subtraction and the explicit
+  split exceptions only. The pair's physical policy also contains transport
+  endpoints and existing routes, which require separate treatment. The renderer
+  and nftables owner run in tests until recovery exceptions and application
+  lifecycle are wired. The owner journals the initial batch before applying it,
+  verifies the table handle and child ownership, and retries explicit local
+  teardown after a lost acknowledgement. It retains rules when dropped.
+  Live policy replacement and narrow control traffic remain open.
+  A privileged test in a fresh Linux network namespace verifies the same
+  native adapter with nftables. It covers IPv4 and IPv6, both allowed
+  interfaces, same-boot reopen, loss of both interfaces, reuse of a detached
+  interface name, repeated teardown and preservation of a foreign table.
+- Windows already has a native WFP carrier guard for a specific pair. Review its
+  base-filter and dynamic-permit lifetimes and BFE loss before reusing its
+  ownership primitives for protection that must outlive a pair.
+- macOS already has an owned PF anchor for forward NAT. That path verifies NAT
+  hooks. A killswitch must separately demonstrate filter hook placement and
+  packet behavior for existing PF states, then release only its own PF reference.
+
 ## 6. Acceptance matrix
 
 Run meaningful automated checks for each touched component, then the applicable

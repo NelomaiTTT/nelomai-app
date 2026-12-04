@@ -1,6 +1,7 @@
 //! Read-only physical egress discovery. Resolver ownership is intentionally a
 //! separate factory responsibility; this result is not a complete DNS policy.
 use super::*;
+use crate::member_network::policy::LanBypass;
 use nelomai_client_tunnel::{DesktopTunnelOptions, Ipv4RoutePlan};
 use std::collections::{HashMap, HashSet};
 
@@ -8,8 +9,16 @@ const MAIN_RULE_PRIORITY: u32 = 32766;
 
 pub struct PhysicalRoutes {
     pub exclusions: Vec<IpNet>,
+    pub split_bypasses: Vec<IpNet>,
+    pub lan_bypasses: Vec<LanBypass>,
     pub existing: Vec<IpNet>,
     pub retained_routes: Vec<RouteValue>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SplitBypasses {
+    pub explicit: Vec<IpNet>,
+    pub lan: Vec<LanBypass>,
 }
 
 impl<C: LinuxNetworkCommands> LinuxNetwork<C> {
@@ -22,9 +31,77 @@ impl<C: LinuxNetworkCommands> LinuxNetwork<C> {
         endpoints: &[IpAddr],
         owned: &[RouteValue],
     ) -> io::Result<PhysicalRoutes> {
+        if endpoints.is_empty() {
+            return Err(invalid());
+        }
+        self.resolve_routes(options, endpoints, owned, &[false, true])
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn resolve_blocked_split(
+        &mut self,
+        options: &DesktopTunnelOptions,
+    ) -> io::Result<SplitBypasses> {
+        self.resolve_blocked_split_for_families(options, &[false, true])
+    }
+
+    pub(crate) fn resolve_blocked_ipv4_split(
+        &mut self,
+        options: &DesktopTunnelOptions,
+    ) -> io::Result<SplitBypasses> {
+        self.resolve_blocked_split_for_families(options, &[false])
+    }
+
+    fn resolve_blocked_split_for_families(
+        &mut self,
+        options: &DesktopTunnelOptions,
+        families: &[bool],
+    ) -> io::Result<SplitBypasses> {
+        if !options.exclude_local_networks {
+            let plan = Ipv4RoutePlan::from_options(options).map_err(|_| invalid())?;
+            return Ok(SplitBypasses {
+                explicit: plan.excluded_networks.into_iter().map(IpNet::V4).collect(),
+                lan: Vec::new(),
+            });
+        }
+        // A missing physical route for an old peer must not prevent changing
+        // explicit split destinations. Recovery tuples remain in the guard.
+        self.resolve_routes(options, &[], &[], families)
+            .map(|routes| SplitBypasses {
+                explicit: routes.split_bypasses,
+                lan: routes.lan_bypasses,
+            })
+    }
+
+    pub(crate) fn optional_ipv6_lan(&mut self, capacity: usize) -> Vec<LanBypass> {
+        if capacity == 0 {
+            return Vec::new();
+        }
+        let options = DesktopTunnelOptions {
+            exclude_local_networks: true,
+            ..Default::default()
+        };
+        let mut bypass = self
+            .resolve_blocked_split_for_families(&options, &[true])
+            .unwrap_or_default()
+            .lan;
+        bypass.sort_unstable();
+        bypass.dedup();
+        if bypass.len() > capacity {
+            return Vec::new();
+        }
+        bypass
+    }
+
+    fn resolve_routes(
+        &mut self,
+        options: &DesktopTunnelOptions,
+        endpoints: &[IpAddr],
+        owned: &[RouteValue],
+        families: &[bool],
+    ) -> io::Result<PhysicalRoutes> {
         let plan = Ipv4RoutePlan::from_options(options).map_err(|_| invalid())?;
-        if endpoints.is_empty()
-            || endpoints.len() > 2
+        if endpoints.len() > 2
             || owned.len() > 32768
             || endpoints
                 .iter()
@@ -37,6 +114,7 @@ impl<C: LinuxNetworkCommands> LinuxNetwork<C> {
             .into_iter()
             .map(IpNet::V4)
             .collect::<Vec<_>>();
+        let split_bypasses = requested.clone();
         requested.extend(endpoints.iter().copied().map(IpNet::from));
         requested.sort();
         requested.dedup();
@@ -53,10 +131,12 @@ impl<C: LinuxNetworkCommands> LinuxNetwork<C> {
         let links = self.physical_links()?;
         let mut result = PhysicalRoutes {
             exclusions: requested.clone(),
+            split_bypasses,
+            lan_bypasses: Vec::new(),
             existing: vec![],
             retained_routes: vec![],
         };
-        for ipv6 in [false, true] {
+        for &ipv6 in families {
             let needed = requested.iter().any(|n| n.addr().is_ipv6() == ipv6);
             if !needed && !plan.exclude_local_networks {
                 continue;
@@ -72,12 +152,33 @@ impl<C: LinuxNetworkCommands> LinuxNetwork<C> {
                 "main".into(),
             ])?;
             let mut physical = Vec::new();
+            let mut local = Vec::new();
             let mut foreign = Vec::new();
+            let mut assigned = None;
             for row in rows(&text)? {
                 let row = row.as_object().ok_or_else(invalid)?;
                 let name = string(row, "dev")?;
                 if let Some(index) = links.get(name) {
-                    physical.push(parse_route(row, ipv6, *index)?);
+                    let route = parse_route(row, ipv6, *index)?;
+                    if plan.exclude_local_networks && crate::forward_nat::valid_name(name) {
+                        let destination = route.destination;
+                        if kernel_lan_route(row, destination)
+                            || ipv6_ra_lan_route(row, destination)
+                                && assigned
+                                    .get_or_insert_with(|| {
+                                        self.assigned_ipv6_lans(&links).unwrap_or_default()
+                                    })
+                                    .contains(&(*index, destination))
+                        {
+                            local.push(route.clone());
+                            result.lan_bypasses.push(LanBypass {
+                                network: destination,
+                                interface: name.to_owned(),
+                                ifindex: *index,
+                            });
+                        }
+                    }
+                    physical.push(route);
                 } else {
                     let net = destination(row, ipv6)?;
                     // Only exact routes through our registered member may be
@@ -128,39 +229,85 @@ impl<C: LinuxNetworkCommands> LinuxNetwork<C> {
                     result.retained_routes.push((*best).clone());
                 }
             }
-            if plan.exclude_local_networks {
-                for route in physical.into_iter().filter(|r| {
-                    r.gateway.is_none()
-                        && r.destination.prefix_len() > 0
-                        && r.destination.prefix_len() < if ipv6 { 128 } else { 32 }
-                }) {
-                    result.exclusions.push(route.destination);
-                    // fe80:: destinations are scoped by the socket's interface.
-                    // Several interfaces legitimately carry the same prefix.
-                    if matches!(route.destination.addr(), IpAddr::V6(ip) if ip.is_unicast_link_local())
-                    {
-                        continue;
-                    }
-                    if result.retained_routes.contains(&route) {
-                        continue;
-                    }
-                    if result
-                        .retained_routes
-                        .iter()
-                        .any(|r| r.destination == route.destination)
-                    {
-                        return Err(io::Error::other("physical_lan_ambiguous"));
-                    }
-                    result.retained_routes.push(route);
+            for route in local {
+                result.exclusions.push(route.destination);
+                // fe80:: destinations are scoped by the socket's interface.
+                // Several interfaces legitimately carry the same prefix.
+                if matches!(route.destination.addr(), IpAddr::V6(ip) if ip.is_unicast_link_local())
+                {
+                    continue;
                 }
+                if result.retained_routes.contains(&route) {
+                    continue;
+                }
+                if result
+                    .retained_routes
+                    .iter()
+                    .any(|r| r.destination == route.destination)
+                {
+                    return Err(io::Error::other("physical_lan_ambiguous"));
+                }
+                result.retained_routes.push(route);
             }
         }
         result.exclusions.sort_unstable();
         result.exclusions.dedup();
+        result.lan_bypasses.sort_unstable();
+        result.lan_bypasses.dedup();
         if result.exclusions.len() > 16_384 || result.retained_routes.len() > 16_384 {
             return Err(invalid());
         }
         Ok(result)
+    }
+
+    pub(crate) fn assigned_ipv6_lans(
+        &mut self,
+        links: &HashMap<String, u32>,
+    ) -> io::Result<HashSet<(u32, IpNet)>> {
+        let text =
+            self.commands
+                .ip(&["-j".into(), "-6".into(), "address".into(), "show".into()])?;
+        let mut assigned = HashSet::new();
+        for item in rows(&text)? {
+            let row = item.as_object().ok_or_else(invalid)?;
+            let Some(&index) = links.get(string(row, "ifname")?) else {
+                continue;
+            };
+            if number(row, "ifindex")? != index || self.name(index)? != string(row, "ifname")? {
+                return Err(invalid());
+            }
+            let addresses = row
+                .get("addr_info")
+                .and_then(Value::as_array)
+                .ok_or_else(invalid)?;
+            for entry in addresses {
+                let address = entry.as_object().ok_or_else(invalid)?;
+                if address.get("family").and_then(Value::as_str) != Some("inet6")
+                    || ["tentative", "dadfailed"].iter().any(|flag| {
+                        address.get(*flag) == Some(&Value::Bool(true))
+                            || address
+                                .get("flags")
+                                .and_then(Value::as_array)
+                                .is_some_and(|flags| {
+                                    flags.iter().any(|item| item.as_str() == Some(*flag))
+                                })
+                    })
+                {
+                    continue;
+                }
+                let ip: IpAddr = string(address, "local")?.parse().map_err(|_| invalid())?;
+                let prefix = u8::try_from(number(address, "prefixlen")?).map_err(|_| invalid())?;
+                if ip.is_ipv6()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && (1..128).contains(&prefix)
+                {
+                    let net = IpNet::new(ip, prefix).map_err(|_| invalid())?.trunc();
+                    assigned.insert((index, net));
+                }
+            }
+        }
+        Ok(assigned)
     }
 
     pub(crate) fn physical_links(&mut self) -> io::Result<HashMap<String, u32>> {
@@ -256,6 +403,81 @@ impl<C: LinuxNetworkCommands> LinuxNetwork<C> {
     }
 }
 
+/// An IPv4-only lease can retain verified IPv6 LAN access. This optional
+/// evidence must not consume the deadline for the required IPv4 setup.
+#[cfg(target_os = "linux")]
+pub(crate) fn optional_ipv6_lan(capacity: usize) -> Vec<LanBypass> {
+    let Ok(commands) = NativeLinuxCommands::new() else {
+        return Vec::new();
+    };
+    let commands = commands.with_ip_budget(std::time::Duration::from_millis(250));
+    LinuxNetwork::new(commands, [])
+        .map(|mut network| network.optional_ipv6_lan(capacity))
+        .unwrap_or_default()
+}
+
+/// A cached guard exception can reopen only on the same live physical link,
+/// with both an on-link route and a currently assigned address for its prefix.
+#[cfg(target_os = "linux")]
+pub(crate) fn retain_current_ipv6_lan(lan: &mut Vec<LanBypass>) {
+    if !lan.iter().any(|proof| proof.network.addr().is_ipv6()) {
+        return;
+    }
+    let current = (|| {
+        let commands =
+            NativeLinuxCommands::new()?.with_ip_budget(std::time::Duration::from_millis(250));
+        let mut network = LinuxNetwork::new(commands, [])?;
+        let on_link = network.optional_ipv6_lan(crate::backend::linux_killswitch::MAX_PREFIXES);
+        let links = on_link
+            .iter()
+            .map(|proof| (proof.interface.clone(), proof.ifindex))
+            .collect();
+        let assigned = network.assigned_ipv6_lans(&links)?;
+        Ok::<_, io::Error>((on_link, assigned))
+    })()
+    .unwrap_or_default();
+    let (on_link, assigned) = current;
+    lan.retain(|proof| {
+        proof.network.addr().is_ipv4()
+            || on_link.binary_search(proof).is_ok()
+                && assigned.contains(&(proof.ifindex, proof.network))
+    });
+}
+
+pub(crate) fn kernel_lan_route(row: &Map<String, Value>, destination: IpNet) -> bool {
+    on_link_route(row, destination)
+        && row.get("protocol").is_some_and(|protocol| {
+            protocol.as_u64() == Some(2) || matches!(protocol.as_str(), Some("kernel" | "2"))
+        })
+        && row
+            .get("flags")
+            .is_none_or(|flags| flags.as_array().is_some_and(Vec::is_empty))
+}
+
+pub(crate) fn ipv6_ra_lan_route(row: &Map<String, Value>, destination: IpNet) -> bool {
+    destination.addr().is_ipv6()
+        && on_link_route(row, destination)
+        && row.get("protocol").is_some_and(|protocol| {
+            protocol.as_u64() == Some(9) || matches!(protocol.as_str(), Some("ra" | "9"))
+        })
+        && row.get("flags").is_none_or(|flags| {
+            flags
+                .as_array()
+                .is_some_and(|items| items.iter().all(|flag| flag == "prefix"))
+        })
+}
+
+fn on_link_route(row: &Map<String, Value>, destination: IpNet) -> bool {
+    (1..destination.max_prefix_len()).contains(&destination.prefix_len())
+        && row.get("scope").is_none_or(|scope| {
+            scope.as_u64() == Some(253) || matches!(scope.as_str(), Some("link" | "253"))
+        })
+        && row.get("type").is_none_or(|kind| kind == "unicast")
+        && ["gateway", "via", "nexthops", "nhid"]
+            .iter()
+            .all(|key| !row.contains_key(*key))
+}
+
 pub(super) fn validate_metadata(row: &Map<String, Value>, destination: IpNet) -> io::Result<()> {
     // iproute2 suppresses RTPROT_BOOT in normal table dumps, including JSON
     // numeric mode. Only this read-only physical dependency accepts omission.
@@ -307,6 +529,7 @@ fn parse_route(row: &Map<String, Value>, ipv6: bool, interface: u32) -> io::Resu
         || row
             .get("flags")
             .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+            && !ipv6_ra_lan_route(row, destination)
         || row.get("pref").is_some_and(|v| v != "medium")
         || (row.contains_key("table") && number(row, "table")? != 254)
     {

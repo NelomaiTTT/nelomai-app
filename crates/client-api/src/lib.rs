@@ -1053,6 +1053,8 @@ struct ResettableHttpClient {
     current: Arc<RwLock<HttpClient>>,
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     control: Option<Arc<control_transport::Slot>>,
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    killswitch_recovery: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ResettableHttpClient {
@@ -1061,6 +1063,8 @@ impl ResettableHttpClient {
             current: Arc::new(RwLock::new(Self::build()?)),
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             control: None,
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            killswitch_recovery: Arc::default(),
         })
     }
 
@@ -1075,7 +1079,9 @@ impl ResettableHttpClient {
             if origin.scheme() == "https" {
                 client.control = Some(Arc::new(control_transport::Slot::new(
                     origin.clone(),
-                    Arc::new(control_transport::SystemDialer),
+                    Arc::new(control_transport::SystemDialer {
+                        killswitch_recovery: client.killswitch_recovery.clone(),
+                    }),
                 )));
             }
             client
@@ -1170,6 +1176,22 @@ impl ClientApi {
             runtime_identity: None,
             scoped_access: None,
         })
+    }
+
+    pub fn set_killswitch_recovery(&self, enabled: bool) {
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        if self
+            .http
+            .killswitch_recovery
+            .swap(enabled, std::sync::atomic::Ordering::AcqRel)
+            != enabled
+        {
+            if let Some(control) = &self.http.control {
+                control.reset();
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        let _ = enabled;
     }
 
     pub fn reset_transport(&self) -> Result<(), ClientApiError> {

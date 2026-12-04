@@ -227,6 +227,18 @@ impl OrdinaryLinkStore {
         Ok(())
     }
 
+    pub(super) fn route_priority(&self, index: u32) -> Result<u32, ServiceError> {
+        self.verify(index)?;
+        let record = self.owned().ok_or(ServiceError::InvalidRequest)?;
+        // Every new link already gets a random, native-confirmed group. Use
+        // that tag as the metric of its exact ordinary data-route rows.
+        match record.identity.proof {
+            NativeProof::Kernel { group } if group != 0 => Ok(group),
+            NativeProof::Userspace(_) => record.awg_group.ok_or_else(unconfirmed),
+            _ => Err(unconfirmed()),
+        }
+    }
+
     pub(super) fn persist(&mut self) -> Result<(), ServiceError> {
         self.file.save_state(&self.phase).map_err(backend_error)
     }

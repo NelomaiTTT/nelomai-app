@@ -895,6 +895,24 @@ impl RemoteOwner {
                     .capture_stamped_login_fence(Some(&stamp))
                     .await
                     .map_err(broker_error)?;
+                if let Some(commands) = &self.commands {
+                    if timeout_at(
+                        deadline - AUTH_REPLY_MARGIN,
+                        broker.recover_desktop_logout(),
+                    )
+                    .await
+                    .map_err(|_| PrivateError::Timeout)?
+                    .map_err(broker_error)?
+                    {
+                        commands
+                            .dispatch(
+                                &self.binding.target,
+                                crate::host::HostRequestV1::RuntimeReady,
+                                deadline,
+                            )
+                            .await?;
+                    }
+                }
                 {
                     let mut logins = self.logins.lock().map_err(|_| PrivateError::Closed)?;
                     if logins.len() >= MAX_PENDING || logins.contains_key(&id) {
@@ -1093,14 +1111,16 @@ impl RemoteOwner {
                     logout.await
                 };
                 result.map_err(broker_error)?;
-                if let Some(commands) = &self.commands {
-                    commands
-                        .dispatch(
-                            &self.binding.target,
-                            crate::host::HostRequestV1::RuntimeReady,
-                            deadline,
-                        )
-                        .await?;
+                if !broker.completes_logout_locally() {
+                    if let Some(commands) = &self.commands {
+                        commands
+                            .dispatch(
+                                &self.binding.target,
+                                crate::host::HostRequestV1::RuntimeReady,
+                                deadline,
+                            )
+                            .await?;
+                    }
                 }
                 AuthResponseV1::Done
             }

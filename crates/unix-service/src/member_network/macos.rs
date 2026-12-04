@@ -1,6 +1,8 @@
+use super::policy::LanBypass;
 use ipnet::IpNet;
 use nelomai_client_tunnel::redundancy::{driver::RouteRefreshError, network::*};
 use std::{
+    collections::{HashMap, HashSet},
     io,
     net::{IpAddr, Ipv4Addr},
 };
@@ -15,10 +17,18 @@ pub enum RouteAction {
     Delete,
 }
 
+/// A lookup may find a collision that cannot be a row we installed.
+/// An unread table is an outer I/O error, never evidence of a lost receipt.
+type RouteReceipt = Result<Option<RouteValue>, NetworkPreconditionChanged>;
+
 pub trait MacNetworkCommands {
     fn run(&mut self, program: &str, args: &[String]) -> io::Result<String>;
     fn interface_name(&self, index: u32) -> io::Result<String>;
     fn interface_index(&self, name: &str) -> io::Result<u32>;
+    #[cfg(target_os = "macos")]
+    fn read_lan_routes(&mut self, _ipv4: bool) -> io::Result<Vec<LanRouteRow>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     #[cfg(not(test))]
     fn read_routes(
         &mut self,
@@ -40,6 +50,14 @@ pub trait MacNetworkCommands {
         _previous: &RouteValue,
     ) -> io::Result<()> {
         Ok(())
+    }
+
+    fn read_route_receipts(
+        &mut self,
+        ipv4: bool,
+        keys: &[(IpNet, RouteScope)],
+    ) -> io::Result<Vec<RouteReceipt>> {
+        Ok(self.read_routes(ipv4, keys)?.into_iter().map(Ok).collect())
     }
 
     // Preserve the existing command fixtures for policy and ownership tests.
@@ -138,11 +156,12 @@ impl<C: MacNetworkCommands> NetworkSystem for MacNetwork<C> {
             ResourceKey::Route(destination, scope) => {
                 let result = self
                     .commands
-                    .read_routes(destination.addr().is_ipv4(), &[(*destination, *scope)])?;
+                    .read_route_receipts(destination.addr().is_ipv4(), &[(*destination, *scope)])?;
                 Ok(result
                     .into_iter()
                     .next()
                     .ok_or_else(invalid)?
+                    .map_err(|changed| io::Error::new(io::ErrorKind::AlreadyExists, changed))?
                     .map(NetworkValue::Route))
             }
         }
@@ -177,6 +196,58 @@ impl<C: MacNetworkCommands> NetworkSystem for MacNetwork<C> {
                 _ => self.read(key),
             })
             .collect()
+    }
+
+    fn read_many_observed(
+        &mut self,
+        keys: &[ResourceKey],
+        observe: &mut dyn FnMut(&ResourceKey, Option<NetworkValue>),
+    ) -> io::Result<()> {
+        // A complete family dump is authoritative even when a later family
+        // or DNS query fails. Preserve the existing per-family native reads.
+        let mut conflict = false;
+        for ipv4 in [true, false] {
+            let mut routes = Vec::new();
+            for key in keys {
+                if let ResourceKey::Route(net, scope) = key {
+                    if !matches!(scope, RouteScope::Global | RouteScope::Member(_)) {
+                        return Err(invalid());
+                    }
+                    if net.addr().is_ipv4() == ipv4 {
+                        routes.push((*net, *scope));
+                    }
+                }
+            }
+            if routes.is_empty() {
+                continue;
+            }
+            let found = self.commands.read_route_receipts(ipv4, &routes)?;
+            if found.len() != routes.len() {
+                return Err(invalid());
+            }
+            for ((net, scope), value) in routes.into_iter().zip(found) {
+                // The installed form is absent. Consume its receipt, but
+                // never authorize a Create over the colliding foreign form.
+                conflict |= value.is_err();
+                observe(
+                    &ResourceKey::Route(net, scope),
+                    value.ok().flatten().map(NetworkValue::Route),
+                );
+            }
+        }
+        if conflict {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                NetworkPreconditionChanged,
+            ));
+        }
+        for key in keys
+            .iter()
+            .filter(|key| !matches!(key, ResourceKey::Route(..)))
+        {
+            observe(key, self.read(key)?);
+        }
+        Ok(())
     }
 
     fn compare_exchange(
@@ -288,10 +359,21 @@ impl<C: MacNetworkCommands> MacNetwork<C> {
         endpoints: &[IpAddr],
         owned: &[RouteValue],
     ) -> io::Result<super::session::NetworkPolicy> {
+        if endpoints.is_empty() {
+            return Err(invalid());
+        }
+        self.resolve_routes(options, endpoints, owned)
+    }
+
+    fn resolve_routes(
+        &mut self,
+        options: &nelomai_client_tunnel::DesktopTunnelOptions,
+        endpoints: &[IpAddr],
+        owned: &[RouteValue],
+    ) -> io::Result<super::session::NetworkPolicy> {
         let plan =
             nelomai_client_tunnel::Ipv4RoutePlan::from_options(options).map_err(|_| invalid())?;
-        if endpoints.is_empty()
-            || endpoints.len() > 2
+        if endpoints.len() > 2
             || owned.len() > 32768
             || endpoints
                 .iter()
@@ -299,11 +381,12 @@ impl<C: MacNetworkCommands> MacNetwork<C> {
         {
             return Err(invalid());
         }
-        let mut requested = plan
+        let split_bypasses = plan
             .excluded_networks
             .into_iter()
             .map(IpNet::V4)
             .collect::<Vec<_>>();
+        let mut requested = split_bypasses.clone();
         requested.extend(endpoints.iter().copied().map(IpNet::from));
         preserve_scoped_defaults(&mut requested);
         requested.sort();
@@ -318,8 +401,11 @@ impl<C: MacNetworkCommands> MacNetwork<C> {
             existing: Vec::new(),
             retained_routes: Vec::new(),
             dns_services: Vec::new(),
+            split_bypasses,
+            lan_bypasses: Vec::new(),
             metric: 0,
         };
+        let lan = AssignedLanPrefixes::read(&mut self.commands, plan.exclude_local_networks)?;
         for ipv4 in [true, false] {
             let needed = endpoints.iter().any(|ip| ip.is_ipv4() == ipv4);
             let table = self.commands.run(
@@ -427,22 +513,21 @@ impl<C: MacNetworkCommands> MacNetwork<C> {
                 }
             }
             if plan.exclude_local_networks {
-                for fields in rows.iter().filter(|f| {
-                    physical_interface(f[3]) && f[1].starts_with("link#") && !f[2].contains('I')
-                }) {
-                    let Some(destination) = table_destination(fields[0], ipv4) else {
-                        continue;
-                    };
-                    if destination.prefix_len() == 0
-                        || destination.prefix_len() == if ipv4 { 32 } else { 128 }
-                    {
+                for (destination, fields) in os_routes {
+                    if !lan.contains_route(fields[3], fields[1], fields[2], destination) {
                         continue;
                     }
                     policy.exclusions.push(destination);
+                    let interface = self.commands.interface_index(fields[3])?;
+                    policy.lan_bypasses.push(LanBypass {
+                        network: destination,
+                        interface: fields[3].to_owned(),
+                        ifindex: interface,
+                    });
                     let route = RouteValue {
                         destination,
                         scope: RouteScope::Global,
-                        interface: self.commands.interface_index(fields[3])?,
+                        interface,
                         gateway: None,
                         metric: 0,
                     };
@@ -454,6 +539,10 @@ impl<C: MacNetworkCommands> MacNetwork<C> {
         }
         policy.exclusions.sort_unstable();
         policy.exclusions.dedup();
+        policy.split_bypasses.sort_unstable();
+        policy.split_bypasses.dedup();
+        policy.lan_bypasses.sort_unstable();
+        policy.lan_bypasses.dedup();
         let services = self.commands.run(
             "/usr/sbin/networksetup",
             &["-listallnetworkservices".into()],
@@ -720,6 +809,243 @@ pub(crate) fn physical_interface(name: &str) -> bool {
     .iter()
     .any(|prefix| name.starts_with(prefix))
 }
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MacSplitBypasses {
+    pub(crate) explicit: Vec<IpNet>,
+    pub(crate) lan: Vec<LanBypass>,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn assigned_lan_bypasses(
+    commands: &mut impl MacNetworkCommands,
+) -> io::Result<Vec<LanBypass>> {
+    let assigned = AssignedLanPrefixes::read(commands, true)?;
+    let mut bypasses = Vec::new();
+    // Neither family owns routes while blocked. If a family is unavailable,
+    // it supplies no LAN exceptions. Still retain verified prefixes in the other.
+    for (ipv4, family) in [(true, "inet"), (false, "inet6")] {
+        let Ok(table) = commands.run(
+            "/usr/sbin/netstat",
+            &["-rn".into(), "-f".into(), family.into()],
+        ) else {
+            continue;
+        };
+        for line in table.lines() {
+            let mut fields = line.split_whitespace();
+            let (Some(dst), Some(gateway), Some(flags), Some(interface)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            if let Some(network) = table_destination(dst, ipv4) {
+                if assigned.contains_route(interface, gateway, flags, network) {
+                    let Ok(ifindex) = commands.interface_index(interface) else {
+                        continue;
+                    };
+                    bypasses.push(LanBypass {
+                        network,
+                        interface: interface.to_owned(),
+                        ifindex,
+                    });
+                }
+            }
+        }
+    }
+    bypasses.sort_unstable();
+    bypasses.dedup();
+    Ok(bypasses)
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, PartialEq, Eq)]
+pub struct LanRouteRow {
+    network: Option<IpNet>,
+    ifindex: u32,
+    kind: LanRouteKind,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LanRouteKind {
+    Connected,
+    Conflict { scoped: bool },
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn check_assigned_lan_routes(
+    commands: &mut impl MacNetworkCommands,
+    requested: &[LanBypass],
+) -> (Vec<LanBypass>, Vec<LanBypass>) {
+    if requested.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let Ok(assigned) = AssignedLanPrefixes::read(commands, true) else {
+        return (Vec::new(), Vec::new());
+    };
+    let eligible = requested
+        .iter()
+        .filter(|lan| assigned.contains_prefix(&lan.interface, lan.network))
+        .cloned()
+        .collect::<Vec<_>>();
+    check_lan_routes(commands, &eligible)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn check_lan_routes(
+    commands: &mut impl MacNetworkCommands,
+    requested: &[LanBypass],
+) -> (Vec<LanBypass>, Vec<LanBypass>) {
+    let mut verified = Vec::new();
+    let mut conflicts = Vec::new();
+    for ipv4 in [true, false] {
+        let candidates = requested
+            .iter()
+            .filter(|lan| lan.network.addr().is_ipv4() == ipv4);
+        if candidates.clone().next().is_none() {
+            continue;
+        }
+        let Ok(rows) = commands.read_lan_routes(ipv4) else {
+            continue;
+        };
+        for lan in candidates {
+            // An unknown gateway egress can affect any interface in this family.
+            let gateway_rows = rows.iter().filter_map(|row| match row.kind {
+                LanRouteKind::Conflict { scoped }
+                    if row.ifindex == lan.ifindex || row.ifindex == 0 =>
+                {
+                    Some((row, scoped))
+                }
+                _ => None,
+            });
+            if commands.interface_index(&lan.interface).ok() != Some(lan.ifindex)
+                || !rows.iter().any(|row| {
+                    row.network == Some(lan.network)
+                        && row.ifindex == lan.ifindex
+                        && row.kind == LanRouteKind::Connected
+                })
+                || gateway_rows
+                    .clone()
+                    .any(|(row, _)| row.network.is_none() || row.ifindex == 0)
+            {
+                continue;
+            }
+            verified.push(lan.clone());
+            let fences = gateway_rows
+                .filter_map(|(row, scoped)| {
+                    let network = row.network?;
+                    // XNU's scoped lookup can prefer a non-default scoped gateway
+                    // over an unscoped connected prefix. Its default test uses
+                    // the destination key, even for a nonzero prefix length.
+                    if lan.network.contains(&network) {
+                        Some(network)
+                    } else if scoped
+                        && (!network.addr().is_unspecified() || lan.network.addr().is_unspecified())
+                        && network.contains(&lan.network)
+                    {
+                        Some(lan.network)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            for network in IpNet::aggregate(&fences) {
+                conflicts.push(LanBypass {
+                    network,
+                    interface: lan.interface.clone(),
+                    ifindex: lan.ifindex,
+                });
+            }
+        }
+    }
+    verified.sort_unstable();
+    verified.dedup();
+    conflicts.sort_unstable();
+    conflicts.dedup();
+    (verified, conflicts)
+}
+
+#[derive(Default)]
+pub(crate) struct AssignedLanPrefixes(HashMap<String, HashSet<IpNet>>);
+
+impl AssignedLanPrefixes {
+    pub(crate) fn read(commands: &mut impl MacNetworkCommands, enabled: bool) -> io::Result<Self> {
+        let mut assigned = Self::default();
+        if !enabled {
+            return Ok(assigned);
+        }
+        let snapshot = commands.run("/sbin/ifconfig", &["-a".into()])?;
+        let mut interface = None;
+        for line in snapshot.lines() {
+            if !line.starts_with(char::is_whitespace) {
+                interface = line.split_once(": flags=").and_then(|(name, flags)| {
+                    let (_, flags) = flags.split_once('<')?;
+                    let (flags, _) = flags.split_once('>')?;
+                    (physical_interface(name) && flags.split(',').any(|flag| flag == "UP"))
+                        .then_some(name)
+                });
+            } else if let Some((name, net)) = interface.zip(assigned_prefix(line)) {
+                assigned.0.entry(name.to_owned()).or_default().insert(net);
+            }
+        }
+        Ok(assigned)
+    }
+
+    pub(crate) fn contains_route(
+        &self,
+        interface: &str,
+        gateway: &str,
+        flags: &str,
+        destination: IpNet,
+    ) -> bool {
+        // AF_LINK also describes manually configured on-link routes. Only
+        // bypass a connected prefix derived from an address on this interface.
+        connected_lan_route(gateway, flags, interface)
+            && self.contains_prefix(interface, destination)
+    }
+
+    fn contains_prefix(&self, interface: &str, destination: IpNet) -> bool {
+        self.0
+            .get(interface)
+            .is_some_and(|networks| networks.contains(&destination))
+    }
+}
+
+fn connected_lan_route(gateway: &str, flags: &str, interface: &str) -> bool {
+    (gateway.starts_with("link#") || gateway == interface)
+        && flags.contains('U')
+        && !flags.contains(['I', 'G', 'H', 'R', 'B'])
+}
+
+fn assigned_prefix(line: &str) -> Option<IpNet> {
+    let fields = line.split_whitespace().collect::<Vec<_>>();
+    let [family, address, rest @ ..] = fields.as_slice() else {
+        return None;
+    };
+    let value = |key| {
+        rest.windows(2)
+            .find(|pair| pair[0] == key)
+            .map(|pair| pair[1])
+    };
+    let net = match *family {
+        "inet" => {
+            let address = address.parse::<Ipv4Addr>().ok()?;
+            let mask = u32::from_str_radix(value("netmask")?.strip_prefix("0x")?, 16).ok()?;
+            IpNet::V4(ipnet::Ipv4Net::with_netmask(address, mask.into()).ok()?)
+        }
+        "inet6" => {
+            let address = address.split('%').next()?.parse().ok()?;
+            let prefix = value("prefixlen")?.parse().ok()?;
+            IpNet::V6(ipnet::Ipv6Net::new(address, prefix).ok()?)
+        }
+        _ => return None,
+    };
+    let prefix = net.prefix_len();
+    (prefix > 0 && prefix < net.max_prefix_len() && !net.addr().is_unspecified())
+        .then(|| net.trunc())
+}
+
 fn valid_service(service: &str) -> io::Result<()> {
     if service.is_empty() || service.len() > 256 || service.chars().any(char::is_control) {
         return Err(invalid());
@@ -737,10 +1063,11 @@ pub struct NativeMacCommands;
 #[cfg(target_os = "macos")]
 impl MacNetworkCommands for NativeMacCommands {
     fn run(&mut self, program: &str, args: &[String]) -> io::Result<String> {
-        if !matches!(
+        if !(matches!(
             program,
             "/usr/sbin/netstat" | "/sbin/route" | "/usr/sbin/networksetup"
-        ) {
+        ) || program == "/sbin/ifconfig" && args == ["-a"])
+        {
             return Err(invalid());
         }
         let output = crate::process::output_with_timeout(
@@ -759,12 +1086,24 @@ impl MacNetworkCommands for NativeMacCommands {
         routing::check_route_before(action, previous)
     }
 
+    fn read_lan_routes(&mut self, ipv4: bool) -> io::Result<Vec<LanRouteRow>> {
+        routing::read_lan_routes(ipv4)
+    }
+
     fn read_routes(
         &mut self,
         ipv4: bool,
         keys: &[(IpNet, RouteScope)],
     ) -> io::Result<Vec<Option<RouteValue>>> {
         routing::read_routes(ipv4, keys)
+    }
+
+    fn read_route_receipts(
+        &mut self,
+        ipv4: bool,
+        keys: &[(IpNet, RouteScope)],
+    ) -> io::Result<Vec<RouteReceipt>> {
+        routing::read_route_receipts(ipv4, keys)
     }
 
     fn mutate_route(
@@ -1219,15 +1558,217 @@ mod tests {
         assert!(native.read(&original.key()).is_err());
     }
 
-    struct PhysicalCommands {
-        v4: &'static str,
-        v6: &'static str,
+    struct PhysicalCommands<'a> {
+        v4: &'a str,
+        v6: &'a str,
     }
-    impl MacNetworkCommands for PhysicalCommands {
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn lan_route_recheck_fences_gateway_routes_and_stale_connected_paths() {
+        let lan = |network: &str, ifindex| LanBypass {
+            network: network.parse().unwrap(),
+            interface: "en0".into(),
+            ifindex,
+        };
+        let mut commands = PhysicalCommands {
+            v4: "192.168.1/24 link#5 UCS en0\n192.168.1.77 192.168.1.1 UGHS en0\n",
+            v6: concat!(
+                "default fe80::1%en0 UGcIg en0\n",
+                "fd00:1::/64 link#5 UCS en0\n",
+                "fd00:1::44 fe80::1%en0 UGHSI en0\n",
+                "fd00:1::88 link#5 UHLWI en0\n",
+                "fd00:2::/64 link#5 UCS en0\n",
+                "fd00:4::/64 link#9 UCS en0\n",
+            ),
+        };
+        let active = [lan("192.168.1.0/24", 5), lan("fd00:1::/64", 5)];
+        let requested = [
+            active[0].clone(),
+            active[1].clone(),
+            lan("fd00:2::/64", 42),
+            lan("fd00:3::/64", 5),
+            lan("fd00:4::/64", 5),
+        ];
+        let (verified, conflicts) = check_lan_routes(&mut commands, &requested);
+        assert_eq!(verified, active);
+        assert_eq!(
+            conflicts,
+            [lan("192.168.1.77/32", 5), lan("fd00:1::44/128", 5)]
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn lan_route_recheck_fences_an_overlapping_scoped_gateway_supernet() {
+        let lan = LanBypass {
+            network: "192.168.1.0/24".parse().unwrap(),
+            interface: "en0".into(),
+            ifindex: 5,
+        };
+        for v4 in [
+            "192.168.1/24 link#5 UCS en0\n192.168/16 192.168.1.1 UGSI en0\n",
+            "192.168.1/24 link#5 UCS en0\n192.168/16 192.168.1.1 UGDmCXLS1WI en0\n",
+        ] {
+            let mut commands = PhysicalCommands { v4, v6: "" };
+            let (verified, conflicts) = check_lan_routes(&mut commands, std::slice::from_ref(&lan));
+            assert_eq!(verified, [lan.clone()]);
+            assert_eq!(conflicts, [lan.clone()]);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn lan_route_recheck_preserves_lan_with_a_default_or_unscoped_gateway_supernet() {
+        let lan = LanBypass {
+            network: "192.168.1.0/24".parse().unwrap(),
+            interface: "en0".into(),
+            ifindex: 5,
+        };
+        let mut commands = PhysicalCommands {
+            v4: concat!(
+                "default 192.168.1.1 UGScIg en0\n",
+                "192.168/16 192.168.1.1 UGS en0\n",
+                "192.168.1/24 link#5 UCS en0\n",
+            ),
+            v6: "",
+        };
+        assert_eq!(
+            check_lan_routes(&mut commands, std::slice::from_ref(&lan)),
+            (vec![lan], Vec::new())
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn lan_route_recheck_preserves_lan_when_zero_key_scoped_route_is_a_default() {
+        let lan = LanBypass {
+            network: "10.1.0.0/16".parse().unwrap(),
+            interface: "en0".into(),
+            ifindex: 5,
+        };
+        let mut commands = PhysicalCommands {
+            v4: "10.1/16 link#5 UCS en0\n0/1 10.1.254.1 UGSI en0\n",
+            v6: "",
+        };
+        assert_eq!(
+            check_lan_routes(&mut commands, std::slice::from_ref(&lan)),
+            (vec![lan], Vec::new())
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn lan_route_recheck_drops_host_fences_covered_by_a_whole_prefix_fence() {
+        use std::fmt::Write as _;
+        let lan = LanBypass {
+            network: "10.1.0.0/16".parse().unwrap(),
+            interface: "en0".into(),
+            ifindex: 5,
+        };
+        let mut routes = "10.1/16 link#5 UCS en0\n10/8 10.1.254.1 UGSI en0\n".to_owned();
+        for host in 0..512 {
+            writeln!(
+                routes,
+                "10.1.{}.{} 10.1.254.1 UGHS en0",
+                host / 256,
+                host % 256
+            )
+            .unwrap();
+        }
+        let mut commands = PhysicalCommands {
+            v4: &routes,
+            v6: "",
+        };
+        assert_eq!(
+            check_lan_routes(&mut commands, std::slice::from_ref(&lan)),
+            (vec![lan.clone()], vec![lan])
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn lan_route_recheck_withholds_lan_when_same_interface_gateway_is_unparseable() {
+        let lan = |network: &str, interface: &str, ifindex| LanBypass {
+            network: network.parse().unwrap(),
+            interface: interface.into(),
+            ifindex,
+        };
+        let unaffected = [
+            lan("192.168.2.0/24", "en1", 6),
+            lan("fd00:1::/64", "en0", 5),
+        ];
+        let requested = [
+            lan("192.168.1.0/24", "en0", 5),
+            unaffected[0].clone(),
+            unaffected[1].clone(),
+        ];
+        let mut commands = PhysicalCommands {
+            v4: concat!(
+                "192.168.1/24 link#5 UCS en0\n",
+                "192.168.1&0xff17 192.168.1.1 UGS en0\n",
+                "192.168.2/24 link#6 UCS en1\n",
+            ),
+            v6: "fd00:1::/64 link#5 UCS en0\n",
+        };
+        let (verified, conflicts) = check_lan_routes(&mut commands, &requested);
+        assert_eq!(verified, unaffected);
+        assert!(conflicts.is_empty());
+
+        commands.v4 = concat!(
+            "192.168.1/24 link#5 UCS en0\n",
+            "192.168.1&0xff17 192.168.1.1 UGS\n",
+            "192.168.2/24 link#6 UCS en1\n",
+        );
+        let (verified, conflicts) = check_lan_routes(&mut commands, &requested);
+        assert_eq!(verified, [unaffected[1].clone()]);
+        assert!(conflicts.is_empty());
+    }
+
+    impl MacNetworkCommands for PhysicalCommands<'_> {
+        #[cfg(target_os = "macos")]
+        fn read_lan_routes(&mut self, ipv4: bool) -> io::Result<Vec<LanRouteRow>> {
+            let table = if ipv4 { self.v4 } else { self.v6 };
+            Ok(table
+                .lines()
+                .filter_map(|row| {
+                    let mut fields = row.split_whitespace();
+                    let network = table_destination(fields.next()?, ipv4);
+                    let gateway = fields.next()?;
+                    let flags = fields.next()?;
+                    let name = fields.next().unwrap_or_default();
+                    let ifindex = self.interface_index(name).unwrap_or_default();
+                    let kind = if flags.contains(['G', 'R', 'B']) {
+                        LanRouteKind::Conflict {
+                            scoped: flags.contains('I'),
+                        }
+                    } else if (gateway == format!("link#{ifindex}") || gateway == name)
+                        && connected_lan_route(gateway, flags, name)
+                    {
+                        LanRouteKind::Connected
+                    } else {
+                        return None;
+                    };
+                    Some(LanRouteRow {
+                        network,
+                        ifindex,
+                        kind,
+                    })
+                })
+                .collect())
+        }
+
         fn run(&mut self, program: &str, args: &[String]) -> io::Result<String> {
             match (program,args.first().map(String::as_str)) {
                 ("/usr/sbin/netstat",Some("-rn"))=>Ok(if args.last().map(String::as_str)==Some("inet6"){self.v6}else{self.v4}.into()),
                 ("/usr/sbin/networksetup",Some("-listallnetworkservices"))=>Ok("An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Disabled Ethernet\nUSB LAN\n".into()),
+                ("/sbin/ifconfig", Some("-a")) => Ok(concat!(
+                    "en0: flags=8863<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500\n",
+                    "\tinet 192.168.1.20 netmask 0xffffff00\n",
+                    "\tinet6 fd00:1::20 prefixlen 64\n",
+                    "en1: flags=8863<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500\n",
+                    "\tinet6 fd00:2::20 prefixlen 64\n",
+                ).into()),
                 _=>panic!("discovery must be read-only: {program} {args:?}"),
             }
         }
@@ -1382,6 +1923,18 @@ mod tests {
             assert!(policy.exclusions.contains(&cidr.parse().unwrap()));
         }
         assert!(policy.retained_routes.iter().all(|r| r.interface == 5));
+        assert_eq!(
+            policy.split_bypasses,
+            ["203.0.113.0/24".parse::<IpNet>().unwrap()]
+        );
+        assert_eq!(
+            policy.lan_bypasses,
+            [LanBypass {
+                network: "192.168.1.0/24".parse().unwrap(),
+                interface: "en0".into(),
+                ifindex: 5
+            }]
+        );
     }
 
     #[test]
@@ -1505,6 +2058,90 @@ mod tests {
         assert_eq!(policy.retained_routes.len(), 3);
         assert_eq!(policy.retained_routes[2].interface, 6);
     }
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn lan_fingerprint_discovery_uses_available_families_and_ignores_unverified_ipv6() {
+        struct OptionalIpv6 {
+            available: bool,
+        }
+        impl MacNetworkCommands for OptionalIpv6 {
+            fn run(&mut self, program: &str, args: &[String]) -> io::Result<String> {
+                match (program, args.last().map(String::as_str)) {
+                    ("/sbin/ifconfig", Some("-a")) => Ok(concat!(
+                        "en0: flags=8863<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500\n",
+                        "\tinet 192.168.1.20 netmask 0xffffff00\n",
+                        "en15: flags=8863<UP,BROADCAST,RUNNING,MULTICAST> mtu 1500\n",
+                        "\tinet6 fd00:15::20 prefixlen 64\n",
+                    )
+                    .into()),
+                    ("/usr/sbin/netstat", Some("inet")) => {
+                        Ok("192.168.1/24 link#5 UCS en0\n".into())
+                    }
+                    ("/usr/sbin/netstat", Some("inet6")) if self.available => {
+                        Ok("fd00:15::/64 link#15 UCS en15\n".into())
+                    }
+                    ("/usr/sbin/netstat", Some("inet6")) => {
+                        Err(io::Error::other("optional IPv6 table unavailable"))
+                    }
+                    _ => panic!("unexpected LAN discovery command: {program} {args:?}"),
+                }
+            }
+            fn interface_name(&self, index: u32) -> io::Result<String> {
+                PhysicalCommands { v4: "", v6: "" }.interface_name(index)
+            }
+            fn interface_index(&self, name: &str) -> io::Result<u32> {
+                PhysicalCommands { v4: "", v6: "" }.interface_index(name)
+            }
+        }
+        for available in [false, true] {
+            assert_eq!(
+                assigned_lan_bypasses(&mut OptionalIpv6 { available }).unwrap(),
+                [LanBypass {
+                    network: "192.168.1.0/24".parse().unwrap(),
+                    interface: "en0".into(),
+                    ifindex: 5
+                }]
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn pair_policy_and_fingerprint_discovery_only_identify_assigned_lan_prefixes() {
+        let mut network = MacNetwork {
+            commands: PhysicalCommands {
+                v4: "default 192.168.1.1 UGSc en0\n192.168.1/24 link#5 UCS en0\n203.0.113/24 link#5 UCS en0\n",
+                v6: "fd00:1::/64 link#5 UCS en0\nfd00:2::/64 link#5 UCS en0\n2001:db8:2::/64 link#5 UCS en0\n",
+            },
+        };
+        let options = nelomai_client_tunnel::DesktopTunnelOptions {
+            exclude_local_networks: true,
+            ..Default::default()
+        };
+        let expected = ["192.168.1.0/24", "fd00:1::/64"].map(|net| LanBypass {
+            network: net.parse().unwrap(),
+            interface: "en0".into(),
+            ifindex: 5,
+        });
+        let pair = network
+            .resolve_policy(&options, &["198.51.100.1".parse().unwrap()], &[])
+            .unwrap();
+        assert_eq!(
+            assigned_lan_bypasses(&mut network.commands).unwrap(),
+            expected
+        );
+        assert_eq!(pair.lan_bypasses, expected);
+        assert!(pair.split_bypasses.is_empty());
+        for foreign in ["203.0.113.0/24", "fd00:2::/64", "2001:db8:2::/64"] {
+            let foreign = foreign.parse::<IpNet>().unwrap();
+            assert!(pair.existing.contains(&foreign));
+            assert!(pair
+                .retained_routes
+                .iter()
+                .all(|route| route.destination != foreign));
+        }
+    }
+
     #[test]
     fn unscoped_physical_default_is_verified_without_creating_a_scoped_default() {
         let mut native = MacNetwork {

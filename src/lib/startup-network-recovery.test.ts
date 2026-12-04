@@ -43,7 +43,9 @@ const readyState = {phase: "ready", connection: null, warning: null, metrics: nu
 function fixture(call: () => Promise<unknown>) {
   const listeners = new Map<string, () => void>();
   const context: Record<string, any> = {
-    runtimeChannelClosed: false, bootstrapPending: false, ownedConnectionIntentNotice: null, busy: false, bootstrap: null, runtimeSelectionBusy: false, runtimeStatus: null,
+    pageBusy: false,
+    get busy() { return this.pageBusy || this.connectionActionState.startBusy || this.connectionActionState.cancelBusy; },
+    runtimeChannelClosed: false, bootstrapPending: false, ownedConnectionIntentNotice: null, bootstrap: null, runtimeSelectionBusy: false, runtimeStatus: null,
     connectionActionState: initialConnectionActionState(), startupRetry: new StartupRetry(), runtimeStateUnavailable: false,
     startupPending: false, restoringLogout: false, refreshPending: false, startupSlow: false, startupTimer: null,
     localStopPendingCleanup: false, logoutRecoveryRequired: false, splitTunnelRequestId: 0, splitTunnelBusy: false, diagnosticsStatus: null, error: null, view: "unavailable",

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use nelomai_client_tunnel::{
-    TunnelConfiguration, TunnelController, TunnelError, TunnelMetrics, TunnelStartRequest,
-    TunnelStatus, TunnelTransport,
+    KillSwitchAction, KillSwitchState, TunnelConfiguration, TunnelController, TunnelError,
+    TunnelMetrics, TunnelStartRequest, TunnelStatus, TunnelTransport,
 };
 use nelomai_unix_service::{
     authorize_peer, decode_request, decode_response, encode_request, parse_configuration,
@@ -200,6 +200,11 @@ struct RecordingBackend {
     starts: usize,
     stops: usize,
     state: ServiceTunnelState,
+    stop_blocked: bool,
+    normal_ticks: Vec<u64>,
+    pending_ticks: Vec<u64>,
+    #[cfg(target_os = "macos")]
+    pf_retirement_failures: usize,
 }
 
 impl ServiceTunnelBackend for RecordingBackend {
@@ -216,8 +221,37 @@ impl ServiceTunnelBackend for RecordingBackend {
 
     fn stop(&mut self) -> Result<ServiceTunnelState, ServiceError> {
         self.stops += 1;
+        #[cfg(target_os = "macos")]
+        if self.pf_retirement_failures > 0 {
+            self.pf_retirement_failures -= 1;
+            self.state = ServiceTunnelState::Failed;
+            return Err(ServiceError::Backend(
+                "desktop_killswitch_unconfirmed".into(),
+            ));
+        }
+        if self.stop_blocked {
+            self.state = ServiceTunnelState::Failed;
+            return Err(ServiceError::Backend("guard_retirement_pending".into()));
+        }
         self.state = ServiceTunnelState::Stopped;
         Ok(self.state)
+    }
+
+    fn tick(&mut self, now: u64) -> Result<(), ServiceError> {
+        self.normal_ticks.push(now);
+        Ok(())
+    }
+
+    fn tick_pending_shutdown(&mut self, now: u64) {
+        self.pending_ticks.push(now);
+        if self.pending_ticks.len() == 2 {
+            self.stop_blocked = false;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pf_retirement_pending(&self) -> bool {
+        self.state == ServiceTunnelState::Failed && !self.stop_blocked
     }
 
     fn status(&self) -> Result<ServiceTunnelState, ServiceError> {
@@ -240,6 +274,154 @@ impl ServiceTunnelBackend for RecordingBackend {
     fn diagnostics(&self) -> Result<String, ServiceError> {
         Ok("[nelomai.unix_helper.snapshot]\nstate=running".to_string())
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn control_eof_keeps_pf_custody_until_retirement_can_succeed() {
+    use nelomai_unix_service::dispatcher;
+
+    let mut handler = TunnelRequestHandler::new(
+        RecordingBackend {
+            pf_retirement_failures: 2,
+            ..Default::default()
+        },
+        "1.2.3",
+    );
+    let stop = dispatcher::encode_frame(&serde_json::json!({"dispatcher_control":"stop"})).unwrap();
+    let mut output = Vec::new();
+    nelomai_unix_service::run_timed_engine_channel(
+        std::io::Cursor::new(stop),
+        &mut output,
+        &mut handler,
+    )
+    .unwrap();
+    let body = dispatcher::frame_body(&output, MAX_FRAME_SIZE).unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(body).unwrap();
+    assert_eq!(reply["engine_stopped"], false);
+    assert_eq!(handler.backend().stops, 3);
+    assert_eq!(handler.backend().state, ServiceTunnelState::Stopped);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn control_eof_returns_unrelated_shutdown_failure_without_retrying() {
+    let mut handler = TunnelRequestHandler::new(
+        RecordingBackend {
+            stop_blocked: true,
+            ..Default::default()
+        },
+        "1.2.3",
+    );
+    let result = nelomai_unix_service::run_timed_engine_channel(
+        std::io::Cursor::new(Vec::new()),
+        &mut Vec::new(),
+        &mut handler,
+    );
+    assert!(result.is_err());
+    assert_eq!(handler.backend().stops, 1);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn control_write_failure_keeps_pf_custody_and_reports_original_error() {
+    use std::io::{self, ErrorKind, Write};
+
+    struct ClosedPipe;
+    impl Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut handler = TunnelRequestHandler::new(
+        RecordingBackend {
+            pf_retirement_failures: 1,
+            ..Default::default()
+        },
+        "1.2.3",
+    );
+    let input = std::io::Cursor::new(encode_request(&Request::version()).unwrap());
+    let error =
+        nelomai_unix_service::run_timed_engine_channel(input, &mut ClosedPipe, &mut handler)
+            .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    assert_eq!(handler.backend().stops, 2);
+    assert_eq!(handler.backend().state, ServiceTunnelState::Stopped);
+}
+
+#[test]
+fn dispatcher_stop_refusal_keeps_cleanup_ticks_and_fences_product_requests() {
+    use nelomai_client_tunnel::redundancy::engine_channel::{
+        run_with_wait, ChannelEvent, ChannelWait,
+    };
+    use nelomai_unix_service::dispatcher;
+    use std::{collections::VecDeque, io::Cursor, sync::mpsc::RecvTimeoutError, time::Duration};
+
+    struct Script {
+        now: u64,
+        events: VecDeque<(u64, Result<ChannelEvent, RecvTimeoutError>)>,
+    }
+    impl ChannelWait for Script {
+        fn now_ms(&self) -> u64 {
+            self.now
+        }
+
+        fn recv_timeout(&mut self, _: Duration) -> Result<ChannelEvent, RecvTimeoutError> {
+            let (now, event) = self.events.pop_front().unwrap();
+            self.now = now;
+            event
+        }
+    }
+
+    let stop = dispatcher::encode_frame(&serde_json::json!({"dispatcher_control":"stop"})).unwrap();
+    let mut script = Script {
+        now: 0,
+        events: [
+            (0, Ok(ChannelEvent::Frame(stop.clone()))),
+            (100, Err(RecvTimeoutError::Timeout)),
+            (
+                100,
+                Ok(ChannelEvent::Frame(
+                    encode_request(&Request::version()).unwrap(),
+                )),
+            ),
+            (200, Err(RecvTimeoutError::Timeout)),
+            (200, Ok(ChannelEvent::Frame(stop))),
+            (300, Err(RecvTimeoutError::Timeout)),
+            (300, Ok(ChannelEvent::Eof)),
+        ]
+        .into(),
+    };
+    let mut handler = TunnelRequestHandler::new(
+        RecordingBackend {
+            stop_blocked: true,
+            ..Default::default()
+        },
+        "1.2.3",
+    );
+    let mut output = Vec::new();
+    let result = run_with_wait(&mut script, &mut output, &mut handler);
+    assert_eq!(handler.backend().pending_ticks, [100, 200]);
+    result.unwrap();
+    let mut reader = Cursor::new(output);
+    let mut reply = || {
+        let frame = dispatcher::read_frame(&mut reader, MAX_FRAME_SIZE).unwrap();
+        serde_json::from_slice::<serde_json::Value>(
+            dispatcher::frame_body(&frame, MAX_FRAME_SIZE).unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(reply()["engine_stopped"], false);
+    let response: Response = serde_json::from_value(reply()).unwrap();
+    assert_eq!(response.error_code.as_deref(), Some("engine_stopping"));
+    assert_eq!(reply()["engine_stopped"], true);
+    assert_eq!(handler.backend().normal_ticks, [0]);
+    assert_eq!(handler.backend().stops, 2);
 }
 
 #[test]
@@ -337,9 +519,159 @@ impl ServiceTransport for RecordingTransport {
             Request::Diagnostics { .. } => "diagnostics",
             Request::RebindUdp { .. } => "rebind_udp",
             Request::Redundant { .. } => "redundant",
+            Request::KillSwitch { .. } => "kill_switch",
+            Request::UpdateBlockedSplit { .. } => "update_blocked_split",
+            Request::UpdateLiveSplit { .. } => "update_live_split",
         };
         self.requests.lock().unwrap().push(command);
         Ok(self.response.clone())
+    }
+}
+
+#[tokio::test]
+async fn live_split_negotiates_passively_and_requires_a_running_receipt() {
+    let options = nelomai_client_tunnel::DesktopTunnelOptions {
+        excluded_ipv4_cidrs: vec!["192.0.2.10/32".into()],
+        policy_hash: Some("approved-policy".into()),
+        ..Default::default()
+    };
+    let frame = encode_request(&Request::update_live_split(options.clone())).unwrap();
+    assert!(
+        matches!(decode_request(&frame).unwrap(), Request::UpdateLiveSplit {
+        options: received, protocol_version: PROTOCOL_VERSION
+    } if received == options)
+    );
+    for (capable, state, succeeds) in [
+        (false, ServiceTunnelState::Running, false),
+        (true, ServiceTunnelState::Stopped, false),
+        (true, ServiceTunnelState::Running, true),
+    ] {
+        let mut response = Response::success(Some(state));
+        response.desktop_live_split_v1 = capable;
+        let controller = UnixTunnelController::new(RecordingTransport {
+            requests: Mutex::new(Vec::new()),
+            response,
+        });
+        assert_eq!(
+            controller.refresh_live_split(options.clone()).await.is_ok(),
+            succeeds
+        );
+        assert_eq!(
+            controller.transport().requests.lock().unwrap().as_slice(),
+            if capable {
+                &["status", "update_live_split"][..]
+            } else {
+                &["status"][..]
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn killswitch_fences_mutations_to_supporting_helpers_and_requires_a_receipt() {
+    let response = Response::success(None);
+    let legacy = UnixTunnelController::new(RecordingTransport {
+        requests: Mutex::new(Vec::new()),
+        response: response.clone(),
+    });
+    assert!(legacy
+        .desktop_killswitch(KillSwitchAction::Arm)
+        .await
+        .is_err());
+    assert_eq!(*legacy.transport().requests.lock().unwrap(), ["version"]);
+
+    let mut response = response;
+    response.desktop_killswitch_v1 = true;
+    let no_receipt = UnixTunnelController::new(RecordingTransport {
+        requests: Mutex::new(Vec::new()),
+        response: response.clone(),
+    });
+    assert!(no_receipt
+        .desktop_killswitch(KillSwitchAction::Release)
+        .await
+        .is_err());
+
+    response.killswitch = Some(KillSwitchState::Off);
+    let supporting = UnixTunnelController::new(RecordingTransport {
+        requests: Mutex::new(Vec::new()),
+        response,
+    });
+    for _ in 0..2 {
+        assert_eq!(
+            supporting
+                .desktop_killswitch(KillSwitchAction::Release)
+                .await
+                .unwrap(),
+            KillSwitchState::Off
+        );
+    }
+    assert_eq!(
+        *supporting.transport().requests.lock().unwrap(),
+        ["version", "kill_switch", "kill_switch"],
+    );
+}
+
+#[tokio::test]
+async fn blocked_split_requires_its_own_capability_and_preserves_wire_options() {
+    let options = nelomai_client_tunnel::DesktopTunnelOptions {
+        excluded_ipv4_cidrs: vec!["192.0.2.10/32".into()],
+        policy_hash: Some("approved-policy".into()),
+        ..Default::default()
+    };
+    let request = Request::update_blocked_split(options.clone());
+    let decoded = decode_request(&encode_request(&request).unwrap()).unwrap();
+    assert!(matches!(decoded, Request::UpdateBlockedSplit {
+        options: received, protocol_version: PROTOCOL_VERSION
+    } if received == options));
+    let mut response = Response::success(None);
+    response.desktop_killswitch_v1 = true;
+    let legacy = UnixTunnelController::new(RecordingTransport {
+        requests: Mutex::new(Vec::new()),
+        response: response.clone(),
+    });
+    assert!(legacy
+        .refresh_blocked_killswitch_split(options.clone())
+        .await
+        .is_err());
+    assert_eq!(*legacy.transport().requests.lock().unwrap(), ["version"]);
+
+    response.desktop_killswitch_split_v1 = true;
+    response.killswitch = Some(KillSwitchState::Enforced);
+    let supported = UnixTunnelController::new(RecordingTransport {
+        requests: Mutex::new(Vec::new()),
+        response,
+    });
+    for _ in 0..2 {
+        assert_eq!(
+            supported
+                .refresh_blocked_killswitch_split(options.clone())
+                .await
+                .unwrap(),
+            KillSwitchState::Enforced
+        );
+    }
+    assert_eq!(
+        *supported.transport().requests.lock().unwrap(),
+        ["version", "update_blocked_split", "update_blocked_split"]
+    );
+    #[cfg(target_os = "macos")]
+    {
+        use nelomai_client_tunnel::{WakeDispatchGuard, WAKE_DISPATCH_DEFERRED};
+        let expired = WakeDispatchGuard::new(None, || false);
+        assert!(matches!(
+            supported.refresh_blocked_killswitch_split_guarded(options.clone(), expired).await,
+            Err(TunnelError::Backend(code)) if code == WAKE_DISPATCH_DEFERRED
+        ));
+        assert_eq!(supported.transport().requests.lock().unwrap().len(), 3);
+        let current = WakeDispatchGuard::new(None, || true);
+        assert_eq!(
+            supported
+                .refresh_blocked_killswitch_split_guarded(options, current)
+                .await
+                .unwrap(),
+            KillSwitchState::Enforced
+        );
+        assert_eq!(supported.transport().requests.lock().unwrap().len(), 4);
     }
 }
 
