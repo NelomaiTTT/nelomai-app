@@ -1150,6 +1150,160 @@ mod native {
         Ok(Some(destination))
     }
 
+    pub(super) struct RoutingSocket {
+        socket: Socket,
+        port: u32,
+        sequence: u32,
+    }
+    impl RoutingSocket {
+        pub(super) fn new() -> Result<Self, ServiceError> {
+            let mut socket = Socket::new(NETLINK_ROUTE).map_err(|_| invalid_table())?;
+            let port = socket
+                .bind_auto()
+                .map_err(|_| invalid_table())?
+                .port_number();
+            socket
+                .connect(&SocketAddr::new(0, 0))
+                .map_err(|_| invalid_table())?;
+            let timeout = libc::timeval {
+                tv_sec: 3,
+                tv_usec: 0,
+            };
+            if unsafe {
+                libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVTIMEO,
+                    (&timeout as *const libc::timeval).cast(),
+                    std::mem::size_of_val(&timeout) as _,
+                )
+            } != 0
+            {
+                return Err(invalid_table());
+            }
+            Ok(Self {
+                socket,
+                port,
+                sequence: 0,
+            })
+        }
+        pub(super) fn change_route(
+            &mut self,
+            device: OrdinaryRouteDevice<'_>,
+            net: IpNet,
+            add: bool,
+        ) -> Result<(), ServiceError> {
+            if device.index == 0 || device.priority == 0 || net.prefix_len() == 0 {
+                return Err(invalid_table());
+            }
+            let mut route = RouteMessage::default();
+            route.header.address_family = if net.addr().is_ipv4() {
+                AddressFamily::Inet
+            } else {
+                AddressFamily::Inet6
+            };
+            route.header.destination_prefix_length = net.prefix_len();
+            route.header.table = 254;
+            route.header.scope = RouteScope::Link;
+            route.header.kind = RouteType::Unicast;
+            route.header.protocol = RouteProtocol::Static;
+            let dst = match net.network() {
+                IpAddr::V4(ip) => RouteAddress::Inet(ip),
+                IpAddr::V6(ip) => RouteAddress::Inet6(ip),
+            };
+            route.attributes = vec![
+                RouteAttribute::Oif(device.index),
+                RouteAttribute::Destination(dst),
+                RouteAttribute::Priority(device.priority),
+            ];
+            if add {
+                self.request(
+                    RouteNetlinkMessage::NewRoute(route),
+                    NLM_F_CREATE | NLM_F_EXCL,
+                )
+            } else {
+                if net.addr().is_ipv4() {
+                    // IPv4 checks supplied metrics in the kernel. IPv6
+                    // ignores them on delete. Our routes have no MTU override.
+                    route
+                        .attributes
+                        .push(RouteAttribute::Metrics(vec![RouteMetric::Mtu(0)]));
+                }
+                self.request(RouteNetlinkMessage::DelRoute(route), 0)
+            }
+        }
+        pub(super) fn create_wireguard_link(
+            &mut self,
+            name: &str,
+            group: u32,
+        ) -> Result<(), ServiceError> {
+            let mut link = LinkMessage::default();
+            link.header.flags = LinkFlags::Up;
+            link.header.change_mask = LinkFlags::Up;
+            link.attributes = vec![
+                LinkAttribute::IfName(name.into()),
+                LinkAttribute::Group(group),
+                LinkAttribute::LinkInfo(vec![LinkInfo::Kind(InfoKind::Wireguard)]),
+            ];
+            self.request(
+                RouteNetlinkMessage::NewLink(link),
+                NLM_F_CREATE | NLM_F_EXCL,
+            )
+        }
+        pub(super) fn set_link_group(
+            &mut self,
+            index: u32,
+            group: u32,
+        ) -> Result<(), ServiceError> {
+            if index == 0 {
+                return Err(invalid_table());
+            }
+            let mut link = LinkMessage::default();
+            link.header.index = index;
+            link.attributes = vec![LinkAttribute::Group(group)];
+            self.request(RouteNetlinkMessage::NewLink(link), 0)
+        }
+        pub(super) fn delete_link(&mut self, index: u32) -> Result<(), ServiceError> {
+            if index == 0 {
+                return Err(invalid_table());
+            }
+            let mut link = LinkMessage::default();
+            link.header.index = index;
+            self.request(RouteNetlinkMessage::DelLink(link), 0)
+        }
+        fn request(&mut self, msg: RouteNetlinkMessage, flags: u16) -> Result<(), ServiceError> {
+            self.sequence += 1;
+            let mut req = NetlinkMessage::from(msg);
+            req.header.sequence_number = self.sequence;
+            req.header.flags = flags | NLM_F_REQUEST | NLM_F_ACK;
+            req.finalize();
+            let mut bytes = vec![0; req.buffer_len()];
+            req.serialize(&mut bytes);
+            if self.socket.send(&bytes, 0).map_err(|_| invalid_table())? != bytes.len() {
+                return Err(invalid_table());
+            }
+            let mut buf = [0u8; 8192];
+            let (n, sender) = self
+                .socket
+                .recv_from(&mut &mut buf[..], 0)
+                .map_err(|_| invalid_table())?;
+            if n >= buf.len() || sender.port_number() != 0 || sender.multicast_groups() != 0 {
+                return Err(invalid_table());
+            }
+            let ack = NetlinkMessage::<RouteNetlinkMessage>::deserialize(&buf[..n])
+                .map_err(|_| invalid_table())?;
+            if ack.header.sequence_number != self.sequence {
+                return Err(invalid_table());
+            }
+            match ack.payload {
+                NetlinkPayload::Error(e) if e.code.is_none() => Ok(()),
+                _ => Err(ServiceError::Backend(
+                    "ordinary_route_change_rejected".into(),
+                )),
+            }
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1700,160 +1854,6 @@ mod native {
             ]);
             assert!(socket.change_route(device, net, false).is_err());
             assert!(ip(&["-4", "route", "show", "exact", destination]).contains("mtu 1200"));
-        }
-    }
-
-    pub(super) struct RoutingSocket {
-        socket: Socket,
-        port: u32,
-        sequence: u32,
-    }
-    impl RoutingSocket {
-        pub(super) fn new() -> Result<Self, ServiceError> {
-            let mut socket = Socket::new(NETLINK_ROUTE).map_err(|_| invalid_table())?;
-            let port = socket
-                .bind_auto()
-                .map_err(|_| invalid_table())?
-                .port_number();
-            socket
-                .connect(&SocketAddr::new(0, 0))
-                .map_err(|_| invalid_table())?;
-            let timeout = libc::timeval {
-                tv_sec: 3,
-                tv_usec: 0,
-            };
-            if unsafe {
-                libc::setsockopt(
-                    socket.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_RCVTIMEO,
-                    (&timeout as *const libc::timeval).cast(),
-                    std::mem::size_of_val(&timeout) as _,
-                )
-            } != 0
-            {
-                return Err(invalid_table());
-            }
-            Ok(Self {
-                socket,
-                port,
-                sequence: 0,
-            })
-        }
-        pub(super) fn change_route(
-            &mut self,
-            device: OrdinaryRouteDevice<'_>,
-            net: IpNet,
-            add: bool,
-        ) -> Result<(), ServiceError> {
-            if device.index == 0 || device.priority == 0 || net.prefix_len() == 0 {
-                return Err(invalid_table());
-            }
-            let mut route = RouteMessage::default();
-            route.header.address_family = if net.addr().is_ipv4() {
-                AddressFamily::Inet
-            } else {
-                AddressFamily::Inet6
-            };
-            route.header.destination_prefix_length = net.prefix_len();
-            route.header.table = 254;
-            route.header.scope = RouteScope::Link;
-            route.header.kind = RouteType::Unicast;
-            route.header.protocol = RouteProtocol::Static;
-            let dst = match net.network() {
-                IpAddr::V4(ip) => RouteAddress::Inet(ip),
-                IpAddr::V6(ip) => RouteAddress::Inet6(ip),
-            };
-            route.attributes = vec![
-                RouteAttribute::Oif(device.index),
-                RouteAttribute::Destination(dst),
-                RouteAttribute::Priority(device.priority),
-            ];
-            if add {
-                self.request(
-                    RouteNetlinkMessage::NewRoute(route),
-                    NLM_F_CREATE | NLM_F_EXCL,
-                )
-            } else {
-                if net.addr().is_ipv4() {
-                    // IPv4 checks supplied metrics in the kernel. IPv6
-                    // ignores them on delete. Our routes have no MTU override.
-                    route
-                        .attributes
-                        .push(RouteAttribute::Metrics(vec![RouteMetric::Mtu(0)]));
-                }
-                self.request(RouteNetlinkMessage::DelRoute(route), 0)
-            }
-        }
-        pub(super) fn create_wireguard_link(
-            &mut self,
-            name: &str,
-            group: u32,
-        ) -> Result<(), ServiceError> {
-            let mut link = LinkMessage::default();
-            link.header.flags = LinkFlags::Up;
-            link.header.change_mask = LinkFlags::Up;
-            link.attributes = vec![
-                LinkAttribute::IfName(name.into()),
-                LinkAttribute::Group(group),
-                LinkAttribute::LinkInfo(vec![LinkInfo::Kind(InfoKind::Wireguard)]),
-            ];
-            self.request(
-                RouteNetlinkMessage::NewLink(link),
-                NLM_F_CREATE | NLM_F_EXCL,
-            )
-        }
-        pub(super) fn set_link_group(
-            &mut self,
-            index: u32,
-            group: u32,
-        ) -> Result<(), ServiceError> {
-            if index == 0 {
-                return Err(invalid_table());
-            }
-            let mut link = LinkMessage::default();
-            link.header.index = index;
-            link.attributes = vec![LinkAttribute::Group(group)];
-            self.request(RouteNetlinkMessage::NewLink(link), 0)
-        }
-        pub(super) fn delete_link(&mut self, index: u32) -> Result<(), ServiceError> {
-            if index == 0 {
-                return Err(invalid_table());
-            }
-            let mut link = LinkMessage::default();
-            link.header.index = index;
-            self.request(RouteNetlinkMessage::DelLink(link), 0)
-        }
-        fn request(&mut self, msg: RouteNetlinkMessage, flags: u16) -> Result<(), ServiceError> {
-            self.sequence += 1;
-            let mut req = NetlinkMessage::from(msg);
-            req.header.sequence_number = self.sequence;
-            req.header.flags = flags | NLM_F_REQUEST | NLM_F_ACK;
-            req.finalize();
-            let mut bytes = vec![0; req.buffer_len()];
-            req.serialize(&mut bytes);
-            if self.socket.send(&bytes, 0).map_err(|_| invalid_table())? != bytes.len() {
-                return Err(invalid_table());
-            }
-            let mut buf = [0u8; 8192];
-            let (n, sender) = self
-                .socket
-                .recv_from(&mut &mut buf[..], 0)
-                .map_err(|_| invalid_table())?;
-            if n >= buf.len() || sender.port_number() != 0 || sender.multicast_groups() != 0 {
-                return Err(invalid_table());
-            }
-            let ack = NetlinkMessage::<RouteNetlinkMessage>::deserialize(&buf[..n])
-                .map_err(|_| invalid_table())?;
-            if ack.header.sequence_number != self.sequence {
-                return Err(invalid_table());
-            }
-            match ack.payload {
-                NetlinkPayload::Error(e) if e.code.is_none() => Ok(()),
-                _ => Err(ServiceError::Backend(
-                    "ordinary_route_change_rejected".into(),
-                )),
-            }
         }
     }
 }
