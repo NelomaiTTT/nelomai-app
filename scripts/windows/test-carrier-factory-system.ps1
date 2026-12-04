@@ -80,7 +80,10 @@ $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($worker))
 $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell/v1.0/powershell.exe'
 $action = New-ScheduledTaskAction -Execute $powershell -Argument "-NoProfile -NonInteractive -EncodedCommand $encoded"
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 50)
+# The standby child has a 53-minute budget. Allow time to collect its result
+# before the Actions step's 55-minute limit.
+$waitMinutes = if ($Case -ceq 'standby') { 54 } else { 49 }
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes ($waitMinutes + 1))
 $taskName = "NelomaiFactory-$nonce"
 $registered = $false
 $trace = $null
@@ -108,7 +111,7 @@ try {
     $registered = $true
     $started = [DateTime]::UtcNow
     Start-ScheduledTask -TaskName $taskName
-    $deadline = [DateTime]::UtcNow.AddMinutes(49)
+    $deadline = [DateTime]::UtcNow.AddMinutes($waitMinutes)
     while (-not (Test-Path -LiteralPath $resultPath -PathType Leaf)) {
         if ([DateTime]::UtcNow -ge $deadline) { throw 'Factory SYSTEM process exceeded CI aperture; no cleanup ACK' }
         $task = Get-ScheduledTask -TaskName $taskName
