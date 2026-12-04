@@ -17,10 +17,11 @@ class StartupDiagnosticsTests(unittest.TestCase):
         block = container.split("let api = nelomai_client_api::ClientApi::new(PANEL_BASE)?;", 1)[1]
         block = block.split('stage = "native.bind_identity";', 1)[0]
         driver = """
-use std::{io, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}}};
+use std::{io, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicUsize, Ordering}}};
 static OWNED: AtomicBool = AtomicBool::new(true);
 static RECOVERIES: AtomicUsize = AtomicUsize::new(0);
 static SUPPORT_ROOTS: AtomicUsize = AtomicUsize::new(0);
+static PROTECTION_READS: AtomicUsize = AtomicUsize::new(0);
 const PANEL_BASE: &str = "fixture";
 #[derive(Clone)] struct App;
 impl App {
@@ -35,7 +36,23 @@ impl App {
 mod support_diagnostics { pub struct SupportDataRoot(pub std::path::PathBuf); }
 mod nelomai_client_api {
     #[derive(Clone)] pub struct ClientApi;
-    impl ClientApi { pub fn new(_: &str) -> std::io::Result<Self> { Ok(Self) } }
+    impl ClientApi {
+        pub fn new(_: &str) -> std::io::Result<Self> { Ok(Self) }
+        pub fn set_killswitch_recovery(&self, enabled: bool) { assert!(enabled); }
+    }
+}
+mod preferences {
+    use super::*;
+    pub struct KillSwitchStore;
+    pub struct Preference { pub enabled: bool }
+    impl KillSwitchStore {
+        pub fn open(path: PathBuf) -> io::Result<Self> {
+            assert_eq!(path, Path::new("fixture-data/killswitch.json"));
+            PROTECTION_READS.fetch_add(1, Ordering::SeqCst);
+            Ok(Self)
+        }
+        pub fn get(&self) -> Preference { Preference { enabled: true } }
+    }
 }
 mod nelomai_client_storage {
     pub struct SystemRecordFactory;
@@ -55,10 +72,17 @@ mod platform { pub mod updater {
 } }
 mod startup { pub fn stage(_: &str) {} }
 mod commands { pub fn current_platform() {} }
+mod tokio { pub mod sync { pub use std::sync::Mutex; } }
+#[derive(Default)] struct NativeOperationState;
+struct NativeStop {
+    child: Mutex<Option<()>>, exit_owner: (), tunnel: Arc<()>,
+    operation: Arc<Mutex<NativeOperationState>>, killswitch_preference: Option<PathBuf>,
+}
+struct DesktopShutdownPrompt { app: App, active: Arc<Mutex<()>> }
 struct RuntimeClientProfile { platform: (), platform_version: Option<()>, architecture: String }
 struct DesktopBackground;
 struct HostNativePorts {
-    stop: Arc<()>, force: Arc<()>, background: Arc<DesktopBackground>,
+    stop: Arc<NativeStop>, force: Arc<NativeStop>, background: Arc<DesktopBackground>,
     updater: Option<Arc<dyn nelomai_client_updater::UpdateBackend>>,
     storage: Option<()>, relaunch: Option<()>,
 }
@@ -103,6 +127,7 @@ impl CommonHost {
     fn from_prepared(
         _: PreparedHost, _: nelomai_client_api::ClientApi, _: RuntimeClientProfile, _: HostNativePorts,
     ) -> io::Result<Self> { Ok(Self) }
+    fn set_shutdown_consent(&self, _: Arc<DesktopShutdownPrompt>) -> io::Result<()> { Ok(()) }
 }
 fn launch_common() -> io::Result<()> {
     let app = App;
@@ -111,7 +136,7 @@ fn launch_common() -> io::Result<()> {
     let key = [];
     #[cfg(not(target_os = "macos"))]
     let fallback = None;
-    let stop = Arc::new(());
+    let tunnel = Arc::new(());
     let stage;
     let api = nelomai_client_api::ClientApi::new(PANEL_BASE)?;
     %s
@@ -121,10 +146,12 @@ fn main() {
     assert_eq!(launch_common().unwrap_err().kind(), io::ErrorKind::WouldBlock);
     assert_eq!(RECOVERIES.load(Ordering::SeqCst), 0, "duplicate Common touched updater cache");
     assert_eq!(SUPPORT_ROOTS.load(Ordering::SeqCst), 0, "duplicate Common registered a diagnostics root");
+    assert_eq!(PROTECTION_READS.load(Ordering::SeqCst), 0, "duplicate Common read protection settings");
     OWNED.store(false, Ordering::SeqCst);
     launch_common().unwrap();
     assert_eq!(SUPPORT_ROOTS.load(Ordering::SeqCst), 1);
     assert_eq!(RECOVERIES.load(Ordering::SeqCst), 1);
+    assert_eq!(PROTECTION_READS.load(Ordering::SeqCst), 1);
 }
 """ % block
         with tempfile.TemporaryDirectory() as directory:
@@ -349,6 +376,7 @@ struct Handle {
     state: Option<Arc<CommonState>>,
     stage: Option<support_diagnostics::CommonFailureStage>,
     exited: Arc<AtomicBool>,
+    consent: Arc<AtomicBool>,
 }
 impl Handle {
     fn exit(&self, _: i32) { self.exited.store(true, Ordering::SeqCst); }
@@ -380,6 +408,11 @@ mod tauri {
     }
 }
 mod support_diagnostics { #[derive(Clone)] pub struct CommonFailureStage; }
+mod desktop {
+    pub async fn confirm_application_quit(app: &super::Handle) -> bool {
+        app.consent.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
 enum RuntimeAction { Quit, Show }
 enum CommonFinish { Quit }
 struct Child;
@@ -406,14 +439,25 @@ fn main() {
             finish_attempts: AtomicUsize::new(0),
         });
         let exited = Arc::new(AtomicBool::new(false));
+        let consent = Arc::new(AtomicBool::new(false));
         let handle = Handle {
             state: managed.then(|| state.clone()),
             stage: Some(support_diagnostics::CommonFailureStage),
             exited: exited.clone(),
+            consent: consent.clone(),
         };
         let callback = move |event: &tauri::WindowEvent| { %s };
         callback(&tauri::WindowEvent::Other);
         assert!(!exited.load(Ordering::SeqCst));
+        if managed {
+            let prevented = Arc::new(AtomicBool::new(false));
+            callback(&tauri::WindowEvent::CloseRequested { api: Api(prevented.clone()) });
+            assert!(prevented.load(Ordering::SeqCst));
+            assert!(!exited.load(Ordering::SeqCst));
+            assert_eq!(state.finish_attempts.load(Ordering::SeqCst), 0);
+            assert!(state.actions.lock().unwrap().is_empty());
+        }
+        consent.store(true, Ordering::SeqCst);
         for attempt in 1..=2 {
             let prevented = Arc::new(AtomicBool::new(false));
             callback(&tauri::WindowEvent::CloseRequested { api: Api(prevented.clone()) });
@@ -513,13 +557,23 @@ fn main() {
     def test_partial_startup_keeps_native_cleanup_available_after_tray_failure(self):
         container = (ROOT / "src-tauri/src/container.rs").read_text()
         tail = container.split('app.manage(state.clone());', 1)[1].split('\n                Ok(())', 1)[0]
-        driver = '''use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        driver = '''use std::{io, path::{Path, PathBuf}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 static PUMP: AtomicBool = AtomicBool::new(false);
 #[derive(Clone)] struct App;
 impl App { fn handle(&self) -> &Self { self } }
 #[derive(Clone)] struct Host;
 impl Host { fn start_update_scheduler(&self) {} }
-struct State { host: Host }
+struct Stop { killswitch_preference: Option<PathBuf> }
+struct State { host: Host, stop: Stop }
+fn killswitch_preference_enabled(path: Option<&Path>) -> io::Result<bool> { Ok(path.is_some()) }
+struct Request;
+impl Request { fn version() -> Self { Self } }
+mod serde_json {
+    pub fn to_vec(_: &super::Request) -> Result<Vec<u8>, ()> { Ok(Vec::new()) }
+}
+async fn engine_exchange(_: &State, _: &[u8]) -> Result<(), ()> {
+    panic!("native cleanup must be available before protection bootstrap is polled")
+}
 mod startup { pub fn stage(_: &str) {} }
 mod tauri { pub mod async_runtime {
     // The unrelated scheduler may remain unpolled while native cleanup starts.
@@ -531,7 +585,12 @@ mod desktop { pub fn setup_tray(_: &super::App) -> Result<(), Box<dyn std::error
 } }
 fn serve_native(_: App, _: Arc<State>, _: ()) { PUMP.store(true, Ordering::SeqCst); }
 fn main() {
-    let app = &App; let state = Arc::new(State { host: Host }); let native = ();
+    let app = &App;
+    let state = Arc::new(State {
+        host: Host,
+        stop: Stop { killswitch_preference: Some(PathBuf::from("killswitch.json")) },
+    });
+    let native = ();
     let mut stage = "runtime.native_channel";
     let result = (|| -> Result<(), Box<dyn std::error::Error>> { %s Ok(()) })();
     assert!(result.is_err());
@@ -557,9 +616,10 @@ fn main() {
         stop = desktop.split("pub async fn stop_runtime_before_helper(", 1)[1].split(
             "\n/// EOF belongs", 1
         )[0]
-        driver = """use std::{io, sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}}};
+        driver = """use std::{io, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering}}};
 use std::{future::Future, task::{Context, Waker}};
 static EVENTS: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+static RELEASE_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 fn event(value: &'static str) { EVENTS.lock().unwrap().push(value); }
 mod tauri {
     pub struct AppHandle;
@@ -597,7 +657,27 @@ struct OperationGate(Mutex<Operation>);
 impl OperationGate {
     async fn lock(&self) -> std::sync::MutexGuard<'_, Operation> { self.0.lock().unwrap() }
 }
-struct Stop { child: Mutex<Option<VerifiedChild>>, tunnel: AtomicBool, operation: OperationGate }
+struct Stop {
+    child: Mutex<Option<VerifiedChild>>, tunnel: AtomicBool, operation: OperationGate,
+    killswitch_preference: Option<PathBuf>,
+}
+async fn protection_release_supported(_: &AtomicBool, preference: Option<&Path>) -> io::Result<bool> {
+    if let Some(path) = preference {
+        assert_eq!(path, Path::new("killswitch.json"));
+        event("check_protection");
+        return Ok(true);
+    }
+    Ok(false)
+}
+async fn release_native_protection(tunnel: &AtomicBool) -> io::Result<()> {
+    assert!(tunnel.load(Ordering::Acquire), "release must follow a confirmed helper Stop");
+    event("release_protection");
+    if RELEASE_ATTEMPTS.fetch_add(1, Ordering::SeqCst) == 0 {
+        Err(io::Error::other("release receipt unavailable"))
+    } else {
+        Ok(())
+    }
+}
 async fn stop_helper_for_exit(tunnel: &AtomicBool) -> io::Result<()> {
     event("stop_helper");
     if tunnel.load(Ordering::Acquire) { Ok(()) } else { Err(io::Error::other("retry")) }
@@ -625,13 +705,17 @@ fn append_finish_events(expected: &mut Vec<&'static str>, events: &[&'static str
     expected.extend_from_slice(events);
 }
 fn main() {
-    for (initially_stopped, replacement_verified) in [(true, false), (false, false), (true, true)] {
+    for (initially_stopped, replacement_verified, protected) in [
+        (true, false, false), (false, false, false), (true, true, false), (false, false, true),
+    ] {
         EVENTS.lock().unwrap().clear();
+        RELEASE_ATTEMPTS.store(0, Ordering::SeqCst);
         let state = Arc::new(CommonState {
             host: (),
             stop: Stop {
                 child: Mutex::new(Some(VerifiedChild(false))),
                 tunnel: AtomicBool::new(initially_stopped),
+                killswitch_preference: protected.then(|| PathBuf::from("killswitch.json")),
                 operation: OperationGate(Mutex::new(Operation {
                     exit_requested: false,
                     replacement_verified,
@@ -654,8 +738,17 @@ fn main() {
         assert_eq!(*EVENTS.lock().unwrap(), expected);
         assert_eq!(state.presentation.lock().unwrap().disconnect, !initially_stopped);
         state.stop.tunnel.store(true, Ordering::Release);
+        if protected {
+            complete(state.clone().finish(tauri::AppHandle, CommonFinish::Quit));
+            append_finish_events(&mut expected, &[
+                "check_protection", "stop_helper", "release_protection", "show_window",
+            ]);
+            assert_eq!(*EVENTS.lock().unwrap(), expected, "an unconfirmed release must prevent exit");
+        }
         complete(state.finish(tauri::AppHandle, CommonFinish::Quit));
-        let closing = if initially_stopped {
+        let closing = if protected {
+            &["check_protection", "stop_helper", "release_protection", "exit"][..]
+        } else if initially_stopped {
             &["exit"][..]
         } else {
             &["stop_helper", "exit"][..]
