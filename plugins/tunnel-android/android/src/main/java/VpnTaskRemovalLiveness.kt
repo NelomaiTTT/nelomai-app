@@ -45,8 +45,7 @@ internal fun isTaskManagerStop(sinceMillis: Long, timestamp: Long, reason: Int, 
         description?.startsWith("[STOP APP]") == true
 
 internal fun mayDispatchTaskRemovalVpnRecovery(active: RuntimeSelectionV1): Boolean =
-    active.slot == "latest" && active.runtimeVersion == BuildConfig.RUNTIME_VERSION &&
-        RuntimeDispatchPolicy.mayRecoverLatestVpn(active, active)
+    active.runtimeVersion == BuildConfig.RUNTIME_VERSION && RuntimeDispatchPolicy.mayWatchLatestVpn(active)
 
 internal data class TaskRemovalVpnWatch(
     val pid: Int,

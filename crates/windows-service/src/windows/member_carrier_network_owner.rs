@@ -177,7 +177,20 @@ impl<I: DnsSystem, J: DnsJournal> DnsOwner<I, J> {
         }
         let actual = self.io.read()?;
         let desired = actual.with_servers(servers).map_err(io::Error::other)?;
-        if self.record.is_none() {
+        if let Some(record) = &self.record {
+            if self.ack.as_ref() != Some(&actual) {
+                return Err(conflict());
+            }
+            // Both slots can use the same carrier DNS. Check the original
+            // native acknowledgement and live state before keeping it.
+            if record.pending.is_none()
+                && record.current == actual
+                && actual == desired
+                && self.io.retained_ack()?.as_ref() == Some(&actual)
+            {
+                return Ok(());
+            }
+        } else {
             self.record = Some(DnsRecord {
                 baseline: actual.clone(),
                 current: actual.clone(),
@@ -185,9 +198,6 @@ impl<I: DnsSystem, J: DnsJournal> DnsOwner<I, J> {
             });
             self.ack = Some(actual.clone());
             self.journal.save(self.record.as_ref())?;
-        }
-        if self.ack.as_ref() != Some(&actual) {
-            return Err(conflict());
         }
         self.record.as_mut().ok_or_else(conflict)?.pending = Some(desired.clone());
         self.journal.save(self.record.as_ref())?;

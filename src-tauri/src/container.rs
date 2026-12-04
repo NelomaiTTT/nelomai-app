@@ -13,7 +13,7 @@ use nelomai_client_container::host::prepare_host;
 use nelomai_client_container::host::prepare_macos_host;
 use nelomai_client_container::startup_diagnostics as startup;
 use nelomai_client_container::{
-    host::{CommonHost, DesktopShutdownAction, DesktopShutdownConsent, HostError, HostNativePorts},
+    host::{CommonHost, HostError, HostNativePorts, ShutdownAction, ShutdownConsent},
     ipc::{BackgroundAction, PrivateBackgroundDispatcher},
     BrokerError, LocalAuthStop, NativeAuthFailure, NativeAuthRequest, RuntimeClientProfile,
     RuntimeForceStop,
@@ -665,19 +665,24 @@ struct DesktopShutdownPrompt {
 }
 
 #[async_trait::async_trait]
-impl DesktopShutdownConsent for DesktopShutdownPrompt {
-    async fn confirm(&self, action: DesktopShutdownAction) -> bool {
+impl ShutdownConsent for DesktopShutdownPrompt {
+    async fn confirm(
+        &self,
+        action: ShutdownAction,
+        _runtime_pid: Option<u32>,
+        _deadline: tokio::time::Instant,
+    ) -> bool {
         let Ok(dialog) = self.active.clone().try_lock_owned() else {
             return false;
         };
         let (title, message) = match action {
-            DesktopShutdownAction::RuntimeSwitch => (
+            ShutdownAction::RuntimeSwitch => (
                 "Смена версии runtime",
                 "При смене runtime VPN и Kill Switch будут отключены, и трафик сможет идти напрямую. В выбранной версии защита может быть недоступна. Продолжить?",
             ),
             // An update can still be downloading when the user confirms.
             // The tunnel may start before the installation takes its stop gate.
-            DesktopShutdownAction::Update => (
+            ShutdownAction::Update => (
                 "Установка обновления",
                 "Если к началу установки VPN или Kill Switch будут включены, они отключатся и трафик сможет идти напрямую. Продолжить?",
             ),
@@ -1094,7 +1099,7 @@ pub fn run() {
                         relaunch: None,
                     },
                 )?);
-                host.set_desktop_shutdown_consent(Arc::new(DesktopShutdownPrompt {
+                host.set_shutdown_consent(Arc::new(DesktopShutdownPrompt {
                     app: app.handle().clone(),
                     active: Arc::new(tokio::sync::Mutex::new(())),
                 }))?;

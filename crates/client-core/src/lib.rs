@@ -2662,14 +2662,14 @@ where
         self.ensure_start_not_cancelled(cancel_epoch)?;
         let response = match response {
             Ok(response) => response,
+            Err(CoreApiError::Unauthorized) => {
+                // This was an HTTP refusal of an admitted access token. The
+                // startup caller can refresh it without treating the broker
+                // session as signed out or hiding the running tunnel.
+                return Err(CoreError::Api(CoreApiError::Unauthorized));
+            }
             Err(error) => {
-                // Android's owner recovers an expired access token after this
-                // preflight. Publishing SignedOut now strands concurrent UI
-                // polling on the login screen before that recovery completes.
-                // The ordinary bootstrap still publishes a final auth refusal.
-                if !matches!(error, CoreApiError::Unauthorized) {
-                    self.set_phase(phase_for_api_error(&error)).await;
-                }
+                self.set_phase(phase_for_api_error(&error)).await;
                 return Err(error.into());
             }
         };
@@ -6980,12 +6980,14 @@ where
                 )
                 .await
             {
-                // Cancellation is the explicit local logout/Stop boundary; an
-                // ordinary reconnect failure only compensates this attempt.
-                let cleanup = if self.ensure_start_not_cancelled(cancel_epoch).is_err() {
-                    self.tunnel.stop().await
-                } else {
+                // Android compensates an ordinary reconnect failure without
+                // disarming retained protection. Desktop Stop owns engine exit.
+                let cleanup = if cfg!(target_os = "android")
+                    && self.ensure_start_not_cancelled(cancel_epoch).is_ok()
+                {
                     self.tunnel.stop_failed_start(&operation_id).await
+                } else {
+                    self.tunnel.stop().await
                 };
                 if let Err(stop_error) = cleanup {
                     let stop_error = CoreError::from(stop_error);

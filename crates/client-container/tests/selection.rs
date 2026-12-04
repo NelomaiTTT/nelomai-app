@@ -1189,20 +1189,473 @@ fn previous_android_transition(
 
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
+async fn android_runtime_selection_cannot_start_without_an_owner_confirmation() {
+    use nelomai_client_api::RuntimeTarget;
+    use nelomai_client_container::{
+        host::*, ipc::*, CleanupEngineRoleV1, CleanupEnvelopeV1, LocalStopReceiptV1,
+        SwitchJournalV1,
+    };
+    use nelomai_client_storage::{
+        AuthStore, ProtectedAuthStore, RuntimeAuthScope, RuntimeCleanupSnapshotV1,
+    };
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::time::Duration;
+    use tokio::{io::DuplexStream, time::Instant};
+
+    async fn request(client: &mut DuplexStream, id: u64, request: HostRequestV1) -> FrameV1 {
+        let deadline = Instant::now() + REQUEST_BUDGET;
+        write_frame(
+            client,
+            FrameV1::new(id, MessageV1::Request(AuthRequestV1::Owner { request })),
+            deadline,
+        )
+        .await
+        .unwrap();
+        read_frame(client, deadline).await.unwrap()
+    }
+
+    async fn ack(client: &mut DuplexStream, id: u64, ack: ControlAckV1) {
+        write_frame(
+            client,
+            FrameV1::new(id, MessageV1::Ack(ack)),
+            Instant::now() + REQUEST_BUDGET,
+        )
+        .await
+        .unwrap();
+    }
+
+    struct Consent(Mutex<std::collections::VecDeque<bool>>);
+    #[async_trait::async_trait]
+    impl ShutdownConsent for Consent {
+        async fn confirm(
+            &self,
+            action: ShutdownAction,
+            pid: Option<u32>,
+            deadline: Instant,
+        ) -> bool {
+            assert_eq!(action, ShutdownAction::RuntimeSwitch);
+            assert_eq!(pid, Some(999));
+            assert!(deadline > Instant::now());
+            let approved = self.0.lock().unwrap().pop_front().unwrap();
+            if approved {
+                tokio::time::sleep(Duration::from_secs(7)).await;
+            }
+            approved
+        }
+    }
+
+    #[derive(Default)]
+    struct SlowRelaunch {
+        calls: Mutex<Vec<u32>>,
+        released: Mutex<Vec<(u32, bool)>>,
+        release: tokio::sync::Notify,
+    }
+    #[async_trait::async_trait]
+    impl NativeRuntimeRelaunch for SlowRelaunch {
+        async fn relaunch_runtime(
+            &self,
+            pid: u32,
+        ) -> Result<(), nelomai_client_container::BrokerError> {
+            self.calls.lock().unwrap().push(pid);
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(())
+        }
+
+        async fn release_owner_reload(
+            &self,
+            pid: u32,
+            success: bool,
+        ) -> Result<(), nelomai_client_container::BrokerError> {
+            self.released.lock().unwrap().push((pid, success));
+            self.release.notify_one();
+            Ok(())
+        }
+    }
+
+    for (from, to, restart) in [
+        (RuntimeSlot::Stable, RuntimeSlot::Latest, false),
+        (RuntimeSlot::Latest, RuntimeSlot::Stable, false),
+        (RuntimeSlot::Stable, RuntimeSlot::Latest, true),
+        (RuntimeSlot::Latest, RuntimeSlot::Stable, true),
+    ] {
+        let data = tempfile::tempdir().unwrap();
+        let resources = tempfile::tempdir().unwrap();
+        let key = install_manifest_platform(resources.path(), "0.2.16", true, "android", "aarch64");
+        let selection = selection_path(data.path());
+        std::fs::create_dir_all(selection.parent().unwrap()).unwrap();
+        std::fs::write(
+            &selection,
+            SlotSelectionV1 {
+                container_version: "0.2.16".into(),
+                selected_slot: from,
+                pending_slot: None,
+            }
+            .to_persisted_bytes()
+            .unwrap(),
+        )
+        .unwrap();
+        let records = Records::default();
+        let relaunch = Arc::new(SlowRelaunch::default());
+        let host = CommonHost::open(
+            data.path(),
+            resources.path(),
+            Some(&key),
+            "android",
+            "aarch64",
+            || records.clone(),
+            nelomai_client_api::ClientApi::new("http://127.0.0.1:9").unwrap(),
+            nelomai_client_container::RuntimeClientProfile {
+                platform: nelomai_contracts::Platform::Android,
+                platform_version: None,
+                architecture: "aarch64".into(),
+            },
+            HostNativePorts {
+                stop: Arc::new(NoNativeWork),
+                force: Arc::new(nelomai_client_container::UnavailableRuntimeForceStop),
+                background: Arc::new(NoNativeWork),
+                updater: None,
+                storage: None,
+                relaunch: Some(relaunch.clone()),
+            },
+        )
+        .unwrap();
+        let selected = host.selection().await.unwrap();
+        assert_eq!(selected.target.runtime_slot, from);
+        let source = selected.target.identity(Some(7)).unwrap();
+        let target = RuntimeTarget {
+            runtime_slot: to,
+            runtime_version: match to {
+                RuntimeSlot::Latest => "0.2.16",
+                RuntimeSlot::Stable => "0.2.15",
+            }
+            .into(),
+            ..selected.target.clone()
+        };
+        let (owner, mut client) = tokio::io::duplex(8192);
+        let active = selected.target.clone();
+        let uid = unsafe { libc::geteuid() };
+        host.attach_android(
+            owner,
+            999,
+            uid,
+            uid,
+            &RuntimeAttachRequest {
+                target: selected.target,
+                session_generation: selected.session_generation,
+                incarnation: selected.incarnation,
+            },
+        )
+        .await
+        .unwrap();
+        let response = request(&mut client, 1, HostRequestV1::RuntimeSelect { slot: to }).await;
+        assert!(
+            matches!(response.message,
+                MessageV1::Response(AuthResponseV1::Owner {
+                    response: HostResponseV1::RuntimeStatus { ref status },
+                }) if status.active_slot == from && status.selected_slot == from && status.pending_slot.is_none()),
+            "an unconfirmed switch must return the original selection, got {response:?}",
+        );
+        assert!(host.coordinator().snapshot().unwrap().is_none());
+
+        let auth = ProtectedAuthStore::new(records.record("auth-v1"));
+        let mut state = auth.load().unwrap().unwrap();
+        let meta = state.broker.as_mut().unwrap();
+        meta.confirmed_device_id = Some("device-a".into());
+        let scope = RuntimeAuthScope {
+            auth_epoch: state.auth_epoch,
+            family: meta.family.clone(),
+            identity: source.clone(),
+        };
+        state.confirmed_identity = Some(source.clone());
+        state.session_generation = Some(7);
+        state.refresh_token = Some("fixture-refresh".into());
+        state.access_token = Some("fixture-access".into());
+        auth.save(&state).unwrap();
+
+        let snapshot = RuntimeCleanupSnapshotV1 {
+            slot: from,
+            runtime_version: source.runtime_version.clone(),
+            auth_scope: Some(scope.clone()),
+            lease_ids: vec![],
+            redundant_session_ids: vec![],
+            operations: vec![],
+            cleanup_only: false,
+        };
+        let fingerprint = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&json!({
+                    "auth_epoch": scope.auth_epoch, "family": scope.family, "identity": source,
+                    "device_id": "device-a",
+                }))
+                .unwrap()
+            )
+        );
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        let mut prepared = serde_json::to_value(SwitchJournalV1::requested(
+            operation_id.clone(),
+            "b".repeat(64),
+            Some(source),
+            Some("device-a".into()),
+            fingerprint.clone(),
+            target.clone(),
+            Some(7),
+            CleanupEnvelopeV1::from_runtime_snapshot(&snapshot, CleanupEngineRoleV1::Primary, None)
+                .unwrap(),
+        ))
+        .unwrap();
+        prepared["runtime_snapshot"] = json!(snapshot);
+        let journal = data.path().join("common/runtime-switch-v1.json");
+        for (request_id, phase) in [(2, "requested"), (3, "cleanup_handed_off")] {
+            prepared["phase"] = json!(phase);
+            std::fs::write(&journal, serde_json::to_vec(&prepared).unwrap()).unwrap();
+            assert_eq!(
+                host.android_selection().await.unwrap().0.pending_slot,
+                Some(to)
+            );
+            let handoff = request(&mut client, request_id, HostRequestV1::RuntimeCancel).await;
+            assert!(
+                matches!(
+                    handoff.message,
+                    MessageV1::Control(ControlV1::Prepare { .. })
+                ),
+                "cancel must proceed without asking for confirmation first: {handoff:?}"
+            );
+
+            let (settling, authorization) = host.android_selection().await.unwrap();
+            let authorization = serde_json::to_value(authorization).unwrap();
+            assert_eq!(settling.pending_slot, None);
+            assert_eq!(settling.session_generation, Some(7));
+            assert_eq!(authorization["blocked"], false);
+            assert!(authorization["scope"].is_string());
+            assert_eq!(authorization["start_blocked"], true, "{phase}");
+
+            let deadline = Instant::now() + REQUEST_BUDGET;
+            write_frame(
+                &mut client,
+                FrameV1::new(
+                    handoff.id,
+                    MessageV1::Ack(ControlAckV1::Error {
+                        error: PrivateError::RecoveryRequired,
+                    }),
+                ),
+                deadline,
+            )
+            .await
+            .unwrap();
+            let failed_cancel = read_frame(&mut client, deadline).await.unwrap();
+            assert_eq!(failed_cancel.id, request_id);
+            assert!(matches!(
+                failed_cancel.message,
+                MessageV1::Response(AuthResponseV1::Error {
+                    error: PrivateError::RecoveryRequired
+                })
+            ));
+            let (_, after_failure) = host.android_selection().await.unwrap();
+            assert_eq!(serde_json::to_value(after_failure).unwrap(), authorization);
+        }
+
+        let mut completed = prepared.clone();
+        completed["phase"] = json!("complete");
+        completed["decision"] = json!("cancel");
+        completed["resume_operation_id"] = json!(uuid::Uuid::new_v4());
+        completed["local_stop_receipt"] = json!(LocalStopReceiptV1 {
+            operation_id,
+            source_scope_fingerprint: fingerprint,
+            runtime_slot: from,
+            runtime_version: snapshot.runtime_version.clone(),
+            forced: false,
+        });
+        std::fs::write(&journal, serde_json::to_vec(&completed).unwrap()).unwrap();
+        let (restored, authorization) = host.android_selection().await.unwrap();
+        assert_eq!(restored.pending_slot, None);
+        assert_eq!(
+            serde_json::to_value(authorization).unwrap()["start_blocked"],
+            false
+        );
+
+        // A previous client might have left an unconfirmed restart, or already
+        // completed Apply while its old UI remains alive. Both need new consent.
+        let (phase_before, selection_before, expected_scope) = if restart {
+            prepared["phase"] = json!("requested");
+            (prepared, from, from)
+        } else {
+            state.confirmed_identity = Some(target.identity(Some(8)).unwrap());
+            state.session_generation = Some(8);
+            auth.save(&state).unwrap();
+            completed["decision"] = json!("apply");
+            (completed, to, to)
+        };
+        let journal_before = serde_json::to_vec(&phase_before).unwrap();
+        std::fs::write(&journal, &journal_before).unwrap();
+        let selected_bytes = SlotSelectionV1 {
+            container_version: "0.2.16".into(),
+            selected_slot: selection_before,
+            pending_slot: None,
+        }
+        .to_persisted_bytes()
+        .unwrap();
+        std::fs::write(&selection, &selected_bytes).unwrap();
+
+        let consent = Arc::new(Consent(Mutex::new([false, true].into())));
+        host.set_shutdown_consent(consent.clone()).unwrap();
+        let command = || {
+            if restart {
+                HostRequestV1::RuntimeRestart
+            } else {
+                HostRequestV1::RuntimeCancel
+            }
+        };
+        let declined = request(&mut client, 4, command()).await;
+        if restart {
+            assert!(
+                matches!(
+                    declined.message,
+                    MessageV1::Response(AuthResponseV1::Error {
+                        error: PrivateError::Cancelled,
+                    })
+                ),
+                "the retained runtime exits on success, got {declined:?}"
+            );
+        } else {
+            assert!(
+                matches!(declined.message, MessageV1::Response(AuthResponseV1::Owner {
+                    response: HostResponseV1::RuntimeStatus { ref status },
+                }) if status.active_slot == from && status.selected_slot == to),
+                "declining the reverse must leave the completed operation untouched, got {declined:?}",
+            );
+        }
+        assert_eq!(std::fs::read(&selection).unwrap(), selected_bytes);
+        assert_eq!(std::fs::read(&journal).unwrap(), journal_before);
+
+        let prepare = request(&mut client, 5, command()).await;
+        let MessageV1::Control(ControlV1::Prepare { incarnation }) = prepare.message else {
+            panic!("an approved transition must reach the native handoff, got {prepare:?}");
+        };
+        ack(
+            &mut client,
+            prepare.id,
+            ControlAckV1::Prepared {
+                lease: PreparedLease {
+                    incarnation,
+                    request: prepare.id,
+                    cancel_generation: 0,
+                },
+            },
+        )
+        .await;
+        let deadline = Instant::now() + REQUEST_BUDGET;
+        let cleanup = read_frame(&mut client, deadline).await.unwrap();
+        let MessageV1::Control(ControlV1::CleanupSourceSnapshot {
+            scope: Some(scope), ..
+        }) = cleanup.message
+        else {
+            panic!(
+                "the transition must freeze the currently confirmed credentials, got {cleanup:?}"
+            );
+        };
+        assert_eq!(scope.identity.slot, expected_scope);
+        ack(
+            &mut client,
+            cleanup.id,
+            ControlAckV1::CleanupSnapshot {
+                snapshot: RuntimeCleanupSnapshotV1 {
+                    slot: expected_scope,
+                    runtime_version: scope.identity.runtime_version.clone(),
+                    auth_scope: Some(scope),
+                    lease_ids: vec![],
+                    redundant_session_ids: vec![],
+                    operations: vec![],
+                    cleanup_only: false,
+                },
+            },
+        )
+        .await;
+        let stop = read_frame(&mut client, deadline).await.unwrap();
+        assert!(matches!(
+            stop.message,
+            MessageV1::Control(ControlV1::StopForTransition)
+        ));
+        let pending = read_frame(&mut client, deadline).await.unwrap();
+        assert_eq!(pending.id, 5);
+        assert!(matches!(
+            pending.message,
+            MessageV1::Response(AuthResponseV1::Error {
+                error: PrivateError::RecoveryRequired,
+            })
+        ));
+        assert!(!host
+            .coordinator()
+            .status_for(&active)
+            .unwrap()
+            .local_stop_confirmed());
+        ack(&mut client, stop.id, ControlAckV1::Done).await;
+        for _ in 0..20 {
+            if host
+                .coordinator()
+                .status_for(&active)
+                .unwrap()
+                .local_stop_confirmed()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(host
+            .coordinator()
+            .status_for(&active)
+            .unwrap()
+            .local_stop_confirmed());
+        assert!(consent.0.lock().unwrap().is_empty());
+        if restart {
+            let abort = read_frame(&mut client, deadline).await.unwrap();
+            assert!(matches!(
+                abort.message,
+                MessageV1::Control(ControlV1::Abort { .. })
+            ));
+            let result = request(&mut client, 6, HostRequestV1::RuntimeRestart).await;
+            assert!(
+                matches!(
+                    result.message,
+                    MessageV1::Response(AuthResponseV1::Error {
+                        error: PrivateError::RecoveryRequired,
+                    })
+                ),
+                "the V1 command must not report success before native relaunch, got {result:?}"
+            );
+            assert_eq!(*relaunch.calls.lock().unwrap(), [999]);
+            assert!(relaunch.released.lock().unwrap().is_empty());
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(2), relaunch.release.notified())
+                .await
+                .unwrap();
+            assert_eq!(*relaunch.released.lock().unwrap(), [(999, true)]);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
 async fn common_owner_is_ready_without_loading_product_runtime_and_rejects_foreign_uid() {
     use nelomai_client_container::host::{
-        CommonHost, DesktopShutdownAction, DesktopShutdownConsent, HostNativePorts, HostRequestV1,
-        HostResponseV1, RuntimeAttachRequest, UpdateRequestV2,
+        CommonHost, HostNativePorts, HostRequestV1, HostResponseV1, RuntimeAttachRequest,
+        ShutdownAction, ShutdownConsent, UpdateRequestV2,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
     #[derive(Default)]
     struct DeclineShutdown {
-        actions: Mutex<Vec<DesktopShutdownAction>>,
+        actions: Mutex<Vec<ShutdownAction>>,
         ignore_dialog: AtomicBool,
     }
     #[async_trait::async_trait]
-    impl DesktopShutdownConsent for DeclineShutdown {
-        async fn confirm(&self, action: DesktopShutdownAction) -> bool {
+    impl ShutdownConsent for DeclineShutdown {
+        async fn confirm(
+            &self,
+            action: ShutdownAction,
+            _runtime_pid: Option<u32>,
+            _deadline: tokio::time::Instant,
+        ) -> bool {
             self.actions.lock().unwrap().push(action);
             if self.ignore_dialog.load(Ordering::Relaxed) {
                 std::future::pending().await
@@ -1344,7 +1797,7 @@ async fn common_owner_is_ready_without_loading_product_runtime_and_rejects_forei
     assert_eq!(host.selection().await.unwrap().session_generation, None);
 
     let consent = Arc::new(DeclineShutdown::default());
-    host.set_desktop_shutdown_consent(consent.clone()).unwrap();
+    host.set_shutdown_consent(consent.clone()).unwrap();
     let selection_before = std::fs::read(selection_path(data.path())).unwrap();
     let preferences_before = std::fs::read(data.path().join("updates/preferences.json")).unwrap();
     for (id, request) in [
@@ -1399,22 +1852,16 @@ async fn common_owner_is_ready_without_loading_product_runtime_and_rejects_forei
             }
             (
                 5,
-                MessageV1::Response(AuthResponseV1::Owner {
-                    response: HostResponseV1::UpdateV2 { status },
+                MessageV1::Response(AuthResponseV1::Error {
+                    error: PrivateError::Protocol,
                 }),
-            ) => {
-                assert_eq!(status.phase, "idle");
-            }
+            ) => {} // Unsupported update reached its own handler without a RuntimeSwitch prompt.
             (_, other) => panic!("expected unchanged V1 owner state, got {other:?}"),
         }
     }
     assert_eq!(
         *consent.actions.lock().unwrap(),
-        [
-            DesktopShutdownAction::RuntimeSwitch,
-            DesktopShutdownAction::Update,
-            DesktopShutdownAction::RuntimeSwitch,
-        ]
+        [ShutdownAction::RuntimeSwitch, ShutdownAction::RuntimeSwitch,]
     );
     assert_eq!(
         std::fs::read(selection_path(data.path())).unwrap(),
@@ -1594,9 +2041,14 @@ async fn common_host_restart_case(
         timing: ConsentTiming,
     }
     #[async_trait::async_trait]
-    impl DesktopShutdownConsent for ApproveRuntimeSwitch {
-        async fn confirm(&self, action: DesktopShutdownAction) -> bool {
-            assert_eq!(action, DesktopShutdownAction::RuntimeSwitch);
+    impl ShutdownConsent for ApproveRuntimeSwitch {
+        async fn confirm(
+            &self,
+            action: ShutdownAction,
+            _runtime_pid: Option<u32>,
+            _deadline: tokio::time::Instant,
+        ) -> bool {
+            assert_eq!(action, ShutdownAction::RuntimeSwitch);
             assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0);
             if matches!(self.timing, ConsentTiming::Late) {
                 tokio::time::sleep(Duration::from_secs(7)).await;
@@ -1900,15 +2352,12 @@ async fn common_host_restart_case(
         http_phase.store(1, Ordering::SeqCst);
     }
     let installed = host.native_target().clone();
-    let consent = consent_timing.map(|timing| {
-        let consent = Arc::new(ApproveRuntimeSwitch {
-            coordinator: Arc::downgrade(host.coordinator()),
-            calls: AtomicUsize::new(0),
-            timing,
-        });
-        host.set_desktop_shutdown_consent(consent.clone()).unwrap();
-        consent
+    let consent = Arc::new(ApproveRuntimeSwitch {
+        coordinator: Arc::downgrade(host.coordinator()),
+        calls: AtomicUsize::new(0),
+        timing: consent_timing.unwrap_or(ConsentTiming::Immediate),
     });
+    host.set_shutdown_consent(consent.clone()).unwrap();
     if delayed_switch {
         tokio::time::pause();
     }
@@ -1917,9 +2366,7 @@ async fn common_host_restart_case(
             slot: RuntimeSlot::Stable,
         })
         .await;
-    if let Some(consent) = consent {
-        assert_eq!(consent.calls.load(Ordering::SeqCst), 1);
-    }
+    assert_eq!(consent.calls.load(Ordering::SeqCst), 1);
     if let Some(release_stop) = release_stop {
         assert!(
             matches!(reply, Err(PrivateError::RecoveryRequired)),

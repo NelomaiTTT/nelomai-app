@@ -44,6 +44,8 @@ class RuntimeNativeCallbacks(private val context: RuntimeAuthBrokerService) {
     }
     fun installApk(path: String, version: String, signer: String): Boolean =
         RuntimeApkInstaller.install(context, path, version, signer, context::updateUiForeground)
+    fun confirmRuntimeSwitch(runtimePid: Int, timeoutMillis: Long): Boolean =
+        RuntimeSwitchConfirmation.confirm(context, timeoutMillis) { context.runtimeSwitchUiForeground(runtimePid) }
     private fun bridge(): RuntimeNativeBridgeV1 {
         val selected = RuntimeSelectionStore.decode(context.currentSelection())
         val namespace = when (selected.slot) {

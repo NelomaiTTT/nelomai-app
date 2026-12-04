@@ -13,7 +13,7 @@ export function unknownProtection(): KillSwitchStatus {
   return { vpnActive: null, supported: true, enabled: null, disclosed: false, state: "unknown", error: "protection_status_unavailable", cause: null, externalLockdown: null };
 }
 interface ProtectionApi {
-  killSwitchStatus(): Promise<KillSwitchStatus | null>;
+  killSwitchStatus(checkSession?: boolean): Promise<KillSwitchStatus | null>;
   setKillSwitchPreference(enabled: boolean, confirmed: boolean): Promise<KillSwitchStatus>;
   stopProtection(): Promise<void>;
   retryProtectedConnection(): Promise<void>;
@@ -26,13 +26,13 @@ export class KillSwitchControls {
   private polling = false;
   private readRevision = 0;
   constructor(private api: ProtectionApi, private changed: () => void) {}
-  async refresh(force = false): Promise<void> {
+  async refresh(force = false, checkSession = false): Promise<void> {
     if (!force && (this.polling || this.busy)) return;
     const revision = this.revision;
     const readRevision = ++this.readRevision;
     this.polling = true;
     try {
-      const status = await this.api.killSwitchStatus();
+      const status = await this.api.killSwitchStatus(checkSession);
       if (revision === this.revision && readRevision === this.readRevision) this.status = status;
     } catch {
       if (revision === this.revision && readRevision === this.readRevision) this.status = unknownProtection();
@@ -40,6 +40,14 @@ export class KillSwitchControls {
       if (readRevision === this.readRevision) this.polling = false;
       this.changed();
     }
+  }
+  reset(): void {
+    ++this.revision;
+    ++this.readRevision;
+    this.polling = false;
+    this.busy = false;
+    this.status = null;
+    this.changed();
   }
   async setEnabled(enabled: boolean, confirm: (message: string) => boolean): Promise<void> {
     if (this.busy || !this.status?.supported || this.status.enabled === null) return;
@@ -73,14 +81,13 @@ export class KillSwitchControls {
     }
   }
 }
-export function confirmAndroidTransition(status: KillSwitchStatus | null, kind: "update" | "runtime", vpnActive: boolean, confirm: (message: string) => boolean): boolean {
+export function confirmAndroidUpdate(status: KillSwitchStatus | null, vpnActive: boolean, confirm: (message: string) => boolean): boolean {
   if (status === null) return true;
   // Consent also covers a Start racing with this snapshot. Do not claim a VPN
   // is active when the native owner has confirmed that it is stopped.
-  if (kind === "update" && status.state === "off" && status.vpnActive === false && !vpnActive) {
+  if (status.state === "off" && status.vpnActive === false && !vpnActive) {
     return confirm("Установить обновление? Перед установкой VPN будет остановлен, если подключение успеет начаться. Во время установки защита от утечки не действует. Продолжить?");
   }
   const unknown = status.state === "unknown";
-  const action = kind === "runtime" ? "переключения версии" : "установки обновления";
-  return confirm(`${unknown ? "Текущий статус защиты неизвестен. " : ""}Для ${action} VPN и защита от утечки будут выключены. Трафик сможет идти напрямую. ${kind === "runtime" ? "В другой версии защита может быть недоступна. " : ""}Системная блокировка Android, если включена, сохранится. Продолжить?`);
+  return confirm(`${unknown ? "Текущий статус защиты неизвестен. " : ""}Для установки обновления VPN и защита от утечки будут выключены. Трафик сможет идти напрямую. Системная блокировка Android, если включена, сохранится. Продолжить?`);
 }

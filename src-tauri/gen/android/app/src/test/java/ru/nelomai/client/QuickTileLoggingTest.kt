@@ -462,22 +462,63 @@ class QuickTileLoggingTest {
     @Test fun pinnedStableStateChangesReachTheOpenShadeWithoutAnotherListeningCallback() {
         assumeTrue("Requires the linked stable runtime AAR",
             java.lang.Boolean.getBoolean("nelomai.test.hasStableRuntimeAar"))
-        val stable = selection.copy(slot = "stable", runtimeVersion = "0.2.21")
+        val stable = selection.copy(slot = "stable", runtimeVersion = "0.5.0")
         TileSelectionShadow.result = Result.success(stable)
         val controller = Robolectric.buildService(NelomaiQuickTileService::class.java).create()
         try {
             controller.get().onStartListening()
-            val type = Class.forName("ru.nelomai.runtime.stable.tunnel.QuickTunnelController")
-            val write = type.declaredMethods.single { it.name.startsWith("updateState") && it.parameterCount == 4 }
-            val states = Class.forName("ru.nelomai.runtime.stable.tunnel.SessionState").enumConstants
             for ((state, expected) in listOf("RUNNING" to Tile.STATE_ACTIVE, "STOPPED" to Tile.STATE_INACTIVE)) {
-                assertEquals(true, write.invoke(type.getField("INSTANCE").get(null),
-                    RuntimeEnvironment.getApplication(), states.single { (it as Enum<*>).name == state }, null, false))
+                publishPinnedStableState(state)
                 idle()
                 assertEquals(state.lowercase(), RuntimeAdapters.quick(stable).state(RuntimeEnvironment.getApplication()))
                 assertEquals(messages().joinToString(), expected, LoggingTileServiceShadow.tile?.state)
             }
         } finally { controller.destroy() }
+    }
+
+    @Test fun pinnedStableTileWaitsForCancelledSwitchToFinishReconciliation() {
+        assumeTrue("Requires the linked stable runtime AAR",
+            java.lang.Boolean.getBoolean("nelomai.test.hasStableRuntimeAar"))
+        val stable = selection.copy(slot = "stable", runtimeVersion = "0.5.0")
+        fun observation(blocked: Boolean = false, startBlocked: Boolean = false) = RuntimeSelectionStore.decode(
+            org.json.JSONObject(RuntimeSelectionStore.encode(stable))
+                .put("vpn_authorization", org.json.JSONObject().put("scope", "a".repeat(64))
+                    .put("blocked", blocked).put("start_blocked", startBlocked))
+                .toString(),
+        )
+        publishPinnedStableState("STOPPED")
+        TileSelectionShadow.result = Result.success(observation())
+        val controller = Robolectric.buildService(NelomaiQuickTileService::class.java).create()
+        val started = shadowOf(RuntimeEnvironment.getApplication())
+        try {
+            val service = controller.get()
+            service.onStartListening()
+            assertEquals(Tile.STATE_INACTIVE, LoggingTileServiceShadow.tile?.state)
+
+            // Cancel projects Stable during both the local handoff and server reconciliation.
+            for (fenced in listOf(observation(startBlocked = true), observation(blocked = true))) {
+                TileSelectionShadow.result = Result.success(fenced)
+                service.onClick()
+                assertNull(started.nextStartedService)
+                assertEquals(Tile.STATE_UNAVAILABLE, LoggingTileServiceShadow.tile?.state)
+
+                TileSelectionShadow.result = Result.success(observation())
+                shadowOf(Looper.getMainLooper()).idleFor(3, java.util.concurrent.TimeUnit.SECONDS)
+                assertEquals(Tile.STATE_INACTIVE, LoggingTileServiceShadow.tile?.state)
+            }
+            service.onClick()
+            assertEquals("ru.nelomai.runtime.stable.tunnel.QUICK_TOGGLE", started.nextStartedService?.action)
+            assertNull(started.nextStartedService)
+        } finally { controller.destroy() }
+    }
+
+    private fun publishPinnedStableState(state: String) {
+        val type = Class.forName("ru.nelomai.runtime.stable.tunnel.QuickTunnelController")
+        val write = type.declaredMethods.single { it.name.startsWith("updateState") && !it.isSynthetic }
+        val states = Class.forName("ru.nelomai.runtime.stable.tunnel.SessionState").enumConstants
+        assertEquals(true, write.invoke(type.getField("INSTANCE").get(null),
+            RuntimeEnvironment.getApplication(), states.single { (it as Enum<*>).name == state },
+            null, false, { true }, null, null, { _: Long -> }))
     }
 
     @Test fun realProducerRefreshesListeningTileWithoutUiChangeFlag() {

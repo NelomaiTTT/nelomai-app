@@ -16,7 +16,12 @@ data class RuntimeSelectionV1(
         internal set
 }
 
-internal data class VpnBrokerAuthorization(val scope: String?, val blocked: Boolean, val logoutEpoch: Long?)
+internal data class VpnBrokerAuthorization(
+    val scope: String?,
+    val blocked: Boolean,
+    val logoutEpoch: Long?,
+    val startBlocked: Boolean = false,
+)
 
 object RuntimeDispatchPolicy {
     private fun valid(value: RuntimeSelectionV1): Boolean =
@@ -34,7 +39,11 @@ object RuntimeDispatchPolicy {
             active.sessionGeneration == request.sessionGeneration && active.incarnation == request.incarnation
 
     fun mayStart(active: RuntimeSelectionV1): Boolean =
-        valid(active) && active.pendingSlot == null && active.sessionGeneration != null
+        valid(active) && active.pendingSlot == null && active.sessionGeneration != null &&
+            active.vpnAuthorization?.let { !it.blocked && !it.startBlocked } != false
+
+    fun startTemporarilyBlocked(active: RuntimeSelectionV1): Boolean =
+        active.vpnAuthorization?.let { !it.blocked && it.startBlocked } == true
 
     fun mayToggle(active: RuntimeSelectionV1, durableDesiredActive: Boolean): Boolean =
         valid(active) && (durableDesiredActive || mayStart(active))
@@ -59,7 +68,7 @@ object RuntimeDispatchPolicy {
 
     fun mayStartVpn(active: RuntimeSelectionV1): Boolean =
         mayStart(active) && (active.slot != "latest" ||
-            active.vpnAuthorization?.let { !it.blocked && it.scope != null } != false)
+            active.vpnAuthorization?.let { it.scope != null } != false)
 
     internal fun sameVpnImage(admitted: RuntimeSelectionV1, active: RuntimeSelectionV1): Boolean =
         admitted.slot == "latest" && active.slot == admitted.slot &&
@@ -80,8 +89,22 @@ object RuntimeDispatchPolicy {
 
     /** A durable latest request can survive broker death only with proof of the same account/session. */
     fun mayRecoverLatestVpn(expected: RuntimeSelectionV1, active: RuntimeSelectionV1): Boolean =
-        mayStartVpn(expected) && mayStartVpn(active) && expected.vpnAuthorization?.scope != null &&
-            vpnLogoutEpoch(expected) == null && vpnLogoutEpoch(active) == null && mayRetainVpnOwner(expected, active)
+        latestVpnRecovery(expected, active) == LatestVpnRecovery.ADMIT
+
+    enum class LatestVpnRecovery { ADMIT, RETRY, REJECT }
+
+    /** A running Latest owner can register its watch during a start-only hold. */
+    fun mayWatchLatestVpn(active: RuntimeSelectionV1): Boolean =
+        active.slot == "latest" && valid(active) && active.pendingSlot == null && active.sessionGeneration != null &&
+            active.vpnAuthorization?.let { !it.blocked && it.scope != null && it.logoutEpoch == null } == true
+
+    fun latestVpnRecovery(expected: RuntimeSelectionV1, active: RuntimeSelectionV1): LatestVpnRecovery = when {
+        !mayWatchLatestVpn(expected) || vpnLogoutEpoch(active) != null ||
+            !mayRetainVpnOwner(expected, active) -> LatestVpnRecovery.REJECT
+        startTemporarilyBlocked(active) -> LatestVpnRecovery.RETRY
+        mayStartVpn(active) -> LatestVpnRecovery.ADMIT
+        else -> LatestVpnRecovery.REJECT
+    }
 
     fun vpnLogoutEpoch(active: RuntimeSelectionV1): Long? = active.vpnAuthorization?.logoutEpoch
 

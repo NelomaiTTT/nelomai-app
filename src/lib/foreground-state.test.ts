@@ -21,7 +21,7 @@ const callback = ast.statements.find((node) => ts.isFunctionDeclaration(node)
   && node.name?.text === "synchronizeRuntimeState")!;
 const sharedFunctions = ast.statements.filter((node) => ts.isFunctionDeclaration(node)
   && ["applyRuntimeChannelClosure", "requireRuntimeChannelOpen", "observeUpdateStatus", "finishLogout", "readDesktopTunnelBackend", "defenderRepairStatusMessage", "changeSplitTunnelAddressRule", "isAndroidRuntime", "applyConnectionActionSnapshot",
-    "updateViewFromRuntimeState"].includes(node.name?.text ?? ""))
+    "updateViewFromRuntimeState", "refreshProtection", "resetProtection"].includes(node.name?.text ?? ""))
   .map((node) => node.getText(ast)).join("\n");
 const executable = ts.transpile(sharedFunctions + callback.getText(ast), { target: ts.ScriptTarget.ES2022 });
 const stopCondition = ast.statements.flatMap((statement) => ts.isVariableStatement(statement)
@@ -87,7 +87,8 @@ function fixture() {
     get busy() { return this.pageBusy || this.connectionActionState.startBusy || this.connectionActionState.cancelBusy; },
     set busy(value: boolean) { this.pageBusy = value; },
     supportAvailable: false, killSwitchMutation: null, connectionObservationRevision: 0,
-    protectionBusy: false,
+    protectionBusy: false, protectionActionEpoch: 0, protectionActionError: null, protectionStopPending: false,
+    mayHaveLocalProtection: false,
     protection: new KillSwitchControls({
       killSwitchStatus: async () => null,
       setKillSwitchPreference: async () => { throw new Error("not used by this fixture"); },

@@ -7832,7 +7832,7 @@ async fn bootstrap_without_refresh_preserves_a_stale_session_for_external_recove
             .bootstrap_without_refresh(1_700_000_001)
             .await
             .unwrap_err();
-        assert!(matches!(error, CoreError::SignedOut));
+        assert!(matches!(error, CoreError::Api(CoreApiError::Unauthorized)));
         // This is an external-recovery preflight, not an authoritative logout.
         // A concurrent UI poll must keep Stop available until recovery settles.
         assert_eq!(core.state().await, before);
@@ -7896,7 +7896,7 @@ async fn bootstrap_final_unauthorized_after_refresh_still_signs_out() {
     *api.bootstrap_error.lock().unwrap() = Some(CoreApiError::Unauthorized);
     assert!(matches!(
         core.bootstrap_without_refresh(1_700_000_001).await,
-        Err(CoreError::SignedOut)
+        Err(CoreError::Api(CoreApiError::Unauthorized))
     ));
     assert_eq!(core.state().await.phase, Phase::Ready);
     assert!(matches!(
@@ -22713,8 +22713,11 @@ async fn offline_reconnect_failure_must_remain_scoped() {
     let attempts = tunnel.start_operations.lock().unwrap();
     assert_eq!(attempts.len(), 2);
     assert_ne!(attempts[0], attempts[1]);
+    #[cfg(target_os = "android")]
     assert_eq!(
         *tunnel.rejected_start_operations.lock().unwrap(),
         vec![attempts[1].clone()]
     );
+    #[cfg(not(target_os = "android"))]
+    assert!(tunnel.rejected_start_operations.lock().unwrap().is_empty());
 }

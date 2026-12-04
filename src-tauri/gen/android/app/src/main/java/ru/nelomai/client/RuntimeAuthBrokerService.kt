@@ -22,6 +22,11 @@ class RuntimeAuthBrokerService : Service() {
             RuntimeUpdateVisibility.isForeground(admitted.probe) &&
             synchronized(updateUiLock) { updateUiAdmission === admitted }
     }
+    fun runtimeSwitchUiForeground(runtimePid: Int): Boolean {
+        val admitted = synchronized(updateUiLock) { updateUiAdmission } ?: return false
+        return admitted.pid == runtimePid && RuntimeUpdateVisibility.isForeground(admitted.probe) &&
+            synchronized(updateUiLock) { updateUiAdmission === admitted }
+    }
     private val binder = object : Binder() {
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
             if (code == INTERFACE_TRANSACTION) { reply?.writeString(DESCRIPTOR); return true }
@@ -99,6 +104,7 @@ class RuntimeAuthBrokerService : Service() {
 
     override fun onDestroy() {
         synchronized(updateUiLock) { updateUiAdmission = null }
+        RuntimeSwitchConfirmation.cancelPending()
         val ownerClosed = host != 0L && RuntimeNativeHost.nativeClose(host)
         host = 0
         RuntimeOwnerReloadGate.ownerStopped(ownerClosed)

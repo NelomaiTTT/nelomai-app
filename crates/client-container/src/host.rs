@@ -114,14 +114,19 @@ pub struct HostNativePorts {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DesktopShutdownAction {
+pub enum ShutdownAction {
     RuntimeSwitch,
     Update,
 }
 
 #[async_trait::async_trait]
-pub trait DesktopShutdownConsent: Send + Sync {
-    async fn confirm(&self, action: DesktopShutdownAction) -> bool;
+pub trait ShutdownConsent: Send + Sync {
+    async fn confirm(
+        &self,
+        action: ShutdownAction,
+        runtime_pid: Option<u32>,
+        deadline: Instant,
+    ) -> bool;
 }
 
 #[async_trait::async_trait]
@@ -203,6 +208,7 @@ pub struct RuntimeBootstrapV1 {
 pub struct AndroidVpnAuthorization {
     scope: Option<String>,
     blocked: bool,
+    start_blocked: bool,
     logout_epoch: Option<u64>,
 }
 
@@ -237,6 +243,12 @@ impl AndroidVpnAuthorization {
                 None
             },
             blocked,
+            // Cancel can project the old slot before local Stop. Preserve its
+            // scope and retained VPN owner while fencing new starts.
+            start_blocked: matches!(
+                switch_phase,
+                Some(SwitchPhase::Requested | SwitchPhase::CleanupHandedOff)
+            ),
             logout_epoch,
         }
     }
@@ -426,29 +438,50 @@ struct HostCommands {
     ui_generation: u64,
 }
 impl HostCommands {
-    async fn confirm_desktop_shutdown(
+    async fn confirm_shutdown(
         &self,
-        action: DesktopShutdownAction,
+        action: ShutdownAction,
         deadline: Instant,
     ) -> Result<Option<bool>, PrivateError> {
-        let bridge = self.bridge.upgrade().ok_or(PrivateError::Closed)?;
-        let Some(consent) = bridge.desktop_shutdown_consent.get() else {
+        if self.runtime_pid.is_some() && action == ShutdownAction::Update {
+            // Android updates retain their own offer and install consent flow.
             return Ok(None);
+        }
+        let bridge = self.bridge.upgrade().ok_or(PrivateError::Closed)?;
+        let Some(consent) = bridge.shutdown_consent.get() else {
+            // A retained Android runtime cannot supply its own warning.
+            return Ok(
+                (self.runtime_pid.is_some() && action == ShutdownAction::RuntimeSwitch)
+                    .then_some(false),
+            );
         };
-        let peer = bridge.peer().map_err(|_| PrivateError::Closed)?;
-        // A retained desktop V1 runtime closes IPC at its original deadline.
+        if bridge.ui_peer(self.ui_generation).is_none() {
+            return Err(PrivateError::Cancelled);
+        }
+        // A retained V1 runtime closes IPC at its original deadline.
         // Leave time to send its unchanged state if a dialog is left open.
-        let approved = timeout_at(deadline - AUTH_REPLY_MARGIN, consent.confirm(action))
-            .await
-            .unwrap_or(false);
-        if !peer.is_connected()
-            || !bridge
-                .peer()
-                .is_ok_and(|current| Arc::ptr_eq(&peer, &current))
-        {
+        let confirmation_deadline = deadline - AUTH_REPLY_MARGIN;
+        let approved = timeout_at(
+            confirmation_deadline,
+            consent.confirm(action, self.runtime_pid, confirmation_deadline),
+        )
+        .await
+        .unwrap_or(false);
+        if bridge.ui_peer(self.ui_generation).is_none() {
             return Err(PrivateError::Cancelled);
         }
         Ok(Some(approved))
+    }
+
+    fn android_switch_admission(&self, deadline: Instant) -> impl Fn() -> bool + Send + 'static {
+        let bridge = self.bridge.clone();
+        let generation = self.ui_generation;
+        move || {
+            Instant::now() < deadline
+                && bridge
+                    .upgrade()
+                    .is_some_and(|bridge| bridge.ui_peer(generation).is_some())
+        }
     }
 }
 #[async_trait::async_trait]
@@ -579,7 +612,7 @@ impl PrivateOwnerCommands for HostCommands {
             HostRequestV1::UpdateV2 { request } => {
                 if matches!(request, UpdateRequestV2::Confirm { .. })
                     && self
-                        .confirm_desktop_shutdown(DesktopShutdownAction::Update, deadline)
+                        .confirm_shutdown(ShutdownAction::Update, deadline)
                         .await?
                         == Some(false)
                 {
@@ -623,7 +656,7 @@ impl PrivateOwnerCommands for HostCommands {
                     return Ok(HostResponseV1::RuntimeStatus { status: current });
                 }
                 let consent = self
-                    .confirm_desktop_shutdown(DesktopShutdownAction::RuntimeSwitch, deadline)
+                    .confirm_shutdown(ShutdownAction::RuntimeSwitch, deadline)
                     .await?;
                 let complete = match consent {
                     Some(false) => true,
@@ -633,7 +666,19 @@ impl PrivateOwnerCommands for HostCommands {
                         // remaining V1 budget after the user responds. Common
                         // owns the confirmed operation through its durable result.
                         let coordinator = self.coordinator.clone();
-                        let request = tokio::spawn(async move { coordinator.request(slot).await });
+                        let target = target.clone();
+                        let admission = self
+                            .runtime_pid
+                            .map(|_| self.android_switch_admission(deadline));
+                        let request = tokio::spawn(async move {
+                            if let Some(admission) = admission {
+                                coordinator
+                                    .request_after_confirmation(&target, slot, &current, admission)
+                                    .await
+                            } else {
+                                coordinator.request(slot).await
+                            }
+                        });
                         matches!(
                             timeout_at(deadline - AUTH_REPLY_MARGIN / 2, request).await,
                             Ok(Ok(Ok(_)))
@@ -651,18 +696,104 @@ impl PrivateOwnerCommands for HostCommands {
                 }
             }
             HostRequestV1::RuntimeCancel => {
-                self.coordinator
-                    .cancel_pending_for(target)
-                    .await
-                    .map_err(|_| PrivateError::RecoveryRequired)?;
+                if self.runtime_pid.is_none() {
+                    self.coordinator
+                        .cancel_pending_for(target)
+                        .await
+                        .map_err(|_| PrivateError::RecoveryRequired)?;
+                } else if let Some(reverse_id) = self
+                    .coordinator
+                    .completed_reverse_for(target)
+                    .map_err(|_| PrivateError::RecoveryRequired)?
+                {
+                    if self
+                        .confirm_shutdown(ShutdownAction::RuntimeSwitch, deadline)
+                        .await?
+                        == Some(true)
+                    {
+                        let coordinator = self.coordinator.clone();
+                        let active = target.clone();
+                        let confirmed = reverse_id.clone();
+                        let admission = self.android_switch_admission(deadline);
+                        let work = tokio::spawn(async move {
+                            coordinator
+                                .cancel_pending_for_if(&active, Some(&confirmed), admission)
+                                .await
+                        });
+                        if !matches!(
+                            timeout_at(deadline - AUTH_REPLY_MARGIN / 2, work).await,
+                            Ok(Ok(Ok(_)))
+                        ) {
+                            let status = self
+                                .coordinator
+                                .status_for(target)
+                                .map_err(|_| PrivateError::RecoveryRequired)?;
+                            if status.switch_id.as_deref() == Some(reverse_id.as_str())
+                                || !status.local_stop_confirmed()
+                            {
+                                return Err(PrivateError::RecoveryRequired);
+                            }
+                        }
+                    }
+                } else {
+                    self.coordinator
+                        .cancel_pending_for_if(target, None, || false)
+                        .await
+                        .map_err(|_| PrivateError::RecoveryRequired)?;
+                }
             }
             HostRequestV1::RuntimeRestart => {
-                let status = self
-                    .coordinator
-                    .prepare_runtime_restart(target)
-                    .await
-                    .map_err(|_| PrivateError::RecoveryRequired)?;
+                let admission = self.android_switch_admission(deadline);
+                let status = if self.runtime_pid.is_some() {
+                    let current = self
+                        .coordinator
+                        .status_for(target)
+                        .map_err(|_| PrivateError::RecoveryRequired)?;
+                    if !current.restart_required() || !admission() {
+                        return Err(PrivateError::RecoveryRequired);
+                    }
+                    if current.local_stop_confirmed() {
+                        self.coordinator
+                            .prepare_runtime_restart_if(target, |status| {
+                                admission()
+                                    && status.switch_id == current.switch_id
+                                    && status.local_stop_confirmed()
+                            })
+                            .await
+                    } else {
+                        if self
+                            .confirm_shutdown(ShutdownAction::RuntimeSwitch, deadline)
+                            .await?
+                            != Some(true)
+                        {
+                            // Old runtimes exit after *any* successful restart reply.
+                            return Err(PrivateError::Cancelled);
+                        }
+                        let coordinator = self.coordinator.clone();
+                        let active = target.clone();
+                        let prepare_admission = self.android_switch_admission(deadline);
+                        let work = tokio::spawn(async move {
+                            coordinator
+                                .prepare_runtime_restart_if(&active, |status| {
+                                    prepare_admission() && status.switch_id == current.switch_id
+                                })
+                                .await
+                        });
+                        // Keep the V1 reply budget while Common finishes the
+                        // confirmed Stop. Relaunch stays explicit on retry.
+                        timeout_at(deadline - AUTH_REPLY_MARGIN / 2, work)
+                            .await
+                            .map_err(|_| PrivateError::RecoveryRequired)?
+                            .map_err(|_| PrivateError::RecoveryRequired)?
+                    }
+                } else {
+                    self.coordinator.prepare_runtime_restart(target).await
+                }
+                .map_err(|_| PrivateError::RecoveryRequired)?;
                 if let Some(runtime_pid) = self.runtime_pid {
+                    if !admission() {
+                        return Err(PrivateError::Cancelled);
+                    }
                     let bridge = self.bridge.upgrade().ok_or(PrivateError::Closed)?;
                     let relaunch = bridge
                         .native
@@ -670,21 +801,34 @@ impl PrivateOwnerCommands for HostCommands {
                         .as_ref()
                         .ok_or(PrivateError::RecoveryRequired)?
                         .clone();
-                    let peer = bridge.peer().map_err(|_| PrivateError::Closed)?;
-                    relaunch
-                        .relaunch_runtime(runtime_pid)
-                        .await
-                        .map_err(|_| PrivateError::RecoveryRequired)?;
+                    let peer = bridge
+                        .ui_peer(self.ui_generation)
+                        .ok_or(PrivateError::Cancelled)?;
+                    let (native_result, wait_for_native) = tokio::sync::oneshot::channel();
                     tokio::spawn(async move {
-                        let deadline =
-                            tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-                        while peer.is_connected() && tokio::time::Instant::now() < deadline {
+                        if !admission() {
+                            let _ = native_result.send(Err(PrivateError::Cancelled));
+                            return;
+                        }
+                        if relaunch.relaunch_runtime(runtime_pid).await.is_err() {
+                            let _ = native_result.send(Err(PrivateError::RecoveryRequired));
+                            return;
+                        }
+                        let _ = native_result.send(Ok(()));
+                        // Native relaunch closes the old private peer. Its
+                        // continuation still owns successor release on EOF.
+                        let release_deadline = Instant::now() + std::time::Duration::from_secs(2);
+                        while peer.is_connected() && Instant::now() < release_deadline {
                             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                         }
                         let _ = relaunch
                             .release_owner_reload(runtime_pid, !peer.is_connected())
                             .await;
                     });
+                    timeout_at(deadline - AUTH_REPLY_MARGIN / 2, wait_for_native)
+                        .await
+                        .map_err(|_| PrivateError::RecoveryRequired)?
+                        .map_err(|_| PrivateError::RecoveryRequired)??;
                 }
                 return Ok(HostResponseV1::RuntimeStatus { status });
             }
@@ -719,6 +863,7 @@ pub enum HostError {
 struct HostPeer {
     owner: Arc<RemoteOwner>,
     _service: OwnerService,
+    ui_generation: u64,
 }
 pub(crate) trait LegacyRuntimeRecords: Send + Sync {
     fn snapshot(&self, scope: &RuntimeAuthScope) -> Result<RuntimeCleanupSnapshotV1, BrokerError>;
@@ -946,7 +1091,7 @@ impl<R: ProtectedRecordStore> LegacyRuntimeRecords for LegacyRecords<R> {
 struct HostBridge {
     peer: Mutex<Option<HostPeer>>,
     native: HostNativePorts,
-    desktop_shutdown_consent: std::sync::OnceLock<Arc<dyn DesktopShutdownConsent>>,
+    shutdown_consent: std::sync::OnceLock<Arc<dyn ShutdownConsent>>,
     broker: std::sync::OnceLock<std::sync::Weak<AuthBroker>>,
     updater: std::sync::OnceLock<std::sync::Weak<HostUpdater>>,
     push_gate: Arc<tokio::sync::Mutex<()>>,
@@ -975,6 +1120,14 @@ impl HostBridge {
             .as_ref()
             .map(|peer| peer.owner.clone())
             .ok_or(BrokerError::RecoveryRequired)
+    }
+    fn ui_peer(&self, generation: u64) -> Option<Arc<RemoteOwner>> {
+        self.peer
+            .lock()
+            .ok()?
+            .as_ref()
+            .filter(|peer| peer.ui_generation == generation && peer.owner.is_connected())
+            .map(|peer| peer.owner.clone())
     }
     fn close(&self) {
         if let Ok(mut peer) = self.peer.lock() {
@@ -1236,7 +1389,7 @@ impl CommonHost {
         let bridge = Arc::new(HostBridge {
             peer: Mutex::new(None),
             native,
-            desktop_shutdown_consent: std::sync::OnceLock::new(),
+            shutdown_consent: std::sync::OnceLock::new(),
             broker: std::sync::OnceLock::new(),
             updater: std::sync::OnceLock::new(),
             push_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -1364,12 +1517,9 @@ impl CommonHost {
         &self.broker
     }
 
-    pub fn set_desktop_shutdown_consent(
-        &self,
-        consent: Arc<dyn DesktopShutdownConsent>,
-    ) -> Result<(), HostError> {
+    pub fn set_shutdown_consent(&self, consent: Arc<dyn ShutdownConsent>) -> Result<(), HostError> {
         self.bridge
-            .desktop_shutdown_consent
+            .shutdown_consent
             .set(consent)
             .map_err(|_| HostError::RecoveryRequired)
     }
@@ -1552,6 +1702,7 @@ impl CommonHost {
         {
             return Err(HostError::RecoveryRequired);
         }
+        let ui_generation = self.updater.attach_ui();
         let peer = RemoteOwner::new_with_owner(
             stream,
             LaunchBinding::from_common_host(selected.target.clone(), selected.incarnation.clone()),
@@ -1565,7 +1716,7 @@ impl CommonHost {
                 ready_gate: self.ready_gate.clone(),
                 migration: self.migration.clone(),
                 runtime_pid: None,
-                ui_generation: self.updater.attach_ui(),
+                ui_generation,
             })),
         )
         .map_err(|_| HostError::RecoveryRequired)?;
@@ -1575,6 +1726,7 @@ impl CommonHost {
         *current = Some(HostPeer {
             owner: peer,
             _service: service,
+            ui_generation,
         });
         Ok(())
     }
@@ -1668,6 +1820,7 @@ impl CommonHost {
         {
             return Err(HostError::RecoveryRequired);
         }
+        let ui_generation = self.updater.attach_ui();
         let peer = RemoteOwner::new_with_owner(
             stream,
             LaunchBinding::from_common_host(selected.target.clone(), selected.incarnation.clone()),
@@ -1681,7 +1834,7 @@ impl CommonHost {
                 ready_gate: self.ready_gate.clone(),
                 migration: self.migration.clone(),
                 runtime_pid: Some(caller_pid),
-                ui_generation: self.updater.attach_ui(),
+                ui_generation,
             })),
         )
         .map_err(|_| HostError::RecoveryRequired)?;
@@ -1691,6 +1844,7 @@ impl CommonHost {
         *current = Some(HostPeer {
             owner: peer,
             _service: service,
+            ui_generation,
         });
         Ok(selected)
     }

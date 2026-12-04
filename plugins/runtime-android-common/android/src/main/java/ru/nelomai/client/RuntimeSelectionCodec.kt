@@ -18,7 +18,8 @@ object RuntimeSelectionCodec {
                     val logoutEpoch = if (authorization.isNull("logout_epoch")) null
                     else authorization.getLong("logout_epoch").also { require(it >= 0) }
                     selection.vpnAuthorization =
-                        VpnBrokerAuthorization(scope, authorization.getBoolean("blocked"), logoutEpoch)
+                        VpnBrokerAuthorization(scope, authorization.getBoolean("blocked"), logoutEpoch,
+                            authorization.optBoolean("start_blocked"))
                 }
             }
     }

@@ -3,6 +3,7 @@ package ru.nelomai.tunnel
 import org.amnezia.awg.config.Config
 import android.os.ParcelFileDescriptor
 import org.json.JSONObject
+import ru.nelomai.runtime.v1.RuntimeVpnEstablishDeferred
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -403,8 +404,11 @@ internal class ServiceRedundantConnectionNative(
             // Android can transfer routing to the replacement without dropping the VPN
             // if the old TUN is still open when establish() runs.
             previousTunReadiness = publishTunReadiness(false)
-            val fd = establishTun(prepared.first().second.config)
-                ?: return@synchronized RedundantPolicyReplacement.FAILED
+            val fd = try {
+                establishTun(prepared.first().second.config)
+            } catch (_: RuntimeVpnEstablishDeferred) {
+                return@synchronized RedundantPolicyReplacement.DEFERRED
+            } ?: return@synchronized RedundantPolicyReplacement.FAILED
             pendingTunFd = fd
             replacementEstablished = true
             if (closedForStop || shouldCancel()) return@synchronized RedundantPolicyReplacement.FAILED

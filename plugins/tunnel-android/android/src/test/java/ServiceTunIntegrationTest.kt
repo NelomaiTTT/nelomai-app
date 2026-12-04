@@ -16,6 +16,7 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.annotation.RealObject
 import org.robolectric.util.ReflectionHelpers
+import ru.nelomai.runtime.v1.RuntimeVpnEstablishDeferred
 import ru.nelomai.runtime.v1.RuntimeVpnHostV1
 
 /** Production service/factory/adapters; file TUN, JNI and network backend are substitutes. */
@@ -269,10 +270,83 @@ class ServiceTunIntegrationTest {
         assertTrue(f.retention.hasTun())
     }
 
+    @Test fun brokerDeferralDuringLanRefreshKeepsTunAndRebindsBothMembersUntilRetry() = fixture { f ->
+        val native = f.redundant(startPair = true)
+        val owner = f.redundantCoordinator
+        val before = owner.status()
+        val original = checkNotNull(OwnershipBuilder.established)
+        val progress = RedundantNetworkRebindProgress()
+        var deferred = 0
+        try {
+            assertEquals("armed", f.retention.state())
+            RetentionServiceBuilder.beforeEstablish = {
+                throw RuntimeVpnEstablishDeferred()
+            }
+            repeat(2) {
+                assertFalse(owner.refreshLocalRoutes(true, progress, onDeferred = { deferred++ }) { false })
+                assertSame(original, OwnershipBuilder.established)
+                assertTrue(original.fileDescriptor.valid())
+                assertTrue(owner.isRunning())
+                assertTrue(native.isUsable("a"))
+                assertTrue(native.isUsable("b"))
+                assertEquals(before, owner.status())
+            }
+            assertEquals(2, deferred)
+            assertEquals(listOf(0, 1), f.redundantBackend.reboundSlots)
+
+            RetentionServiceBuilder.beforeEstablish = {}
+            assertTrue(owner.refreshLocalRoutes(true, progress) { false })
+            assertNotSame(original, OwnershipBuilder.established)
+            assertFalse(original.fileDescriptor.valid())
+            assertTrue(checkNotNull(OwnershipBuilder.established).fileDescriptor.valid())
+            assertTrue(native.confirmTunReady())
+            assertEquals("armed", f.retention.state())
+            assertEquals(before, owner.status())
+        } finally {
+            native.closeForStop()
+        }
+    }
+
+    @Test fun brokerDeferralOfAdmittedPolicySaveKeepsOldTunAndDurablePolicy() = fixture { f ->
+        val native = f.redundant(startPair = true)
+        val owner = f.redundantCoordinator
+        val before = checkNotNull(owner.status())
+        val original = checkNotNull(OwnershipBuilder.established)
+        val scope = OwnedRedundantPolicyScope(before.sessionId, "a", "stray", "dynamic", "standalone", "ipv4")
+        val changed = before.template.options.copy(splitActive = true,
+            splitTunnelRoutes = listOf("192.0.2.0/24"), dnsServers = listOf("9.9.9.9"))
+        var attempts = 0
+        try {
+            RetentionServiceBuilder.beforeEstablish = {
+                attempts++
+                throw RuntimeVpnEstablishDeferred()
+            }
+            val deferred = owner.applyOwnedPolicy(scope, changed) { false }
+            assertEquals("Only the requested policy should reach establish", 1, attempts)
+            assertEquals(OwnedRedundantPolicyOutcome.ROLLED_BACK, deferred)
+            assertEquals(before, owner.status())
+            assertSame(original, OwnershipBuilder.established)
+            assertTrue(original.fileDescriptor.valid())
+            assertTrue(native.isUsable("a"))
+            assertTrue(native.isUsable("b"))
+            assertEquals("armed", f.retention.state())
+
+            RetentionServiceBuilder.beforeEstablish = {}
+            assertEquals(OwnedRedundantPolicyOutcome.APPLIED, owner.applyOwnedPolicy(scope, changed) { false })
+            assertEquals(changed, owner.status()?.template?.options)
+            assertNotSame(original, OwnershipBuilder.established)
+            assertFalse(original.fileDescriptor.valid())
+        } finally {
+            native.closeForStop()
+        }
+    }
+
     private class Fixture(val host: VpnService, val service: NelomaiVpnService) {
         val backend = GoBackend(host, true)
         val retention: ServiceTunRetention = ReflectionHelpers.getField(service, "tunRetention")
         var failRedundantStart = false
+        lateinit var redundantCoordinator: RedundantConnectionCoordinator
+        lateinit var redundantBackend: RecordingSessionBackend
         private val tunnel = object : Tunnel {
             override fun getName() = "retention-service"
             override fun onStateChange(state: Tunnel.State) = Unit
@@ -286,7 +360,7 @@ class ServiceTunIntegrationTest {
         fun call(name: String, vararg args: Any?): Any? = service.javaClass.declaredMethods
             .single { it.name == name && it.parameterCount == args.size }
             .apply { isAccessible = true }.invoke(service, *args)
-        fun redundant(failStart: Boolean = false): ServiceRedundantConnectionNative {
+        fun redundant(failStart: Boolean = false, startPair: Boolean = false): ServiceRedundantConnectionNative {
             val store = AndroidRecoveryStore(object : EncryptedRecordBackend {
                 var bytes: ByteArray? = null
                 override fun read() = bytes?.copyOf()
@@ -294,8 +368,10 @@ class ServiceTunIntegrationTest {
             }, BootIdentityProvider { 7L })
             ReflectionHelpers.setField(service, "recoveryStore", store)
             val tx = AndroidRedundantTransaction(true,
-                AndroidIntentTemplate("device", "account", "stray", "dynamic", "standalone", "ipv4", true),
-                "session", "a", "b", "a", true, 0, 0, "start", "fingerprint")
+                AndroidIntentTemplate("11111111-1111-4111-8111-111111111111",
+                    "account", "stray", "dynamic", "standalone", "ipv4", true,
+                    options = AndroidTunnelOptions(excludeLocalNetworks = startPair)),
+                "22222222-2222-4222-8222-222222222222", "a", "b", "a", true, 0, 0, "start", "fingerprint")
             @Suppress("UNCHECKED_CAST")
             val pair = call("createRedundantCoordinator", tx, "10.200.0.2/32",
                 PhysicalNetworkState(emptyList(), emptyList(), false, "fixture"), false, false)
@@ -317,12 +393,19 @@ class ServiceTunIntegrationTest {
                 }
             }
             ReflectionHelpers.setField(pair.second, "backend", backend)
+            redundantCoordinator = pair.first
+            redundantBackend = recording
+            if (startPair) {
+                assertTrue("start failed: ${store.read()}",
+                    pair.first.start(tx, mapOf("a" to configBytes(), "b" to configBytes())))
+            }
             return pair.second
         }
     }
 
     private fun fixture(enabled: Boolean = true, test: (Fixture) -> Unit) {
         OwnershipNative.reset(); OwnershipDescriptor.reset(); OwnershipVpn.protectSucceeds = true
+        RetentionServiceBuilder.beforeEstablish = {}
         org.robolectric.shadows.ShadowVpnService.setPrepareResult(null)
         val controller = Robolectric.buildService(VpnService::class.java).create()
         val host = controller.get()
@@ -337,6 +420,7 @@ class ServiceTunIntegrationTest {
         future.javaClass.getDeclaredMethod("complete", Any::class.java).apply { isAccessible = true }.invoke(future, service)
         val f = Fixture(host, service)
         try { test(f) } finally {
+            RetentionServiceBuilder.beforeEstablish = {}
             runCatching { f.stopLegacy() }
             f.retention.stop(permanent = true)
             OwnershipNative.reset()
@@ -364,7 +448,15 @@ class ServiceTunIntegrationTest {
 @Implements(VpnService.Builder::class)
 class RetentionServiceBuilder {
     @RealObject private lateinit var builder: VpnService.Builder
-    @Implementation fun establish() = OwnershipBuilder().establish()
+    @Implementation fun establish(): android.os.ParcelFileDescriptor {
+        beforeEstablish()
+        return OwnershipBuilder().establish()
+    }
     @Implementation fun addDisallowedApplication(packageName: String) = builder
     @Implementation fun addAllowedApplication(packageName: String) = builder
+    @Implementation fun addDnsServer(address: String) = builder
+
+    companion object {
+        var beforeEstablish: () -> Unit = {}
+    }
 }

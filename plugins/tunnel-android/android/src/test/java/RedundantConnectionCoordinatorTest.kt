@@ -1,11 +1,13 @@
 package ru.nelomai.tunnel
 
+import org.amnezia.awg.config.Config
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import ru.nelomai.runtime.v1.RuntimeVpnEstablishDeferred
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -934,6 +936,140 @@ class RedundantConnectionCoordinatorTest {
         assertFalse(coordinator.tick())
         assertFalse(coordinator.resume())
         assertEquals(1, panel.recoverCalls)
+    }
+
+    @Test
+    fun nativeBrokerDeferralRetriesExactRecoveryWithoutStopping() {
+        val original = transaction()
+        val store = store(original)
+        val readiness = mutableListOf<Boolean>()
+        val panel = FakePanel()
+        val backend = RecordingSessionBackend()
+        var deferrals = 2
+        var closed = 0
+        backend.afterClose = { closed++ }
+        val receivedConfigs = mutableListOf<ByteArray>()
+        val config = Config.parse("""
+            [Interface]
+            PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+        """.trimIndent().byteInputStream())
+        val native = ServiceRedundantConnectionNative(backend, establishTun = {
+            if (deferrals-- > 0) throw RuntimeVpnEstablishDeferred()
+            42
+        }, prepare = { configuration ->
+            receivedConfigs += configuration
+            PreparedRedundantConfiguration(config, byteArrayOf(5, 6))
+        }, probeSourceIpv4 = "10.200.0.2/32")
+        var now = 0L
+        val coordinator = testRedundantCoordinator(store, panel, native, epochNowMs = { now },
+            onRecoveryReadiness = { readiness += it })
+        assertFalse(coordinator.resume())
+        assertTrue(readiness.isEmpty())
+        assertEquals(original, coordinator.status())
+        now = 1_999
+        assertFalse(coordinator.tick())
+        assertEquals(1, panel.recoverCalls)
+        now = 2_000
+        assertFalse(coordinator.tick())
+        assertTrue(readiness.isEmpty())
+        assertEquals(original, coordinator.status())
+        now = 6_999
+        assertFalse(coordinator.tick())
+        assertEquals(2, panel.recoverCalls)
+        now = 7_000
+        assertTrue(coordinator.tick())
+        assertTrue(coordinator.isRunning())
+        assertEquals(listOf(true), readiness)
+        assertEquals(List(3) { original.startOperationId }, panel.recoveredOperations)
+        assertEquals(original.startRequestFingerprint, coordinator.status()?.startRequestFingerprint)
+        assertEquals(listOf(0), backend.primarySlots)
+        assertEquals(listOf(1), backend.additionalSlots)
+        assertEquals(0, closed)
+        assertEquals(0, panel.stopCalls)
+        assertEquals(4, receivedConfigs.size)
+        assertTrue(receivedConfigs.all { config -> config.all { it == 0.toByte() } })
+    }
+
+    @Test
+    fun lanRefreshDuringReconstructionDoesNotCancelRecoveryOrRepeatNetworkWake() {
+        val original = transaction()
+        val panel = FakePanel()
+        val backend = FakeNative()
+        var brokerAvailable = false
+        val native = object : RedundantConnectionNative by backend {
+            override fun start(leaseId: String, slot: RedundantSlot, configuration: ByteArray,
+                healthProbe: BackgroundRedundantHealthProbe?): Boolean {
+                if (!brokerAvailable) throw RuntimeVpnEstablishDeferred()
+                return backend.start(leaseId, slot, configuration, healthProbe)
+            }
+        }
+        val readiness = mutableListOf<Boolean>()
+        var now = 0L
+        val coordinator = testRedundantCoordinator(store(original), panel, native, epochNowMs = { now },
+            onRecoveryReadiness = { readiness += it })
+        val progress = RedundantNetworkRebindProgress()
+        var deferred = 0
+        assertFalse(coordinator.resume())
+        now = 1_000
+        assertFalse(coordinator.refreshLocalRoutes(true, progress, onDeferred = { deferred++ }) { false })
+        assertEquals(2, panel.recoverCalls)
+
+        brokerAvailable = true
+        now = 2_000
+        assertFalse(coordinator.refreshLocalRoutes(true, progress, onDeferred = { deferred++ }) { false })
+        assertEquals(2, deferred)
+        assertTrue(readiness.isEmpty())
+        assertEquals(original, coordinator.status())
+        assertEquals(2, panel.recoverCalls)
+        assertEquals(0, backend.stopCalls)
+        now = 5_999
+        assertFalse(coordinator.tick())
+        now = 6_000
+        assertTrue(coordinator.refreshLocalRoutes(true, progress, onDeferred = { deferred++ }) { false })
+        assertEquals(2, deferred)
+        assertEquals(List(3) { original.startOperationId }, panel.recoveredOperations)
+        assertEquals(listOf(true), readiness)
+    }
+
+    @Test
+    fun preparedReconstructionDeferralRefetchesTheSameDurableSession() {
+        val original = transaction()
+        val panel = FakePanel()
+        val backend = FakeNative()
+        var brokerAvailable = false
+        val native = object : RedundantConnectionNative by backend {
+            override fun start(leaseId: String, slot: RedundantSlot, configuration: ByteArray,
+                healthProbe: BackgroundRedundantHealthProbe?): Boolean {
+                if (!brokerAvailable) throw RuntimeVpnEstablishDeferred()
+                assertTrue(configuration.any { it != 0.toByte() })
+                return backend.start(leaseId, slot, configuration, healthProbe)
+            }
+        }
+        var now = 0L
+        val readiness = mutableListOf<Boolean>()
+        val coordinator = testRedundantCoordinator(store(original), panel, native, epochNowMs = { now },
+            onRecoveryReadiness = { readiness += it })
+        val prepared = mapOf("lease-a" to byteArrayOf(1), "lease-b" to byteArrayOf(2))
+        val response = RedundantRecoveryResponse(session("lease-a", 1, 1), prepared)
+
+        assertFalse(coordinator.startPrepared(original, response))
+        assertTrue(prepared.values.all { configuration -> configuration.all { it == 0.toByte() } })
+        assertTrue(readiness.isEmpty())
+        assertEquals(original, coordinator.status())
+        assertEquals(0, panel.recoverCalls)
+
+        brokerAvailable = true
+        now = 1_999
+        assertFalse(coordinator.tick())
+        assertEquals(0, panel.recoverCalls)
+        now = 2_000
+        assertTrue(coordinator.tick())
+        assertEquals(listOf(original.startOperationId), panel.recoveredOperations)
+        assertEquals(original.startRequestFingerprint, coordinator.status()?.startRequestFingerprint)
+        assertEquals(listOf("lease-a", "lease-b"), backend.started)
+        assertEquals(0, backend.stopCalls)
+        assertEquals(0, panel.stopCalls)
+        assertEquals(listOf(true), readiness)
     }
 
     @Test

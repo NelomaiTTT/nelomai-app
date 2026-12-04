@@ -196,7 +196,8 @@ export function createNativeClient(
     startSavedStray: () =>
       invoke("app_start_saved_stray") as Promise<string>,
     stop: () => invoke("app_stop") as Promise<Connection | null>,
-    killSwitchStatus: () => invoke("app_kill_switch_status") as Promise<AndroidKillSwitchStatus | null>,
+    killSwitchStatus: (checkSession = false) =>
+      invoke("app_kill_switch_status", { checkSession }) as Promise<AndroidKillSwitchStatus | null>,
     setKillSwitchPreference: (enabled: boolean, confirmed: boolean) =>
       invoke("app_set_kill_switch_preference", { enabled, confirmed }) as Promise<AndroidKillSwitchStatus>,
     stopProtection: () => invoke("app_stop_protection") as Promise<void>,

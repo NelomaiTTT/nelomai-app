@@ -12,7 +12,7 @@ import { viewForAppState } from "./app-model";
 import { canConfirmUpdate, updatePrompt } from "./update-presentation";
 import { updateDiagnosticStage, updateRefreshDiagnosticStage, updateStatusNeedsPolling } from "./update-diagnostics";
 import type { UpdateStatus } from "./app-model";
-import { KillSwitchControls, confirmAndroidTransition, unknownProtection } from "./kill-switch";
+import { KillSwitchControls, confirmAndroidUpdate, unknownProtection } from "./kill-switch";
 
 // Exercise the page's real restore/retry and lifecycle callbacks, with only the
 // native boundary replaced by controlled responses.
@@ -21,7 +21,7 @@ const ast = ts.createSourceFile("page.ts", script, ts.ScriptTarget.Latest, true)
 const names = ["isAndroidRuntime", "restore", "retryPendingStartup", "applyBootstrap", "applyRuntimeChannelClosure",
   "selectRuntime", "restartRuntime", "logout", "finishLogout", "observeUpdateStatus", "synchronizeRuntimeState",
   "updateViewFromRuntimeState", "refreshUpdateStatus", "restartForUpdate", "readDesktopTunnelBackend", "submitLogin",
-  "confirmProtectionTransition", "installUpdate"];
+  "confirmProtectionUpdate", "refreshProtection", "resetProtection", "installUpdate"];
 const functions = ast.statements.filter((node) => ts.isFunctionDeclaration(node)
   && names.includes(node.name?.text ?? "")).map((node) => node.getText(ast)).join("\n");
 const startupPresentation = ast.statements.filter(ts.isVariableStatement)
@@ -74,7 +74,8 @@ function fixture(bootstrap: () => Promise<unknown>) {
     set busy(value: boolean) { this.pageBusy = value; },
     navigator: {userAgent: "Android"}, bootstrap: null, runtimeChannelClosed: false, runtimeSelectionBusy: false,
     connectionObservationRevision: 0,
-    protectionBusy: false, transitionConfirming: false, confirmAndroidTransition, unknownProtection,
+    protectionBusy: false, protectionActionEpoch: 0, protectionActionError: null,
+    protectionStopPending: false, mayHaveLocalProtection: false, transitionConfirming: false, confirmAndroidUpdate, unknownProtection,
     protection: new KillSwitchControls({
       killSwitchStatus: async () => null,
       setKillSwitchPreference: async () => { throw new Error("not used by this fixture"); },
@@ -119,6 +120,25 @@ function fixture(bootstrap: () => Promise<unknown>) {
 describe("bounded bootstrap recovery", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
+
+  it("uses a guarded native read to retain emergency Stop when the panel refuses bootstrap", async () => {
+    const f = fixture(async () => { throw { code: "signed_out" }; });
+    const blocked = { ...unknownProtection(), state: "blocked" as const, vpnActive: true };
+    const read = vi.fn().mockResolvedValue(blocked);
+    f.context.protection = new KillSwitchControls({
+      killSwitchStatus: read,
+      setKillSwitchPreference: async () => blocked,
+      stopProtection: async () => {},
+      retryProtectedConnection: async () => {},
+    }, () => {});
+    await f.context.protection.refresh();
+    read.mockClear();
+
+    await f.page.restore();
+    expect(f.context.view).toBe("sign_in");
+    expect(f.context.protection.status?.state).toBe("blocked");
+    expect(read).toHaveBeenCalledExactlyOnceWith(true);
+  });
 
   it("keeps installed-update Restart available on a fresh UI when admission is pending", async () => {
     const f = fixture(async () => { throw { code: "runtime_startup_pending" }; });
@@ -172,8 +192,7 @@ describe("bounded bootstrap recovery", () => {
     expect(f.context.updateDialogId).toBeNull();
   });
 
-  it.each(["selectRuntime", "restartRuntime", "installUpdate"])(
-    "requires actual protection confirmation before %s and reports native failure", async (action) => {
+  it("requires protection confirmation before installing an update and reports native failure", async () => {
       const f = fixture(async () => response);
       const status = { vpnActive: true, supported: true, enabled: true, disclosed: true,
         state: "armed" as const, error: null, cause: null, externalLockdown: false };
@@ -187,23 +206,21 @@ describe("bounded bootstrap recovery", () => {
       f.context.updateBusy = false;
       f.context.updateTimer = null;
       const mutate = vi.fn(async () => { throw { code: "transition_failed", message: "Transition failed" }; });
-      Object.assign(f.context.nativeClient, { runtimeSelect: mutate, restartRuntime: mutate, confirmUpdate: mutate });
-      if (action === "installUpdate") f.context.updateDialogId = "offer-1";
-      await f.page[action](true);
+      f.context.nativeClient.confirmUpdate = mutate;
+      f.context.updateDialogId = "offer-1";
+      await f.page.installUpdate();
       expect(confirm).toHaveBeenCalledOnce();
       expect(mutate).not.toHaveBeenCalled();
       expect(f.context.protection.status.state).toBe("armed");
       confirm.mockReturnValue(true);
-      if (action === "installUpdate") f.context.updateDialogId = "offer-1";
-      await f.page[action](true);
+      await f.page.installUpdate();
       expect(mutate).toHaveBeenCalledOnce();
       expect(f.context.error).not.toBeNull();
       expect(f.context.runtimeSelectionBusy).toBe(false);
       expect(f.context.updateBusy).toBe(false);
-    },
-  );
+  });
 
-  it.each(["selectRuntime", "restartRuntime", "installUpdate", "restartForUpdate"])(
+  it.each(["installUpdate", "restartForUpdate"])(
     "waits for Android consent before %s when protection status is missing", async (action) => {
       const { context, page } = fixture(async () => androidResponse);
       const confirm = vi.fn(() => false);
@@ -211,8 +228,6 @@ describe("bounded bootstrap recovery", () => {
       context.updateDialogId = "offer-1";
       const mutate = vi.fn(async () => {});
       Object.assign(context.nativeClient, {
-        runtimeSelect: mutate,
-        restartRuntime: mutate,
         confirmUpdate: mutate,
         restartForUpdate: mutate,
       });
@@ -477,10 +492,10 @@ describe("bounded bootstrap recovery", () => {
     expect(f.context.view).toBe("unavailable");
   });
 
-  it("keeps the active runtime when the user declines temporary release", async () => {
+  it.each(["Macintosh", "Android"])("keeps the active runtime when %s declines temporary release", async (userAgent) => {
     let calls = 0;
     const f = fixture(async () => { calls++; throw { code: "temporarily_unavailable" }; });
-    f.context.navigator.userAgent = "Macintosh";
+    f.context.navigator.userAgent = userAgent;
     f.context.window.confirm = vi.fn();
     const current = { activeSlot: "latest", selectedSlot: "latest", pendingSlot: null };
     f.context.runtimeStatus = current;
@@ -490,6 +505,19 @@ describe("bounded bootstrap recovery", () => {
     expect(f.context.window.confirm).not.toHaveBeenCalled();
     expect(f.context.nativeClient.runtimeSelect).toHaveBeenCalledExactlyOnceWith(true);
     expect(f.context.runtimeStatus).toEqual(current);
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(calls).toBeGreaterThan(1);
+  });
+
+  it("leaves Android runtime restart consent to Common and preserves retry when it is declined", async () => {
+    let calls = 0;
+    const f = fixture(async () => { calls++; throw { code: "temporarily_unavailable" }; });
+    f.context.window.confirm = vi.fn();
+    f.context.nativeClient.restartRuntime = vi.fn(async () => { throw { code: "runtime_switch_recovery_required" }; });
+    await f.page.restore();
+    await f.page.restartRuntime();
+    expect(f.context.window.confirm).not.toHaveBeenCalled();
+    expect(f.context.nativeClient.restartRuntime).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(20000);
     expect(calls).toBeGreaterThan(1);
   });

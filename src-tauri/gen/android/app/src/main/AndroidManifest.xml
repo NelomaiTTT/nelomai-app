@@ -33,6 +33,8 @@
         <activity android:name=".RuntimeRestartActivity" android:exported="false"
             android:excludeFromRecents="true" android:launchMode="singleTask"
             android:taskAffinity="${applicationId}.runtime_restart" />
+        <activity android:name=".RuntimeSwitchConfirmationActivity" android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <activity android:name=".LatestRuntimeActivity" android:exported="false" android:process=":runtime"
             android:launchMode="singleTask"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode" />

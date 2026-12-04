@@ -65,8 +65,9 @@ class TunnelStatusTransportTest {
         val component = ComponentName(packageName, RuntimeServiceIntents.VPN_COMPONENT)
         val endpoint = TunnelStatusEndpoint(42, { current }, { complete ->
             verifyCalls++
-            if (holdVerification) verifications.add(complete) else complete(runtimeMatches)
-        }, { intent ->
+            val reply = { matched: Boolean -> complete(if (matched) TunnelStatusAdmission.RESTORE_ALLOWED else TunnelStatusAdmission.UNAVAILABLE) }
+            if (holdVerification) verifications.add(reply) else reply(runtimeMatches)
+        }, { intent, _ ->
             if (observeThrows) throw IllegalStateException("injected observer failure")
             respond(intent.resultReceiver(), intent.getIntExtra(EXTRA_API_VERSION, 0))
         })

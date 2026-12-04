@@ -53,7 +53,7 @@ class NativeLocalRestartCompletionTest {
     @Config(shadows = [NoNativeLibrary::class, OwnershipNative::class, OwnershipVpn::class,
         RetentionServiceBuilder::class, OwnershipDescriptor::class])
     fun forcedStopRequiresDurableCancellationExactVpnProcessAndCurrentEpoch() {
-        for (scenario in listOf("force", "active_intent", "other_process", "new_start", "already_stopped")) {
+        for (scenario in listOf("force", "retry_read", "active_intent", "other_process", "new_start", "already_stopped")) {
             OwnershipNative.reset(); OwnershipDescriptor.reset(); OwnershipVpn.protectSucceeds = true
             org.robolectric.shadows.ShadowProcess.clearKilledProcesses()
             try { withRuntime(retainTunDescriptor = true) { f ->
@@ -79,13 +79,77 @@ class NativeLocalRestartCompletionTest {
                     TunnelRuntime.stop(TUNNEL_API_VERSION, { _, _ -> }, { fail(it) })
                     f.work.runNext()
                 }
+                val stoppedIntent = f.envelope()
+                if (scenario == "retry_read") f.record.failNextRead = true
                 expiry.first.run()
-                assertEquals(scenario, scenario == "force", org.robolectric.shadows.ShadowProcess.wasKilled(pid))
-                if (scenario == "force") assertFalse(f.envelope().intent.desiredActive)
+                if (scenario == "retry_read") {
+                    assertFalse(org.robolectric.shadows.ShadowProcess.wasKilled(pid))
+                    val retry = f.timers.scheduled.last()
+                    assertEquals(1_000L, retry.second)
+                    assertEquals(stoppedIntent, f.envelope())
+                    retry.first.run()
+                }
+                assertEquals(scenario, scenario in setOf("force", "retry_read"), org.robolectric.shadows.ShadowProcess.wasKilled(pid))
+                assertEquals("fallback must preserve the durable journal in $scenario", stoppedIntent, f.envelope())
             } } finally {
                 OwnershipNative.reset()
                 OwnershipDescriptor.files.values.toSet().forEach { it.delete() }
             }
+        }
+    }
+
+    @Test
+    @Config(shadows = [NoNativeLibrary::class, OwnershipNative::class, OwnershipVpn::class,
+        RetentionServiceBuilder::class, OwnershipDescriptor::class, StopFallbackActivityManager::class])
+    fun systemStopFallbackCannotCancelNewStartDuringProcessLookup() {
+        OwnershipNative.reset()
+        OwnershipDescriptor.reset()
+        OwnershipVpn.protectSucceeds = true
+        org.robolectric.shadows.ShadowProcess.clearKilledProcesses()
+        val stoppedAt = System.currentTimeMillis() - 1_000
+        val record = Record().apply { storeTime = stoppedAt - 1_000 }
+        withTileRuntime(record) { f ->
+            assertTrue(QuickTunnelController.updateState(f.context, SessionState.RUNNING, desiredActive = true))
+        }
+        try {
+            withTileRuntime(record, retainTunDescriptor = true) { f ->
+                val pid = android.os.Process.myPid()
+                val manager = f.context.getSystemService(ActivityManager::class.java)
+                shadowOf(manager).setProcesses(listOf(ActivityManager.RunningAppProcessInfo().apply {
+                    this.pid = pid
+                    uid = android.os.Process.myUid()
+                    processName = f.context.packageName + ":vpn"
+                }))
+                TunnelRuntime.start(f.context, args(), { _, _ -> }, { fail(it) }, keepForegroundServiceOnFailure = true)
+                f.work.runNext()
+                f.service.onLegacyTransportReady(f.backend)
+                val previousWatchdogs = f.timers.scheduled.count { it.second == 40_000L }
+                f.publishSystemStop(stoppedAt)
+                f.service.onStartCommand(Intent(NelomaiVpnService.ACTION_CLIENT_STATUS)
+                    .putExtra(EXTRA_API_VERSION, TUNNEL_API_VERSION), 0, 2)
+                assertFalse(f.envelope().intent.desiredActive)
+                val expiry = f.timers.scheduled.last { it.second == 40_000L }.first
+                var replacement: AndroidRecoveryEnvelope? = null
+                StopFallbackActivityManager.beforeLookup = {
+                    f.work.runImmediately = true
+                    f.drainImmediateWork()
+                    assertEquals("System Stop owns a single generation-fenced watchdog",
+                        previousWatchdogs + 1, f.timers.scheduled.count { it.second == 40_000L })
+                    assertEquals(Tunnel.State.DOWN, f.backend.getState(f.tunnel))
+                    record.storeTime = stoppedAt + 1_000
+                    f.startUi(false)
+                    replacement = f.envelope()
+                    assertTrue(requireNotNull(replacement).intent.desiredActive)
+                }
+                expiry.run()
+                assertEquals(requireNotNull(replacement), f.envelope())
+                assertFalse(org.robolectric.shadows.ShadowProcess.wasKilled(pid))
+                assertEquals(Tunnel.State.UP, f.backend.getState(f.tunnel))
+            }
+        } finally {
+            StopFallbackActivityManager.beforeLookup = null
+            OwnershipNative.reset()
+            OwnershipDescriptor.files.values.toSet().forEach { it.delete() }
         }
     }
 
@@ -1293,7 +1357,10 @@ class NativeLocalRestartCompletionTest {
     @Test @Config(shadows = [StatusBrokerSelection::class])
     fun boundStatusRetriesFailedJournalReadOnSameEndpoint() = checkBoundStatusAfterSystemStop(true)
 
-    private fun checkBoundStatusAfterSystemStop(failFirstPoll: Boolean) {
+    @Test @Config(shadows = [StatusBrokerSelection::class])
+    fun earlySwitchStartFenceDoesNotBlockBoundSystemStop() = checkBoundStatusAfterSystemStop(false, true)
+
+    private fun checkBoundStatusAfterSystemStop(failFirstPoll: Boolean, startBlocked: Boolean = false) {
         val record = armedKillSwitchRecord { f ->
             assertTrue(QuickTunnelController.updateState(f.context, SessionState.RUNNING))
         }
@@ -1301,11 +1368,24 @@ class NativeLocalRestartCompletionTest {
         withTileRuntime(record, retainTunDescriptor = true) { f ->
             val looper = shadowOf(Looper.getMainLooper())
             val poll = f.openStatusEndpoint()
+            if (startBlocked) {
+                val owner = requireNotNull(RuntimeProcessSelection.vpnOwnerForStop())
+                val observed = JSONObject(RuntimeSelectionStore.encodeVpnRecoveryOwner(owner))
+                observed.getJSONObject("vpn_authorization").put("start_blocked", true)
+                RuntimeProcessSelection.claim(RuntimeSelectionStore.decode(observed.toString()))
+            }
             looper.idleFor(Duration.ofSeconds(6))
             assertNotNull(f.protectionNotice())
             fun restoreRequests() = org.robolectric.shadows.ShadowLog.getLogs()
                 .count { it.msg.contains("service.restore_requested") }
             val before = restoreRequests()
+            if (startBlocked) {
+                val (code, result) = poll()
+                assertEquals(SERVICE_RESULT_OK, code)
+                assertEquals(SessionState.STOPPED.wireName, result.getString(EXTRA_STATE))
+                assertTrue(f.envelope().intent.desiredActive)
+                assertEquals(before, restoreRequests())
+            }
             f.publishSystemStop(System.currentTimeMillis())
             if (failFirstPoll) {
                 record.failNextRead = true
@@ -2589,6 +2669,19 @@ class CompletionExitHistory : ShadowActivityManager() {
     }
 
     companion object { var unavailable = false }
+}
+
+@Implements(ActivityManager::class)
+class StopFallbackActivityManager : ShadowActivityManager() {
+    @Implementation
+    override fun getRunningAppProcesses(): MutableList<ActivityManager.RunningAppProcessInfo>? {
+        val action = beforeLookup
+        beforeLookup = null
+        action?.invoke()
+        return super.getRunningAppProcesses()
+    }
+
+    companion object { var beforeLookup: (() -> Unit)? = null }
 }
 
 @Implements(AutomaticDiagnostics::class)

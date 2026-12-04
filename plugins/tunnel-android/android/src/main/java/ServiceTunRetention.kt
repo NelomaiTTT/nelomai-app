@@ -143,6 +143,10 @@ internal class ServiceTunRetention(
 
     fun stopRequested(ticket: Long): Boolean = synchronized(gate) { !accepting && epoch == ticket && !destroyed }
 
+    fun runIfStopRequested(ticket: Long, action: () -> Unit) = synchronized(gate) {
+        if (stopRequested(ticket)) action()
+    }
+
     fun stopped(): Boolean = synchronized(gate) { !accepting && owned.isEmpty() }
 
     fun enabled(): Boolean = synchronized(gate) { enabled }
@@ -186,6 +190,10 @@ internal class ServiceTunRetention(
     }
 
     fun hasTun(): Boolean = synchronized(gate) { owned.isNotEmpty() }
+
+    fun runWithoutRetainedTun(action: () -> Unit) = synchronized(gate) {
+        if (owned.isEmpty()) action()
+    }
 
     fun retryStop(expectedEpoch: Long, confirm: () -> Boolean = { true }): Boolean = synchronized(gate) {
         if (epoch != expectedEpoch || accepting) return@synchronized false

@@ -215,6 +215,41 @@ fn owner(fail_save: usize) -> (DnsOwner<Io, Io>, Rc<RefCell<World>>) {
     (DnsOwner::fresh(Io(w.clone()), Io(w.clone())), w)
 }
 #[test]
+fn unchanged_selection_keeps_dns_confirmation_and_cleanup_baseline() {
+    let (mut owner, world) = owner(0);
+    let servers = ["8.8.8.8".parse().unwrap()];
+    owner.select(&servers).unwrap();
+    let published = world.borrow().saved.clone();
+    let before = {
+        let world = world.borrow();
+        (world.saves, world.writes)
+    };
+
+    owner.select(&servers).unwrap();
+    {
+        let world = world.borrow();
+        assert_eq!((world.saves, world.writes), before);
+        assert!(world.saved == published);
+    }
+
+    owner.cleanup().unwrap();
+    let world = world.borrow();
+    assert_eq!(world.actual, snapshot());
+    assert_eq!(world.writes, before.1 + 1);
+    assert!(world.saved.is_none());
+}
+
+#[test]
+fn unchanged_selection_requires_the_native_dns_ack() {
+    let (mut owner, world) = owner(0);
+    let servers = ["8.8.8.8".parse().unwrap()];
+    owner.select(&servers).unwrap();
+    world.borrow_mut().retained_ack = None;
+    owner.select(&servers).unwrap();
+    assert_eq!(world.borrow().writes, 2);
+}
+
+#[test]
 fn dns_ack_survives_failed_commit_and_restores_original_baseline() {
     let (mut o, w) = owner(3);
     assert!(o.select(&["8.8.8.8".parse().unwrap()]).is_err());
@@ -312,6 +347,7 @@ fn foreign_dns_change_is_never_overwritten() {
     let (mut o, w) = owner(0);
     o.select(&["8.8.8.8".parse().unwrap()]).unwrap();
     w.borrow_mut().actual.settings.name_server = Some("1.1.1.1".into());
+    assert!(o.select(&["1.1.1.1".parse().unwrap()]).is_err());
     assert!(o.cleanup().is_err());
     assert_eq!(w.borrow().writes, 1);
 }

@@ -46,6 +46,10 @@ interface RuntimeVpnHostV1 {
     fun builder(beforeEstablish: (VpnService.Builder) -> Unit): VpnService.Builder
 }
 
+/** The live owner's broker proof is unavailable and Android establishment was not attempted. */
+class RuntimeVpnEstablishDeferred(cause: Throwable? = null) :
+    IllegalStateException("runtime_vpn_broker_unverified", cause)
+
 /** Optional on the latest Android engine and host. The retained V1 ABI stays intact. */
 interface RuntimeVpnAuthorityV1 {
     fun vpnAuthorityCurrent(): Boolean

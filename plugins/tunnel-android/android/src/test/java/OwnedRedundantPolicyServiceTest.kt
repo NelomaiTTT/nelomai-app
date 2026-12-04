@@ -20,6 +20,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowNetwork
 import org.robolectric.shadows.ShadowNetworkInfo
 import org.robolectric.util.ReflectionHelpers
+import ru.nelomai.runtime.v1.RuntimeVpnEstablishDeferred
 import ru.nelomai.runtime.v1.RuntimeVpnHostV1
 import java.time.Duration
 import java.util.concurrent.Executor
@@ -31,7 +32,7 @@ class OwnedRedundantPolicyServiceTest {
     private enum class RouteChangeRace {
         NONE, STOP, LOOKUP_BEFORE_WORK, LOOKUP_DURING_ESTABLISH, WIFI_RETURN,
         LOOKUP_DURING_REBIND, UNREADABLE_LOGOUT, UNREADABLE_RECOVERY, UNREADABLE_ROUTE_PREFLIGHT,
-        STANDBY_IN_FLIGHT, UNREADABLE_AFTER_NATIVE_REPLACEMENT, STARTUP_PENDING,
+        STANDBY_IN_FLIGHT, UNREADABLE_AFTER_NATIVE_REPLACEMENT, STARTUP_PENDING, UNVERIFIED_BROKER,
         RESAMPLED_NETWORK_CALLBACK, OFFLINE_AFTER_REBIND_FAILURE,
         OFFLINE_PENDING_SWITCH, RESAMPLED_TUN_REPLACEMENT, RESAMPLED_TUN_REPLACEMENT_AFTER_LOSS,
         RESAMPLED_TUN_REPLACEMENT_AFTER_PLUGIN_LOSS, RESAMPLED_TUN_REPLACEMENT_AFTER_MANUAL_REBIND,
@@ -590,6 +591,9 @@ class OwnedRedundantPolicyServiceTest {
     @Test fun offlineManualRebindInvalidatesTunReplacementProgress() =
         refreshAfterLocalRouteChange(RouteChangeRace.RESAMPLED_TUN_REPLACEMENT_AFTER_MANUAL_REBIND)
 
+    @Test fun localRoutesRetryAfterBrokerRecoveryWithoutRestartingTheSession() =
+        refreshAfterLocalRouteChange(RouteChangeRace.UNVERIFIED_BROKER)
+
     private fun refreshAfterLocalRouteChange(
         race: RouteChangeRace,
         recoveryReadToFail: Int = 1,
@@ -614,6 +618,7 @@ class OwnedRedundantPolicyServiceTest {
                 mapOf("lease-a" to BackgroundRedundantHealthProbe("dns_a", "192.0.2.1", "example.test", 4000))
             } else emptyMap(),
             monotonicMs = { elapsedMs },
+            automaticLan = race == RouteChangeRace.UNVERIFIED_BROKER,
         )
         val jobs = mutableListOf<Runnable>()
         val previousCredentials = ReflectionHelpers.getField<BackgroundCredentialStore?>(
@@ -626,7 +631,7 @@ class OwnedRedundantPolicyServiceTest {
             val generation = ReflectionHelpers.getField<Long>(service, "serviceGeneration")
             val identity = RedundantPhysicalNetworkCallbackIdentity(generation, "operation", f.coordinator)
             val options = EffectiveAndroidTunnelOptions(splitSupported = true, excludeLocalNetworks = true)
-            val oldLan = if ((starting && !equalStartupRoutes) || race in setOf(
+            val oldLan = if ((starting && !equalStartupRoutes) || race in setOf(RouteChangeRace.UNVERIFIED_BROKER,
                     RouteChangeRace.RESAMPLED_TUN_REPLACEMENT, RouteChangeRace.RESAMPLED_TUN_REPLACEMENT_AFTER_LOSS,
                     RouteChangeRace.RESAMPLED_TUN_REPLACEMENT_AFTER_PLUGIN_LOSS,
                     RouteChangeRace.RESAMPLED_TUN_REPLACEMENT_AFTER_MANUAL_REBIND,
@@ -651,7 +656,7 @@ class OwnedRedundantPolicyServiceTest {
             val state = if (returningWithEqualRoutes) {
                 f.coordinator.onUnderlyingNetworkChanged(false)
                 restoreWifi(host.get().applicationContext).also { assertEquals(listOf(oldLan), it.localRoutes) }
-            } else if (race == RouteChangeRace.STARTUP_PENDING) {
+            } else if (race == RouteChangeRace.STARTUP_PENDING || race == RouteChangeRace.UNVERIFIED_BROKER) {
                 f.coordinator.onUnderlyingNetworkChanged(false)
                 f.backend.reboundSlots.clear()
                 restoreWifi(host.get().applicationContext).also { assertTrue(it.available) }
@@ -676,7 +681,7 @@ class OwnedRedundantPolicyServiceTest {
             val looper = shadowOf(Looper.getMainLooper())
             if (returningWithEqualRoutes || race in setOf(RouteChangeRace.LOOKUP_BEFORE_WORK,
                     RouteChangeRace.UNREADABLE_LOGOUT, RouteChangeRace.UNREADABLE_ROUTE_PREFLIGHT,
-                    RouteChangeRace.STANDBY_IN_FLIGHT, RouteChangeRace.STARTUP_PENDING)
+                    RouteChangeRace.STANDBY_IN_FLIGHT, RouteChangeRace.STARTUP_PENDING, RouteChangeRace.UNVERIFIED_BROKER)
             ) {
                 ReflectionHelpers.setField(service, "redundantTotalLossLifecycle", RedundantTotalLossLifecycle(
                     currentServiceGeneration = { generation }, serviceActive = { true },
@@ -687,7 +692,8 @@ class OwnedRedundantPolicyServiceTest {
                 ))
             }
             if (race in setOf(RouteChangeRace.UNREADABLE_ROUTE_PREFLIGHT, RouteChangeRace.STANDBY_IN_FLIGHT,
-                    RouteChangeRace.UNREADABLE_AFTER_NATIVE_REPLACEMENT, RouteChangeRace.STARTUP_PENDING)
+                    RouteChangeRace.UNREADABLE_AFTER_NATIVE_REPLACEMENT, RouteChangeRace.STARTUP_PENDING,
+                    RouteChangeRace.UNVERIFIED_BROKER)
             ) {
                 ReflectionHelpers.setField(AndroidBackgroundCredentialStores, "instance",
                     BackgroundCredentialStore(OwnedRedundantPolicyTest.PolicyRecord()))
@@ -791,6 +797,38 @@ class OwnedRedundantPolicyServiceTest {
                     }
                     standbyRequests.single().run()
                     expectedRecovery = f.store.read()
+                }
+                RouteChangeRace.UNVERIFIED_BROKER -> {
+                    f.duringEstablish = { throw RuntimeVpnEstablishDeferred() }
+                    repeat(2) {
+                        jobs.removeAt(0).run()
+                        assertTrue(f.coordinator.isRunning())
+                        assertFalse(f.coordinator.policyFailed())
+                        assertTrue(f.native.isUsable("lease-a"))
+                        assertTrue(f.native.isUsable("lease-b"))
+                        assertEquals(listOf(0, 1), f.backend.reboundSlots)
+                        assertEquals(before, f.store.read())
+                        looper.idle()
+                        assertTrue(jobs.isEmpty())
+                        looper.idleFor(Duration.ofMillis(999))
+                        assertTrue(jobs.isEmpty())
+                        looper.idleFor(Duration.ofMillis(1))
+                        assertEquals(1, jobs.size)
+                    }
+                    f.duringEstablish = {
+                        ownerSlot.updateRouteBaseline(f.coordinator,
+                            redundantVpnRouteBaseline(options, state.localRoutes), options, state.fingerprint)
+                    }
+                    jobs.removeAt(0).run()
+                    looper.idle()
+                    assertEquals(4, f.tunStarts)
+                    assertEquals(2, f.backend.primarySlots.size)
+                    assertEquals(before, f.store.read())
+                    assertEquals(0, f.panelCalls)
+                    assertTrue(f.native.isUsable("lease-a"))
+                    assertTrue(f.native.isUsable("lease-b"))
+                    assertTrue(jobs.isEmpty())
+                    return
                 }
                 RouteChangeRace.STARTUP_PENDING -> {
                     assertFalse(f.coordinator.isRunning())

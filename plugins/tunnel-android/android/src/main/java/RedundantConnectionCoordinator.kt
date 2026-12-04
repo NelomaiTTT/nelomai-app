@@ -4,6 +4,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import ru.nelomai.runtime.v1.RuntimeVpnEstablishDeferred
 
 internal enum class RedundantPolicyReplacement { APPLIED, DEFERRED, FAILED }
 
@@ -429,6 +430,20 @@ internal class RedundantConnectionCoordinator(
             return@synchronized false
         }
         val transaction = ownedTransactionLocked(recovery) ?: return@synchronized false
+        if (recoveryRetryAtUnix != null && !recoveryStarted && pendingPrimaryReadiness == null) {
+            if (shouldCancel() || !transaction.desiredActive || transaction.retry.stopState != RedundantStopState.NONE) {
+                return@synchronized false
+            }
+            // The first successful reconstruction samples the current LAN. There
+            // is no replacement to perform while its first transport is pending.
+            applyUnderlyingNetworkLocked(transaction, networkAvailable,
+                rebindSockets = networkAvailable, progress = networkProgress)
+            if (recoveryStarted || pendingPrimaryReadiness != null) return@synchronized true
+            // Terminal recovery has already reported failed readiness to the owner.
+            // Avoid routing that failure through the LAN replacement fallback too.
+            onDeferred()
+            return@synchronized false
+        }
         val lease = transaction.localActiveLeaseId ?: return@synchronized false
         val template = transaction.template
         val scope = OwnedRedundantPolicyScope(transaction.sessionId, lease, template.layer,
@@ -521,7 +536,9 @@ internal class RedundantConnectionCoordinator(
             // let establishTun install the current physical routes.
             val replacement = replace(options, keepTunOnEarlyCancellation = true)
             if (replacement == RedundantPolicyReplacement.DEFERRED) {
-                onRouteRefreshDeferred?.invoke(false)
+                // A missing broker proof does not retire the installed TUN.
+                // Rebind its existing sockets while waiting for the retry.
+                onRouteRefreshDeferred?.invoke(!cancelled())
                 return OwnedRedundantPolicyOutcome.FAILED
             }
             if (replacement == RedundantPolicyReplacement.APPLIED && !cancelled()) {
@@ -543,11 +560,16 @@ internal class RedundantConnectionCoordinator(
             if (!persistOptions()) throw BackgroundConnectionException("redundant_policy_preflight_rejected")
             return OwnedRedundantPolicyOutcome.UNCHANGED
         }
-        val applied = replace(options) == RedundantPolicyReplacement.APPLIED
+        val replacement = replace(options)
         if (cancelled()) {
             return failOwnedPolicyLocked(null)
         }
-        if (applied && persistOptions()) {
+        // The host deferred before changing Android routing. The old policy
+        // still owns its TUN, so a native rollback would only retry the same veto.
+        if (replacement == RedundantPolicyReplacement.DEFERRED) {
+            return OwnedRedundantPolicyOutcome.ROLLED_BACK
+        }
+        if (replacement == RedundantPolicyReplacement.APPLIED && persistOptions()) {
             if (shouldCancel()) {
                 return failOwnedPolicyLocked(null)
             }
@@ -656,6 +678,11 @@ internal class RedundantConnectionCoordinator(
         return ownedTransactionLocked(recovery)
     }
 
+    private fun scheduleRecoveryRetry(delaySeconds: Long = RECOVERY_RETRY_DELAYS_SECONDS[recoveryRetryAttempt]) {
+        recoveryRetryAttempt = (recoveryRetryAttempt + 1).coerceAtMost(RECOVERY_RETRY_DELAYS_SECONDS.lastIndex)
+        recoveryRetryAtUnix = retryDeadlineUnix(delaySeconds)
+    }
+
     private fun recoverUsing(
         fetch: (AndroidRedundantTransaction) -> RedundantRecoveryResponse,
         freshStart: Boolean = false,
@@ -668,8 +695,9 @@ internal class RedundantConnectionCoordinator(
         if (recoveryStarted || pendingPrimaryReadiness != null) return@synchronized true
         if (primaryReadinessFailed) return@synchronized false
         if (recoveryRetryAtUnix?.let { currentUnixSeconds() < it } == true) return@synchronized false
+        if (!mutationFence.runIfActive(transaction.startOperationId) { true }) return@synchronized false
         // Retryable control-plane errors retain the exact session. Native setup
-        // failures remain terminal; unavailable paths use total-loss restart.
+        // failures remain terminal once Android establishment can proceed.
         val response = try {
             fetch(transaction)
         } catch (error: Throwable) {
@@ -682,8 +710,7 @@ internal class RedundantConnectionCoordinator(
                     decision == ConnectionIntentDecision.RETRY_AFTER
                 ) policy.retryAfterSeconds((error as? BackgroundConnectionException)?.retryAfterHeader)
                 else RECOVERY_RETRY_DELAYS_SECONDS[recoveryRetryAttempt]
-                recoveryRetryAttempt = (recoveryRetryAttempt + 1).coerceAtMost(RECOVERY_RETRY_DELAYS_SECONDS.lastIndex)
-                recoveryRetryAtUnix = retryDeadlineUnix(delay)
+                scheduleRecoveryRetry(delay)
                 return@synchronized false
             }
             primaryReadinessFailed = true
@@ -691,7 +718,6 @@ internal class RedundantConnectionCoordinator(
             throw error
         }
         recoveryRetryAtUnix = null
-        recoveryRetryAttempt = 0
         try {
             primaryReadinessFailed = false
             try {
@@ -726,7 +752,7 @@ internal class RedundantConnectionCoordinator(
                         true
                     }
                 ) return@synchronized false
-                if (!mutateNative(transaction) {
+                if (!mutateNative(transaction, onEstablishDeferred = { scheduleRecoveryRetry() }) {
                         native.start(
                             active,
                             activeSlot,
@@ -735,6 +761,7 @@ internal class RedundantConnectionCoordinator(
                         )
                     }
                 ) return@synchronized false
+                recoveryRetryAttempt = 0
                 if (replayTarget != null) {
                     val source = requireNotNull(refreshed.retry.pendingNativeSourceLeaseId)
                     if (source != active &&
@@ -1518,7 +1545,8 @@ internal class RedundantConnectionCoordinator(
         rebindSockets: Boolean,
         progress: RedundantNetworkRebindProgress? = null,
     ): Boolean {
-        if (progress?.availabilityApplied != true) {
+        val firstNetworkApply = progress?.availabilityApplied != true
+        if (firstNetworkApply) {
             if (!mutateNative(transaction) {
                     publishNetworkAvailabilityLocked(available)
                     true
@@ -1529,7 +1557,7 @@ internal class RedundantConnectionCoordinator(
         if (!rebindSockets) return true
         // Wake an existing retained-TUN recovery once its network is usable.
         if (available && recoveryRetryAtUnix != null && !primaryReadinessFailed) {
-            recoveryRetryAtUnix = currentUnixSeconds()
+            if (firstNetworkApply) recoveryRetryAtUnix = currentUnixSeconds()
             return recover()
         }
         val readiness = pendingPrimaryReadiness
@@ -2484,12 +2512,19 @@ internal class RedundantConnectionCoordinator(
 
     private fun mutateNative(
         transaction: AndroidRedundantTransaction,
+        onEstablishDeferred: () -> Unit = {},
         action: () -> Boolean,
     ): Boolean = mutationFence.runIfActive(
         transaction.startOperationId,
         onCancelled = { runCatching(native::stop) },
-        action = action,
-    )
+    ) {
+        try {
+            action()
+        } catch (_: RuntimeVpnEstablishDeferred) {
+            onEstablishDeferred()
+            false
+        }
+    }
 
     private fun scheduleReplacement(
         transaction: AndroidRedundantTransaction,

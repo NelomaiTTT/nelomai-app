@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { KillSwitchControls, confirmAndroidTransition, type KillSwitchStatus } from "./kill-switch";
+import { KillSwitchControls, confirmAndroidUpdate, type KillSwitchStatus } from "./kill-switch";
 
 const armed: KillSwitchStatus = { vpnActive: false, supported: true, enabled: true, disclosed: true, state: "armed", error: null, cause: null, externalLockdown: false };
 function fixture() {
@@ -28,6 +28,26 @@ describe("local protection controls", () => {
     expect(controls.status?.state).toBe("off");
     expect(api.stopProtection).toHaveBeenCalledOnce();
   });
+  it("discards protection reads and write readback after confirmed logout", async () => {
+    const { api, controls } = fixture();
+    await controls.refresh();
+    const read = deferred<KillSwitchStatus>();
+    const write = deferred<KillSwitchStatus>();
+    api.killSwitchStatus.mockReturnValueOnce(read.promise);
+    api.setKillSwitchPreference.mockReturnValueOnce(write.promise);
+    const oldRead = controls.refresh();
+    const oldWrite = controls.setEnabled(false, () => true);
+
+    controls.reset();
+    read.resolve(armed);
+    write.resolve(armed);
+    await Promise.all([oldRead, oldWrite]);
+
+    expect(controls.status).toBeNull();
+    expect(controls.busy).toBe(false);
+    expect(api.killSwitchStatus).toHaveBeenCalledTimes(2);
+  });
+
   it("reports unknown on IPC loss instead of retaining armed or claiming off", async () => {
     const { api, controls } = fixture(); await controls.refresh();
     api.killSwitchStatus.mockRejectedValue(new Error("unavailable"));
@@ -60,26 +80,25 @@ describe("local protection controls", () => {
   });
 });
 
-describe("Android transition confirmation", () => {
-  it("requires confirmation for active protection, unknown state and every runtime switch", () => {
+describe("Android update confirmation", () => {
+  it("requires confirmation for active protection or an unknown state", () => {
     const confirm = vi.fn().mockReturnValue(false);
-    expect(confirmAndroidTransition(armed, "update", false, confirm)).toBe(false);
-    expect(confirmAndroidTransition({ ...armed, state: "unknown" }, "update", false, confirm)).toBe(false);
-    expect(confirmAndroidTransition({ ...armed, enabled: false, state: "off" }, "runtime", false, confirm)).toBe(false);
-    expect(confirm).toHaveBeenCalledTimes(3);
+    expect(confirmAndroidUpdate(armed, false, confirm)).toBe(false);
+    expect(confirmAndroidUpdate({ ...armed, state: "unknown" }, false, confirm)).toBe(false);
+    expect(confirm).toHaveBeenCalledTimes(2);
   });
   it("does not warn about an absent active protection, or change desktop flow", () => {
     const confirm = vi.fn().mockReturnValue(true);
-    expect(confirmAndroidTransition({ ...armed, state: "off" }, "update", false, confirm)).toBe(true);
+    expect(confirmAndroidUpdate({ ...armed, state: "off" }, false, confirm)).toBe(true);
     expect(confirm.mock.calls[0][0]).toContain("если подключение успеет начаться");
-    expect(confirmAndroidTransition(null, "runtime", true, confirm)).toBe(true);
+    expect(confirmAndroidUpdate(null, true, confirm)).toBe(true);
     expect(confirm).toHaveBeenCalledOnce();
   });
 });
 
 it("warns about a native VPN even before bootstrap has loaded", () => {
   const confirm = vi.fn().mockReturnValue(false);
-  expect(confirmAndroidTransition({ ...armed, enabled: false, state: "off", vpnActive: true }, "update", false, confirm)).toBe(false);
+  expect(confirmAndroidUpdate({ ...armed, enabled: false, state: "off", vpnActive: true }, false, confirm)).toBe(false);
   expect(confirm).toHaveBeenCalledOnce();
 });
 

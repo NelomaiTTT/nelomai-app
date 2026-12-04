@@ -24,12 +24,14 @@ internal const val STATUS_POLL_IDLE_MILLIS = 5_000L
 private const val STATUS_REQUEST_TIMEOUT_MILLIS = 30_000L
 private val statusRuntimeIdentity get() = "${BuildConfig.RUNTIME_SLOT}/${BuildConfig.RUNTIME_VERSION}"
 
+internal enum class TunnelStatusAdmission { UNAVAILABLE, OBSERVE_ONLY, RESTORE_ALLOWED }
+
 /** A capability for status only. It never accepts a service action or native command. */
 internal class TunnelStatusEndpoint(
     private val generation: Long,
     private val isCurrent: () -> Boolean,
-    private val verifyRuntime: ((Boolean) -> Unit) -> Unit,
-    private val observe: (Intent) -> Unit,
+    private val verifyRuntime: ((TunnelStatusAdmission) -> Unit) -> Unit,
+    private val observe: (Intent, TunnelStatusAdmission) -> Unit,
     private val decorate: (Bundle) -> Unit = {},
 ) {
     private val handler = Handler(Looper.getMainLooper())
@@ -59,11 +61,11 @@ internal class TunnelStatusEndpoint(
                     })
                     return
                 }
-                verified(receiver) {
+                verified(receiver) { admission ->
                     // Construct the action here, never deserialize a caller's Intent.
                     observe(Intent().setAction(NelomaiVpnService.ACTION_CLIENT_STATUS)
                         .putExtra(EXTRA_API_VERSION, apiVersion)
-                        .putExtra(EXTRA_RESULT_RECEIVER, receiver))
+                        .putExtra(EXTRA_RESULT_RECEIVER, receiver), admission)
                 }
             } catch (_: Exception) {
                 reject(reply)
@@ -87,14 +89,15 @@ internal class TunnelStatusEndpoint(
         }
     }
 
-    private fun verified(reply: ResultReceiver?, action: () -> Unit) {
+    private fun verified(reply: ResultReceiver?, action: (TunnelStatusAdmission) -> Unit) {
         if (closed || !isCurrent()) { reject(reply); return }
         val completion = ServiceRequestCompletion()
         try {
-            verifyRuntime { matches ->
+            verifyRuntime { admission ->
                 completion.finish {
                     try {
-                        if (!matches || closed || !isCurrent()) reject(reply) else action()
+                        if (admission == TunnelStatusAdmission.UNAVAILABLE || closed || !isCurrent()) reject(reply)
+                        else action(admission)
                     } catch (_: Exception) { reject(reply) }
                 }
             }

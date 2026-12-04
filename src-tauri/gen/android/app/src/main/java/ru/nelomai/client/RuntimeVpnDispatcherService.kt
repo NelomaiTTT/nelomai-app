@@ -19,6 +19,7 @@ import org.json.JSONObject
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import ru.nelomai.runtime.v1.RuntimeVpnEngineV1
+import ru.nelomai.runtime.v1.RuntimeVpnEstablishDeferred
 import ru.nelomai.runtime.v1.RuntimeVpnHostV1
 import ru.nelomai.runtime.v1.RuntimeVpnAuthorityV1
 import ru.nelomai.runtime.v1.RuntimeVpnTransportV1
@@ -187,12 +188,17 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
                     return@read
                 }
                 try {
-                    if (preparedRecovery != null &&
-                        (preparedRecovery.stopRevision != stopRevision || VpnService.prepare(this) != null ||
-                            !RuntimeDispatchPolicy.mayRecoverLatestVpn(preparedRecovery.owner, active))
-                    ) {
-                        if (engine == null) stopSelf(androidStartId(startId))
-                        return@read
+                    if (preparedRecovery != null) {
+                        val admission = if (preparedRecovery.stopRevision != stopRevision || VpnService.prepare(this) != null) {
+                            RuntimeDispatchPolicy.LatestVpnRecovery.REJECT
+                        } else RuntimeDispatchPolicy.latestVpnRecovery(preparedRecovery.owner, active)
+                        if (admission != RuntimeDispatchPolicy.LatestVpnRecovery.ADMIT) {
+                            if (admission == RuntimeDispatchPolicy.LatestVpnRecovery.RETRY) {
+                                recoveryResult = RuntimeServiceIntents.TASK_REMOVAL_RETRY
+                            }
+                            if (engine == null) stopSelf(androidStartId(startId))
+                            return@read
+                        }
                     }
                     if (!tileClickIsCurrent(intent, active)) {
                         if (engine == null) stopSelf(androidStartId(startId))
@@ -208,6 +214,16 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
                         }
                     }
                     if (!acceptSelection(active)) { rejectStart(intent); return@read }
+                    // The pinned Stable uses its status and metrics requests to
+                    // restore a missing transport. Do not enter that path while
+                    // Common still owns the switch. Explicit teardown stays admitted.
+                    if (active.slot == "stable" && active.sessionGeneration != null &&
+                        !RuntimeDispatchPolicy.mayStartVpn(active) &&
+                        (action == "ru.nelomai.tunnel.CLIENT_STATUS" || action == "ru.nelomai.tunnel.CLIENT_METRICS")) {
+                        rejectStart(intent)
+                        if (engine == null) stopSelf(androidStartId(startId))
+                        return@read
+                    }
                     val selectedEngine = engine ?: run {
                         if (active.slot == "stable" && !engineWasLoaded) {
                             try {
@@ -373,11 +389,20 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
                 return@read
             }
             // Preparation only queues a delivery. Delivery checks fresh broker proof before starting the engine.
-            if (!vpnOwnerNotRetired() || revision != stopRevision || !RuntimeDispatchPolicy.mayRecoverLatestVpn(expected, active) ||
-                VpnService.prepare(this) != null
-            ) {
+            if (!vpnOwnerNotRetired() || revision != stopRevision || VpnService.prepare(this) != null) {
                 respond(RuntimeServiceIntents.TASK_REMOVAL_REJECTED)
                 return@read
+            }
+            when (RuntimeDispatchPolicy.latestVpnRecovery(expected, active)) {
+                RuntimeDispatchPolicy.LatestVpnRecovery.RETRY -> {
+                    respond(RuntimeServiceIntents.TASK_REMOVAL_RETRY)
+                    return@read
+                }
+                RuntimeDispatchPolicy.LatestVpnRecovery.REJECT -> {
+                    respond(RuntimeServiceIntents.TASK_REMOVAL_REJECTED)
+                    return@read
+                }
+                RuntimeDispatchPolicy.LatestVpnRecovery.ADMIT -> Unit
             }
             if (RuntimeProcessSelection.needsExit(active)) {
                 respond(RuntimeServiceIntents.TASK_REMOVAL_RETRY)
@@ -586,12 +611,24 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
     override fun builder(beforeEstablish: (Builder) -> Unit): Builder = object : Builder() {
         override fun establish(): ParcelFileDescriptor? {
             // Admission is checked again at the system interface boundary.
-            val active = selection.snapshot()
-            check(engine != null && vpnAuthorityCurrent() && !RuntimeProcessSelection.needsExit(active) &&
+            val active = try {
+                selection.snapshot()
+            } catch (error: Exception) {
+                if (engine != null && vpnOwnerNotRetired() && RuntimeProcessSelection.hasVpnOwner()) {
+                    throw RuntimeVpnEstablishDeferred(error)
+                }
+                throw error
+            }
+            check(engine != null && !RuntimeProcessSelection.needsExit(active) &&
                 (active.slot != "latest" || RuntimeProcessSelection.hasVpnOwner()) &&
-                RuntimeProcessSelection.mayRetainVpnOwner(active) && RuntimeDispatchPolicy.mayStartVpn(active))
+                RuntimeProcessSelection.mayRetainVpnOwner(active))
+            if (active.slot == "latest" && RuntimeDispatchPolicy.startTemporarilyBlocked(active)) {
+                throw RuntimeVpnEstablishDeferred()
+            }
+            check(RuntimeDispatchPolicy.mayStartVpn(active))
+            requireVpnEstablishAuthority()
             beforeEstablish(this)
-            check(vpnAuthorityCurrent()) { "runtime_vpn_authority_retired" }
+            requireVpnEstablishAuthority()
             val tun = super.establish() ?: return null
             // The system may already have moved routing to this descriptor.
             // Proof expiry fences later admission, but only actual retirement
@@ -603,6 +640,12 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
     }
 
     private fun vpnOwnerNotRetired(): Boolean = !revokedByAndroid && !retirementStarted && !destroyed
+
+    private fun requireVpnEstablishAuthority() {
+        if (vpnAuthorityCurrent()) return
+        check(vpnOwnerNotRetired()) { "runtime_vpn_authority_retired" }
+        throw RuntimeVpnEstablishDeferred()
+    }
 
     // Broker silence fences new work. The verified session's existing transport
     // and retained TUN stay owned until Stop, confirmed retirement, or Android revoke.

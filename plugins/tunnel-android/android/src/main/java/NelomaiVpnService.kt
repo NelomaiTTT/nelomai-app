@@ -18,6 +18,7 @@ import android.os.ResultReceiver
 import android.system.OsConstants
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import ru.nelomai.runtime.v1.RuntimeVpnEstablishDeferred
 import ru.nelomai.runtime.v1.VpnNotificationChannel
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -26,6 +27,7 @@ import org.amnezia.awg.config.Config
 import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets
 import ru.nelomai.client.RuntimeDispatchGuard
+import ru.nelomai.client.RuntimeProcessSelection
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
@@ -805,8 +807,9 @@ class NelomaiVpnService(
     @Volatile private var legacyTunOwner: GoBackend? = null
     @Volatile private var legacyTunTicket = 0L
     private var legacyReadyHandshake = 0L
+    private val localStopFallbackLock = Any()
     private var localStopFallback: java.util.concurrent.ScheduledFuture<*>? = null
-    private var localStopFallbackTicket: Long? = null
+    @Volatile private var localStopFallbackScope: Pair<Long, Long>? = null
 
     override fun establishTun(builder: VpnService.Builder, backend: GoBackend): ParcelFileDescriptor? {
         legacyTunTicket = tunRetention.ticket()
@@ -840,13 +843,14 @@ class NelomaiVpnService(
     }
 
     private fun releaseProtection(permanent: Boolean = false): Boolean = try {
+        val startRevision = RuntimeProcessSelection.vpnStartRevision
         if (!permanent) {
             protectionAtRestart = null
             killSwitchCause = null
             if (killSwitchError == "protection_lost") killSwitchError = null
         }
         try { tunRetention.stop(permanent) }
-        finally { if (!permanent) scheduleLocalStopFallback(tunRetention.ticket()) }
+        finally { if (!permanent) scheduleLocalStopFallback(tunRetention.ticket(), startRevision) }
         true
     } catch (error: java.io.IOException) {
         TunnelLog.warning("service.tun_release_unconfirmed", error = error)
@@ -868,38 +872,61 @@ class NelomaiVpnService(
         false
     }
 
-    private fun scheduleLocalStopFallback(ticket: Long) {
-        if (localStopFallback?.isDone == false && localStopFallbackTicket == ticket) return
+    private fun scheduleLocalStopFallback(ticket: Long, startRevision: Long, retry: Boolean = false) = synchronized(localStopFallbackLock) {
+        val scope = ticket to startRevision
+        if (retry && localStopFallbackScope != scope) return@synchronized
+        if (!retry && localStopFallback?.isDone == false && localStopFallbackScope == scope) return@synchronized
         localStopFallback?.cancel(false)
-        localStopFallbackTicket = ticket
-        localStopFallback = TunnelRuntime.scheduleLocalStopFallback {
-            if (serviceDestroyed || serviceGeneration != VPN_PROCESS_SERVICE_GENERATION.get() ||
-                !tunRetention.stopRequested(ticket)) return@scheduleLocalStopFallback
-            val envelope = if (::recoveryStore.isInitialized)
-                (recoveryStore.read() as? RecoveryStoreResult.Success)?.value else null
-            // Never kill before the existing durable cancellation forbids resurrection.
-            if (envelope == null || envelope.intent.desiredActive ||
-                envelope.redundantTransaction?.desiredActive == true) {
-                killSwitchError = "tunnel_stop_unconfirmed"
-                return@scheduleLocalStopFallback
-            }
-            val nativeClosed = TunnelRuntime.state() == SessionState.STOPPED &&
-                (redundantVpnOwnerSlot.snapshot() == null || pendingRedundantStop?.localClosed == true)
-            if (nativeClosed && tunRetention.stopped()) return@scheduleLocalStopFallback
+        localStopFallbackScope = scope
+        val action = { checkLocalStopFallback(ticket, startRevision) }
+        localStopFallback = if (retry) TunnelRuntime.scheduleLocalStopFallback(REDUNDANT_STOP_RETRY_MILLIS, action)
+            else TunnelRuntime.scheduleLocalStopFallback(action = action)
+    }
+
+    private fun checkLocalStopFallback(ticket: Long, startRevision: Long) {
+        if (serviceDestroyed || serviceGeneration != VPN_PROCESS_SERVICE_GENERATION.get() ||
+            startRevision != RuntimeProcessSelection.vpnStartRevision || !tunRetention.stopRequested(ticket) ||
+            (localTransportClosed() && tunRetention.stopped())) return
+        if (!::recoveryStore.isInitialized) {
+            killSwitchError = "tunnel_stop_unconfirmed"
+            scheduleLocalStopFallback(ticket, startRevision, retry = true)
+            return
+        }
+        val ownPid = Process.myPid()
+        val ownVpn = runCatching {
             val manager = getSystemService(android.app.ActivityManager::class.java)
-            val ownPid = Process.myPid()
-            val ownVpn = manager.runningAppProcesses.orEmpty().any {
+            manager.runningAppProcesses.orEmpty().any {
                 it.pid == ownPid && it.uid == Process.myUid() && it.processName == packageName + ":vpn"
             }
-            if (!ownVpn || !QuickTunnelController.updateState(applicationContext,
-                    SessionState.STOPPING, desiredActive = false, changed = true)) {
-                killSwitchError = "tunnel_stop_unconfirmed"
-                return@scheduleLocalStopFallback
+        }.getOrDefault(false)
+        var retry = false
+        // Legacy Stop admission takes the journal before the TUN. Keep the
+        // same order and the exact owner through the process boundary.
+        recoveryStore.readObserved { result ->
+            tunRetention.runIfStopRequested(ticket) {
+                synchronized(VPN_PROCESS_SERVICE_GENERATION) {
+                    if (serviceDestroyed || serviceGeneration != VPN_PROCESS_SERVICE_GENERATION.get() ||
+                        startRevision != RuntimeProcessSelection.vpnStartRevision ||
+                        (localTransportClosed() && tunRetention.stopped())) return@synchronized
+                    val envelope = (result as? RecoveryStoreResult.Success)?.value
+                    if (!ownVpn || envelope == null || envelope.intent.desiredActive ||
+                        envelope.redundantTransaction?.desiredActive == true) {
+                        killSwitchError = "tunnel_stop_unconfirmed"
+                        retry = !ownVpn || envelope == null
+                        return@synchronized
+                    }
+                    // Preserve durable cleanup and any queued tile Start.
+                    TunnelLog.warning("service.local_stop_forced", "local_teardown_timeout")
+                    Process.killProcess(ownPid)
+                }
             }
-            TunnelLog.warning("service.local_stop_forced", "local_teardown_timeout")
-            Process.killProcess(ownPid)
         }
+        if (retry) scheduleLocalStopFallback(ticket, startRevision, retry = true)
     }
+
+    private fun hasLocalStopFallback(): Boolean = localStopFallbackScope?.let { (ticket, _) ->
+        tunRetention.stopRequested(ticket)
+    } == true
 
     private fun appendKillSwitchStatus(bundle: Bundle) {
         bundle.putBoolean("kill_switch_supported", true)
@@ -1023,12 +1050,20 @@ class NelomaiVpnService(
             serviceGeneration == VPN_PROCESS_SERVICE_GENERATION.get() },
         verifyRuntime = { complete ->
             statusSelectionDelegate.value.read { result ->
-                complete(result.getOrNull()?.let {
-                    it.slot == BuildConfig.RUNTIME_SLOT && it.runtimeVersion == BuildConfig.RUNTIME_VERSION &&
-                        !ru.nelomai.client.RuntimeProcessSelection.needsExit(it) &&
-                        ru.nelomai.client.RuntimeProcessSelection.mayRetainVpnOwner(it) &&
-                        ru.nelomai.client.RuntimeDispatchPolicy.mayStartVpn(it) && vpnAuthorityCurrent()
-                } == true)
+                val selection = result.getOrNull()
+                complete(when {
+                    selection == null || selection.slot != BuildConfig.RUNTIME_SLOT ||
+                        selection.runtimeVersion != BuildConfig.RUNTIME_VERSION ||
+                        RuntimeProcessSelection.needsExit(selection) ||
+                        !RuntimeProcessSelection.mayRetainVpnOwner(selection) || !vpnAuthorityCurrent() ->
+                        TunnelStatusAdmission.UNAVAILABLE
+                    ru.nelomai.client.RuntimeDispatchPolicy.mayStartVpn(selection) -> TunnelStatusAdmission.RESTORE_ALLOWED
+                    // Keep observing the live owner and Android Stop history while Start is fenced.
+                    RuntimeProcessSelection.hasVpnOwner() &&
+                        ru.nelomai.client.RuntimeDispatchPolicy.startTemporarilyBlocked(selection) ->
+                        TunnelStatusAdmission.OBSERVE_ONLY
+                    else -> TunnelStatusAdmission.UNAVAILABLE
+                })
             }
         },
         observe = ::handleBoundClientStatus,
@@ -1461,7 +1496,7 @@ class NelomaiVpnService(
                 is RecoveryStoreResult.Failure -> return result.code
                 is RecoveryStoreResult.Success -> result.value
             }
-            if (tunRetention.state() != "off") releaseProtection()
+            if (liveLegacy || tunRetention.state() != "off") releaseProtection()
             onSystemStopRecorded()
             val projected = QuickTunnelController.updateState(applicationContext, SessionState.STOPPED,
                 changed = true, expectedGeneration = stopped.intent.generation)
@@ -2115,7 +2150,10 @@ class NelomaiVpnService(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
         builder.setBlocking(true)
         tunRetention.establish(owner, builder::establish)?.use { it.detachFd() }
-    }.getOrNull()
+    }.getOrElse { error ->
+        if (error is RuntimeVpnEstablishDeferred) throw error
+        null
+    }
 
     private fun createRedundantCoordinator(
         transaction: AndroidRedundantTransaction,
@@ -2137,7 +2175,8 @@ class NelomaiVpnService(
         }
         val routeBaseline = redundantVpnRouteBaseline(options, localRoutes)
         val currentOptions = AtomicReference(options)
-        var preparingOptions = transaction.template.options
+        var establishedOptions = transaction.template.options
+        var preparingOptions = establishedOptions
         var coordinatorOwner: RedundantConnectionCoordinator? = null
         val tunOwner = Any()
         val tunTicket = tunRetention.ticket()
@@ -2163,7 +2202,16 @@ class NelomaiVpnService(
                     config.getInterface().dnsServers.toList(),
                     effective.dns46DotRoutes,
                 )
-                establishRedundantTun(config, tunOwner)?.also {
+                val tun = try {
+                    establishRedundantTun(config, tunOwner)
+                } catch (deferred: RuntimeVpnEstablishDeferred) {
+                    // The running pair still uses its previous policy. A later
+                    // reserve admission must also use that installed policy.
+                    preparingOptions = establishedOptions
+                    throw deferred
+                }
+                tun?.also {
+                    establishedOptions = preparingOptions
                     redundantMutationFence.runSerializedIfActive(transaction.startOperationId) {
                         currentOptions.set(effective)
                         coordinatorOwner?.let { owner ->
@@ -3821,6 +3869,7 @@ class NelomaiVpnService(
             },
             failedStartOperationId = failedStartOperationId,
             keepForegroundService = true,
+            hasLocalStopFallback = disarmProtection,
         )
     }
 
@@ -3840,14 +3889,18 @@ class NelomaiVpnService(
         )
     }
 
-    private fun handleBoundClientStatus(intent: Intent) {
+    private fun handleBoundClientStatus(intent: Intent, admission: TunnelStatusAdmission) {
         // Binder polls bypass the system Stop check in onStartCommand.
         val error = consumeSystemStop()
-        if (error == null) handleClientStatus(intent)
+        if (error == null) handleClientStatus(intent, allowRestore = admission == TunnelStatusAdmission.RESTORE_ALLOWED)
         else statusEndpoint.replyTo(intent.resultReceiver()).sendError(error)
     }
 
-    private fun handleClientStatus(intent: Intent) {
+    private fun isStartTemporarilyBlocked(): Boolean = RuntimeProcessSelection.tileOwner()?.let {
+        ru.nelomai.client.RuntimeDispatchPolicy.startTemporarilyBlocked(it)
+    } == true
+
+    private fun handleClientStatus(intent: Intent, allowRestore: Boolean = !isStartTemporarilyBlocked()) {
         val receiver = statusEndpoint.replyTo(intent.resultReceiver())
         if (intent.getIntExtra(EXTRA_API_VERSION, 0) != TUNNEL_API_VERSION) {
             receiver.sendError("unsupported_api_version")
@@ -3874,7 +3927,7 @@ class NelomaiVpnService(
             ) {
                 SessionState.RUNNING
             } else {
-                dispatchRedundantResume(recovery)
+                if (allowRestore) dispatchRedundantResume(recovery)
                 SessionState.STARTING
             }
             receiver.sendOperation(state, 0)
@@ -3890,7 +3943,7 @@ class NelomaiVpnService(
             receiver.sendOperation(SessionState.STOPPING, 0)
             return
         }
-        if (shouldRestoreDesiredTunnel(
+        if (allowRestore && shouldRestoreDesiredTunnel(
             QuickTunnelController.desiredActive(applicationContext),
             state,
         )) {
@@ -3933,11 +3986,11 @@ class NelomaiVpnService(
                     expectedStartOperationId = active.startOperationId,
                 )
                 val owner = current?.let {
-                    redundantOwnerForOperation(it.startOperationId)
-                        ?: ensureRedundantCoordinator(it)
+                    redundantOwnerForOperation(it.startOperationId) ?: if (isStartTemporarilyBlocked()) null
+                    else ensureRedundantCoordinator(it)
                 }
                 val ready = owner?.let {
-                    it.isRunning() || runCatching(it::resume).getOrDefault(false)
+                    it.isRunning() || (!isStartTemporarilyBlocked() && runCatching(it::resume).getOrDefault(false))
                 } == true
                 val metrics = if (ready) {
                     runCatching { owner?.metrics(includeProbeTarget) }.getOrNull()
@@ -4943,7 +4996,11 @@ class NelomaiVpnService(
     override fun onDestroy() {
         restoreHandler.removeCallbacks(recheckSystemStop)
         restoreHandler.removeCallbacks(killSwitchNoticeDue)
-        localStopFallback?.cancel(false)
+        synchronized(localStopFallbackLock) {
+            localStopFallbackScope = null
+            localStopFallback?.cancel(false)
+            localStopFallback = null
+        }
         releaseProtection(permanent = true)
         statusEndpoint.close()
         if (statusSelectionDelegate.isInitialized()) statusSelectionDelegate.value.close()
@@ -6265,6 +6322,7 @@ class NelomaiVpnService(
                     { state, _ -> onSuccess(state == SessionState.STOPPED) },
                     onError,
                     keepForegroundService = true,
+                    hasLocalStopFallback = hasLocalStopFallback(),
                 )
             },
             running = { TunnelRuntime.state() == SessionState.RUNNING },
@@ -6797,6 +6855,13 @@ class NelomaiVpnService(
         }
 
         internal fun retainsProtection(): Boolean = activeService?.tunRetention?.hasTun() == true
+
+        internal fun runWithoutRetainedTun(action: () -> Unit) {
+            val service = activeService ?: return
+            service.tunRetention.runWithoutRetainedTun {
+                if (activeService === service) action()
+            }
+        }
 
         internal fun legacyTransportUnavailable() {
             activeService?.let { service -> service.legacyTunOwner?.let(service.tunRetention::unavailable) }

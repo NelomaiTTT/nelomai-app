@@ -918,12 +918,15 @@ async fn route_android_startup_recovery<T>(
     recovery: impl std::future::Future<Output = Result<(), nelomai_client_container::ipc::PrivateError>>,
     ordinary_bootstrap: impl std::future::Future<Output = Result<T, ApplicationError>>,
 ) -> Result<T, CommandError> {
-    // A confirmed signed-out state must reach the login screen directly.
-    if !matches!(
-        first_error,
-        ApplicationError::Core(CoreError::AuthRecoveryRequired)
-    ) {
-        return Err(first_error.into());
+    match first_error {
+        // The broker admitted this access token. Let ordinary bootstrap use
+        // its scoped refresh before treating a panel 401 as final.
+        ApplicationError::Core(CoreError::Api(CoreApiError::Unauthorized)) => {
+            return ordinary_bootstrap.await.map_err(Into::into);
+        }
+        ApplicationError::Core(CoreError::AuthRecoveryRequired) => {}
+        // A confirmed signed-out state reaches the login screen directly.
+        error => return Err(error.into()),
     }
     use nelomai_client_container::ipc::PrivateError;
     match recovery.await {
@@ -4542,13 +4545,30 @@ async fn kill_switch_supported_for_enable(
         .map_err(Into::into)
 }
 
-// Local Android protection controls are independent of bootstrap/auth and panel ACKs.
+// Explicit local protection actions do not wait for panel ACKs.
 #[tauri::command]
 pub async fn app_kill_switch_status(
     app: AppHandle,
+    check_session: Option<bool>,
 ) -> Option<tauri_plugin_tunnel_android::KillSwitchStatusResponse> {
     #[cfg(target_os = "android")]
     {
+        if check_session.unwrap_or(false) {
+            use nelomai_client_api::RuntimeAuthState;
+            use nelomai_client_core::RuntimeAuthProvider;
+            let owner = app.state::<Arc<nelomai_client_container::ipc::PrivateRuntimeAuthClient>>();
+            match owner.state().await {
+                Ok(RuntimeAuthState::LoggedOut) => return None,
+                Ok(RuntimeAuthState::Active | RuntimeAuthState::RecoveryRequired) => {}
+                // This read does not probe an unverified VPN service. Preserve
+                // the option to invoke the separate, explicit local Stop.
+                _ => {
+                    return Some(
+                        tauri_plugin_tunnel_android::KillSwitchStatusResponse::unavailable(),
+                    );
+                }
+            }
+        }
         Some(
             app.tunnel_android()
                 .kill_switch_status()
@@ -4560,7 +4580,7 @@ pub async fn app_kill_switch_status(
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = app;
+        let _ = (app, check_session);
         None
     }
 }
@@ -6479,6 +6499,39 @@ mod tests {
         );
         assert!(!recovery_attempted.get());
         assert!(!bootstrap_attempted.get());
+    }
+
+    #[tokio::test]
+    async fn android_startup_http_unauthorized_uses_ordinary_bootstrap() {
+        use std::cell::Cell;
+
+        for ordinary_result in [Ok(42), Err(CoreError::SignedOut)] {
+            let completed = ordinary_result.is_ok();
+            let recovery_attempted = Cell::new(false);
+            let ordinary_attempts = Cell::new(0);
+            let result = route_android_startup_recovery(
+                ApplicationError::Core(CoreError::Api(CoreApiError::Unauthorized)),
+                async {
+                    recovery_attempted.set(true);
+                    Ok(())
+                },
+                async {
+                    ordinary_attempts.set(ordinary_attempts.get() + 1);
+                    ordinary_result.map_err(Into::into)
+                },
+            )
+            .await;
+            if completed {
+                assert_eq!(result.ok(), Some(42));
+            } else {
+                assert_eq!(
+                    result.err().map(|error| error.code).as_deref(),
+                    Some("signed_out")
+                );
+            }
+            assert!(!recovery_attempted.get());
+            assert_eq!(ordinary_attempts.get(), 1);
+        }
     }
 
     #[tokio::test]

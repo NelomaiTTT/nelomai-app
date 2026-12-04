@@ -702,7 +702,7 @@ internal object TunnelRuntime {
     }
     private val stateGate = TunnelStateGate()
     private data class StopResult(val state: SessionState, val duration: Long, val error: String? = null)
-    private class NativeStop(var keepForeground: Boolean) {
+    private class NativeStop(var keepForeground: Boolean, var hasLocalFallback: Boolean) {
         val completion = CompletableFuture<StopResult>()
     }
     private var nativeStop: NativeStop? = null // guarded by stateGate
@@ -1501,6 +1501,7 @@ internal object TunnelRuntime {
         keepForegroundService: Boolean = false,
         failedStartOperationId: String? = null,
         onlyClientOperation: String? = null,
+        hasLocalStopFallback: Boolean = false,
     ) {
         try {
             validateVersion(apiVersion)
@@ -1520,11 +1521,14 @@ internal object TunnelRuntime {
                     activeSession?.clientOperationId != onlyClientOperation) -> TransitionDecision.BUSY to null
                 current != null -> {
                     current.keepForeground = current.keepForeground || keepForegroundService
+                    current.hasLocalFallback = current.hasLocalFallback || hasLocalStopFallback
                     TransitionDecision.BUSY to current
                 }
                 else -> {
                     val decision = stateGate.beginStop()
-                    if (decision == TransitionDecision.PROCEED) nativeStop = NativeStop(keepForegroundService)
+                    if (decision == TransitionDecision.PROCEED) {
+                        nativeStop = NativeStop(keepForegroundService, hasLocalStopFallback)
+                    }
                     if (decision == TransitionDecision.ALREADY_COMPLETE && activeSession != null) {
                         inactiveSession = detachActiveSession()
                     }
@@ -1579,9 +1583,22 @@ internal object TunnelRuntime {
         }
         var watchdog: TunnelOperationWatchdog? = null
         try {
-            watchdog = armOperationWatchdog(
-                checkNotNull(applicationContext) { "tunnel_context_unavailable" }, "stop",
-            )
+            if (!synchronized(stateGate) { operation.hasLocalFallback }) {
+                watchdog = armOperationWatchdog(
+                    checkNotNull(applicationContext) { "tunnel_context_unavailable" }, "stop",
+                ) {
+                    // This is transport cleanup. The caller owns the persisted
+                    // intent, and a completed Stop cannot retire another Start.
+                    NelomaiVpnService.runWithoutRetainedTun {
+                        synchronized(stateGate) {
+                            if (nativeStop === operation && !operation.hasLocalFallback) {
+                                android.util.Log.w("NelomaiTunnel", "tunnel.operation_watchdog_expired code=stop_timeout")
+                                android.os.Process.killProcess(android.os.Process.myPid())
+                            }
+                        }
+                    }
+                }
+            }
             val armedWatchdog = watchdog
             executor.execute {
                 val startedAt = System.nanoTime()
@@ -1882,12 +1899,13 @@ internal object TunnelRuntime {
         operation: String,
         timeoutMillis: Long = TUNNEL_OPERATION_WATCHDOG_MILLIS,
         scope: TunnelOperationWatchdogScope = TunnelOperationWatchdogScope.LIFECYCLE,
+        onExpired: () -> Unit = { terminateHungTunnelProcess(context, operation) },
     ): TunnelOperationWatchdog {
         val token = watchdogGates.begin(scope)
         val future = watchdogExecutor.schedule(
             {
                 if (!watchdogGates.expire(token)) return@schedule
-                terminateHungTunnelProcess(context, operation)
+                onExpired()
             },
             timeoutMillis,
             TimeUnit.MILLISECONDS,
@@ -1895,8 +1913,10 @@ internal object TunnelRuntime {
         return TunnelOperationWatchdog(token, future)
     }
 
-    fun scheduleLocalStopFallback(action: () -> Unit): ScheduledFuture<*> =
-        watchdogExecutor.schedule(Runnable(action), TUNNEL_OPERATION_WATCHDOG_MILLIS, TimeUnit.MILLISECONDS)
+    fun scheduleLocalStopFallback(
+        delayMillis: Long = TUNNEL_OPERATION_WATCHDOG_MILLIS,
+        action: () -> Unit,
+    ): ScheduledFuture<*> = watchdogExecutor.schedule(Runnable(action), delayMillis, TimeUnit.MILLISECONDS)
 
     private fun terminateHungTunnelProcess(context: Context, operation: String) {
         // An automatic watchdog must not destroy an owner that is still blocking

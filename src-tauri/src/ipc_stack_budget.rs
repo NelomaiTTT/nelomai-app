@@ -41,7 +41,7 @@ const COMMAND_SIZES: &[(&str, usize, bool)] = &[
     command!(app_preferences, return_size_1, false),
     command!(app_killswitch, return_size_2, true),
     command!(app_set_killswitch, return_size_4, true),
-    command!(app_kill_switch_status, return_size_1, true),
+    command!(app_kill_switch_status, return_size_2, true),
     command!(app_set_kill_switch_preference, return_size_3, true),
     command!(app_stop_protection, return_size_1, true),
     command!(app_retry_protected_connection, return_size_1, true),

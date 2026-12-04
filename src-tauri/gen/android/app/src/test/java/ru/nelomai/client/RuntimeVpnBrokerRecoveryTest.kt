@@ -34,6 +34,7 @@ import ru.nelomai.runtime.v1.RuntimeQuickActionsV1
 import ru.nelomai.runtime.v1.RuntimeServiceIntents
 import ru.nelomai.runtime.v1.RuntimeVpnAuthorityV1
 import ru.nelomai.runtime.v1.RuntimeVpnEngineV1
+import ru.nelomai.runtime.v1.RuntimeVpnEstablishDeferred
 import ru.nelomai.runtime.v1.RuntimeVpnHostV1
 import ru.nelomai.runtime.v1.RuntimeVpnTransportV1
 import ru.nelomai.tunnel.LatestRuntimeVpnEngineV1
@@ -50,6 +51,7 @@ class RuntimeVpnBrokerRecoveryTest {
         generation: Long = 7,
         scope: String? = "a".repeat(64),
         blocked: Boolean = false,
+        startBlocked: Boolean = false,
         logoutEpoch: Long? = null,
         slot: String = "latest",
         pendingSlot: String? = null,
@@ -59,7 +61,8 @@ class RuntimeVpnBrokerRecoveryTest {
         JSONObject(RuntimeSelectionStore.encode(
             RuntimeSelectionV1(slot, runtimeVersion, containerVersion, generation, pendingSlot, incarnation),
         )).put("vpn_authorization", JSONObject().put("scope", scope ?: JSONObject.NULL)
-            .put("blocked", blocked).put("logout_epoch", logoutEpoch ?: JSONObject.NULL)).toString(),
+            .put("blocked", blocked).put("start_blocked", startBlocked)
+            .put("logout_epoch", logoutEpoch ?: JSONObject.NULL)).toString(),
     )
 
     private val original = selection("old-broker")
@@ -71,6 +74,7 @@ class RuntimeVpnBrokerRecoveryTest {
         ShadowVpnService.setPrepareResult(null)
         BrokerRecoverySelectionShadow.selected = original
         BrokerRecoverySelectionShadow.unavailable = false
+        BrokerRecoverySelectionShadow.snapshotFailure = false
         BrokerRecoverySelectionShadow.pending = null
         BrokerRecoveryAdaptersShadow.destroyed = 0
         BrokerRecoveryAdaptersShadow.established = 0
@@ -289,6 +293,35 @@ class RuntimeVpnBrokerRecoveryTest {
         assertEquals("old job has no proof of account scope", listOf(RuntimeServiceIntents.TASK_REMOVAL_REJECTED),
             prepareWatch(service, RuntimeSelectionStore.encode(original)))
         assertNull(shadowOf(context).nextStartedService)
+    }
+
+    @Test fun earlySwitchRetriesTheWatchAtPreparationAndDeliveryUntilAdmissionReturns() {
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        try {
+            val service = controller.get()
+            val app = shadowOf(RuntimeEnvironment.getApplication())
+            val watch = RuntimeSelectionStore.encodeVpnRecoveryOwner(original)
+            val early = selection("old-broker", startBlocked = true)
+            BrokerRecoverySelectionShadow.selected = early
+            assertEquals(listOf(RuntimeServiceIntents.TASK_REMOVAL_RETRY), prepareWatch(service, watch))
+            assertNull(app.nextStartedService)
+
+            BrokerRecoverySelectionShadow.selected = original
+            val first = prepareWatch(service, watch)
+            val delivery = requireNotNull(app.nextStartedService)
+            BrokerRecoverySelectionShadow.selected = early
+            service.onStartCommand(delivery, 0, 1)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf(RuntimeServiceIntents.TASK_REMOVAL_RETRY), first)
+            assertTrue(BrokerRecoveryAdaptersShadow.actions.isEmpty())
+
+            BrokerRecoverySelectionShadow.selected = original
+            val retry = prepareWatch(service, watch)
+            service.onStartCommand(requireNotNull(app.nextStartedService), 0, 2)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf(RuntimeServiceIntents.TASK_REMOVAL_ACCEPTED), retry)
+            assertEquals(listOf(RuntimeServiceIntents.TASK_REMOVAL_LIVENESS), BrokerRecoveryAdaptersShadow.actions)
+        } finally { controller.destroy() }
     }
 
     @Test fun redeliveredWatchFromOldProcessCannotStopAColdStartWaitingOnBinder() =
@@ -515,6 +548,42 @@ class RuntimeVpnBrokerRecoveryTest {
         } finally { ctrl.destroy() }
     }
 
+    @Test fun stablePassiveRequestsCannotRestoreAVpnWhileSwitchIsFenced() {
+        val prefix = "ru.nelomai.runtime.stable.tunnel."
+        ReflectionHelpers.setStaticField(RuntimeVpnDispatcherService::class.java, "engineWasLoaded", true)
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        try {
+            val vpn = controller.get()
+            BrokerRecoverySelectionShadow.selected = selection("stable", slot = "stable", runtimeVersion = "0.5.0")
+            val stop = Intent(prefix + "CLIENT_STOP").putExtra("api_version", RuntimeServiceIntents.VPN_API_VERSION)
+            vpn.onStartCommand(stop, 0, 1)
+
+            val rejected = mutableListOf<String?>()
+            val receiver = object : ResultReceiver(null) {
+                override fun onReceiveResult(resultCode: Int, resultData: android.os.Bundle?) {
+                    rejected += resultData?.getString("error_code")
+                }
+            }
+            val queries = listOf("CLIENT_STATUS", "CLIENT_METRICS").map { suffix ->
+                Intent(prefix + suffix).putExtra("result_receiver", receiver)
+            }
+            for ((index, fenced) in listOf(
+                selection("stable", slot = "stable", runtimeVersion = "0.5.0", startBlocked = true),
+                selection("stable", slot = "stable", runtimeVersion = "0.5.0", blocked = true),
+            ).withIndex()) {
+                BrokerRecoverySelectionShadow.selected = fenced
+                queries.forEachIndexed { at, observation -> vpn.onStartCommand(observation, 0, 2 + 3 * index + at) }
+                vpn.onStartCommand(stop, 0, 4 + 3 * index)
+            }
+            assertEquals(List(3) { stop.action }, BrokerRecoveryAdaptersShadow.actions)
+            assertEquals(List(4) { "runtime_switch_pending" }, rejected)
+
+            BrokerRecoverySelectionShadow.selected = selection("stable", slot = "stable", runtimeVersion = "0.5.0")
+            queries.forEachIndexed { index, observation -> vpn.onStartCommand(observation, 0, 8 + index) }
+            assertEquals(queries.map { it.action }, BrokerRecoveryAdaptersShadow.actions.takeLast(2))
+        } finally { controller.destroy() }
+    }
+
     @Test fun stableTileStopCancelsWaitingStartAndRoutesBothKindsOfCleanup() {
         val stable = selection("stable", slot = "stable", runtimeVersion = "0.2.21")
         val prefix = "ru.nelomai.runtime.stable.tunnel."
@@ -714,6 +783,39 @@ class RuntimeVpnBrokerRecoveryTest {
             first.close()
             adapter.destroy()
             old.destroy()
+        }
+    }
+
+    @Test fun liveOwnerDefersEstablishUntilBrokerProofReturns() {
+        val controller = connectedService()
+        val vpn = controller.get()
+        var established = 0
+        BrokerRecoveryBuilderShadow.onEstablished = { established++ }
+        try {
+            BrokerRecoverySelectionShadow.snapshotFailure = true
+            val unavailable = runCatching { vpn.builder {}.establish() }.exceptionOrNull()
+            assertTrue(unavailable is RuntimeVpnEstablishDeferred)
+
+            BrokerRecoverySelectionShadow.snapshotFailure = false
+            ShadowSystemClock.advanceBy(Duration.ofMillis(9999))
+            val expired = runCatching {
+                vpn.builder { ShadowSystemClock.advanceBy(Duration.ofMillis(2)) }.establish()
+            }.exceptionOrNull()
+            assertTrue(expired is RuntimeVpnEstablishDeferred)
+            assertEquals(0, established)
+
+            BrokerRecoverySelectionShadow.selected = selection("restarted-broker")
+            reconcileNewOwner()
+            requireNotNull(vpn.builder {}.establish()).close()
+            assertEquals(1, established)
+
+            BrokerRecoverySelectionShadow.selected = selection("restarted-broker", blocked = true)
+            val retired = runCatching { vpn.builder {}.establish() }.exceptionOrNull()
+            assertNotNull(retired)
+            assertFalse(retired is RuntimeVpnEstablishDeferred)
+            assertEquals(1, established)
+        } finally {
+            controller.destroy()
         }
     }
 
@@ -1239,12 +1341,16 @@ class BrokerRecoverySelectionShadow {
         callback(if (unavailable) Result.failure(IllegalStateException("runtime_owner_unavailable"))
             else Result.success(selected))
     }
-    @Implementation fun snapshot(): RuntimeSelectionV1 = selected
+    @Implementation fun snapshot(): RuntimeSelectionV1 {
+        check(!snapshotFailure) { "runtime_owner_unavailable" }
+        return selected
+    }
     @Implementation fun close() = Unit
 
     companion object {
         lateinit var selected: RuntimeSelectionV1
         var unavailable = false
+        var snapshotFailure = false
         var pending: MutableList<(Result<RuntimeSelectionV1>) -> Unit>? = null
     }
 }

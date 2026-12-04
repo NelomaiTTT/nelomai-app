@@ -335,7 +335,8 @@ class RuntimeSelectionStore @JvmOverloads constructor(
         fun encodeVpnRecoveryOwner(value: RuntimeSelectionV1): String = encodeFields(value).apply {
             value.vpnAuthorization?.let { authorization ->
                 put("vpn_authorization", JSONObject().put("scope", authorization.scope ?: JSONObject.NULL)
-                    .put("blocked", authorization.blocked).put("logout_epoch", authorization.logoutEpoch ?: JSONObject.NULL))
+                    .put("blocked", authorization.blocked).put("start_blocked", authorization.startBlocked)
+                    .put("logout_epoch", authorization.logoutEpoch ?: JSONObject.NULL))
             }
         }.toString()
 

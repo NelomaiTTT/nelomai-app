@@ -398,21 +398,29 @@ class RuntimeV2DispatchTest {
         assertFalse(mayDispatchTaskRemovalVpnRecovery(latest.copy(runtimeVersion = "other")))
     }
 
-    @Test fun swipePersistsTheAdmittedScopeForBrokerRecovery() {
+    @Test fun swipePersistsTheAdmittedScopeForBrokerRecovery() = checkSwipeScopeProof(startBlocked = false)
+
+    @Test fun swipeDuringEarlySwitchFencePersistsTheWatchUntilStartIsAllowed() = checkSwipeScopeProof(startBlocked = true)
+
+    private fun checkSwipeScopeProof(startBlocked: Boolean) {
         val context = RuntimeEnvironment.getApplication()
         val selection = RuntimeSelectionV1("latest", BuildConfig.RUNTIME_VERSION, BuildConfig.RUNTIME_VERSION,
             7, null, "broker")
-        fun authorized(incarnation: String, scope: String): RuntimeSelectionV1 = RuntimeSelectionStore.decode(
+        fun authorized(incarnation: String, scope: String, earlyFence: Boolean = false): RuntimeSelectionV1 = RuntimeSelectionStore.decode(
             JSONObject(RuntimeSelectionStore.encode(selection.copy(incarnation = incarnation))).put("vpn_authorization",
-                JSONObject().put("scope", scope.repeat(64)).put("blocked", false)).toString(),
+                JSONObject().put("scope", scope.repeat(64)).put("blocked", false).put("start_blocked", earlyFence)).toString(),
         )
         try {
             ShadowProcess.setPid(111)
             RuntimeProcessSelection.rememberVpnOwner(authorized("broker", "a"))
+            val current = authorized("broker", "a", earlyFence = startBlocked)
+            RuntimeProcessSelection.claim(current)
             VpnTaskRemovalLiveness.schedule(context) { true }
             val job = context.getSystemService(JobScheduler::class.java).allPendingJobs.single()
             val watch = requireNotNull(TaskRemovalVpnWatch.fromJob(job.extras))
             val storedOwner = RuntimeSelectionStore.decode(requireNotNull(watch.runtime))
+            if (startBlocked) assertEquals(RuntimeDispatchPolicy.LatestVpnRecovery.RETRY,
+                RuntimeDispatchPolicy.latestVpnRecovery(storedOwner, current))
             assertTrue(RuntimeDispatchPolicy.mayRecoverLatestVpn(storedOwner, authorized("next-broker", "a")))
             assertFalse(RuntimeDispatchPolicy.mayRecoverLatestVpn(storedOwner, authorized("broker", "b")))
         } finally {

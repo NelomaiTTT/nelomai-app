@@ -168,6 +168,18 @@ impl SwitchJournalV1 {
         self.active_reconcile_operation_id.is_some()
             && self.active_session_generation > self.expected_session_generation
     }
+
+    fn completed_apply_from(&self, active: &RuntimeTarget) -> bool {
+        self.phase == SwitchPhase::Complete
+            && self.decision == Some(SwitchDecision::Apply)
+            && self.target_identity.runtime_slot != active.runtime_slot
+            && self
+                .source_identity
+                .as_ref()
+                .map(RuntimeTarget::from_identity)
+                .as_ref()
+                == Some(active)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -501,7 +513,22 @@ impl SwitchCoordinator {
         target_slot: nelomai_contracts::RuntimeSlot,
     ) -> Result<SwitchProgress, SwitchError> {
         let _execution = self.execution.lock().await;
-        self.request_locked(target_slot, false, None).await
+        self.request_locked(target_slot, false, None, || true).await
+    }
+
+    pub(crate) async fn request_after_confirmation(
+        &self,
+        active: &RuntimeTarget,
+        target_slot: nelomai_contracts::RuntimeSlot,
+        confirmed_status: &RuntimeSwitchStatusV1,
+        admitted: impl Fn() -> bool,
+    ) -> Result<SwitchProgress, SwitchError> {
+        let _execution = self.execution.lock().await;
+        if !admitted() || &self.status_for(active)? != confirmed_status {
+            return Err(SwitchError::RecoveryRequired);
+        }
+        self.request_locked(target_slot, false, None, admitted)
+            .await
     }
 
     async fn request_locked(
@@ -509,6 +536,7 @@ impl SwitchCoordinator {
         target_slot: nelomai_contracts::RuntimeSlot,
         recovering_installed_update: bool,
         deadline: Option<Instant>,
+        admitted: impl FnOnce() -> bool,
     ) -> Result<SwitchProgress, SwitchError> {
         if !recovering_installed_update && crate::update_barrier_pending(&self.owner)? {
             return Err(SwitchError::RecoveryRequired);
@@ -570,6 +598,9 @@ impl SwitchCoordinator {
             cleanup_envelope,
         );
         journal.runtime_snapshot = Some(runtime_snapshot);
+        if !admitted() {
+            return Err(SwitchError::RecoveryRequired);
+        }
         self.begin_requested(journal)?;
         self.stop_handoff(control, handoff).await?;
         self.recover_locked(broker, control, deadline).await
@@ -911,12 +942,20 @@ impl SwitchCoordinator {
         &self,
         active: &RuntimeTarget,
     ) -> Result<RuntimeSwitchStatusV1, SwitchError> {
+        self.prepare_runtime_restart_if(active, |_| true).await
+    }
+
+    pub(crate) async fn prepare_runtime_restart_if(
+        &self,
+        active: &RuntimeTarget,
+        admitted: impl FnOnce(&RuntimeSwitchStatusV1) -> bool,
+    ) -> Result<RuntimeSwitchStatusV1, SwitchError> {
         let _execution = self.execution.lock().await;
         if crate::update_barrier_pending(&self.owner)? {
             return Err(SwitchError::RecoveryRequired);
         }
         let status = self.status_for(active)?;
-        if !status.restart_required() {
+        if !status.restart_required() || !admitted(&status) {
             return Err(SwitchError::RecoveryRequired);
         }
         // The successor completes server reconciliation before start admission.
@@ -1056,7 +1095,7 @@ impl SwitchCoordinator {
             .required_initial_target
             .ok_or(SwitchError::RecoveryRequired)?;
         match self
-            .request_locked(target, recovering_installed_update, deadline)
+            .request_locked(target, recovering_installed_update, deadline, || true)
             .await?
         {
             SwitchProgress::Ready => {
@@ -1147,12 +1186,36 @@ impl SwitchCoordinator {
         &self,
         active: &RuntimeTarget,
     ) -> Result<SwitchProgress, SwitchError> {
+        self.cancel_pending_for_if(active, None, || true).await
+    }
+
+    pub(crate) fn completed_reverse_for(
+        &self,
+        active: &RuntimeTarget,
+    ) -> Result<Option<String>, SwitchError> {
+        Ok(self
+            .snapshot()?
+            .filter(|journal| journal.completed_apply_from(active))
+            .map(|journal| journal.operation_id))
+    }
+
+    pub(crate) async fn cancel_pending_for_if(
+        &self,
+        active: &RuntimeTarget,
+        confirmed_reverse_id: Option<&str>,
+        allow_reverse: impl Fn() -> bool,
+    ) -> Result<SwitchProgress, SwitchError> {
         let _execution = self.execution.lock().await;
         if crate::update_barrier_pending(&self.owner)? || !self.is_verified_manifest_target(active)
         {
             return Err(SwitchError::RecoveryRequired);
         }
         let journal = self.snapshot()?.ok_or(SwitchError::RecoveryRequired)?;
+        if confirmed_reverse_id
+            .is_some_and(|id| journal.operation_id() != id || !journal.completed_apply_from(active))
+        {
+            return Err(SwitchError::RecoveryRequired);
+        }
         if journal
             .source_identity
             .as_ref()
@@ -1163,15 +1226,15 @@ impl SwitchCoordinator {
             return Err(SwitchError::RecoveryRequired);
         }
         if journal.phase == SwitchPhase::Complete {
-            if journal.decision != Some(SwitchDecision::Apply)
-                || journal.target_identity.runtime_slot == active.runtime_slot
-            {
+            if !journal.completed_apply_from(active) || !allow_reverse() {
                 return Err(SwitchError::RecoveryRequired);
             }
             // A completed Apply is immutable. Returning to the still-active
             // runtime is a fresh reverse transition with its own authority,
             // never a replay of the completed operation as Cancel.
-            return self.request_locked(active.runtime_slot, false, None).await;
+            return self
+                .request_locked(active.runtime_slot, false, None, allow_reverse)
+                .await;
         }
         self.update(|journal| journal.cancel_requested = true)?;
         let (broker, control) = self.components()?;

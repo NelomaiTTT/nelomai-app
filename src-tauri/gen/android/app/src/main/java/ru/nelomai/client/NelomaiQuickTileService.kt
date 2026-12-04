@@ -193,12 +193,15 @@ class NelomaiQuickTileService : TileService() {
                 RuntimeProcessSelection.claim(it)
                 RuntimeAdapters.quick(it).state(applicationContext)
             }.getOrNull() }
-            state = if (selected == null || selected.pendingSlot != null) Tile.STATE_UNAVAILABLE else when (engineState) {
+            val waitingForStableStart = selected?.slot == "stable" && selected.pendingSlot == null &&
+                selected.sessionGeneration != null && !RuntimeDispatchPolicy.mayStart(selected) &&
+                (engineState == "stopped" || engineState == "failed")
+            state = if (selected == null || selected.pendingSlot != null || waitingForStableStart) Tile.STATE_UNAVAILABLE else when (engineState) {
                 "running" -> Tile.STATE_ACTIVE
                 "stopped", "failed" -> Tile.STATE_INACTIVE
                 else -> Tile.STATE_UNAVAILABLE
             }
-            if (engineState == null && selected?.pendingSlot == null) scheduleStateRetry()
+            if (waitingForStableStart || (engineState == null && selected?.pendingSlot == null)) scheduleStateRetry()
             else handler.removeCallbacks(retryState)
             val currentState = engineState to state
             if (currentState != lastLoggedState) {

@@ -7,7 +7,7 @@ use jni::{
 };
 use nelomai_client_api::ClientApi;
 use nelomai_client_container::{
-    host::{CommonHost, HostNativePorts, RuntimeAttachRequest},
+    host::{CommonHost, HostNativePorts, RuntimeAttachRequest, ShutdownAction, ShutdownConsent},
     ipc::{BackgroundAction, PrivateBackgroundDispatcher},
     BrokerError, LocalAuthStop, NativeAuthFailure, NativeAuthRequest, RuntimeClientProfile,
     RuntimeForceStop,
@@ -73,6 +73,7 @@ enum Call {
     PushCleanup,
     Relaunch(u32),
     ReleaseOwnerReload(u32, bool),
+    ConfirmRuntimeSwitch(u32, tokio::time::Instant),
 }
 impl Callbacks {
     fn apk(&self, method: &str, path: &str, version: &str, signer: &str) -> Result<bool, ()> {
@@ -165,6 +166,24 @@ impl Callbacks {
                 )
                 .and_then(|v| v.z())
                 .map(|ok| ok.then_some(None)),
+            Call::ConfirmRuntimeSwitch(runtime_pid, deadline) => {
+                let timeout_ms = deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis()
+                    .try_into()
+                    .map_err(|_| ())?;
+                env.call_method(
+                    self.object.as_obj(),
+                    "confirmRuntimeSwitch",
+                    "(IJ)Z",
+                    &[
+                        JValue::Int(runtime_pid.try_into().map_err(|_| ())?),
+                        JValue::Long(timeout_ms),
+                    ],
+                )
+                .and_then(|v| v.z())
+                .map(|ok| ok.then_some(None))
+            }
             Call::Background(action, request) => {
                 let action = env.new_string(action).map_err(|_| ())?;
                 let request = env.new_string(request).map_err(|_| ())?;
@@ -278,6 +297,22 @@ impl Native {
         .await
         .map_err(|_| BrokerError::RecoveryRequired)?
         .map_err(|_| BrokerError::RecoveryRequired)
+    }
+}
+#[async_trait::async_trait]
+impl ShutdownConsent for Native {
+    async fn confirm(
+        &self,
+        action: ShutdownAction,
+        runtime_pid: Option<u32>,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        let (ShutdownAction::RuntimeSwitch, Some(runtime_pid)) = (action, runtime_pid) else {
+            return false;
+        };
+        self.call(Call::ConfirmRuntimeSwitch(runtime_pid, deadline))
+            .await
+            .is_ok()
     }
 }
 #[async_trait::async_trait]
@@ -436,7 +471,7 @@ pub extern "system" fn Java_ru_nelomai_client_RuntimeNativeHost_nativeOpen(
             .build()
             .map_err(|_| ())?;
         let owner = runtime.block_on(async {
-            CommonHost::open(
+            let owner = CommonHost::open(
                 &data,
                 &resources,
                 key.as_deref(),
@@ -467,10 +502,12 @@ pub extern "system" fn Java_ru_nelomai_client_RuntimeNativeHost_nativeOpen(
                     background: native.clone(),
                     updater: Some(updater),
                     storage: Some(native.clone()),
-                    relaunch: Some(native),
+                    relaunch: Some(native.clone()),
                 },
             )
-            .map_err(|_| ())
+            .map_err(|_| ())?;
+            owner.set_shutdown_consent(native).map_err(|_| ())?;
+            Ok::<_, ()>(owner)
         })?;
         let id = NEXT_HOST.fetch_add(1, Ordering::Relaxed);
         if id <= 0 {

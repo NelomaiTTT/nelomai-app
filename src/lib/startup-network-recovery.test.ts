@@ -13,7 +13,8 @@ import { viewForAppState } from "./app-model";
 const script = page.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1];
 const ast = ts.createSourceFile("page.ts", script, ts.ScriptTarget.Latest, true);
 const names = ["restore", "applyBootstrap", "retryPendingStartup", "wakeStartup", "isAndroidRuntime", "logout",
-  "finishLogout", "observeUpdateStatus", "applyRuntimeChannelClosure", "updateViewFromRuntimeState"];
+  "finishLogout", "observeUpdateStatus", "applyRuntimeChannelClosure", "updateViewFromRuntimeState",
+  "refreshProtection", "resetProtection"];
 const functions = ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""))
   .map(node => node.getText(ast)).join("\n");
 const handlers: string[] = [];
@@ -46,6 +47,7 @@ function fixture(call: () => Promise<unknown>) {
   const context: Record<string, any> = {
     pageBusy: false,
     get busy() { return this.pageBusy || this.connectionActionState.startBusy || this.connectionActionState.cancelBusy; },
+    protectionActionEpoch: 0, protectionActionError: null, protectionStopPending: false, mayHaveLocalProtection: false,
     protection: new KillSwitchControls({
       killSwitchStatus: async () => null,
       setKillSwitchPreference: async () => { throw new Error("not used by this fixture"); },
