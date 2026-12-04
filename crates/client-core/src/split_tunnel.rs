@@ -284,6 +284,14 @@ struct PolicyApplyContext {
     cancel_epoch: StartCancellationEpoch,
 }
 
+#[cfg(not(target_os = "android"))]
+struct LiveSplitPolicy<'a> {
+    connection: &'a Connection,
+    apply: PolicyApplyContext,
+    options: TunnelOptions,
+    domain_resolutions: Vec<StoredSplitTunnelDomainResolution>,
+}
+
 enum RestartNetwork<'a> {
     Keep,
     Observed(Option<&'a str>),
@@ -4419,13 +4427,15 @@ where
             if self.tunnel.desktop_live_split_supported().await? {
                 return self
                     .apply_live_split_policy(
-                        &connection,
                         policy,
                         state,
                         access_token,
-                        apply,
-                        new_options,
-                        proposed_state,
+                        LiveSplitPolicy {
+                            connection: &connection,
+                            apply,
+                            options: new_options,
+                            domain_resolutions: proposed_state.domain_resolutions,
+                        },
                         allowed,
                         #[cfg(target_os = "macos")]
                         wake_scope,
@@ -5006,16 +5016,19 @@ where
     #[cfg(not(target_os = "android"))]
     async fn apply_live_split_policy(
         &self,
-        connection: &Connection,
         policy: &SplitTunnelPolicy,
         state: &mut StoredSplitTunnelState,
         access_token: &mut AccessSnapshot,
-        apply: PolicyApplyContext,
-        mut options: TunnelOptions,
-        proposed_state: StoredSplitTunnelState,
+        prepared: LiveSplitPolicy<'_>,
         allowed: &(impl Fn() -> bool + Sync),
         #[cfg(target_os = "macos")] wake_scope: Option<&MacosStartWake>,
     ) -> Result<ConnectedPolicyApplyOutcome, CoreError> {
+        let LiveSplitPolicy {
+            connection,
+            apply,
+            mut options,
+            domain_resolutions,
+        } = prepared;
         let epoch = apply.cancel_epoch;
         let guard = self.connection_gate.lock().await;
         self.ensure_start_not_cancelled(epoch)?;
@@ -5108,7 +5121,7 @@ where
             // physical detector baseline so it can still notice a real move.
             *running = RunningSplitTunnelOptions::confirmed(options, &connection.lease_id, epoch);
         }
-        state.domain_resolutions = proposed_state.domain_resolutions;
+        state.domain_resolutions = domain_resolutions;
         let receipt = self.save_live_policy_receipt(state, policy, apply.now_unix)?;
         self.clear_split_tunnel_warning(SplitTunnelWarningKind::Operation)
             .await;
