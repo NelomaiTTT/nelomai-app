@@ -40,7 +40,18 @@ pub(crate) struct TraySnapshot {
 pub(crate) enum RuntimeAction {
     Show,
     Toggle,
+    Stop,
     Quit,
+}
+
+impl RuntimeAction {
+    pub(crate) fn for_runtime_slot(self, slot: nelomai_contracts::RuntimeSlot) -> Self {
+        match (self, slot) {
+            // The retained runtime only understands the original tray actions.
+            (Self::Stop, nelomai_contracts::RuntimeSlot::Stable) => Self::Toggle,
+            (action, _) => action,
+        }
+    }
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1254,6 +1265,7 @@ fn setup_desktop(
                         match action {
                             RuntimeAction::Show => desktop::show_window(&handle),
                             RuntimeAction::Toggle => desktop::toggle_connection(handle.clone()),
+                            RuntimeAction::Stop => desktop::stop_connection(handle.clone()),
                             RuntimeAction::Quit => desktop::quit_application(handle.clone()),
                         }
                     }

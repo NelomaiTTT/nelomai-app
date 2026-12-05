@@ -4242,7 +4242,7 @@ pub async fn app_stop(
     Box::pin(stop_connection_for_user(&app, &application)).await
 }
 
-async fn stop_connection_for_user(
+pub(crate) async fn stop_connection_for_user(
     app: &AppHandle,
     application: &NativeApplication,
 ) -> Result<Option<Connection>, CommandError> {

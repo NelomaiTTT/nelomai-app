@@ -896,7 +896,7 @@ pub(crate) fn queue_action(app: &tauri::AppHandle, action: RuntimeAction) -> boo
     }
     if let Ok(mut queue) = state.actions.lock() {
         if queue.len() < 16 {
-            queue.push_back(action);
+            queue.push_back(action.for_runtime_slot(state.host.native_target().runtime_slot));
         }
     }
     true

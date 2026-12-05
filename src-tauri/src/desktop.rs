@@ -21,6 +21,7 @@ use tauri::{
 
 const SHOW_ID: &str = "tray-show";
 const TOGGLE_ID: &str = "tray-toggle";
+const DISCONNECT_TEXT: &str = "Отключить VPN";
 const DIAGNOSTICS_ID: &str = "tray-diagnostics";
 const QUIT_ID: &str = "tray-quit";
 #[cfg(target_os = "macos")]
@@ -30,6 +31,7 @@ const TRAY_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_sec
 #[cfg(target_os = "macos")]
 const DOCK_HIDE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(1100);
 static TOGGLE_RUNNING: AtomicBool = AtomicBool::new(false);
+static STOP_RUNNING: AtomicBool = AtomicBool::new(false);
 static EXIT_RUNNING: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 static DOCK_VISIBILITY_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -113,7 +115,17 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
         .tooltip("Nelomai")
         .on_menu_event(|app, event| match event.id().as_ref() {
             SHOW_ID => show_window(app),
-            TOGGLE_ID => toggle_connection(app.clone()),
+            TOGGLE_ID => {
+                let tray = app.state::<Arc<TrayMenuState>>();
+                let action = tray_connection_action(tray.toggle.text().ok().as_deref());
+                if matches!(action, crate::runtime::RuntimeAction::Stop) {
+                    if !crate::container::queue_action(app, action) {
+                        stop_connection(app.clone());
+                    }
+                } else {
+                    toggle_connection(app.clone());
+                }
+            }
             DIAGNOSTICS_ID => crate::container::show_support_diagnostics(app.clone()),
             QUIT_ID => quit_application(app.clone()),
             _ => {}
@@ -205,12 +217,12 @@ pub(crate) async fn runtime_presentation(app: &AppHandle) -> crate::runtime::Tra
             None => "Трафик сессии: подсчитывается...".to_string(),
         };
         TrayPresentation {
-            toggle_text: "Отключить VPN",
+            toggle_text: DISCONNECT_TEXT,
             traffic_text,
         }
     } else if disconnect_action {
         TrayPresentation {
-            toggle_text: "Отключить VPN",
+            toggle_text: DISCONNECT_TEXT,
             traffic_text: "Трафик сессии: подключение восстанавливается".to_string(),
         }
     } else {
@@ -221,7 +233,7 @@ pub(crate) async fn runtime_presentation(app: &AppHandle) -> crate::runtime::Tra
     };
 
     crate::runtime::TraySnapshot {
-        disconnect: presentation.toggle_text == "Отключить VPN",
+        disconnect: presentation.toggle_text == DISCONNECT_TEXT,
         traffic: presentation.traffic_text,
     }
 }
@@ -293,7 +305,7 @@ async fn refresh_tray(app: &AppHandle) {
     let snapshot = crate::container::tray_snapshot(app).unwrap_or_default();
     let presentation = TrayPresentation {
         toggle_text: if snapshot.disconnect {
-            "Отключить VPN"
+            DISCONNECT_TEXT
         } else {
             "Включить VPN"
         },
@@ -416,6 +428,41 @@ pub fn set_tray_visible<R: Runtime>(app: &AppHandle<R>, visible: bool) {
     }
 }
 
+fn tray_connection_action(label: Option<&str>) -> crate::runtime::RuntimeAction {
+    if label == Some(DISCONNECT_TEXT) {
+        crate::runtime::RuntimeAction::Stop
+    } else {
+        crate::runtime::RuntimeAction::Toggle
+    }
+}
+
+pub(crate) fn stop_connection(app: AppHandle) {
+    // Stop can cancel an attempt already running from the tray.
+    if STOP_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let application = app.state::<Arc<NativeApplication>>().inner().clone();
+        let result = commands::stop_connection_for_user(&app, application.as_ref()).await;
+        STOP_RUNNING.store(false, Ordering::Release);
+        report_connection_change(&app, "stop", result.err());
+    });
+}
+
+fn report_connection_change(
+    app: &AppHandle,
+    action: &'static str,
+    error: Option<commands::CommandError>,
+) {
+    if error.is_some() {
+        show_window(app);
+    }
+    let _ = app.emit(
+        "native-connection-changed",
+        NativeConnectionChangedEvent { error, action },
+    );
+}
+
 pub(crate) fn toggle_connection(app: AppHandle) {
     if crate::container::queue_action(&app, crate::runtime::RuntimeAction::Toggle) {
         return;
@@ -440,14 +487,7 @@ pub(crate) fn toggle_connection(app: AppHandle) {
         };
         let result = commands::quick_toggle(&app, application.as_ref(), false).await;
         TOGGLE_RUNNING.store(false, Ordering::Release);
-        if result.is_err() {
-            show_window(&app);
-        }
-        let error = result.err();
-        let _ = app.emit(
-            "native-connection-changed",
-            NativeConnectionChangedEvent { error, action },
-        );
+        report_connection_change(&app, action, result.err());
     });
 }
 
@@ -573,6 +613,27 @@ mod tests {
             Intent::None
         ));
         assert!(!super::tray_disconnect_action(Phase::Ready, Intent::None));
+    }
+
+    #[test]
+    fn tray_disconnect_preserves_explicit_stop_for_latest_and_legacy_toggle_for_stable() {
+        use crate::runtime::NativeReply;
+        use nelomai_contracts::RuntimeSlot;
+        let action = super::tray_connection_action(Some(super::DISCONNECT_TEXT));
+        for (slot, expected) in [
+            (RuntimeSlot::Latest, "stop"),
+            (RuntimeSlot::Stable, "toggle"),
+        ] {
+            let reply = serde_json::to_value(NativeReply::Actions {
+                actions: vec![action.for_runtime_slot(slot)],
+            })
+            .unwrap();
+            assert_eq!(reply["actions"], serde_json::json!([expected]));
+        }
+        assert!(matches!(
+            super::tray_connection_action(Some("Включить VPN")),
+            crate::runtime::RuntimeAction::Toggle
+        ));
     }
 
     #[test]
