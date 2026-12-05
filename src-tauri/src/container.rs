@@ -856,6 +856,14 @@ impl CommonState {
         }
     }
 }
+pub(crate) fn queue_tray_stop(app: &tauri::AppHandle) -> bool {
+    let Some(state) = app.try_state::<Arc<CommonState>>() else {
+        return false;
+    };
+    let action = RuntimeAction::Stop.for_runtime_slot(state.host.native_target().runtime_slot);
+    queue_action(app, action)
+}
+
 pub(crate) fn queue_action(app: &tauri::AppHandle, action: RuntimeAction) -> bool {
     if matches!(action, RuntimeAction::Show) {
         if let Some(window) = app.get_webview_window("startup-failure") {
@@ -896,7 +904,7 @@ pub(crate) fn queue_action(app: &tauri::AppHandle, action: RuntimeAction) -> boo
     }
     if let Ok(mut queue) = state.actions.lock() {
         if queue.len() < 16 {
-            queue.push_back(action.for_runtime_slot(state.host.native_target().runtime_slot));
+            queue.push_back(action);
         }
     }
     true

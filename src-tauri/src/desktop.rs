@@ -119,7 +119,7 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
                 let tray = app.state::<Arc<TrayMenuState>>();
                 let action = tray_connection_action(tray.toggle.text().ok().as_deref());
                 if matches!(action, crate::runtime::RuntimeAction::Stop) {
-                    if !crate::container::queue_action(app, action) {
+                    if !crate::container::queue_tray_stop(app) {
                         stop_connection(app.clone());
                     }
                 } else {
