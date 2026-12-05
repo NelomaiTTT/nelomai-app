@@ -2427,6 +2427,16 @@ impl AuthBroker {
         })
     }
 
+    pub(crate) async fn with_current_scope<T>(
+        &self,
+        scope: &ScopeStamp,
+        finish: impl FnOnce() -> T,
+    ) -> Result<T, BrokerError> {
+        let _state = self.state.lock().await;
+        scope.check(&self.load()?)?;
+        Ok(finish())
+    }
+
     pub(crate) async fn with_current_access<T>(
         &self,
         access: &AccessSnapshot,

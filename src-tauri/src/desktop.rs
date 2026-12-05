@@ -508,7 +508,18 @@ pub fn quit_application(app: AppHandle) {
             .status()
             .await
             .is_ok_and(|status| status.phase == "ready_to_restart");
-        if installed {
+        let switching = app
+            .state::<Arc<crate::runtime_control::RuntimeControls>>()
+            .status()
+            .await
+            .is_ok_and(|status| {
+                status.restart_required()
+                    || (status.switch_id.is_some()
+                        && status.phase.is_some_and(|phase| {
+                            phase != nelomai_client_container::SwitchPhase::Complete
+                        }))
+            });
+        if installed || switching {
             // This status only chooses the route. Common independently
             // validates the successful-install stop proof before using it.
             if let Ok(owner) = crate::runtime::native() {
@@ -522,6 +533,10 @@ pub fn quit_application(app: AppHandle) {
                     app.exit(0);
                     return;
                 }
+            }
+            if switching {
+                EXIT_RUNNING.store(false, Ordering::Release);
+                return;
             }
         }
         let application = app.state::<Arc<NativeApplication>>().inner().clone();

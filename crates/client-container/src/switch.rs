@@ -1,5 +1,6 @@
 //! Durable nonsecret switch ownership. Network/auth/stop execution is added by
 //! later checkpoints; this foundation only creates and reloads Requested work.
+use crate::auth_broker::ScopeStamp;
 use crate::{
     atomic_nonsecret_write, current_selection, digest_json, finish_selection, valid_fingerprint,
     AuthBroker, BrokerError, CleanupEngineRoleV1, CleanupEnvelopeV1, FrozenReconcileRequest,
@@ -138,6 +139,16 @@ impl SwitchJournalV1 {
             force_stop_requested: false,
             cancel_requested: false,
         }
+    }
+
+    fn source_snapshot_matches(&self, active: &RuntimeTarget) -> bool {
+        self.runtime_snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.slot == active.runtime_slot
+                && snapshot.runtime_version == active.runtime_version
+        }) && self
+            .source_identity
+            .as_ref()
+            .is_none_or(|source| RuntimeTarget::from_identity(source) == *active)
     }
 
     pub fn phase(&self) -> SwitchPhase {
@@ -282,6 +293,27 @@ pub enum SwitchError {
     Broker(#[from] BrokerError),
     #[error("runtime switch requires recovery")]
     RecoveryRequired,
+}
+
+impl SwitchError {
+    pub(crate) fn network_retry_delay(&self, fallback: u64) -> Option<u64> {
+        match self {
+            Self::Broker(BrokerError::Timeout) => Some(fallback),
+            Self::Broker(BrokerError::Api(error)) => match error {
+                ClientApiError::Transport(_) | ClientApiError::ControlTransportUnavailable => {
+                    Some(fallback)
+                }
+                ClientApiError::Api { status, .. }
+                | ClientApiError::InvalidErrorResponse { status, .. }
+                    if status.is_server_error() || matches!(status.as_u16(), 408 | 429) =>
+                {
+                    Some(error.retry_after_seconds().unwrap_or(fallback).max(1))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -516,18 +548,45 @@ impl SwitchCoordinator {
         self.request_locked(target_slot, false, None, || true).await
     }
 
-    pub(crate) async fn request_after_confirmation(
+    pub(crate) async fn stop_after_confirmation(
         &self,
         active: &RuntimeTarget,
         target_slot: nelomai_contracts::RuntimeSlot,
         confirmed_status: &RuntimeSwitchStatusV1,
+        scope: Option<&ScopeStamp>,
         admitted: impl Fn() -> bool,
-    ) -> Result<SwitchProgress, SwitchError> {
+    ) -> Result<(), SwitchError> {
         let _execution = self.execution.lock().await;
         if !admitted() || &self.status_for(active)? != confirmed_status {
             return Err(SwitchError::RecoveryRequired);
         }
-        self.request_locked(target_slot, false, None, admitted)
+        if crate::update_barrier_pending(&self.owner)? {
+            return Err(SwitchError::RecoveryRequired);
+        }
+        if let Some(journal) = self
+            .snapshot()?
+            .filter(|entry| entry.phase != SwitchPhase::Complete)
+        {
+            if !matches!(
+                journal.phase,
+                SwitchPhase::Requested
+                    | SwitchPhase::CleanupHandedOff
+                    | SwitchPhase::RuntimeStopping
+            ) || journal.cancel_requested
+                || journal.target_identity.runtime_slot != target_slot
+                || !self.is_verified_manifest_target(&journal.target_identity)
+                || !journal.source_snapshot_matches(active)
+            {
+                return Err(SwitchError::RecoveryRequired);
+            }
+            let (broker, control) = self.components()?;
+            return self
+                .retry_local_stop(broker, control, &journal, scope, admitted)
+                .await;
+        }
+        // Restart needs the local receipt only. The successor will recover the
+        // same journal before granting tunnel start, even if the panel is slow.
+        self.begin_and_stop_locked(target_slot, scope, admitted)
             .await
     }
 
@@ -541,6 +600,18 @@ impl SwitchCoordinator {
         if !recovering_installed_update && crate::update_barrier_pending(&self.owner)? {
             return Err(SwitchError::RecoveryRequired);
         }
+        self.begin_and_stop_locked(target_slot, None, admitted)
+            .await?;
+        let (broker, control) = self.components()?;
+        self.recover_locked(broker, control, deadline).await
+    }
+
+    async fn begin_and_stop_locked(
+        &self,
+        target_slot: nelomai_contracts::RuntimeSlot,
+        scope: Option<&ScopeStamp>,
+        admitted: impl FnOnce() -> bool,
+    ) -> Result<(), SwitchError> {
         if self
             .snapshot()?
             .is_some_and(|journal| journal.phase != SwitchPhase::Complete)
@@ -548,6 +619,9 @@ impl SwitchCoordinator {
             return Err(SwitchJournalError::Pending.into());
         }
         let (broker, control) = self.components()?;
+        if let Some(scope) = scope {
+            broker.with_current_scope(scope, || ()).await?;
+        }
         let source = broker.transition_source().await?;
         let handoff = control.handoff_cleanup(&source).await?;
         let runtime_snapshot = handoff.snapshot().clone();
@@ -598,12 +672,57 @@ impl SwitchCoordinator {
             cleanup_envelope,
         );
         journal.runtime_snapshot = Some(runtime_snapshot);
-        if !admitted() {
+        let begin = || {
+            if !admitted() {
+                return Err(SwitchError::RecoveryRequired);
+            }
+            Ok(self.begin_requested(journal)?)
+        };
+        match scope {
+            Some(scope) => broker.with_current_scope(scope, begin).await?,
+            None => begin(),
+        }?;
+        self.stop_handoff(control, handoff).await
+    }
+
+    async fn retry_local_stop(
+        &self,
+        broker: &AuthBroker,
+        control: &Arc<dyn RuntimeSwitchControl>,
+        journal: &SwitchJournalV1,
+        scope: Option<&ScopeStamp>,
+        admitted: impl FnOnce() -> bool,
+    ) -> Result<(), SwitchError> {
+        let snapshot = journal
+            .runtime_snapshot
+            .as_ref()
+            .ok_or(SwitchError::RecoveryRequired)?;
+        if let Some(scope) = scope {
+            broker.with_current_scope(scope, || ()).await?;
+        }
+        let source = broker.transition_source().await?;
+        if scope.is_some()
+            && (source.scope_fingerprint() != journal.source_scope_fingerprint
+                || Some(source.device_id()) != journal.source_device_id.as_deref())
+        {
             return Err(SwitchError::RecoveryRequired);
         }
-        self.begin_requested(journal)?;
-        self.stop_handoff(control, handoff).await?;
-        self.recover_locked(broker, control, deadline).await
+        let handoff = control.handoff_cleanup(&source).await?;
+        if !source.matches_runtime_scope(snapshot.auth_scope.as_ref())
+            || handoff.snapshot() != snapshot
+        {
+            return Err(SwitchError::RecoveryRequired);
+        }
+        let check_admission = || {
+            admitted()
+                .then_some(())
+                .ok_or(SwitchError::RecoveryRequired)
+        };
+        match scope {
+            Some(scope) => broker.with_current_scope(scope, check_admission).await?,
+            None => check_admission(),
+        }?;
+        self.stop_handoff(control, handoff).await
     }
 
     pub async fn recover(&self) -> Result<SwitchProgress, SwitchError> {
@@ -645,18 +764,8 @@ impl SwitchCoordinator {
                 SwitchPhase::Requested
                 | SwitchPhase::CleanupHandedOff
                 | SwitchPhase::RuntimeStopping => {
-                    let snapshot = journal
-                        .runtime_snapshot
-                        .as_ref()
-                        .ok_or(SwitchError::RecoveryRequired)?;
-                    let source = broker.transition_source().await?;
-                    let handoff = control.handoff_cleanup(&source).await?;
-                    if !source.matches_runtime_scope(snapshot.auth_scope.as_ref())
-                        || handoff.snapshot() != snapshot
-                    {
-                        return Err(SwitchError::RecoveryRequired);
-                    }
-                    self.stop_handoff(control, handoff).await?;
+                    self.retry_local_stop(broker, control, &journal, None, || true)
+                        .await?;
                 }
                 SwitchPhase::LocalStopped => {}
                 _ => return Err(SwitchError::RecoveryRequired),
@@ -882,7 +991,15 @@ impl SwitchCoordinator {
     }
 
     pub async fn recover_refresh_before_start(&self) -> Result<(), SwitchError> {
+        self.recover_refresh_for(None).await
+    }
+
+    pub(crate) async fn recover_refresh_for(
+        &self,
+        active: Option<&RuntimeTarget>,
+    ) -> Result<(), SwitchError> {
         let _execution = self.execution.lock().await;
+        self.require_selected(active)?;
         if let Some(broker) = &self.broker {
             broker.recover_pending_refresh().await?;
         }
@@ -902,13 +1019,46 @@ impl SwitchCoordinator {
 
     pub(crate) async fn before_tunnel_start_until(
         &self,
+        active: Option<&RuntimeTarget>,
         deadline: Instant,
     ) -> Result<(), SwitchError> {
         let _execution = timeout_at(deadline, self.execution.lock())
             .await
-            .map_err(|_| SwitchError::RecoveryRequired)?;
-        self.before_tunnel_start_locked_for(None, Some(deadline))
+            .map_err(|_| BrokerError::Timeout)?;
+        self.before_tunnel_start_locked_for(active, Some(deadline))
             .await
+    }
+
+    fn require_selected(&self, active: Option<&RuntimeTarget>) -> Result<(), SwitchError> {
+        if let Some(target) = active {
+            if self.status_for(target)?.restart_required() {
+                return Err(SwitchError::RecoveryRequired);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn lock_runtime_admission(
+        &self,
+        active: &RuntimeTarget,
+        deadline: Instant,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, SwitchError> {
+        let guard = timeout_at(deadline, self.execution.lock())
+            .await
+            .map_err(|_| BrokerError::Timeout)?;
+        let status = self.status_for(active)?;
+        // Preflight and final auth Grant are separate IPC work. A confirmed
+        // switch can freeze the snapshot between them. The old owner must
+        // not regain access or clear its native Stop fence in that interval.
+        if status.restart_required()
+            || status
+                .phase
+                .is_some_and(|phase| phase != SwitchPhase::Complete)
+            || crate::update_barrier_pending(&self.owner)?
+        {
+            return Err(SwitchError::RecoveryRequired);
+        }
+        Ok(guard)
     }
 
     async fn before_tunnel_start_locked_for(
@@ -916,13 +1066,7 @@ impl SwitchCoordinator {
         active: Option<&RuntimeTarget>,
         deadline: Option<Instant>,
     ) -> Result<(), SwitchError> {
-        if active.is_some_and(|target| {
-            self.status_for(target)
-                .map(|status| status.restart_required())
-                .unwrap_or(true)
-        }) {
-            return Err(SwitchError::RecoveryRequired);
-        }
+        self.require_selected(active)?;
         match crate::update_start_recovery(self)? {
             crate::UpdateStartRecovery::None => {
                 self.before_tunnel_start_locked(false, deadline).await
@@ -962,14 +1106,10 @@ impl SwitchCoordinator {
         // A durable local Stop already permits process handoff; retrying HTTP
         // here can exhaust the IPC deadline before native relaunch is reached.
         if !status.local_stop_confirmed() {
+            let journal = self.snapshot()?.ok_or(SwitchError::RecoveryRequired)?;
             let (broker, control) = self.components()?;
-            let recovered = self.recover_locked(broker, control, None).await;
-            if recovered.is_err() {
-                let status = self.status_for(active)?;
-                if !status.restart_required() || !status.local_stop_confirmed() {
-                    return Err(SwitchError::RecoveryRequired);
-                }
-            }
+            self.retry_local_stop(broker, control, &journal, None, || true)
+                .await?;
         }
         let mut status = self.status_for(active)?;
         if !status.restart_required() || !status.local_stop_confirmed() {
@@ -1182,6 +1322,92 @@ impl SwitchCoordinator {
         self.recover_locked(broker, control, None).await
     }
 
+    pub(crate) fn stopped_cancel_for(
+        &self,
+        active: &RuntimeTarget,
+    ) -> Result<Option<String>, SwitchError> {
+        Ok(self
+            .snapshot()?
+            .filter(|journal| {
+                journal.cancel_requested
+                    && journal.phase != SwitchPhase::Complete
+                    && journal.local_stop_receipt.is_some()
+                    && journal.source_snapshot_matches(active)
+            })
+            .map(|journal| journal.operation_id))
+    }
+
+    pub(crate) async fn record_stopped_cancel(
+        &self,
+        active: &RuntimeTarget,
+        operation_id: &str,
+        deadline: Instant,
+    ) -> Result<(), SwitchError> {
+        let _execution = timeout_at(deadline, self.execution.lock())
+            .await
+            .map_err(|_| SwitchError::RecoveryRequired)?;
+        if crate::update_barrier_pending(&self.owner)? || !self.is_verified_manifest_target(active)
+        {
+            return Err(SwitchError::RecoveryRequired);
+        }
+        let journal = self.snapshot()?.ok_or(SwitchError::RecoveryRequired)?;
+        // Cancel resumes the original confirmed identity. A legacy source
+        // without one can still apply the switch but cannot resume as itself.
+        if journal.operation_id != operation_id
+            || journal.source_identity.is_none()
+            || !journal.source_snapshot_matches(active)
+            || journal.local_stop_receipt.is_none()
+        {
+            return Err(SwitchError::RecoveryRequired);
+        }
+        if journal.phase == SwitchPhase::Complete {
+            return Err(SwitchError::RecoveryRequired);
+        }
+        if !journal.cancel_requested {
+            self.update(|journal| journal.cancel_requested = true)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn recover_stopped_cancel(
+        &self,
+        operation_id: &str,
+    ) -> Result<SwitchProgress, SwitchError> {
+        let _execution = self.execution.lock().await;
+        let journal = self.snapshot()?.ok_or(SwitchError::RecoveryRequired)?;
+        if journal.operation_id != operation_id || journal.phase == SwitchPhase::Complete {
+            return Ok(SwitchProgress::Ready);
+        }
+        if !journal.cancel_requested
+            || journal.local_stop_receipt.is_none()
+            || crate::update_barrier_pending(&self.owner)?
+        {
+            return Err(SwitchError::RecoveryRequired);
+        }
+        let (broker, control) = self.components()?;
+        let progress = self.recover_locked(broker, control, None).await;
+        if let Err(failure @ SwitchError::Broker(BrokerError::Api(error))) = &progress {
+            if let Some(after) = error
+                .retry_after_seconds()
+                .and_then(|seconds| failure.network_retry_delay(seconds))
+            {
+                // Preserve the server's lower bound across another recovery
+                // entry point and process restart. The polling interval can
+                // remain capped without retrying the HTTP request early.
+                self.update(|journal| {
+                    let attempt = journal.retry.as_ref().map_or(1, |retry| retry.attempt);
+                    journal.retry = Some(SwitchRetryV1 {
+                        attempt,
+                        retry_after_seconds: after.clamp(1, 30) as u32,
+                        retry_not_before_unix_ms: unix_time_ms()
+                            .saturating_add(after.saturating_mul(1000)),
+                    });
+                })?;
+            }
+        }
+        progress
+    }
+
     pub async fn cancel_pending_for(
         &self,
         active: &RuntimeTarget,
@@ -1294,14 +1520,8 @@ impl SwitchCoordinator {
                 SwitchPhase::Requested
                 | SwitchPhase::CleanupHandedOff
                 | SwitchPhase::RuntimeStopping => {
-                    let source = broker.transition_source().await?;
-                    let handoff = control.handoff_cleanup(&source).await?;
-                    if !source.matches_runtime_scope(snapshot.auth_scope.as_ref())
-                        || handoff.snapshot() != snapshot
-                    {
-                        return Err(SwitchError::RecoveryRequired);
-                    }
-                    self.stop_handoff(control, handoff).await?;
+                    self.retry_local_stop(broker, control, &journal, None, || true)
+                        .await?;
                 }
                 SwitchPhase::LocalStopped => {
                     self.update(|journal| journal.phase = SwitchPhase::ServerReconciling)?;
@@ -1672,8 +1892,15 @@ impl SwitchCoordinator {
             control.force_stop(&journal.operation_id, snapshot).await?;
             true
         } else {
+            let mut graceful_budget = std::time::Duration::from_secs(5);
+            if self.manifest.latest().platform != "android" {
+                // The first step on desktop is a V1 control. Dropping its
+                // waiter before the wire deadline would close a healthy IPC
+                // channel. Reserve the local Stop budget after the child ACK.
+                graceful_budget += crate::ipc::REQUEST_BUDGET;
+            }
             match tokio::time::timeout(
-                std::time::Duration::from_secs(5),
+                graceful_budget,
                 control.graceful_stop(&journal.operation_id, snapshot),
             )
             .await

@@ -17738,6 +17738,60 @@ async fn retry_reconcile_does_not_clear_a_lease_without_authoritative_terminal_s
 
 #[cfg(not(target_os = "android"))]
 #[tokio::test(flavor = "current_thread")]
+async fn ordinary_stop_cannot_mutate_runtime_transition_snapshot() {
+    let api = Arc::new(MockApi::new(0));
+    api.start_errors
+        .lock()
+        .unwrap()
+        .push_back(CoreApiError::Retryable);
+    let store = Arc::new(MemoryStore::new(auth()));
+    let core = support::core(
+        api,
+        store.clone(),
+        Arc::new(MemoryTunnel::default()),
+        Arc::new(MemoryLogger::default()),
+    )
+    .with_retry_policy(RetryPolicy::new(Vec::new()));
+    assert!(core
+        .connection_intent_attempt(options(), 1_700_000_000)
+        .await
+        .is_err());
+    let mut frozen = store.load().unwrap().unwrap();
+    assert!(frozen
+        .pending_start
+        .as_ref()
+        .unwrap()
+        .cancel_operation_id
+        .is_none());
+    core.runtime_writer_gates()
+        .set_transition_stop_pending(true);
+    for attempted in [false, true] {
+        frozen
+            .pending_start
+            .as_mut()
+            .unwrap()
+            .native_start_attempted = Some(attempted);
+        store.save(&frozen).unwrap();
+        assert!(matches!(
+            core.stop().await,
+            Err(CoreError::Tunnel(ref code)) if code == "runtime_transition_stop_pending"
+        ));
+        assert!(matches!(
+            core.stop_locally().await,
+            Err(CoreError::Tunnel(ref code)) if code == "runtime_transition_stop_pending"
+        ));
+        assert_eq!(store.load().unwrap().unwrap(), frozen);
+    }
+    core.runtime_writer_gates()
+        .set_transition_stop_pending(false);
+    assert!(!matches!(
+        core.stop_locally().await,
+        Err(CoreError::Tunnel(ref code)) if code == "runtime_transition_stop_pending"
+    ));
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(flavor = "current_thread")]
 async fn cancellation_stops_an_already_applied_unknown_recovery_lease() {
     let api = Arc::new(MockApi::new(0));
     api.stop_failures.store(1, Ordering::SeqCst);

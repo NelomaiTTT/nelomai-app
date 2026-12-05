@@ -305,9 +305,11 @@ impl ShutdownConsent for Native {
         &self,
         action: ShutdownAction,
         runtime_pid: Option<u32>,
-        deadline: tokio::time::Instant,
+        deadline: Option<tokio::time::Instant>,
     ) -> bool {
-        let (ShutdownAction::RuntimeSwitch, Some(runtime_pid)) = (action, runtime_pid) else {
+        let (ShutdownAction::RuntimeSwitch, Some(runtime_pid), Some(deadline)) =
+            (action, runtime_pid, deadline)
+        else {
             return false;
         };
         self.call(Call::ConfirmRuntimeSwitch(runtime_pid, deadline))

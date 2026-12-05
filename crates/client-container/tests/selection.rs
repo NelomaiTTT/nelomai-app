@@ -1299,11 +1299,11 @@ async fn android_runtime_selection_cannot_start_without_an_owner_confirmation() 
             &self,
             action: ShutdownAction,
             pid: Option<u32>,
-            deadline: Instant,
+            deadline: Option<Instant>,
         ) -> bool {
             assert_eq!(action, ShutdownAction::RuntimeSwitch);
             assert_eq!(pid, Some(999));
-            assert!(deadline > Instant::now());
+            assert!(deadline.is_some_and(|deadline| deadline > Instant::now()));
             let approved = self.0.lock().unwrap().pop_front().unwrap();
             if approved {
                 tokio::time::sleep(Duration::from_secs(7)).await;
@@ -1721,7 +1721,7 @@ async fn common_owner_is_ready_without_loading_product_runtime_and_rejects_forei
             &self,
             action: ShutdownAction,
             _runtime_pid: Option<u32>,
-            _deadline: tokio::time::Instant,
+            _deadline: Option<tokio::time::Instant>,
         ) -> bool {
             self.actions.lock().unwrap().push(action);
             if self.ignore_dialog.load(Ordering::Relaxed) {
@@ -2113,7 +2113,7 @@ async fn common_host_restart_case(
             &self,
             action: ShutdownAction,
             _runtime_pid: Option<u32>,
-            _deadline: tokio::time::Instant,
+            _deadline: Option<tokio::time::Instant>,
         ) -> bool {
             assert_eq!(action, ShutdownAction::RuntimeSwitch);
             assert_eq!(self.calls.fetch_add(1, Ordering::SeqCst), 0);
@@ -2462,6 +2462,10 @@ async fn common_host_restart_case(
     } else {
         reply.unwrap();
     }
+    assert!(
+        reconcile_requests.lock().unwrap().is_empty(),
+        "Android must reach its local Stop receipt before asking the panel to reconcile"
+    );
     assert_eq!(
         resume_calls.load(Ordering::SeqCst),
         0,
@@ -2489,6 +2493,15 @@ async fn common_host_restart_case(
             .owner_request(HostRequestV1::RuntimeCancel)
             .await
             .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while host.coordinator().status_for(&installed).unwrap().phase
+                != Some(nelomai_client_container::SwitchPhase::Complete)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(resume_calls.load(Ordering::SeqCst), 1);
         let current = auth.load().unwrap().unwrap();
         assert_eq!(
@@ -2503,7 +2516,6 @@ async fn common_host_restart_case(
             .restart_required());
     }
     if let Some(pending) = pending_http {
-        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
         http_phase.store(
             match pending {
                 PendingRuntimeReadyHttp::Reconcile
@@ -2771,12 +2783,18 @@ async fn common_host_restart_case(
             | PendingRuntimeReadyHttp::ConcurrentSelection => reconcile_requests.lock().unwrap(),
             PendingRuntimeReadyHttp::Resume => resume_requests.lock().unwrap(),
         };
-        assert!(captured.len() >= 2);
-        assert_eq!(
-            captured.first(),
-            captured.last(),
-            "retry must replay the exact durable operation"
-        );
+        match pending {
+            PendingRuntimeReadyHttp::Reconcile | PendingRuntimeReadyHttp::Resume => {
+                assert_eq!(captured.len(), 2);
+                assert_eq!(
+                    captured.first(),
+                    captured.last(),
+                    "retry must replay the exact durable operation"
+                );
+            }
+            PendingRuntimeReadyHttp::ReconcileThenNative
+            | PendingRuntimeReadyHttp::ConcurrentSelection => assert_eq!(captured.len(), 1),
+        }
     }
     server.abort();
 }

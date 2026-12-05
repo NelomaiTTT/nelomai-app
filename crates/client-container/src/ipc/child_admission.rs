@@ -436,9 +436,15 @@ impl ChildAdmission {
         }
         self.record.check_scope(scope)?;
         state.admitted = Some(scope.clone());
+        self.writers.set_transition_stop_pending(false);
         state.held = None;
         Ok(())
     }
+    #[cfg(not(target_os = "android"))]
+    pub(super) fn mark_transition_stop(&self) {
+        self.writers.set_transition_stop_pending(true);
+    }
+
     pub fn check(&self, scope: &RuntimeAuthScope) -> Result<(), PrivateError> {
         let mut state = self.state.lock().map_err(|_| PrivateError::Closed)?;
         state.expire();

@@ -125,8 +125,10 @@ pub trait ShutdownConsent: Send + Sync {
         &self,
         action: ShutdownAction,
         runtime_pid: Option<u32>,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> bool;
+
+    fn runtime_switch_failed(&self) {}
 }
 
 #[async_trait::async_trait]
@@ -436,8 +438,180 @@ struct HostCommands {
     migration: Option<Arc<dyn MigrationCompletion>>,
     runtime_pid: Option<u32>,
     ui_generation: u64,
+    desktop_switch: Arc<tokio::sync::Mutex<()>>,
 }
 impl HostCommands {
+    async fn start_desktop_switch(
+        &self,
+        slot: RuntimeSlot,
+        current: crate::RuntimeSwitchStatusV1,
+    ) -> Result<bool, PrivateError> {
+        let bridge = self.bridge.upgrade().ok_or(PrivateError::Closed)?;
+        let Some(consent) = bridge.shutdown_consent.get().cloned() else {
+            return Ok(false);
+        };
+        let waiting = self
+            .desktop_switch
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| PrivateError::RecoveryRequired)?;
+        let broker = bridge
+            .broker
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or(PrivateError::Closed)?;
+        let generation = self.ui_generation;
+        let bridge = self.bridge.clone();
+        let admitted = move || {
+            bridge
+                .upgrade()
+                .is_some_and(|bridge| bridge.ui_peer(generation).is_some())
+        };
+        if !admitted() {
+            return Err(PrivateError::Cancelled);
+        }
+        let (scope, _) = broker
+            .observe_stamped()
+            .await
+            .map_err(|_| PrivateError::RecoveryRequired)?;
+        if !admitted() {
+            return Err(PrivateError::Cancelled);
+        }
+        let coordinator = Arc::downgrade(&self.coordinator);
+        let target = self.target.clone();
+        tokio::spawn(async move {
+            let _waiting = waiting;
+            if !admitted()
+                || !consent
+                    .confirm(ShutdownAction::RuntimeSwitch, None, None)
+                    .await
+            {
+                return;
+            }
+            if let Some(coordinator) = coordinator.upgrade() {
+                let result = coordinator
+                    .stop_after_confirmation(&target, slot, &current, Some(&scope), &admitted)
+                    .await;
+                if result.is_err()
+                    && admitted()
+                    && !coordinator.status_for(&target).is_ok_and(|status| {
+                        status.restart_required() && status.local_stop_confirmed()
+                    })
+                {
+                    consent.runtime_switch_failed();
+                }
+            }
+        });
+        Ok(true)
+    }
+
+    async fn queue_stopped_cancel(
+        &self,
+        target: &RuntimeTarget,
+        operation_id: String,
+        deadline: Instant,
+    ) -> Result<(), PrivateError> {
+        let bridge = self.bridge.upgrade().ok_or(PrivateError::Closed)?;
+        let running = bridge
+            .stopped_cancel
+            .lock()
+            .map_err(|_| PrivateError::Closed)?
+            .contains(&operation_id);
+        if !running {
+            self.coordinator
+                .record_stopped_cancel(target, &operation_id, deadline - AUTH_REPLY_MARGIN)
+                .await
+                .map_err(|_| PrivateError::RecoveryRequired)?;
+            if !bridge
+                .stopped_cancel
+                .lock()
+                .map_err(|_| PrivateError::Closed)?
+                .insert(operation_id.clone())
+            {
+                return Ok(());
+            }
+            let coordinator = Arc::downgrade(&self.coordinator);
+            let generation = self.ui_generation;
+            let bridge = Arc::downgrade(&bridge);
+            tokio::spawn(async move {
+                let mut delay = 1u64;
+                let mut retried_local_completion = false;
+                while let Some(owner) = coordinator.upgrade() {
+                    let progress = owner.recover_stopped_cancel(&operation_id).await;
+                    drop(owner);
+                    let seconds = match progress {
+                        Ok(crate::SwitchProgress::Pending {
+                            retry_after_seconds,
+                        }) => u64::from(retry_after_seconds),
+                        // Re-read the same stopped journal once if the
+                        // local receiver rejected a cleanup acknowledgement.
+                        Err(crate::SwitchError::Broker(BrokerError::RecoveryRequired))
+                            if !retried_local_completion =>
+                        {
+                            retried_local_completion = true;
+                            1
+                        }
+                        Err(error) => match error.network_retry_delay(delay) {
+                            Some(seconds) => seconds,
+                            None => {
+                                if let Some(bridge) = bridge.upgrade() {
+                                    if bridge.ui_peer(generation).is_some() {
+                                        if let Some(consent) = bridge.shutdown_consent.get() {
+                                            consent.runtime_switch_failed();
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        },
+                        Ok(crate::SwitchProgress::Ready) => break,
+                    };
+                    tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                    delay = (delay * 2).min(30);
+                }
+                if let Some(bridge) = bridge.upgrade() {
+                    if let Ok(mut worker) = bridge.stopped_cancel.lock() {
+                        worker.remove(&operation_id);
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+
+    fn runtime_status(&self) -> Result<crate::RuntimeSwitchStatusV1, PrivateError> {
+        // Observe the task before the journal so completion cannot be missed
+        // between a stale journal read and releasing the in-memory wait marker.
+        let waiting = self.desktop_switch.try_lock().is_err();
+        let mut status = self
+            .coordinator
+            .status_for(&self.target)
+            .map_err(|_| PrivateError::RecoveryRequired)?;
+        if waiting || (status.restart_required() && !status.local_stop_confirmed()) {
+            // Retained V1 offers Restart as soon as the slot differs. Keep
+            // polling active but expose Restart only after a durable local Stop.
+            status.selected_slot = status.active_slot;
+            status.pending_slot = None;
+            if waiting && matches!(status.phase, None | Some(SwitchPhase::Complete)) {
+                status.phase = Some(SwitchPhase::Requested);
+                status.switch_id = None;
+            }
+        }
+        Ok(status)
+    }
+
+    fn try_desktop_switch_gate(
+        &self,
+    ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, PrivateError> {
+        if self.runtime_pid.is_some() {
+            return Ok(None);
+        }
+        self.desktop_switch
+            .try_lock()
+            .map(Some)
+            .map_err(|_| PrivateError::RecoveryRequired)
+    }
+
     async fn confirm_shutdown(
         &self,
         action: ShutdownAction,
@@ -463,7 +637,7 @@ impl HostCommands {
         let confirmation_deadline = deadline - AUTH_REPLY_MARGIN;
         let approved = timeout_at(
             confirmation_deadline,
-            consent.confirm(action, self.runtime_pid, confirmation_deadline),
+            consent.confirm(action, self.runtime_pid, Some(confirmation_deadline)),
         )
         .await
         .unwrap_or(false);
@@ -526,6 +700,7 @@ impl PrivateOwnerCommands for HostCommands {
                 // Reuse the caller's budget. Pending HTTP must leave time to
                 // reply without closing IPC; admission still needs its own proof.
                 let recovery_deadline = deadline - AUTH_REPLY_MARGIN;
+
                 let _ready = timeout_at(recovery_deadline, self.ready_gate.lock())
                     .await
                     .map_err(|_| PrivateError::RecoveryRequired)?;
@@ -560,7 +735,7 @@ impl PrivateOwnerCommands for HostCommands {
                         Ok(())
                     }
                     #[cfg(not(target_os = "android"))]
-                    self.coordinator.recover_refresh_before_start().await
+                    self.coordinator.recover_refresh_for(Some(target)).await
                 })
                 .await
                 .map_err(|_| PrivateError::RefreshPending)?
@@ -578,7 +753,7 @@ impl PrivateOwnerCommands for HostCommands {
                 })?;
                 self.updater.recover(Some(recovery_deadline)).await?;
                 self.coordinator
-                    .before_tunnel_start_until(recovery_deadline)
+                    .before_tunnel_start_until(Some(target), recovery_deadline)
                     .await
                     .map_err(|error| match error {
                         crate::SwitchError::Broker(crate::BrokerError::RefreshRejected) => {
@@ -586,6 +761,11 @@ impl PrivateOwnerCommands for HostCommands {
                         }
                         _ => PrivateError::RecoveryRequired,
                     })?;
+                let _admission = self
+                    .coordinator
+                    .lock_runtime_admission(target, recovery_deadline)
+                    .await
+                    .map_err(|_| PrivateError::RecoveryRequired)?;
                 let active = timeout_at(deadline, broker.observe())
                     .await
                     .map_err(|_| PrivateError::RecoveryRequired)?
@@ -652,9 +832,50 @@ impl PrivateOwnerCommands for HostCommands {
                     .coordinator
                     .status_for(target)
                     .map_err(|_| PrivateError::RecoveryRequired)?;
-                if current.active_slot == slot && !current.restart_required() {
-                    return Ok(HostResponseV1::RuntimeStatus { status: current });
+                if let Some(operation_id) = self
+                    .coordinator
+                    .stopped_cancel_for(target)
+                    .map_err(|_| PrivateError::RecoveryRequired)?
+                {
+                    // V1 already shows the original slot after Cancel. A new
+                    // click can resume that exact unfinished restoration.
+                    self.queue_stopped_cancel(target, operation_id, deadline)
+                        .await?;
+                    return Ok(HostResponseV1::RuntimeStatus {
+                        status: self.runtime_status()?,
+                    });
                 }
+                if current.active_slot == slot
+                    && (!current.restart_required() || !current.local_stop_confirmed())
+                {
+                    return Ok(HostResponseV1::RuntimeStatus {
+                        status: self.runtime_status()?,
+                    });
+                }
+                if self.runtime_pid.is_none()
+                    && self.start_desktop_switch(slot, current.clone()).await?
+                {
+                    return Ok(HostResponseV1::RuntimeStatus {
+                        status: self.runtime_status()?,
+                    });
+                }
+                let scope = if self.runtime_pid.is_some() {
+                    let bridge = self.bridge.upgrade().ok_or(PrivateError::Closed)?;
+                    let broker = bridge
+                        .broker
+                        .get()
+                        .and_then(std::sync::Weak::upgrade)
+                        .ok_or(PrivateError::Closed)?;
+                    Some(
+                        broker
+                            .observe_stamped()
+                            .await
+                            .map_err(|_| PrivateError::RecoveryRequired)?
+                            .0,
+                    )
+                } else {
+                    None
+                };
                 let consent = self
                     .confirm_shutdown(ShutdownAction::RuntimeSwitch, deadline)
                     .await?;
@@ -673,10 +894,16 @@ impl PrivateOwnerCommands for HostCommands {
                         let request = tokio::spawn(async move {
                             if let Some(admission) = admission {
                                 coordinator
-                                    .request_after_confirmation(&target, slot, &current, admission)
+                                    .stop_after_confirmation(
+                                        &target,
+                                        slot,
+                                        &current,
+                                        scope.as_ref(),
+                                        admission,
+                                    )
                                     .await
                             } else {
-                                coordinator.request(slot).await
+                                coordinator.request(slot).await.map(|_| ())
                             }
                         });
                         matches!(
@@ -696,16 +923,25 @@ impl PrivateOwnerCommands for HostCommands {
                 }
             }
             HostRequestV1::RuntimeCancel => {
-                if self.runtime_pid.is_none() {
-                    self.coordinator
-                        .cancel_pending_for(target)
-                        .await
-                        .map_err(|_| PrivateError::RecoveryRequired)?;
-                } else if let Some(reverse_id) = self
+                let _switch = self.try_desktop_switch_gate()?;
+                let reverse = self
                     .coordinator
                     .completed_reverse_for(target)
-                    .map_err(|_| PrivateError::RecoveryRequired)?
+                    .map_err(|_| PrivateError::RecoveryRequired)?;
+                let current = self
+                    .coordinator
+                    .status_for(target)
+                    .map_err(|_| PrivateError::RecoveryRequired)?;
+                if current.local_stop_confirmed()
+                    && reverse.is_none()
+                    && current.phase != Some(SwitchPhase::Complete)
                 {
+                    let operation_id = current.switch_id.ok_or(PrivateError::RecoveryRequired)?;
+                    self.queue_stopped_cancel(target, operation_id, deadline)
+                        .await?;
+                } else if self.runtime_pid.is_none() {
+                    return Err(PrivateError::RecoveryRequired);
+                } else if let Some(reverse_id) = reverse {
                     if self
                         .confirm_shutdown(ShutdownAction::RuntimeSwitch, deadline)
                         .await?
@@ -743,6 +979,7 @@ impl PrivateOwnerCommands for HostCommands {
                 }
             }
             HostRequestV1::RuntimeRestart => {
+                let _switch = self.try_desktop_switch_gate()?;
                 let admission = self.android_switch_admission(deadline);
                 let status = if self.runtime_pid.is_some() {
                     let current = self
@@ -787,7 +1024,9 @@ impl PrivateOwnerCommands for HostCommands {
                             .map_err(|_| PrivateError::RecoveryRequired)?
                     }
                 } else {
-                    self.coordinator.prepare_runtime_restart(target).await
+                    self.coordinator
+                        .prepare_runtime_restart_if(target, |status| status.local_stop_confirmed())
+                        .await
                 }
                 .map_err(|_| PrivateError::RecoveryRequired)?;
                 if let Some(runtime_pid) = self.runtime_pid {
@@ -833,19 +1072,39 @@ impl PrivateOwnerCommands for HostCommands {
                 return Ok(HostResponseV1::RuntimeStatus { status });
             }
             HostRequestV1::BeforeTunnelStart => {
-                self.updater.recover(None).await?;
-                self.coordinator
-                    .before_tunnel_start_for(target)
-                    .await
-                    .map_err(|_| PrivateError::RecoveryRequired)?;
+                if self.runtime_pid.is_some() {
+                    self.updater.recover(None).await?;
+                    self.coordinator
+                        .before_tunnel_start_for(target)
+                        .await
+                        .map_err(|_| PrivateError::RecoveryRequired)?;
+                } else {
+                    // A dialog alone is not a switch. Keep serving the current
+                    // runtime until the durable handoff says it must stop.
+                    let status = self
+                        .coordinator
+                        .status_for(target)
+                        .map_err(|_| PrivateError::RecoveryRequired)?;
+                    if status.restart_required() {
+                        return Err(PrivateError::RecoveryRequired);
+                    }
+                    let recovery_deadline = deadline - AUTH_REPLY_MARGIN;
+                    self.updater.recover(Some(recovery_deadline)).await?;
+                    self.coordinator
+                        .before_tunnel_start_until(Some(target), recovery_deadline)
+                        .await
+                        .map_err(|error| match error {
+                            crate::SwitchError::Broker(BrokerError::Timeout) => {
+                                PrivateError::Service
+                            }
+                            _ => PrivateError::RecoveryRequired,
+                        })?;
+                }
                 return Ok(HostResponseV1::Done);
             }
         }
         Ok(HostResponseV1::RuntimeStatus {
-            status: self
-                .coordinator
-                .status_for(target)
-                .map_err(|_| PrivateError::RecoveryRequired)?,
+            status: self.runtime_status()?,
         })
     }
 }
@@ -1095,6 +1354,9 @@ struct HostBridge {
     broker: std::sync::OnceLock<std::sync::Weak<AuthBroker>>,
     updater: std::sync::OnceLock<std::sync::Weak<HostUpdater>>,
     push_gate: Arc<tokio::sync::Mutex<()>>,
+    stopped_cancel: Mutex<std::collections::HashSet<String>>,
+    #[cfg(not(target_os = "android"))]
+    desktop_switch: Arc<tokio::sync::Mutex<()>>,
     legacy_records: Option<Box<dyn LegacyRuntimeRecords>>,
 }
 impl HostBridge {
@@ -1393,6 +1655,9 @@ impl CommonHost {
             broker: std::sync::OnceLock::new(),
             updater: std::sync::OnceLock::new(),
             push_gate: Arc::new(tokio::sync::Mutex::new(())),
+            stopped_cancel: Default::default(),
+            #[cfg(not(target_os = "android"))]
+            desktop_switch: Default::default(),
             legacy_records,
         });
         let api = api
@@ -1573,6 +1838,11 @@ impl CommonHost {
     }
 
     #[cfg(not(target_os = "android"))]
+    pub fn desktop_switch_in_progress(&self) -> bool {
+        self.bridge.desktop_switch.try_lock().is_err()
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub fn runtime_switch_blocks_native_start(&self, version: bool) -> Result<bool, HostError> {
         let status = self
             .coordinator
@@ -1722,6 +1992,7 @@ impl CommonHost {
                 migration: self.migration.clone(),
                 runtime_pid: None,
                 ui_generation,
+                desktop_switch: self.bridge.desktop_switch.clone(),
             })),
         )
         .map_err(|_| HostError::RecoveryRequired)?;
@@ -1840,6 +2111,7 @@ impl CommonHost {
                 migration: self.migration.clone(),
                 runtime_pid: Some(caller_pid),
                 ui_generation,
+                desktop_switch: Default::default(),
             })),
         )
         .map_err(|_| HostError::RecoveryRequired)?;
@@ -1900,3 +2172,7 @@ fn verify_android_payload(
     }
     Ok(())
 }
+
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "host_desktop_consent_tests.rs"]
+mod desktop_consent_tests;

@@ -571,7 +571,18 @@ impl NativeStopMode {
 
 impl NativeStop {
     async fn stop_native(&self, mode: NativeStopMode) -> Result<(), BrokerError> {
+        self.stop_native_if(mode, || Ok(true)).await
+    }
+
+    async fn stop_native_if(
+        &self,
+        mode: NativeStopMode,
+        should_stop: impl FnOnce() -> Result<bool, BrokerError>,
+    ) -> Result<(), BrokerError> {
         let mut operation = self.operation.clone().lock_owned().await;
+        if !should_stop()? {
+            return Ok(());
+        }
         let tunnel = self.tunnel.clone();
         let preference = self.killswitch_preference.clone();
         tokio::spawn(async move {
@@ -681,7 +692,7 @@ impl ShutdownConsent for DesktopShutdownPrompt {
         &self,
         action: ShutdownAction,
         _runtime_pid: Option<u32>,
-        _deadline: tokio::time::Instant,
+        _deadline: Option<tokio::time::Instant>,
     ) -> bool {
         let Ok(dialog) = self.active.clone().try_lock_owned() else {
             return false;
@@ -704,6 +715,16 @@ impl ShutdownConsent for DesktopShutdownPrompt {
             let _ = respond.send(confirmed);
         });
         answer.await.unwrap_or(false)
+    }
+
+    fn runtime_switch_failed(&self) {
+        use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+        self.app
+            .dialog()
+            .message("Не удалось сменить runtime. Проверьте текущее состояние и повторите выбор.")
+            .title("Смена версии runtime")
+            .kind(MessageDialogKind::Warning)
+            .show(|_| {});
     }
 }
 
@@ -857,11 +878,7 @@ impl CommonState {
     }
 }
 pub(crate) fn queue_tray_stop(app: &tauri::AppHandle) -> bool {
-    let Some(state) = app.try_state::<Arc<CommonState>>() else {
-        return false;
-    };
-    let action = RuntimeAction::Stop.for_runtime_slot(state.host.native_target().runtime_slot);
-    queue_action(app, action)
+    queue_action(app, RuntimeAction::Stop)
 }
 
 pub(crate) fn queue_action(app: &tauri::AppHandle, action: RuntimeAction) -> bool {
@@ -892,14 +909,10 @@ pub(crate) fn queue_action(app: &tauri::AppHandle, action: RuntimeAction) -> boo
             .try_state::<crate::support_diagnostics::CommonFailureStage>()
             .is_some()
             || state.runtime_failure_cleanup.get().is_some()
-            || !alive())
+            || !alive()
+            || runtime_switch_owns_quit(&state))
     {
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            if crate::desktop::confirm_application_quit(&app).await {
-                state.finish(app, CommonFinish::Quit).await;
-            }
-        });
+        confirm_common_quit(app.clone(), state);
         return true;
     }
     if let Ok(mut queue) = state.actions.lock() {
@@ -909,6 +922,23 @@ pub(crate) fn queue_action(app: &tauri::AppHandle, action: RuntimeAction) -> boo
     }
     true
 }
+fn runtime_switch_owns_quit(state: &CommonState) -> bool {
+    // Runtime Quit must not update a pending Start already frozen into the
+    // switch journal. Common can exit using the independent native Stop path.
+    state
+        .host
+        .runtime_switch_blocks_native_start(false)
+        .unwrap_or(true)
+}
+
+fn confirm_common_quit(app: tauri::AppHandle, state: Arc<CommonState>) {
+    tauri::async_runtime::spawn(async move {
+        if crate::desktop::confirm_application_quit(&app).await {
+            state.finish(app, CommonFinish::Quit).await;
+        }
+    });
+}
+
 pub(crate) fn tray_snapshot(app: &tauri::AppHandle) -> Option<TraySnapshot> {
     let state = app.try_state::<Arc<CommonState>>()?;
     let mut snapshot = state.presentation.lock().ok()?.clone();
@@ -1436,13 +1466,57 @@ fn serve_native(app: tauri::AppHandle, state: Arc<CommonState>, mut stream: Nati
                                 .presentation
                                 .lock()
                                 .map_err(|_| io::Error::other("tray unavailable"))? = presentation;
-                            let actions = state
+                            let mut actions: Vec<_> = state
                                 .actions
                                 .lock()
                                 .map_err(|_| io::Error::other("tray unavailable"))?
                                 .drain(..)
                                 .collect();
-                            NativeReply::Actions { actions }
+                            if actions.iter().any(|action| matches!(action, RuntimeAction::Quit)) {
+                                if runtime_switch_owns_quit(&state) {
+                                    actions.retain(|action| !matches!(action, RuntimeAction::Quit));
+                                    confirm_common_quit(app.clone(), state.clone());
+                                } else if state.host.desktop_switch_in_progress() {
+                                    // With no durable handoff yet, ordinary Quit still
+                                    // owns panel cleanup. Wait for the consent result.
+                                    actions.retain(|action| !matches!(action, RuntimeAction::Quit));
+                                    state.actions.lock().map_err(|_| io::Error::other("tray unavailable"))?.push_front(RuntimeAction::Quit);
+                                }
+                            }
+                            if state
+                                .host
+                                .runtime_switch_blocks_native_start(false)
+                                .unwrap_or(true)
+                            {
+                                if actions
+                                    .iter()
+                                    .any(|action| matches!(action, RuntimeAction::Stop))
+                                {
+                                    let state = state.clone();
+                                    let app = app.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        let result = state.stop.stop_native_if(NativeStopMode::Transition, || {
+                                            state.host.runtime_switch_blocks_native_start(false)
+                                                .map_err(|_| BrokerError::RecoveryRequired)
+                                        }).await;
+                                        if result.is_err() {
+                                            use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                                            app.dialog().message("Не удалось подтвердить отключение VPN и блокировки.")
+                                                .title("Отключение VPN").kind(MessageDialogKind::Warning).show(|_| {});
+                                        }
+                                    });
+                                }
+                                actions.retain(|action| {
+                                    !matches!(action, RuntimeAction::Stop | RuntimeAction::Toggle)
+                                });
+                            }
+                            let slot = state.host.native_target().runtime_slot;
+                            NativeReply::Actions {
+                                actions: actions
+                                    .into_iter()
+                                    .map(|action| action.for_runtime_slot(slot))
+                                    .collect(),
+                            }
                         }
                         NativeControl::ForceTunnelStop => {
                             let capability = state.killswitch_capability.get().copied();

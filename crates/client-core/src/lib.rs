@@ -94,6 +94,7 @@ pub struct RuntimeWriterGates {
     intent: Arc<Mutex<()>>,
     split: Arc<Mutex<()>>,
     connection: Arc<Mutex<()>>,
+    transition_stop_pending: AtomicBool,
 }
 pub struct RuntimeWriterQuiescence {
     _lifecycle: tokio::sync::OwnedMutexGuard<()>,
@@ -112,6 +113,11 @@ impl RuntimeWriterGates {
     }
     pub fn lifecycle(&self) -> Arc<Mutex<()>> {
         self.lifecycle.clone()
+    }
+
+    pub fn set_transition_stop_pending(&self, pending: bool) {
+        self.transition_stop_pending
+            .store(pending, Ordering::Release);
     }
 }
 
@@ -4223,6 +4229,7 @@ where
         let intent_guard = self.intent_recovery_gate.lock().await;
         let split_guard = self.split_tunnel_gate.lock().await;
         let connection_guard = self.connection_gate.lock().await;
+        self.check_transition_stop_write()?;
         let current_state = self.state.lock().await.clone();
         let current = current_state.connection.clone();
         let mut stored = self.load_runtime();
@@ -4491,6 +4498,8 @@ where
         self.signal_start_cancellation();
         let epoch = self.start_cancellation_epoch();
         let _intent = self.intent_recovery_gate.lock().await;
+        #[cfg(not(target_os = "android"))]
+        self.check_transition_stop_write()?;
         #[cfg(not(target_os = "android"))]
         if self.load_runtime().is_ok_and(|stored| {
             stored
@@ -5744,6 +5753,21 @@ where
     }
 
     #[cfg(not(target_os = "android"))]
+    fn check_transition_stop_write(&self) -> Result<(), CoreError> {
+        // Common already captured the operation inventory. Only its admitted
+        // successor may write again once the exact cleanup is confirmed.
+        if self
+            .runtime_writers
+            .transition_stop_pending
+            .load(Ordering::Acquire)
+        {
+            // The desktop caller still has the independent native Stop path.
+            return Err(CoreError::Tunnel("runtime_transition_stop_pending".into()));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "android"))]
     fn record_stop_before_native_start(
         &self,
         stored: &mut nelomai_client_storage::RuntimeStateV1,
@@ -5766,6 +5790,7 @@ where
         if pending.cancel_operation_id.is_some() {
             return Ok(Some(pending.clone()));
         }
+        self.check_transition_stop_write()?;
         // Seal the explicit Stop before IPC. This Start never installed a
         // configuration, so recording cancellation needs no native mutation.
         pending.cancel_operation_id = Some(Uuid::new_v4().to_string());
@@ -7504,6 +7529,8 @@ where
         expected: &mut StoredPendingStart,
         lease_id: Option<&str>,
     ) -> Result<String, CoreError> {
+        #[cfg(not(target_os = "android"))]
+        self.check_transition_stop_write()?;
         let mut stored = self.load_runtime()?;
         if stored.pending_start.as_ref() != Some(expected) {
             return Err(unresolved_start_operation_error());

@@ -1626,6 +1626,8 @@ impl PrivateRuntimeAuthClient {
                             }
                             ControlV1::StopForTransition => {
                                 transition_stop = true;
+                                #[cfg(not(target_os = "android"))]
+                                client_child.mark_transition_stop();
                                 if controls.len() >= MAX_PENDING {
                                     break;
                                 }
