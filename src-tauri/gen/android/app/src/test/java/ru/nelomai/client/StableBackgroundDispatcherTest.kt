@@ -64,14 +64,16 @@ class StableBackgroundDispatcherTest {
             .toString().toByteArray()
     }
 
-    private fun dispatch(service: RuntimeVpnDispatcherService, wire: String): Pair<Int, Bundle?> {
+    private fun dispatch(
+        service: RuntimeVpnDispatcherService, wire: String, prepareOnly: Boolean = false,
+    ): Pair<Int, Bundle?> {
         val previousEngine = ReflectionHelpers.getField<Any?>(service, "engine")
         var result: Pair<Int, Bundle?>? = null
         val receiver = Messenger(android.os.Handler(Looper.getMainLooper()) { reply ->
             result = reply.what to reply.data
             true
         })
-        val request = Message.obtain(null, 1).apply {
+        val request = Message.obtain(null, if (prepareOnly) 2 else 1).apply {
             replyTo = receiver
             data = Bundle().apply { putString(RuntimeServiceIntents.STABLE_PROVISION_REQUEST, wire) }
         }
@@ -151,6 +153,255 @@ class StableBackgroundDispatcherTest {
         assertEquals(9L, saved.getJSONObject("ownerScope").getJSONObject("identity").getLong("session_generation"))
         assertFalse(saved.has("active"))
         assertTrue(saved.getLong("installGeneration") > 1)
+        controller.destroy()
+    }
+
+    @Test fun startupDnsCannotLoadAnEngineBeforeStableReentryPreparation() {
+        ReflectionHelpers.setField(selected, "stableReentry", true)
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        val service = controller.get()
+        service.onStartCommand(Intent("ru.nelomai.runtime.stable.tunnel.UPDATE_QUICK_DNS")
+            .putStringArrayListExtra("dns_servers", arrayListOf("1.1.1.1")), 0, 1)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(StableEngineAdapterShadow.generations.isEmpty())
+        assertEquals(1, dispatch(service, request()).first)
+        val prepared = JSONObject(String(StableEnvelopeIoShadow.bytes!!))
+        assertEquals(9L, prepared.getJSONObject("ownerScope").getJSONObject("identity")
+            .getLong("session_generation"))
+        assertFalse(prepared.has("active"))
+        service.onStartCommand(Intent("ru.nelomai.runtime.stable.tunnel.UPDATE_QUICK_DNS")
+            .putStringArrayListExtra("dns_servers", arrayListOf("1.1.1.1")), 0, 2)
+        assertEquals(listOf(2L), StableEngineAdapterShadow.generations)
+        assertEquals(listOf("ru.nelomai.runtime.stable.tunnel.UPDATE_QUICK_DNS"), StableEngineAdapterShadow.actions)
+        controller.destroy()
+    }
+
+    @Test fun pendingSwitchDoesNotColdLoadStableForQuickStatePolling() {
+        TileSelectionShadow.result = Result.success(selected.copy(pendingSlot = "latest"))
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        val service = controller.get()
+        service.onStartCommand(Intent("ru.nelomai.runtime.stable.tunnel.TAKE_STATE_CHANGE"), 0, 1)
+        assertTrue(StableEngineAdapterShadow.generations.isEmpty())
+        service.onStartCommand(Intent(RuntimeServiceIntents.CLIENT_STOP)
+            .putExtra("api_version", RuntimeServiceIntents.VPN_API_VERSION), 0, 2)
+        assertEquals(listOf(RuntimeServiceIntents.CLIENT_STOP), StableEngineAdapterShadow.actions)
+        controller.destroy()
+    }
+
+    @Test fun coldStopDoesNotLoadAnUnpreparedStableEngine() {
+        ReflectionHelpers.setField(selected, "stableReentry", true)
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        val service = controller.get()
+        val stop = Intent(RuntimeServiceIntents.CLIENT_STOP)
+            .putExtra("api_version", RuntimeServiceIntents.VPN_API_VERSION)
+        service.onStartCommand(stop, 0, 1)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(StableEngineAdapterShadow.generations.isEmpty())
+        assertEquals(1, dispatch(service, request()).first)
+        service.onStartCommand(stop, 0, 2)
+        assertEquals(listOf(RuntimeServiceIntents.CLIENT_STOP), StableEngineAdapterShadow.actions)
+        controller.destroy()
+    }
+
+    private fun brokerSelection(
+        authEpoch: Long? = 3, logoutEpoch: Long? = null, resumeId: String? = null, locallyStopped: Boolean = false,
+        authDevice: String = device, passwordLoginPending: Boolean = false,
+    ): RuntimeSelectionV1 = RuntimeSelectionStore.decode(JSONObject().apply {
+        put("slot", "stable")
+        put("runtime_version", selected.runtimeVersion)
+        put("container_version", selected.containerVersion)
+        put("session_generation", selected.sessionGeneration)
+        put("pending_slot", if (locallyStopped) "latest" else JSONObject.NULL)
+        put("incarnation", selected.incarnation)
+        put("vpn_authorization", JSONObject().apply {
+            put("blocked", logoutEpoch != null || locallyStopped || passwordLoginPending)
+            put("logout_epoch", logoutEpoch ?: JSONObject.NULL)
+            put("stable_auth_epoch", authEpoch ?: JSONObject.NULL)
+            put("stable_auth_device_id", if (authEpoch != null) authDevice else JSONObject.NULL)
+            put("stable_reentry", resumeId != null)
+            put("stable_cancel_resume_id", resumeId ?: JSONObject.NULL)
+            put("stable_local_stop_confirmed", locallyStopped)
+        })
+    }.toString())
+
+    @Test fun localStopFencesStaleCommandsAndExactCancelProofPreparesStableWithoutAdmittingStart() {
+        val retained = JSONObject(String(StableEnvelopeIoShadow.bytes!!)).put("ownerScope", scope("stable", 8))
+        StableEnvelopeIoShadow.bytes = retained.toString().toByteArray()
+        val input = JSONObject(request())
+        val operation = JSONObject(input.getString("owner_operation"))
+        val resume = "55555555-5555-4555-8555-555555555555"
+        val proof = scope("stable", 8)
+            .put("decision", "cancel")
+            .put("reconcile_operation_id", "44444444-4444-4444-8444-444444444444")
+            .put("resume_operation_id", resume)
+        operation.put("provision_predecessor", proof)
+        input.put("owner_operation", operation.toString())
+        TileSelectionShadow.result = Result.success(brokerSelection(locallyStopped = true))
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        val service = controller.get()
+        service.onStartCommand(Intent(RuntimeServiceIntents.CLIENT_STOP), 0, 1)
+        assertTrue(StableEngineAdapterShadow.generations.isEmpty())
+        TileSelectionShadow.result = Result.success(brokerSelection(resumeId = resume, locallyStopped = true))
+        assertEquals(2, dispatch(service, input.toString()).first)
+        proof.put("resume_operation_id", "66666666-6666-4666-8666-666666666666")
+        input.put("owner_operation", operation.toString())
+        assertEquals(2, dispatch(service, input.toString(), prepareOnly = true).first)
+        proof.put("resume_operation_id", resume)
+        input.put("owner_operation", operation.toString())
+        assertEquals(1, dispatch(service, input.toString(), prepareOnly = true).first)
+        val prepared = JSONObject(String(StableEnvelopeIoShadow.bytes!!))
+        assertEquals(9L, prepared.getJSONObject("ownerScope").getJSONObject("identity").getLong("session_generation"))
+        assertFalse(prepared.has("active"))
+        assertFalse(RuntimeDispatchPolicy.mayStart(TileSelectionShadow.result.getOrThrow()))
+        assertTrue(StableEngineAdapterShadow.generations.isEmpty())
+        controller.destroy()
+    }
+
+    @Test fun freshLoginNormalizesFinalizedLogoutBeforeStatusLoadsStable() {
+        finalizedLogoutIsNormalizedForLogin(1, 5)
+    }
+
+    @Test fun retryOfCurrentUnissuedLoginNormalizesFinalizedLogoutBeforeStatusLoadsStable() {
+        finalizedLogoutIsNormalizedForLogin(3, 9)
+    }
+
+    @Test fun loginAfterUnownedLogoutNormalizesRecordWithoutReceiptBeforeStatusLoadsStable() {
+        finalizedLogoutIsNormalizedForLogin(1, 5, finalized = false)
+    }
+
+    private fun finalizedLogoutIsNormalizedForLogin(oldEpoch: Int, generation: Long, finalized: Boolean = true) {
+        val record = JSONObject(String(StableEnvelopeIoShadow.bytes!!))
+            .put("ownerScope", scope("stable", generation).put("auth_epoch", oldEpoch))
+            .put("ownerCancelEpoch", 2)
+        if (finalized) record.put("logoutState", JSONObject().put("operationId", "completed-logout")
+            .put("installGeneration", 1).put("phase", "finalized"))
+        record.remove("installSecret")
+        record.remove("active")
+        StableEnvelopeIoShadow.bytes = record.toString().toByteArray()
+        TileSelectionShadow.result = Result.success(brokerSelection(authEpoch = 2))
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        val service = controller.get()
+        val status = Intent("ru.nelomai.runtime.stable.tunnel.CLIENT_STATUS")
+        service.onStartCommand(status, 0, 1)
+        assertTrue(StableEngineAdapterShadow.generations.isEmpty())
+        assertArrayEquals(record.toString().toByteArray(), StableEnvelopeIoShadow.bytes)
+        TileSelectionShadow.result = Result.success(brokerSelection())
+        service.onStartCommand(status, 0, 2)
+        val counter = StableEngineAdapterShadow.generations.single()
+        assertTrue(counter > 1)
+        assertEquals(counter, JSONObject(String(StableEnvelopeIoShadow.bytes!!)).getLong("installGeneration"))
+        val prepared = JSONObject(String(StableEnvelopeIoShadow.bytes!!))
+        assertFalse(prepared.has("logoutState"))
+        assertFalse(prepared.has("ownerScope"))
+        assertEquals(2L, prepared.getLong("ownerCancelEpoch"))
+        assertEquals(1, dispatch(service, request()).first)
+        controller.destroy()
+    }
+
+    @Test fun stableReentryPreparationDoesNotBlockColdLogout() {
+        TileSelectionShadow.result = Result.success(brokerSelection(authEpoch = null, logoutEpoch = 4,
+            locallyStopped = true))
+        val before = StableEnvelopeIoShadow.bytes!!.clone()
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        val action = "ru.nelomai.runtime.stable.tunnel.BEGIN_BACKGROUND_LOGOUT"
+        controller.get().onStartCommand(Intent(action).putExtra("owner_cancel_epoch", 3L), 0, 1)
+        assertTrue(StableEngineAdapterShadow.generations.isEmpty())
+        assertArrayEquals(before, StableEnvelopeIoShadow.bytes)
+        controller.get().onStartCommand(Intent(action).putExtra("owner_cancel_epoch", 4L), 0, 2)
+        assertEquals(listOf(action), StableEngineAdapterShadow.actions)
+        controller.destroy()
+    }
+
+    @Test fun coldStopRemainsAvailableDuringLogoutFromAStoppedSwitch() {
+        TileSelectionShadow.result = Result.success(brokerSelection(authEpoch = null, logoutEpoch = 4,
+            locallyStopped = true))
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        controller.get().onStartCommand(Intent(RuntimeServiceIntents.CLIENT_STOP)
+            .putExtra("api_version", RuntimeServiceIntents.VPN_API_VERSION), 0, 1)
+        assertEquals(listOf(RuntimeServiceIntents.CLIENT_STOP), StableEngineAdapterShadow.actions)
+        controller.destroy()
+    }
+
+    @Test fun loggedOutStableCanClearQuickPlanWithFinalizedReceiptAfterPhysicalStop() {
+        val record = JSONObject(String(StableEnvelopeIoShadow.bytes!!))
+            .put("logoutState", JSONObject().put("operationId", "completed-logout")
+                .put("installGeneration", 1).put("phase", "finalized"))
+            .put("ownerScope", scope("stable", 5).put("auth_epoch", 1))
+            .put("ownerCancelEpoch", 2)
+        record.remove("installSecret")
+        record.remove("active")
+        StableEnvelopeIoShadow.bytes = record.toString().toByteArray()
+        TileSelectionShadow.result = Result.success(brokerSelection(authEpoch = null, logoutEpoch = 2))
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        val clear = "ru.nelomai.runtime.stable.tunnel.CLEAR_QUICK_PLAN"
+        controller.get().onStartCommand(Intent(clear), 0, 1)
+        assertEquals(listOf(clear), StableEngineAdapterShadow.actions)
+        assertArrayEquals(record.toString().toByteArray(), StableEnvelopeIoShadow.bytes)
+        controller.destroy()
+    }
+
+    private fun pendingLogout() = JSONObject(String(StableEnvelopeIoShadow.bytes!!)).apply {
+        put("ownerScope", scope("stable", 5).put("auth_epoch", 1))
+        put("ownerCancelEpoch", 2)
+        put("logoutState", JSONObject().put("operationId", "pending-logout")
+            .put("installGeneration", 1).put("phase", "pending"))
+        put("cleanupCredential", remove("active"))
+    }.toString().toByteArray()
+
+    @Test fun pendingLogoutDoesNotLoadStableDuringPasswordLoginAndNewOwnerCanStartCold() {
+        val record = pendingLogout()
+        StableEnvelopeIoShadow.bytes = record
+        TileSelectionShadow.result = Result.success(brokerSelection(authEpoch = null, passwordLoginPending = true))
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        val service = controller.get()
+        val status = Intent("ru.nelomai.runtime.stable.tunnel.CONNECTION_INTENT_STATUS")
+        service.onStartCommand(status, 0, 1)
+        assertTrue(StableEngineAdapterShadow.generations.isEmpty())
+        assertArrayEquals(record, StableEnvelopeIoShadow.bytes)
+
+        TileSelectionShadow.result = Result.success(brokerSelection())
+        service.onStartCommand(status, 0, 2)
+        val saved = JSONObject(String(StableEnvelopeIoShadow.bytes!!))
+        assertTrue(saved.getLong("installGeneration") > 1)
+        assertEquals(listOf(saved.getLong("installGeneration")), StableEngineAdapterShadow.generations)
+        assertEquals(2L, saved.getLong("ownerCancelEpoch"))
+        for (old in listOf("logoutState", "cleanupCredential", "installSecret", "ownerScope")) {
+            assertFalse(old, saved.has(old))
+        }
+        assertEquals(1, dispatch(service, request()).first)
+        controller.destroy()
+    }
+
+    @Test fun boundProvisionCanRetireSameDevicePendingLogoutBeforeEngineLoads() {
+        StableEnvelopeIoShadow.bytes = pendingLogout()
+        TileSelectionShadow.result = Result.success(brokerSelection())
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        assertEquals(1, dispatch(controller.get(), request()).first)
+        assertTrue(StableEngineAdapterShadow.generations.isEmpty())
+        assertFalse(JSONObject(String(StableEnvelopeIoShadow.bytes!!)).has("logoutState"))
+        controller.destroy()
+    }
+
+    @Test fun pendingLogoutKeepsCleanupProofForAnotherDevice() {
+        val record = pendingLogout()
+        StableEnvelopeIoShadow.bytes = record
+        TileSelectionShadow.result = Result.success(brokerSelection(
+            authDevice = "22222222-2222-4222-8222-222222222222"))
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        controller.get().onStartCommand(Intent("ru.nelomai.runtime.stable.tunnel.CONNECTION_INTENT_STATUS"), 0, 1)
+        assertArrayEquals(record, StableEnvelopeIoShadow.bytes)
+        assertEquals(2, dispatch(controller.get(), request()).first)
+        assertArrayEquals(record, StableEnvelopeIoShadow.bytes)
+        controller.destroy()
+    }
+
+    @Test fun ordinaryStableBootDoesNotRequireOtherSlotPreparation() {
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        controller.get().onStartCommand(
+            Intent("ru.nelomai.runtime.stable.tunnel.CONNECTION_INTENT_STATUS"), 0, 1
+        )
+        assertEquals(listOf("ru.nelomai.runtime.stable.tunnel.CONNECTION_INTENT_STATUS"),
+            StableEngineAdapterShadow.actions)
         controller.destroy()
     }
 
@@ -241,6 +492,8 @@ class StableBackgroundDispatcherTest {
     }
 
     @Test fun serviceRecreationCannotRewriteCredentialsHeldByAnEarlierEngine() {
+        StableEnvelopeIoShadow.bytes = JSONObject(String(StableEnvelopeIoShadow.bytes!!))
+            .put("ownerScope", scope("stable", 9)).toString().toByteArray()
         val first = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
         first.get().onStartCommand(Intent("background_status"), 0, 1)
         assertEquals(listOf(2L), StableEngineAdapterShadow.generations)
@@ -256,6 +509,8 @@ class StableBackgroundDispatcherTest {
     }
 
     @Test fun failedCounterProjectionNeverConstructsEngineAndRetryReusesReservation() {
+        StableEnvelopeIoShadow.bytes = JSONObject(String(StableEnvelopeIoShadow.bytes!!))
+            .put("ownerScope", scope("stable", 9)).toString().toByteArray()
         val before = StableEnvelopeIoShadow.bytes!!.clone()
         StableEnvelopeIoShadow.failNativeWrites = true
         val first = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
@@ -273,6 +528,8 @@ class StableBackgroundDispatcherTest {
     }
 
     @Test fun failedNativeCommitCacheCannotAdmitEngineBeforeDurableRetry() {
+        StableEnvelopeIoShadow.bytes = JSONObject(String(StableEnvelopeIoShadow.bytes!!))
+            .put("ownerScope", scope("stable", 9)).toString().toByteArray()
         StableEnvelopeIoShadow.failNativeWrites = true
         StableEnvelopeIoShadow.cacheFailedWrite = true
         val replies = mutableListOf<Pair<Int, String?>>()
@@ -307,10 +564,10 @@ class StableBackgroundDispatcherTest {
             .put("ownerCancelEpoch", 2)
         record.remove("installSecret")
         record.remove("active")
-        StableEnvelopeIoShadow.bytes = record.toString().toByteArray()
         val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
         controller.get().onStartCommand(Intent("ru.nelomai.tunnel.CLIENT_START"), 0, 1)
         assertEquals(1, StableEngineAdapterShadow.starts)
+        StableEnvelopeIoShadow.bytes = record.toString().toByteArray()
         val before = StableEnvelopeIoShadow.bytes!!.clone()
         val (code, reply) = dispatch(controller.get(), request())
         // The owner force-kills :vpn on restart_required; a delayed generation
@@ -329,9 +586,9 @@ class StableBackgroundDispatcherTest {
             .put("ownerScope", scope("stable", 5).put("auth_epoch", 1))
             .put("ownerCancelEpoch", 2)
         record.remove("installSecret"); record.remove("active")
-        StableEnvelopeIoShadow.bytes = record.toString().toByteArray()
         val first = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
         first.get().onStartCommand(Intent("background_status"), 0, 1)
+        StableEnvelopeIoShadow.bytes = record.toString().toByteArray()
         val (code, reply) = dispatch(first.get(), request())
         assertEquals(2, code)
         assertFalse(reply!!.getBoolean("restart_required"))

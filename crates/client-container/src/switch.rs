@@ -731,6 +731,23 @@ impl SwitchCoordinator {
         self.recover_locked(broker, control, None).await
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn is_resuming_stable_cancel(
+        &self,
+        resume_id: &str,
+    ) -> Result<bool, SwitchJournalError> {
+        Ok(self.snapshot()?.is_some_and(|journal| {
+            journal.phase == SwitchPhase::AuthResuming
+                && journal.decision == Some(SwitchDecision::Cancel)
+                && journal.local_stop_receipt.is_some()
+                && journal.resume_operation_id.as_deref() == Some(resume_id)
+                && journal
+                    .source_identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.slot == nelomai_contracts::RuntimeSlot::Stable)
+        }))
+    }
+
     pub(crate) fn installed_container_version(&self) -> &str {
         &self.manifest.manifest().container_version
     }

@@ -70,19 +70,32 @@ class RuntimeNativeCallbacks(private val context: RuntimeAuthBrokerService) {
         return true
     }
     fun background(action: String, request: String): String {
-        require(action in setOf("provision", "recover", "status"))
+        val prepareOnly = action == "prepare_stable_reentry"
+        require(prepareOnly || action in setOf("provision", "recover", "status"))
         return try {
             ru.nelomai.runtime.v1.RuntimeNativeBackgroundReplyV1.await { result ->
                 val selected = RuntimeSelectionStore.decode(context.currentSelection())
-                if (action == "provision" && selected.slot == "stable") {
+                if (prepareOnly && selected.slot != "stable") {
+                    result.failure("background_owner_scope_mismatch")
+                    return@await
+                }
+                if ((prepareOnly || action == "provision") && selected.slot == "stable") {
                     try {
-                        prepareStableBackground(request)
-                        check(RuntimeSelectionStore.decode(context.currentSelection()) == selected)
+                        prepareStableBackground(request, prepareOnly)
+                        val current = RuntimeSelectionStore.decode(context.currentSelection())
+                        check(current == selected && current.stableAuthEpoch == selected.stableAuthEpoch &&
+                            current.stableAuthDeviceId == selected.stableAuthDeviceId &&
+                            current.stableCancelResumeId == selected.stableCancelResumeId &&
+                            RuntimeDispatchPolicy.vpnLogoutEpoch(current) == null)
                     } catch (_: Exception) {
                         ru.nelomai.runtime.v1.SupportBackgroundDiagnostics.recordFailure(action, "background_owner_scope_mismatch")
                         result.failure("background_owner_scope_mismatch")
                         return@await
                     }
+                }
+                if (prepareOnly) {
+                    result.success("null")
+                    return@await
                 }
                 bridge().background(context, action, request, object : RuntimeNativeResultV1 {
                     override fun success(value: String) = result.success(value)
@@ -99,7 +112,7 @@ class RuntimeNativeCallbacks(private val context: RuntimeAuthBrokerService) {
         }
     }
 
-    private fun prepareStableBackground(request: String) {
+    private fun prepareStableBackground(request: String, prepareOnly: Boolean) {
         require(request.toByteArray().size <= 65536)
         val expiresAt = JSONObject(JSONObject(request).getString("owner_operation"))
             .getLong("expires_at_unix_ms")
@@ -116,7 +129,7 @@ class RuntimeNativeCallbacks(private val context: RuntimeAuthBrokerService) {
         val connection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
                 try {
-                    Messenger(requireNotNull(binder)).send(Message.obtain(null, 1).apply {
+                    Messenger(requireNotNull(binder)).send(Message.obtain(null, if (prepareOnly) 2 else 1).apply {
                         replyTo = receiver
                         data = Bundle().apply {
                             putString(RuntimeServiceIntents.STABLE_PROVISION_REQUEST, request)
@@ -182,7 +195,14 @@ class RuntimeNativeCallbacks(private val context: RuntimeAuthBrokerService) {
             if (!foreground) RuntimeRelaunchGate.abort(runtimePid)
             foreground
         },
-        stopVpn = { stopVpn(false) },
+        stopVpn = {
+            val selected = RuntimeSelectionStore.decode(context.currentSelection())
+            // The Stable Stop receipt is durable. A cold read may have recreated
+            // :vpn, but a second legacy Stop would reopen its stopped namespace.
+            val alreadyStopped = selected.stableLocalStopConfirmed &&
+                RuntimeDispatchPolicy.vpnLogoutEpoch(selected) == null
+            stopVpn(force = alreadyStopped)
+        },
         kill = Process::killProcess,
         waitUntilGone = { pid ->
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
@@ -231,12 +251,11 @@ object RuntimeRelaunchOrder {
             return runtimePid > 0 && process.uid == ownUid && process.name.endsWith(":runtime")
         }
         if (!validRuntime() || !foregroundHandoff()) return false
-        if (!stopVpn() || !validRuntime()) {
-            finishRuntimeStop(false)
-            return false
-        }
-        kill(runtimePid)
-        val ready = waitUntilGone(runtimePid) && foregroundStillVisible()
+        val ready = runCatching {
+            if (!stopVpn() || !validRuntime()) return@runCatching false
+            kill(runtimePid)
+            waitUntilGone(runtimePid) && foregroundStillVisible()
+        }.getOrDefault(false)
         finishRuntimeStop(ready)
         return ready
     }

@@ -227,7 +227,25 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
                     val selectedEngine = engine ?: run {
                         if (active.slot == "stable" && !engineWasLoaded) {
                             try {
-                                ru.nelomai.tunnel.StableBackgroundProvision.prepareEngine(this, active.runtimeVersion)
+                                val logout = RuntimeDispatchPolicy.vpnLogoutEpoch(active)?.let { epoch ->
+                                    action == RuntimeServiceIntents.CLIENT_STOP ||
+                                        action == "ru.nelomai.tunnel.CLEAR_QUICK_PLAN" ||
+                                        (action == "ru.nelomai.tunnel.BEGIN_BACKGROUND_LOGOUT" &&
+                                            intent?.getLongExtra("owner_cancel_epoch", -1) == epoch)
+                                } == true
+                                // After the persisted Stop, only an epoch-bound Logout
+                                // may open the old namespace. A late ordinary Stop
+                                // must not load it before the new owner is prepared.
+                                check(active.pendingSlot == null || isTeardownCommand(intent))
+                                check(!active.stableLocalStopConfirmed || logout)
+                                ru.nelomai.tunnel.StableBackgroundProvision.prepareEngine(
+                                    this, active.runtimeVersion,
+                                    sessionGeneration = active.sessionGeneration.takeIf { active.stableReentry && !logout },
+                                    authenticatedEpoch = active.stableAuthEpoch.takeIf { RuntimeDispatchPolicy.mayStart(active) },
+                                    authenticatedGeneration = active.sessionGeneration,
+                                    authenticatedDevice = active.stableAuthDeviceId,
+                                    allowLogoutCleanup = logout || action == RuntimeServiceIntents.CLIENT_STOP,
+                                )
                             } catch (error: Exception) {
                                 rejectStart(intent, "background_credential_unavailable")
                                 throw error
@@ -439,7 +457,8 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
 
     private val backgroundPreparation = Messenger(Handler(Looper.getMainLooper()) { message ->
         // Messenger supplies the Binder caller UID; this is container-private IPC.
-        if (message.sendingUid != Process.myUid() || message.what != 1) return@Handler true
+        if (message.sendingUid != Process.myUid() || message.what !in 1..2) return@Handler true
+        val prepareOnly = message.what == 2
         // replyTo parcels a framework Messenger/Binder. An anonymous application
         // ResultReceiver in Bundle needs an app class loader in the remote process.
         val receiver = message.replyTo ?: return@Handler true
@@ -460,17 +479,27 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
                     return@read
                 }
                 RuntimeProcessSelection.claim(active)
-                require(RuntimeDispatchPolicy.mayStart(active) && active.slot == "stable")
+                require(active.slot == "stable" && RuntimeDispatchPolicy.vpnLogoutEpoch(active) == null)
                 requireNotNull(request)
                 require(request.toByteArray().size <= 65536)
-                val identity = JSONObject(JSONObject(request).getString("owner_operation"))
-                    .getJSONObject("ticket").getJSONObject("identity")
+                val operation = JSONObject(JSONObject(request).getString("owner_operation"))
+                val ticket = operation.getJSONObject("ticket")
+                val identity = ticket.getJSONObject("identity")
+                val stoppedCancel = prepareOnly && active.stableCancelResumeId?.let { resumeId ->
+                    active.stableLocalStopConfirmed && operation.optJSONObject("provision_predecessor")
+                        ?.optString("resume_operation_id") == resumeId
+                } == true
+                require(RuntimeDispatchPolicy.mayStart(active) || stoppedCancel)
+                require(active.stableAuthEpoch?.let { ticket.getLong("auth_epoch") == it } != false)
                 require(identity.getString("slot") == active.slot &&
                     identity.getString("runtime_version") == active.runtimeVersion &&
                     identity.getString("container_version") == active.containerVersion &&
                     identity.getLong("runtime_contract_version") == 1L &&
                     identity.getLong("session_generation") == active.sessionGeneration)
-                check(ru.nelomai.tunnel.StableBackgroundProvision.prepare(this, request, engineWasLoaded))
+                val confirmedDevice = active.stableAuthDeviceId
+                require(confirmedDevice == null || ticket.getString("device_id") == confirmedDevice)
+                check(ru.nelomai.tunnel.StableBackgroundProvision.prepare(this, request, engineWasLoaded,
+                    confirmedLogin = active.stableAuthEpoch != null && confirmedDevice != null))
                 respond(1)
             } catch (_: Exception) {
                 respond(2)

@@ -126,7 +126,7 @@ class StableGenerationRecoveryTest {
         val backend = Memory(completed().copy(installGeneration = 2,
             logoutState = BackgroundLogoutState("old-logout", 2, BackgroundLogoutPhase.FINALIZED)))
         val reserve = { minimum: Long, key: String, allow: Boolean -> generations.reserve(minimum, key, allow) }
-        assertTrue(StableBackgroundProvision.prepareGeneration(backend, wire(operation), false, reserve))
+        assertTrue(StableBackgroundProvision.prepareGeneration(backend, wire(operation), false, reserve = reserve))
         assertEquals(4L, backend.value().installGeneration)
         val native = BackgroundCredentialStore(backend, nowMillis = { 1000 })
         var current = backend.value()
@@ -138,10 +138,10 @@ class StableGenerationRecoveryTest {
         assertEquals(4L, current.logoutState?.installGeneration)
         assertTrue(native.finalizeLogout(current.revision, "next-logout") is CredentialStoreResult.Success)
         val later = operation.copy(scope = next.copy(authEpoch = 7), attempt = 5)
-        assertTrue(StableBackgroundProvision.prepareGeneration(backend, wire(later), false, reserve))
+        assertTrue(StableBackgroundProvision.prepareGeneration(backend, wire(later), false, reserve = reserve))
         assertEquals(6L, backend.value().installGeneration)
         val before = backend.value()
-        assertTrue(StableBackgroundProvision.prepareGeneration(backend, wire(later), true, reserve))
+        assertTrue(StableBackgroundProvision.prepareGeneration(backend, wire(later), true, reserve = reserve))
         assertEquals(before, backend.value())
     }
 

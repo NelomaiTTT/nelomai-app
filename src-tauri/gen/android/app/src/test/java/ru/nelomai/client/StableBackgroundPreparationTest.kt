@@ -78,7 +78,7 @@ class StableBackgroundPreparationTest {
         override fun startService(intent: Intent): ComponentName? = error("preparation advanced VPN startId")
     }
 
-    private fun exercise(mode: String, timeoutMillis: Long = 3000) {
+    private fun exercise(mode: String, timeoutMillis: Long = 3000, prepareOnly: Boolean = false) {
         val context = BindingContext(mode)
         val broker = RuntimeAuthBrokerService()
         ReflectionHelpers.setField(broker, "mBase", context)
@@ -88,9 +88,9 @@ class StableBackgroundPreparationTest {
         val executor = Executors.newSingleThreadExecutor()
         try {
             val call = executor.submit<Unit> {
-                val method = RuntimeNativeCallbacks::class.java.getDeclaredMethod("prepareStableBackground", String::class.java)
+                val method = RuntimeNativeCallbacks::class.java.getDeclaredMethod("prepareStableBackground", String::class.java, Boolean::class.javaPrimitiveType)
                 method.isAccessible = true
-                method.invoke(callback, request)
+                method.invoke(callback, request, prepareOnly)
             }
             assertTrue(context.connected.await(2, TimeUnit.SECONDS))
             shadowOf(Looper.getMainLooper()).idle()
@@ -105,6 +105,7 @@ class StableBackgroundPreparationTest {
     }
 
     @Test fun successfulPreparationBindsWithoutStartingAndAlwaysUnbinds() = exercise("success")
+    @Test fun ownerOnlyPreparationAlsoBindsWithoutStarting() = exercise("success", prepareOnly = true)
     @Test fun refusedPreparationUnbindsWithoutForcingVpnExit() = exercise("reject")
     @Test fun failedBindingDoesNotLeaveAConnection() = exercise("unavailable")
     @Test fun deniedBindingAlsoReleasesItsSystemRegistration() = exercise("security")

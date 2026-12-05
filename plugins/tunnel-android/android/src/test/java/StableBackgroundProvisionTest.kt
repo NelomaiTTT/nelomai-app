@@ -32,6 +32,24 @@ class StableBackgroundProvisionTest {
         return input.put("owner_operation", owner.toString()).toString()
     }
 
+    @Test fun ticketExpirationDuringReadCannotRebindStableCredentials() {
+        val record = seed()
+        val backend = MemoryBackend(record)
+        var now = 1000L
+        val delayedRead = object : EncryptedRecordBackend by backend {
+            override fun read(): ByteArray {
+                now = operation.expiresAtUnixMs
+                return backend.read()
+            }
+        }
+
+        assertThrows(IllegalArgumentException::class.java) {
+            StableBackgroundProvision.prepare(delayedRead, request(), false) { now }
+        }
+        assertEquals(record, backend.envelope())
+        assertEquals(0, backend.writes)
+    }
+
     @Test fun retainedStableUsesExactRequestedVersionInsteadOfReleaseLiteral() {
         for (version in listOf("0.2.21", "9.8.7")) {
             val old = retained.copy(runtimeVersion = version)
@@ -353,18 +371,18 @@ class StableBackgroundProvisionTest {
             val wire = request(operation.copy(scope = target.copy(authEpoch = if (finalized) 4 else 3)))
             val reserve = { _: Long, _: String, allow: Boolean -> if (allow) 8L else null }
             if (finalized) {
-                assertThrows(IllegalStateException::class.java) { StableBackgroundProvision.prepareGeneration(backend, wire, true, reserve) }
+                assertThrows(IllegalStateException::class.java) { StableBackgroundProvision.prepareGeneration(backend, wire, true, reserve = reserve) }
                 assertThrows(IllegalStateException::class.java) { StableBackgroundProvision.prepareGeneration(backend, wire, true) { _, _, _ -> 8L } }
             } else {
                 assertThrows(IllegalStateException::class.java) {
-                    StableBackgroundProvision.prepareGeneration(backend, wire, true, reserve)
+                    StableBackgroundProvision.prepareGeneration(backend, wire, true, reserve = reserve)
                 }
                 assertThrows(IllegalStateException::class.java) {
                     StableBackgroundProvision.prepareGeneration(backend, wire, true) { _, _, _ -> 8L }
                 }
             }
             assertEquals(record, backend.envelope())
-            assertTrue(StableBackgroundProvision.prepareGeneration(backend, wire, false, reserve))
+            assertTrue(StableBackgroundProvision.prepareGeneration(backend, wire, false, reserve = reserve))
             assertEquals(8L, backend.envelope().installGeneration)
             assertNull(backend.envelope().logoutState)
             assertEquals(record.ownerAttempt, backend.envelope().ownerAttempt)
@@ -410,15 +428,15 @@ class StableBackgroundProvisionTest {
         val reserve = { floor: Long, key: String, allow: Boolean -> generations.reserve(floor, key, allow) }
         backend.writable = false
         assertThrows(IllegalStateException::class.java) {
-            StableBackgroundProvision.prepareGeneration(backend, request(), false, reserve)
+            StableBackgroundProvision.prepareGeneration(backend, request(), false, reserve = reserve)
         }
         val reservation = ledgerBytes!!.clone()
         backend.writable = true
         assertThrows(IllegalStateException::class.java) {
-            StableBackgroundProvision.prepareGeneration(backend, request(), true, reserve)
+            StableBackgroundProvision.prepareGeneration(backend, request(), true, reserve = reserve)
         }
         assertEquals(1L, backend.envelope().installGeneration)
-        assertTrue(StableBackgroundProvision.prepareGeneration(backend, request(), false, reserve))
+        assertTrue(StableBackgroundProvision.prepareGeneration(backend, request(), false, reserve = reserve))
         assertEquals(8L, backend.envelope().installGeneration)
         assertArrayEquals(reservation, ledgerBytes)
     }

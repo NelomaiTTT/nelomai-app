@@ -19,6 +19,13 @@ pub trait PrivateBackgroundDispatcher: Send + Sync {
     }
     /// Existing owner/native cleanup handoff, never a runtime-provided ticket.
     async fn prepare_revocation(&self, cancel_epoch: u64) -> Result<(), BrokerError>;
+    #[cfg(target_os = "android")]
+    async fn prepare_stable_reentry(
+        &self,
+        _request: crate::NativeAuthRequest,
+    ) -> Result<(), crate::NativeAuthFailure> {
+        Err(crate::NativeAuthFailure::NotIssued)
+    }
     async fn dispatch(
         &self,
         request: crate::NativeAuthRequest,

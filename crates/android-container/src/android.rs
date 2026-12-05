@@ -365,6 +365,30 @@ impl PrivateBackgroundDispatcher for Native {
     async fn prepare_revocation(&self, epoch: u64) -> Result<(), BrokerError> {
         self.call(Call::Revoke(epoch)).await.map(|_| ())
     }
+    async fn prepare_stable_reentry(
+        &self,
+        request: NativeAuthRequest,
+    ) -> Result<(), NativeAuthFailure> {
+        let operation = request
+            .operation_json()
+            .map_err(|_| NativeAuthFailure::NotIssued)?;
+        let payload = serde_json::json!({
+            "owner_operation": operation,
+            "install_secret": request.install_secret,
+            "access_token": request.access.access_token(),
+            "device_id": request.ticket.device_id,
+        })
+        .to_string();
+        match crate::native_reply::decode_background_reply(
+            self.call(Call::Background("prepare_stable_reentry".into(), payload))
+                .await
+                .map_err(|_| ()),
+        )? {
+            None => Ok(()),
+            Some(_) => Err(NativeAuthFailure::OutcomeUnknown),
+        }
+    }
+
     async fn dispatch(
         &self,
         request: NativeAuthRequest,

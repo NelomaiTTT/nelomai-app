@@ -720,7 +720,8 @@ async fn resumed_native_provision_carries_only_the_owner_confirmed_predecessor()
     let expected = json!({"auth_epoch":source.auth_epoch(), "family":source.family(),
         "device_id":source.device_id(), "identity":source.identity(),
         "reconcile_operation_id":frozen.request().operation_id,
-        "resume_operation_id":"22222222-2222-4222-8222-222222222222"});
+        "resume_operation_id":"22222222-2222-4222-8222-222222222222",
+        "decision":"apply"});
     let resumed_port = port(broker.clone(), &store, root.path());
     for _ in 0..2 {
         resumed_port

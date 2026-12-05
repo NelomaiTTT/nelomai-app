@@ -12,6 +12,16 @@ data class RuntimeSelectionV1(
     // Binder-only metadata. Keep the existing V1 constructor, equality and
     // attach identity used by both shipped runtimes.
     internal var vpnAuthorization: VpnBrokerAuthorization? = null
+    var stableReentry: Boolean = false
+        internal set
+    var stableAuthEpoch: Long? = null
+        internal set
+    var stableAuthDeviceId: String? = null
+        internal set
+    var stableCancelResumeId: String? = null
+        internal set
+    var stableLocalStopConfirmed: Boolean = false
+        internal set
     var brokerVerifiedAtUptimeMillis: Long? = null
         internal set
 }

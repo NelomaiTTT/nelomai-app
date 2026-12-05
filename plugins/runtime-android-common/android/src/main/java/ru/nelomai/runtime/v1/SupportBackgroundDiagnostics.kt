@@ -4,7 +4,7 @@ import android.util.Log
 
 /** Observation only: never change or reinterpret the callback passed to the owner. */
 object SupportBackgroundDiagnostics {
-    private val actions = setOf("provision", "recover", "status")
+    private val actions = setOf("provision", "recover", "status", "prepare_stable_reentry")
     private val codes = setOf(
         "background_owner_cancelled", "background_owner_scope_mismatch",
         "invalid_background_token", "invalid_background_recovery", "activation_not_applied",

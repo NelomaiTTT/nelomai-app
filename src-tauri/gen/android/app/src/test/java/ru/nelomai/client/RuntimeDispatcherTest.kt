@@ -98,6 +98,22 @@ class RuntimeDispatcherTest {
         assertEquals(listOf("common_foreground", "vpn_failed", "runtime_stop_confirmed:false"), events)
     }
 
+    @Test fun throwingVpnStopClosesHandoffWithoutKillingRuntime() {
+        val events = mutableListOf<String>()
+        assertFalse(RuntimeRelaunchOrder.run(
+            runtimePid = 42,
+            ownUid = 10001,
+            processes = { mapOf(42 to RuntimeProcessInfo(10001, "ru.nelomai.client:runtime")) },
+            foregroundHandoff = { events += "common_foreground"; true },
+            stopVpn = { throw IllegalStateException("vpn_stop_failed") },
+            kill = { events += "unexpected_kill" },
+            waitUntilGone = { events += "unexpected_wait"; true },
+            foregroundStillVisible = { events += "unexpected_foreground_check"; true },
+            finishRuntimeStop = { events += "runtime_stop_confirmed:$it" },
+        ))
+        assertEquals(listOf("common_foreground", "runtime_stop_confirmed:false"), events)
+    }
+
     @Test fun backgroundedHandoffNeverStopsOrReleasesNewRuntime() {
         val events = mutableListOf<String>()
         assertFalse(RuntimeRelaunchOrder.run(

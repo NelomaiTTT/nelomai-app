@@ -45,9 +45,27 @@ struct NativeProvisionPredecessor {
     identity: nelomai_contracts::RuntimeIdentity,
     reconcile_operation_id: String,
     resume_operation_id: String,
+    decision: String,
 }
 
 impl NativeProvisionPredecessor {
+    #[cfg(target_os = "android")]
+    fn for_stable_reentry(auth: &AuthStoreV1) -> Option<Self> {
+        let target = auth.confirmed_identity.as_ref()?;
+        if target.slot != nelomai_contracts::RuntimeSlot::Stable {
+            return None;
+        }
+        let predecessor = Self::from_completed_transition(auth)?;
+        let returns_to_stable = predecessor.identity.slot == nelomai_contracts::RuntimeSlot::Latest;
+        let cancels_stable = predecessor.decision == "cancel"
+            && RuntimeTarget::from_identity(&predecessor.identity)
+                == RuntimeTarget::from_identity(target);
+        ((returns_to_stable || cancels_stable)
+            && predecessor.identity.session_generation?.checked_add(1)?
+                == target.session_generation?)
+            .then_some(predecessor)
+    }
+
     fn from_completed_transition(auth: &AuthStoreV1) -> Option<Self> {
         let meta = auth.broker.as_ref()?;
         let done = meta.completed_resume.as_ref()?;
@@ -85,6 +103,7 @@ impl NativeProvisionPredecessor {
             // were revoked by this completed server resume, not a local toggle.
             reconcile_operation_id: receipt.operation_id.clone(),
             resume_operation_id: evidence.operation_id.clone(),
+            decision: evidence.decision.clone(),
         })
     }
 }
@@ -171,6 +190,10 @@ pub struct BrokerObservation {
     pub state: BrokerAuthState,
     pub access: Option<AccessSnapshot>,
     pub(crate) confirmed_vpn_scope: bool,
+    #[cfg(target_os = "android")]
+    pub(crate) stable_resume_id: Option<String>,
+    #[cfg(target_os = "android")]
+    pub(crate) confirmed_device_id: Option<String>,
     pub(crate) logout_epoch: Option<u64>,
 }
 
@@ -469,7 +492,7 @@ pub struct AuthBroker {
     stop: Arc<dyn LocalAuthStop>,
     state: Arc<Mutex<()>>,
     desktop_logout_gate: Arc<Mutex<()>>,
-    issuance: Mutex<()>,
+    issuance: Mutex<Option<ScopeStamp>>,
     logout_started: tokio::sync::Notify,
     refresh_retry: std::sync::Mutex<Option<RefreshRetry>>,
     refresh_events: std::sync::Mutex<std::collections::VecDeque<RefreshDiagnosticV1>>,
@@ -617,7 +640,9 @@ impl Drop for RefreshHttpAttempt<'_> {
     }
 }
 #[cfg(test)]
-pub(crate) async fn hold_test_issuance(broker: &AuthBroker) -> tokio::sync::MutexGuard<'_, ()> {
+pub(crate) async fn hold_test_issuance(
+    broker: &AuthBroker,
+) -> tokio::sync::MutexGuard<'_, Option<ScopeStamp>> {
     broker.issuance.lock().await
 }
 impl AuthBroker {
@@ -665,7 +690,7 @@ impl AuthBroker {
             stop,
             state: Arc::new(Mutex::new(())),
             desktop_logout_gate: Arc::new(Mutex::new(())),
-            issuance: Mutex::new(()),
+            issuance: Mutex::new(None),
             logout_started: tokio::sync::Notify::new(),
             refresh_retry: std::sync::Mutex::new(None),
             refresh_events: std::sync::Mutex::new(std::collections::VecDeque::new()),
@@ -2234,6 +2259,11 @@ impl AuthBroker {
                 },
                 access,
                 confirmed_vpn_scope,
+                #[cfg(target_os = "android")]
+                stable_resume_id: NativeProvisionPredecessor::for_stable_reentry(&auth)
+                    .map(|predecessor| predecessor.resume_operation_id),
+                #[cfg(target_os = "android")]
+                confirmed_device_id: auth.broker.as_ref().and_then(|meta| meta.confirmed_device_id.clone()),
                 logout_epoch: (auth.logout_state != LogoutState::Active).then_some(auth.auth_epoch),
             },
         ))
@@ -4002,7 +4032,7 @@ impl AuthBroker {
                                 NativeRecoveryReply::FencedReplay,
                             )
                             .await
-                            .map(|_| ())
+                            .map(|_| ());
                     }
                     Err(ClientApiError::Api {
                         status, ref code, ..
@@ -4040,7 +4070,7 @@ impl AuthBroker {
                         {
                             Ok(Some(response)) => response,
                             Err(NativeAuthFailure::AccessUnavailable) => {
-                                return Err(BrokerError::AccessUnavailable)
+                                return Err(BrokerError::AccessUnavailable);
                             }
                             _ => return Err(BrokerError::RecoveryRequired),
                         };
@@ -4083,7 +4113,7 @@ impl AuthBroker {
         self.begin_native_locked(&mut auth)
     }
 
-    fn begin_native_locked(&self, auth: &mut AuthStoreV1) -> Result<RecoveryTicketV1, BrokerError> {
+    fn next_native_ticket(auth: &mut AuthStoreV1) -> Result<RecoveryTicketV1, BrokerError> {
         Self::active(auth)?;
         Self::ensure_transition_issuance_allowed(auth, None)?;
         let identity = auth
@@ -4102,7 +4132,7 @@ impl AuthBroker {
             .next_attempt
             .checked_add(1)
             .ok_or(BrokerError::RecoveryRequired)?;
-        let ticket = RecoveryTicketV1 {
+        Ok(RecoveryTicketV1 {
             operation_id: Uuid::new_v4().to_string(),
             auth_epoch: auth.auth_epoch,
             attempt: meta.next_attempt,
@@ -4113,10 +4143,72 @@ impl AuthBroker {
                     .clone()
                     .ok_or(BrokerError::RecoveryRequired)?,
             ),
-        };
-        meta.pending_recovery = Some(ticket.clone());
+        })
+    }
+
+    fn begin_native_locked(&self, auth: &mut AuthStoreV1) -> Result<RecoveryTicketV1, BrokerError> {
+        let ticket = Self::next_native_ticket(auth)?;
+        auth.broker
+            .as_mut()
+            .ok_or(BrokerError::RecoveryRequired)?
+            .pending_recovery = Some(ticket.clone());
         self.store.save(auth)?;
         Ok(ticket)
+    }
+
+    /// Prepare a retained Stable namespace before its immutable engine can open it.
+    /// This issues only a local preparation ticket, not a new panel credential.
+    #[cfg(target_os = "android")]
+    pub(crate) async fn prepare_stable_reentry(
+        &self,
+        dispatcher: &dyn crate::ipc::PrivateBackgroundDispatcher,
+        target: &RuntimeTarget,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), BrokerError> {
+        let mut prepared = self.issuance.lock().await;
+        let cancelled = self.logout_started.notified();
+        tokio::pin!(cancelled);
+        let (request, scope) = {
+            let _state = self.state.lock().await;
+            Self::check_deadline(Some(deadline))?;
+            let mut auth = self.load()?;
+            if !auth.confirmed_identity.as_ref().is_some_and(|identity| {
+                identity.slot == nelomai_contracts::RuntimeSlot::Stable
+                    && RuntimeTarget::from_identity(identity) == *target
+            }) {
+                return Ok(());
+            }
+            let scope = ScopeStamp::of(&auth)?;
+            if prepared.as_ref() == Some(&scope) {
+                return Ok(());
+            }
+            let Some(predecessor) = NativeProvisionPredecessor::for_stable_reentry(&auth) else {
+                return Ok(());
+            };
+            let access = Self::snapshot(&auth)?;
+            cancelled.as_mut().enable();
+            // The local handoff checks the next attempt but does not consume it.
+            // No token is issued, and a crash must not leave a pending recovery.
+            let ticket = Self::next_native_ticket(&mut auth)?;
+            let request = NativeAuthRequest {
+                ticket,
+                access,
+                provision_predecessor: Some(predecessor),
+                install_secret: auth.install_secret,
+                expires_at_unix_ms: Self::native_expiry(deadline)?,
+            };
+            (request, scope)
+        };
+        tokio::select! {
+            biased;
+            _ = &mut cancelled => return Err(BrokerError::Cancelled),
+            result = dispatcher.prepare_stable_reentry(request) => {
+                result.map_err(|_| BrokerError::RecoveryRequired)?;
+            }
+        }
+        Self::check_deadline(Some(deadline))?;
+        *prepared = Some(scope);
+        Ok(())
     }
 
     /// One owner budget includes issuance wait and native dispatch. The native

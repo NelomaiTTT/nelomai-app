@@ -212,6 +212,16 @@ pub struct AndroidVpnAuthorization {
     blocked: bool,
     start_blocked: bool,
     logout_epoch: Option<u64>,
+    #[cfg(target_os = "android")]
+    stable_reentry: bool,
+    #[cfg(target_os = "android")]
+    stable_auth_epoch: Option<u64>,
+    #[cfg(target_os = "android")]
+    stable_auth_device_id: Option<String>,
+    #[cfg(target_os = "android")]
+    stable_cancel_resume_id: Option<String>,
+    #[cfg(target_os = "android")]
+    stable_local_stop_confirmed: bool,
 }
 
 impl AndroidVpnAuthorization {
@@ -252,6 +262,16 @@ impl AndroidVpnAuthorization {
                 Some(SwitchPhase::Requested | SwitchPhase::CleanupHandedOff)
             ),
             logout_epoch,
+            #[cfg(target_os = "android")]
+            stable_reentry: false,
+            #[cfg(target_os = "android")]
+            stable_auth_epoch: None,
+            #[cfg(target_os = "android")]
+            stable_auth_device_id: None,
+            #[cfg(target_os = "android")]
+            stable_cancel_resume_id: None,
+            #[cfg(target_os = "android")]
+            stable_local_stop_confirmed: false,
         }
     }
 }
@@ -773,6 +793,25 @@ impl PrivateOwnerCommands for HostCommands {
                     .state
                     == crate::BrokerAuthState::Active;
                 if active {
+                    #[cfg(target_os = "android")]
+                    if target.runtime_slot == RuntimeSlot::Stable {
+                        // The retained UI starts maintenance commands as soon as
+                        // RuntimeReady returns. Rebind the older Stable storage
+                        // locally before that UI can instantiate its VPN engine.
+                        let preparation_deadline = recovery_deadline
+                            .min(Instant::now() + std::time::Duration::from_secs(2));
+                        timeout_at(
+                            preparation_deadline,
+                            broker.prepare_stable_reentry(
+                                bridge.native.background.as_ref(),
+                                target,
+                                preparation_deadline,
+                            ),
+                        )
+                        .await
+                        .map_err(|_| PrivateError::RefreshPending)?
+                        .map_err(|_| PrivateError::RefreshPending)?;
+                    }
                     peer.admit_current_after(&broker, deadline, || {
                         if let Some(migration) = &self.migration {
                             migration
@@ -810,12 +849,12 @@ impl PrivateOwnerCommands for HostCommands {
             HostRequestV1::UpdateStatus => {
                 return Ok(HostResponseV1::UpdateStatus {
                     status: self.updater.status()?,
-                })
+                });
             }
             HostRequestV1::UpdateRefresh => {
                 return Ok(HostResponseV1::UpdateStatus {
                     status: self.updater.start_refresh()?,
-                })
+                });
             }
             HostRequestV1::UpdateSetAutomatic { enabled } => {
                 let status = self.updater.set_automatic(enabled)?;
@@ -1512,6 +1551,21 @@ impl RuntimeSwitchControl for HostBridge {
             .get()
             .and_then(std::sync::Weak::upgrade)
             .ok_or(BrokerError::RecoveryRequired)?;
+        #[cfg(target_os = "android")]
+        if snapshot.slot == RuntimeSlot::Stable && access.identity().slot == RuntimeSlot::Stable {
+            // A stopped cancel returns to the retained UI without RuntimeReady.
+            let deadline = Instant::now() + std::time::Duration::from_secs(2);
+            timeout_at(
+                deadline,
+                broker.prepare_stable_reentry(
+                    self.native.background.as_ref(),
+                    &RuntimeTarget::from_identity(access.identity()),
+                    deadline,
+                ),
+            )
+            .await
+            .map_err(|_| BrokerError::RecoveryRequired)??;
+        }
         self.peer()?
             .complete_runtime_cleanup(&broker, snapshot, access, self.legacy_records.as_deref())
             .await
@@ -2021,6 +2075,13 @@ impl CommonHost {
         });
         let (selection, switch_phase) =
             self.selection_for_generation(stamp.session_generation())?;
+        #[cfg(target_os = "android")]
+        let stable_auth_epoch = scope
+            .as_ref()
+            .filter(|scope| {
+                scope.identity.slot == RuntimeSlot::Stable && observation.confirmed_vpn_scope
+            })
+            .map(|scope| scope.auth_epoch);
         let authorization = AndroidVpnAuthorization::from_observation(
             observation.state,
             scope,
@@ -2028,6 +2089,39 @@ impl CommonHost {
             observation.logout_epoch,
             switch_phase,
         );
+        #[cfg(target_os = "android")]
+        let authorization = {
+            let stable_local_stop_confirmed = selection.target.runtime_slot == RuntimeSlot::Stable
+                && matches!(
+                    switch_phase,
+                    Some(
+                        SwitchPhase::LocalStopped
+                            | SwitchPhase::ServerReconciling
+                            | SwitchPhase::AuthResuming
+                    )
+                );
+            let stable_cancel_resume_id = match observation.stable_resume_id.as_deref() {
+                Some(id)
+                    if stable_local_stop_confirmed
+                        && switch_phase == Some(SwitchPhase::AuthResuming)
+                        && self
+                            .coordinator
+                            .is_resuming_stable_cancel(id)
+                            .map_err(|_| HostError::RecoveryRequired)? =>
+                {
+                    Some(id.to_owned())
+                }
+                _ => None,
+            };
+            AndroidVpnAuthorization {
+                stable_reentry: observation.stable_resume_id.is_some(),
+                stable_auth_epoch,
+                stable_auth_device_id: stable_auth_epoch.and(observation.confirmed_device_id),
+                stable_cancel_resume_id,
+                stable_local_stop_confirmed,
+                ..authorization
+            }
+        };
         Ok((selection, authorization))
     }
 
