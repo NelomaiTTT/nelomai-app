@@ -418,8 +418,13 @@ enum CommonFinish { Quit }
 struct Child;
 impl Child { fn exited(&mut self) -> Result<bool, ()> { Ok(false) } }
 struct Stop { child: Mutex<Option<Child>> }
+struct Host;
+impl Host {
+    fn runtime_switch_blocks_native_start(&self, _: bool) -> Result<bool, ()> { Ok(false) }
+}
 struct CommonState {
     stop: Stop,
+    host: Host,
     runtime_failure_cleanup: OnceLock<bool>,
     actions: Mutex<VecDeque<RuntimeAction>>,
     finish_attempts: AtomicUsize,
@@ -434,6 +439,7 @@ fn main() {
     for managed in [true, false] {
         let state = Arc::new(CommonState {
             stop: Stop { child: Mutex::new(Some(Child)) },
+            host: Host,
             runtime_failure_cleanup: OnceLock::new(),
             actions: Mutex::new(VecDeque::new()),
             finish_attempts: AtomicUsize::new(0),
@@ -487,42 +493,103 @@ fn main() {
             "        // Once validated, explicit shutdown/restart still owns a closed reply.", 1
         )[1].split("        if sent.is_err()", 1)[0]
         poll = container.split("NativeControl::Poll { presentation } => {", 1)[1].split(
-            "                            NativeReply::Actions { actions }", 1
+            "\n                        }\n                        NativeControl::ForceTunnelStop", 1
         )[0]
+        tray = container.split("\nfn runtime_switch_owns_quit", 1)[1].split("\npub(crate) fn tray_snapshot", 1)[0]
+        runtime = (ROOT / "src-tauri/src/runtime.rs").read_text()
+        slot_actions = runtime.split("impl RuntimeAction {", 1)[1].split("\n}\n", 1)[0]
         eof = container.split("    // Intentional termination leaves the active transition", 1)[1]
         eof = eof.split("    if state.stop.exit_owner.finish_on_native_eof()", 1)[1]
         eof = eof.split("\n}\n", 1)[0]
-        driver = """use std::{cell::Cell, collections::VecDeque, io, sync::Mutex};
+        driver = """use std::{cell::Cell, collections::VecDeque, io, sync::Mutex, sync::Arc};
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum CommonFinish { Quit, Restart, RuntimeFailure }
-mod tauri { pub mod async_runtime {
-    pub fn block_on(future: impl std::future::Future<Output = ()>) {
-        let mut future = std::pin::pin!(future);
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(future.as_mut().poll(&mut context).is_ready());
+#[derive(Clone, Default)]
+struct App { warnings: Arc<Cell<usize>> }
+mod tauri {
+    pub(super) type AppHandle = super::App;
+    pub mod async_runtime {
+        pub fn block_on(future: impl std::future::Future<Output = ()>) {
+            let mut future = std::pin::pin!(future);
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(future.as_mut().poll(&mut context).is_ready());
+        }
+        pub fn spawn(future: impl std::future::Future<Output = ()>) { block_on(future); }
     }
-} }
+}
+mod desktop {
+    pub async fn confirm_application_quit(_: &super::App) -> bool { true }
+}
+mod tauri_plugin_dialog {
+    pub enum MessageDialogKind { Warning }
+    pub trait DialogExt { fn dialog(&self) -> Dialog; }
+    pub struct Dialog(super::App);
+    impl DialogExt for super::App { fn dialog(&self) -> Dialog { Dialog(self.clone()) } }
+    impl Dialog {
+        pub fn message(self, _: &str) -> Self { self }
+        pub fn title(self, _: &str) -> Self { self }
+        pub fn kind(self, _: MessageDialogKind) -> Self { self }
+        pub fn show(self, f: impl FnOnce(bool)) {
+            self.0.warnings.set(self.0.warnings.get() + 1);
+            f(true);
+        }
+    }
+}
+mod nelomai_contracts {
+    #[derive(Clone, Copy)] pub enum RuntimeSlot { Latest, Stable }
+}
+use nelomai_contracts::RuntimeSlot;
+#[derive(Debug, PartialEq, Eq)]
+enum RuntimeAction { Show, Toggle, Stop, Quit }
+impl RuntimeAction {%s
+}
+enum NativeReply { Actions { actions: Vec<RuntimeAction> } }
+struct Target { runtime_slot: RuntimeSlot }
+struct Host { target: Target, awaiting_consent: Cell<bool>, switch_frozen: Cell<bool> }
+impl Host {
+    fn runtime_switch_blocks_native_start(&self, _: bool) -> Result<bool, ()> { Ok(self.switch_frozen.get()) }
+    fn desktop_switch_in_progress(&self) -> bool { self.awaiting_consent.get() }
+    fn native_target(&self) -> &Target { &self.target }
+}
 struct ExitOwner(bool);
 impl ExitOwner { fn finish_on_native_eof(&self) -> bool { self.0 } }
-struct Stop { exit_owner: ExitOwner }
-#[derive(Default)]
-struct Presentation { traffic: String }
-struct State {
-    stop: Stop, finished: Cell<Option<CommonFinish>>,
-    presentation: Mutex<Presentation>, actions: Mutex<VecDeque<()>>,
-}
-impl State {
-    async fn finish(&self, _: (), reason: CommonFinish) {
-        self.finished.set(Some(reason));
+struct Stop { exit_owner: ExitOwner, attempts: Cell<usize>, fails: Cell<bool> }
+#[derive(Debug)] enum BrokerError { RecoveryRequired }
+enum NativeStopMode { Transition }
+impl Stop {
+    async fn stop_native_if(&self, _: NativeStopMode, admitted: impl FnOnce() -> Result<bool, BrokerError>) -> Result<(), BrokerError> {
+        if admitted()? { self.attempts.set(self.attempts.get() + 1); }
+        if self.fails.get() { Err(BrokerError::RecoveryRequired) } else { Ok(()) }
     }
 }
-fn legacy_poll(state: &State, presentation: Presentation) -> io::Result<Vec<()>> {
-    %s
-    Ok(actions)
+#[derive(Default)]
+struct Presentation { traffic: String }
+struct CommonState {
+    stop: Stop, host: Host, finished: Cell<Option<CommonFinish>>,
+    presentation: Mutex<Presentation>, actions: Mutex<VecDeque<RuntimeAction>>,
 }
-fn native_eof(app: (), state: &State, exit: Option<CommonFinish>) {
+impl CommonState {
+    async fn finish(&self, _: App, reason: CommonFinish) { self.finished.set(Some(reason)); }
+}
+fn runtime_switch_owns_quit%s
+fn poll(app: &App, state: &Arc<CommonState>, presentation: Presentation) -> io::Result<NativeReply> {
+    let reply = { %s };
+    Ok(reply)
+}
+fn native_eof(app: App, state: &CommonState, exit: Option<CommonFinish>) {
     %s
     if state.stop.exit_owner.finish_on_native_eof() %s
+}
+fn state(unsolicited: bool, slot: RuntimeSlot) -> Arc<CommonState> {
+    Arc::new(CommonState {
+        stop: Stop { exit_owner: ExitOwner(unsolicited), attempts: Cell::new(0), fails: Cell::new(false) },
+        host: Host { target: Target { runtime_slot: slot }, awaiting_consent: Cell::new(false), switch_frozen: Cell::new(false) },
+        finished: Cell::new(None), presentation: Mutex::default(), actions: Mutex::default(),
+    })
+}
+fn actions(reply: NativeReply) -> Vec<RuntimeAction> {
+    let NativeReply::Actions { actions } = reply;
+    actions
 }
 fn main() {
     for (unsolicited, had_legacy_poll, explicit, expected) in [
@@ -533,18 +600,39 @@ fn main() {
         (true, false, Some(CommonFinish::Quit), Some(CommonFinish::Quit)),
         (true, true, Some(CommonFinish::Restart), Some(CommonFinish::Restart)),
     ] {
-        let state = State {
-            stop: Stop { exit_owner: ExitOwner(unsolicited) }, finished: Cell::new(None),
-            presentation: Mutex::default(), actions: Mutex::default(),
-        };
+        let state = state(unsolicited, RuntimeSlot::Latest);
+        let app = App::default();
         if had_legacy_poll {
-            assert!(legacy_poll(&state, Presentation::default()).is_ok());
+            state.actions.lock().unwrap().push_back(RuntimeAction::Show);
+            let reply = poll(&app, &state, Presentation { traffic: "old child".into() }).unwrap();
+            assert_eq!(actions(reply), [RuntimeAction::Show]);
+            assert_eq!(state.presentation.lock().unwrap().traffic, "old child");
+            assert!(state.actions.lock().unwrap().is_empty());
+            assert_eq!(state.finished.get(), None);
         }
-        native_eof((), &state, explicit);
+        native_eof(app, &state, explicit);
         assert_eq!(state.finished.get(), expected, "unsolicited={unsolicited}, legacy poll={had_legacy_poll}");
     }
+    let state = state(false, RuntimeSlot::Stable);
+    let app = App::default();
+    state.host.awaiting_consent.set(true);
+    state.actions.lock().unwrap().extend([RuntimeAction::Quit, RuntimeAction::Stop]);
+    assert_eq!(actions(poll(&app, &state, Presentation::default()).unwrap()), [RuntimeAction::Toggle]);
+    assert_eq!(state.finished.get(), None);
+    state.host.awaiting_consent.set(false);
+    assert_eq!(actions(poll(&app, &state, Presentation::default()).unwrap()), [RuntimeAction::Quit]);
+    assert_eq!(state.finished.get(), None);
+
+    state.host.switch_frozen.set(true);
+    state.stop.fails.set(true);
+    state.actions.lock().unwrap().extend([RuntimeAction::Quit, RuntimeAction::Stop, RuntimeAction::Toggle, RuntimeAction::Show]);
+    assert_eq!(actions(poll(&app, &state, Presentation::default()).unwrap()), [RuntimeAction::Show]);
+    assert_eq!(state.finished.get(), Some(CommonFinish::Quit));
+    assert_eq!(state.stop.attempts.get(), 1);
+    assert_eq!(app.warnings.get(), 1);
+    assert!(state.actions.lock().unwrap().is_empty());
 }
-""" % (poll, explicit, eof)
+""" % (slot_actions, tray, poll, explicit, eof)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source, binary = root / "native_eof.rs", root / "probe"

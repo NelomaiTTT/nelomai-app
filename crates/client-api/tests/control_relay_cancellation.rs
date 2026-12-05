@@ -44,7 +44,20 @@ mod control_transport {
             pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
         };
 
-        static CASES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        static CASES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        fn run_serial_relay_case(case: impl Future<Output = ()>) {
+            let _serial = CASES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Accepted streams outlive the listener by design. Drop their
+            // runtime before unlocking the process-wide 16-permit fixture.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(case);
+        }
 
         struct Route(std::net::SocketAddr);
         impl Dialer for Route {
@@ -94,9 +107,14 @@ mod control_transport {
             (client, relay)
         }
 
-        #[tokio::test]
-        async fn blocked_diagnostics_do_not_hold_runtime_or_connection_capacity() {
-            let _serial = CASES.lock().await;
+        #[test]
+        fn blocked_diagnostics_do_not_hold_runtime_or_connection_capacity() {
+            run_serial_relay_case(
+                blocked_diagnostics_do_not_hold_runtime_or_connection_capacity_case(),
+            );
+        }
+
+        async fn blocked_diagnostics_do_not_hold_runtime_or_connection_capacity_case() {
             struct Broken;
             impl Dialer for Broken {
                 fn connect(&self, _: Origin) -> DialFuture {
@@ -189,9 +207,12 @@ mod control_transport {
             drop(release);
         }
 
-        #[tokio::test]
-        async fn early_https_response_is_read_in_full_during_upload() {
-            let _serial = CASES.lock().await;
+        #[test]
+        fn early_https_response_is_read_in_full_during_upload() {
+            run_serial_relay_case(early_https_response_is_read_in_full_during_upload_case());
+        }
+
+        async fn early_https_response_is_read_in_full_during_upload_case() {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let (release, ready) = tokio::sync::oneshot::channel();
@@ -230,9 +251,14 @@ mod control_transport {
             assert_eq!(result.unwrap().as_ref(), vec![b'x'; 16384]);
         }
 
-        #[tokio::test]
-        async fn client_tls_write_half_close_still_allows_reading_the_response() {
-            let _serial = CASES.lock().await;
+        #[test]
+        fn client_tls_write_half_close_still_allows_reading_the_response() {
+            run_serial_relay_case(
+                client_tls_write_half_close_still_allows_reading_the_response_case(),
+            );
+        }
+
+        async fn client_tls_write_half_close_still_allows_reading_the_response_case() {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let origin = tokio::spawn(async move {
@@ -291,9 +317,14 @@ mod control_transport {
             origin.await.unwrap();
         }
 
-        #[tokio::test]
-        async fn timed_out_https_requests_release_capacity_before_remote_eof() {
-            let _serial = CASES.lock().await;
+        #[test]
+        fn timed_out_https_requests_release_capacity_before_remote_eof() {
+            run_serial_relay_case(
+                timed_out_https_requests_release_capacity_before_remote_eof_case(),
+            );
+        }
+
+        async fn timed_out_https_requests_release_capacity_before_remote_eof_case() {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let eof_count = Arc::new(AtomicUsize::new(0));
@@ -335,8 +366,12 @@ mod control_transport {
                     old.get("https://foobar.com:31999/").send().await
                 }));
             }
-            for request in requests {
-                assert!(request.await.unwrap().unwrap_err().is_timeout());
+            for (index, request) in requests.into_iter().enumerate() {
+                let error = request.await.unwrap().unwrap_err();
+                assert!(
+                    error.is_timeout(),
+                    "relay request {index} did not time out: {error:?}"
+                );
             }
             drop(old);
             assert!(
