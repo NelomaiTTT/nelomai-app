@@ -2263,7 +2263,10 @@ impl AuthBroker {
                 stable_resume_id: NativeProvisionPredecessor::for_stable_reentry(&auth)
                     .map(|predecessor| predecessor.resume_operation_id),
                 #[cfg(target_os = "android")]
-                confirmed_device_id: auth.broker.as_ref().and_then(|meta| meta.confirmed_device_id.clone()),
+                confirmed_device_id: auth
+                    .broker
+                    .as_ref()
+                    .and_then(|meta| meta.confirmed_device_id.clone()),
                 logout_epoch: (auth.logout_state != LogoutState::Active).then_some(auth.auth_epoch),
             },
         ))
