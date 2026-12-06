@@ -7580,7 +7580,7 @@ internal class AndroidLogoutCoordinator(
         } catch (error: BackgroundConnectionException) {
             if (error.code == "operation_id_conflict") {
                 val replacement = credentialStore.reissueRejectedLogout(
-                    envelope.revision, logout.operationId, operationId(),
+                    envelope.revision, logout.operationId, operationId(), error.logoutGenerationFloor,
                 )
                 if (replacement is CredentialStoreResult.Success) {
                     return AndroidLogoutStep.REISSUED

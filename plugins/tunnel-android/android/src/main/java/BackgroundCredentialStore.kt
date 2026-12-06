@@ -996,6 +996,7 @@ internal class BackgroundCredentialStore(
         expectedRevision: Long,
         rejectedOperationId: String,
         replacementOperationId: String,
+        panelGenerationFloor: Long? = null,
     ): CredentialStoreResult<BackgroundCredentialEnvelope> = synchronized(gate) {
         mutate(expectedRevision, advancesRevision = true) { current ->
             val logout = current.logoutState
@@ -1008,9 +1009,9 @@ internal class BackgroundCredentialStore(
             BackgroundCredentialEnvelopeCodec.requireSafeValue(replacementOperationId)
             val allocate = logoutGeneration
                 ?: throw MutationFailure("background_generation_unavailable")
-            val generation = allocate(maxOf(current.installGeneration ?: 0, logout.installGeneration),
-                "logout:${current.deviceId}:$replacementOperationId")
-            require(generation > logout.installGeneration)
+            val floor = maxOf(current.installGeneration ?: 0, logout.installGeneration, panelGenerationFloor ?: 0)
+            val generation = allocate(floor, "logout:${current.deviceId}:$replacementOperationId")
+            require(generation > floor)
             current.copy(revision = current.revision.incrementRevision(), installGeneration = generation,
                 logoutState = logout.copy(operationId = replacementOperationId, installGeneration = generation))
         }

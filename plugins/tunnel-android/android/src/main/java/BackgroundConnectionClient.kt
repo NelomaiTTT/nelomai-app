@@ -82,6 +82,7 @@ internal fun backgroundAuthorizationHeaders(credential: BackgroundCredential, au
 internal class BackgroundConnectionException(
     val code: String,
     val retryAfterHeader: String? = null,
+    val logoutGenerationFloor: Long? = null,
 ) : RuntimeException(code)
 
 internal enum class BackgroundAuthorization(val wireName: String) {
@@ -1143,6 +1144,7 @@ internal class BackgroundHttpApiTransport(
                         status = status,
                         panelCode = json?.optString("code")?.takeIf(String::isNotBlank),
                         retryAfterHeader = response.header("Retry-After"),
+                        logoutGenerationFloor = json?.opt("logout_generation_floor"),
                     )
                 }
                 (json ?: throw BackgroundConnectionException("invalid_background_response"))
@@ -1492,10 +1494,19 @@ internal fun backgroundPanelException(
     status: Int,
     panelCode: String?,
     retryAfterHeader: String?,
-): BackgroundConnectionException = BackgroundConnectionException(
-    backgroundPanelErrorCode(endpoint, status, panelCode),
-    retryAfterHeader,
-)
+    logoutGenerationFloor: Any? = null,
+): BackgroundConnectionException {
+    val floor = if (endpoint == "background/auth/logout-finalize" &&
+        status == 409 && panelCode == "operation_id_conflict"
+    ) {
+        when (logoutGenerationFloor) {
+            is Int -> logoutGenerationFloor.toLong()
+            is Long -> logoutGenerationFloor
+            else -> null
+        }?.takeIf { it in 1 until Int.MAX_VALUE.toLong() }
+    } else null
+    return BackgroundConnectionException(backgroundPanelErrorCode(endpoint, status, panelCode), retryAfterHeader, floor)
+}
 
 internal fun refreshBackgroundCapability(
     current: BackgroundCapabilitySnapshot?,

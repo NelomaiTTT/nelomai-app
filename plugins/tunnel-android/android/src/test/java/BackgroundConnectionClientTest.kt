@@ -399,6 +399,24 @@ class BackgroundConnectionClientTest {
     }
 
     @Test
+    fun onlyLogoutFinalizationConflictCarriesAnIntegerGenerationFloor() {
+        val endpoint = "background/auth/logout-finalize"
+        fun error(rawFloor: Any?) = backgroundPanelException(
+            endpoint, 409, "operation_id_conflict", null, rawFloor,
+        )
+
+        assertEquals(51L, error(51).logoutGenerationFloor)
+        assertEquals(51L, error(51L).logoutGenerationFloor)
+        for (invalid in listOf(null, 0, -1, "51", 51.5, Int.MAX_VALUE)) {
+            assertNull(error(invalid).logoutGenerationFloor)
+        }
+        assertNull(backgroundPanelException(endpoint, 503, "operation_id_conflict", null, 51).logoutGenerationFloor)
+        assertNull(backgroundPanelException(endpoint, 409, "other_conflict", null, 51).logoutGenerationFloor)
+        assertNull(backgroundPanelException("background/connections/stop", 409, "operation_id_conflict", null, 51)
+            .logoutGenerationFloor)
+    }
+
+    @Test
     fun structuredServerFailurePreservesThePanelCode() {
         assertEquals(
             "connection_stop_failed",

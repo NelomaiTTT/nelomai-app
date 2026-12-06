@@ -1,6 +1,13 @@
 package ru.nelomai.tunnel
 
 import java.util.concurrent.CompletableFuture
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -7672,6 +7679,86 @@ class NelomaiVpnServiceTest {
         assertEquals(submitted[conflicts], submitted[conflicts + 1])
         assertEquals(conflicts + 1, submitted.distinct().size)
         assertEquals(BackgroundLogoutPhase.FINALIZED, credentials.read().credentialSuccess().logoutState?.phase)
+    }
+
+    @Test
+    fun logoutThenLoginAndStartWorksFromRestoredAndCurrentInstallationState() {
+        for (initialGeneration in listOf(22L, 51L)) {
+            val saved = configuredCredentialStore().read().credentialSuccess().copy(installGeneration = initialGeneration)
+            val backend = ServiceRecoveryBackend().also { it.write(BackgroundCredentialEnvelopeCodec.encode(saved)) }
+            val ledgerBackend = ServiceRecoveryBackend()
+            val ledger = BackgroundInstallGenerationStore({ ledgerBackend })
+            fun credentials() = BackgroundCredentialStore(backend, logoutGeneration = { floor, key ->
+                requireNotNull(ledger.reserve(floor, key))
+            })
+            val attempts = mutableListOf<Pair<Long, String>>()
+            val http = OkHttpClient.Builder().addInterceptor { chain ->
+                val request = chain.request()
+                assertEquals("/api/client/v1/background/auth/logout-finalize", request.url.encodedPath)
+                val body = Buffer()
+                requireNotNull(request.body).writeTo(body)
+                val payload = JSONObject(body.readUtf8())
+                val generation = payload.getLong("install_generation")
+                val operation = payload.getString("operation_id")
+                attempts += generation to operation
+                val persisted = requireNotNull(credentials().read().credentialSuccess().logoutState)
+                assertEquals(persisted.installGeneration to persisted.operationId, attempts.last())
+                val collision = generation <= 51L
+                val reply = if (collision) {
+                    JSONObject().put("code", "operation_id_conflict").put("logout_generation_floor", 51L)
+                } else {
+                    JSONObject().put("code", "device_revoked_cleanup_accepted").put("cleanup_jobs", 0)
+                }
+                Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(if (collision) 409 else 200).message("Fixture response")
+                    .body(reply.toString().toResponseBody("application/json".toMediaType())).build()
+            }.build()
+            val client = BackgroundOperationClient(BackgroundHttpApiTransport(newCall = http::newCall))
+            val recovery = recoveryStore(ServiceRecoveryBackend())
+            val connection = coordinator(recovery)
+            var operation = 180
+            fun logout() = AndroidLogoutCoordinator(credentials(), connection) {
+                "11111111-1111-4111-8111-111111111${++operation}"
+            }
+            logout().begin()
+            fun finalize() = logout().runOnce(ServicePanelFake(), ServiceRuntimeFake(),
+                activate = { _, _, _ -> error("no activation") }, finalize = client::finalizeLogout)
+            val restoredOlderSnapshot = initialGeneration < 51L
+            if (restoredOlderSnapshot) {
+                assertEquals(AndroidLogoutStep.REISSUED, finalize())
+                assertEquals(52L, credentials().read().credentialSuccess().logoutState?.installGeneration)
+            }
+            assertEquals(AndroidLogoutStep.COMPLETE, finalize())
+            assertEquals(if (restoredOlderSnapshot) listOf(23L, 52L) else listOf(52L), attempts.map { it.first })
+            assertEquals(attempts.size, attempts.map { it.second }.distinct().size)
+            val finalized = credentials().read().credentialSuccess()
+            assertEquals(BackgroundLogoutPhase.FINALIZED, finalized.logoutState?.phase)
+
+            val provisioned = provisionBackgroundCredential(
+                store = credentials(),
+                request = BackgroundUiProvisionRequest(finalized.revision, saved.deviceId!!, saved.panelBase!!,
+                    "test-new-login", saved.installSecret!!, 53L, saved.capability!!),
+                nowUnix = 100L,
+                operationIds = { "11111111-1111-4111-8111-111111111183" to "11111111-1111-4111-8111-111111111184" },
+                prepare = { credential, prepareId, activationId, _ ->
+                    assertEquals("test-new-login", credential.token)
+                    BackgroundPendingToken("test-new-background", 1_000L, 2L, prepareId, activationId, 1)
+                },
+                activate = { _, _, _ -> BackgroundActivationResult(2L, 10_000L) },
+            )
+            assertEquals(53L, provisioned.installGeneration)
+            assertNull(provisioned.logoutState)
+            assertTrue(connection.begin(template()) is AndroidCoordinatorResult.Accepted)
+            val panel = ServicePanelFake().apply {
+                reconcileResults += reconcile("not_found")
+                startResults += Result.success(startResult("replacement-lease"))
+                onStart = { assertEquals("test-new-background", credentials().read().credentialSuccess().active?.token) }
+            }
+            val runtime = ServiceRuntimeFake()
+            assertEquals(AndroidCoordinatorStep.ACTIVE, connection.runOnce(panel, runtime))
+            assertEquals(1, runtime.startCalls)
+            assertEquals(1, panel.startOperationIds.size)
+        }
     }
 
     @Test
