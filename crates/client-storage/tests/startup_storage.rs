@@ -3,6 +3,7 @@ use nelomai_client_storage::*;
 use nelomai_contracts::{
     verify_container_manifest, RuntimeSlot, CONTAINER_MANIFEST_SIGNATURE_DOMAIN,
 };
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -97,6 +98,14 @@ fn manifest_for_platform(
     version: &str,
     platform_arch: Option<(&str, &str)>,
 ) -> nelomai_contracts::VerifiedContainerManifest {
+    manifest_with_stable(version, platform_arch, None)
+}
+
+fn manifest_with_stable(
+    version: &str,
+    platform_arch: Option<(&str, &str)>,
+    stable_version: Option<&str>,
+) -> nelomai_contracts::VerifiedContainerManifest {
     let mut value: serde_json::Value = serde_json::from_str(include_str!(
         "../../../contracts/fixtures/runtime/container-manifest-v1.json"
     ))
@@ -104,6 +113,14 @@ fn manifest_for_platform(
     value["container_version"] = version.into();
     value["release_set_id"] = format!("runtime-{version}").into();
     value["slots"][0]["manifest"]["runtime_version"] = version.into();
+    if let Some(version) = stable_version {
+        let mut stable = value["slots"][0].clone();
+        stable["slot"] = "stable".into();
+        stable["manifest"]["runtime_version"] = version.into();
+        value["slots"].as_array_mut().unwrap().push(stable);
+        value["stable_release_set_sha256"] = "b".repeat(64).into();
+        value["stable_platform_manifest_sha256"] = "c".repeat(64).into();
+    }
     if let Some((platform, arch)) = platform_arch {
         for slot in value["slots"].as_array_mut().unwrap() {
             slot["manifest"]["platform"] = platform.into();
@@ -448,6 +465,497 @@ fn supported_orphan_namespace_and_corrupt_anchor_are_never_fresh_install() {
 }
 
 #[test]
+fn windows_reinstall_recovers_the_protected_inventory_with_old_runtime_work() {
+    let original = tempfile::tempdir().unwrap();
+    let records = Records::default();
+    let previous = manifest_for_platform("0.5.0", Some(("windows", "x86_64")));
+    let installed = manifest_for_platform("0.5.1", Some(("windows", "x86_64")));
+    let lock = ContainerOwnerLock::try_acquire(original.path()).unwrap();
+    let old = prepare_runtime_storage(&lock, &previous, RuntimeSlot::Latest, &records).unwrap();
+    let mut old_state = old.runtime.load().unwrap().unwrap();
+    old_state.compatibility = Some(StoredCompatibility {
+        update_required: true,
+        observed_at_unix: 1,
+    });
+    old.runtime.save(&old_state).unwrap();
+    // The installed older build wrote only the on-disk inventory.
+    records
+        .record("runtime-inventory-v1")
+        .delete_record()
+        .unwrap();
+    let current =
+        prepare_runtime_storage(&lock, &installed, RuntimeSlot::Latest, &records).unwrap();
+    let mut auth = current.auth.load().unwrap().unwrap();
+    auth.logout_state = LogoutState::LoggedOut;
+    current.auth.save(&auth).unwrap();
+    let before = records.values.lock().unwrap().clone();
+
+    let reinstalled = tempfile::tempdir().unwrap();
+    let lock = ContainerOwnerLock::try_acquire(reinstalled.path()).unwrap();
+    let reopened =
+        prepare_runtime_storage(&lock, &installed, RuntimeSlot::Latest, &records).unwrap();
+    assert_eq!(reopened.auth.load().unwrap(), Some(auth.clone()));
+    assert_eq!(reopened.retained.len(), 1);
+    assert_eq!(reopened.retained[0].load().unwrap(), Some(old_state));
+    assert_eq!(*records.values.lock().unwrap(), before);
+    let restored = reinstalled.path().join("common/runtime-inventory-v1.json");
+    assert_eq!(
+        std::fs::read(&restored).unwrap(),
+        std::fs::read(original.path().join("common/runtime-inventory-v1.json")).unwrap()
+    );
+    drop(lock);
+
+    let lock = ContainerOwnerLock::try_acquire(reinstalled.path()).unwrap();
+    let reopened =
+        prepare_runtime_storage(&lock, &installed, RuntimeSlot::Latest, &records).unwrap();
+    assert_eq!(reopened.auth.load().unwrap(), Some(auth));
+    assert_eq!(*records.values.lock().unwrap(), before);
+
+    std::fs::write(&restored, b"corrupt disk inventory").unwrap();
+    assert!(prepare_runtime_storage(&lock, &installed, RuntimeSlot::Latest, &records).is_err());
+    assert_eq!(std::fs::read(&restored).unwrap(), b"corrupt disk inventory");
+    assert_eq!(*records.values.lock().unwrap(), before);
+}
+
+#[test]
+fn windows_reinstall_without_either_inventory_keeps_old_protected_records_blocked() {
+    let original = tempfile::tempdir().unwrap();
+    let records = Records::default();
+    let manifest = manifest_for_platform("0.5.1", Some(("windows", "x86_64")));
+    let lock = ContainerOwnerLock::try_acquire(original.path()).unwrap();
+    let latest = prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records).unwrap();
+    let mut auth = latest.auth.load().unwrap().unwrap();
+    auth.logout_state = LogoutState::LoggedOut;
+    latest.auth.save(&auth).unwrap();
+    records
+        .record("runtime-inventory-v1")
+        .delete_record()
+        .unwrap();
+
+    let reinstalled = tempfile::tempdir().unwrap();
+    let lock = ContainerOwnerLock::try_acquire(reinstalled.path()).unwrap();
+    let before = records.values.lock().unwrap().clone();
+    assert!(prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records).is_err());
+    assert_eq!(*records.values.lock().unwrap(), before);
+    assert!(!reinstalled
+        .path()
+        .join("common/runtime-inventory-v1.json")
+        .exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_credential_manager_persists_inventory_for_reinstall() {
+    struct RecordsInCredentialManager(SystemRecordFactory);
+    impl Drop for RecordsInCredentialManager {
+        fn drop(&mut self) {
+            for name in [
+                "runtime-inventory-v1",
+                "auth-v1",
+                "runtime/latest/state/0.5.1/state-v1.json",
+                "runtime/latest/state/0.5.1/state-v1.json:pending-write-v1",
+            ] {
+                let _ = self.0.record(name).delete_record();
+            }
+        }
+    }
+
+    let account = format!("inventory-test-{:032x}", rand::random::<u128>());
+    let records = RecordsInCredentialManager(SystemRecordFactory::new(&account, None));
+    let manifest = manifest_for_platform("0.5.1", Some(("windows", "x86_64")));
+    let original = tempfile::tempdir().unwrap();
+    let lock = ContainerOwnerLock::try_acquire(original.path()).unwrap();
+    let first = prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records.0).unwrap();
+    let auth = first.auth.load().unwrap();
+    drop(lock);
+
+    let reinstalled = tempfile::tempdir().unwrap();
+    let lock = ContainerOwnerLock::try_acquire(reinstalled.path()).unwrap();
+    let reopened =
+        prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records.0).unwrap();
+    assert_eq!(reopened.auth.load().unwrap(), auth);
+    assert_eq!(
+        std::fs::read(reinstalled.path().join("common/runtime-inventory-v1.json")).unwrap(),
+        std::fs::read(original.path().join("common/runtime-inventory-v1.json")).unwrap()
+    );
+}
+
+#[test]
+fn windows_reinstall_restores_a_completed_legacy_migration() {
+    let original = tempfile::tempdir().unwrap();
+    let lock = ContainerOwnerLock::try_acquire(original.path()).unwrap();
+    let records = Records::default();
+    let mut legacy = StoredAuth::new_install();
+    legacy.access_token = Some("synthetic-access".into());
+    legacy.refresh_token = Some("synthetic-refresh".into());
+    records.legacy.save(&legacy).unwrap();
+    let manifest = manifest_for_platform("0.5.1", Some(("windows", "x86_64")));
+    let ready = prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records).unwrap();
+    let mut auth = ready.auth.load().unwrap().unwrap();
+    auth.session_generation = Some(1);
+    auth.confirmed_identity = Some(manifest.identity(RuntimeSlot::Latest, Some(1)).unwrap());
+    ready.auth.save(&auth).unwrap();
+    let mut runtime = ready.runtime.load().unwrap().unwrap();
+    runtime.complete_legacy_cleanup();
+    ready.runtime.save(&runtime).unwrap();
+    let journal = FileMigrationJournal::new(original.path().join("common/auth-migration-v1.json"));
+    let split = FileSplitTunnelStore::new(original.path());
+    let legacy_source = LegacyMigrationSource::new(records.legacy(), &split);
+    assert_eq!(
+        acknowledge_migration_bootstrap(&legacy_source, &ready.auth, &ready.runtime, &journal)
+            .unwrap(),
+        MigrationOutcome::Complete
+    );
+    prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records).unwrap();
+    let legacy_reads = records.legacy.reads.load(Ordering::SeqCst);
+    drop(lock);
+
+    let reinstalled = tempfile::tempdir().unwrap();
+    let lock = ContainerOwnerLock::try_acquire(reinstalled.path()).unwrap();
+    let restored =
+        prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records).unwrap();
+    assert_eq!(restored.auth.load().unwrap(), Some(auth));
+    assert_eq!(restored.runtime.load().unwrap(), Some(runtime));
+    assert_eq!(records.legacy.reads.load(Ordering::SeqCst), legacy_reads);
+    let restored_journal =
+        FileMigrationJournal::new(reinstalled.path().join("common/auth-migration-v1.json"));
+    assert_eq!(restored_journal.load().unwrap(), journal.load().unwrap());
+
+    records
+        .values
+        .lock()
+        .unwrap()
+        .retain(|key, _| key == FileMigrationJournal::BACKUP_NAMESPACE);
+    let remaining = records.values.lock().unwrap().clone();
+    assert_eq!(remaining.len(), 1);
+    let missing_inventory = tempfile::tempdir().unwrap();
+    let lock = ContainerOwnerLock::try_acquire(missing_inventory.path()).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records),
+            Err(StorageError::RecoveryRequired(_))
+        ));
+    }
+    assert_eq!(*records.values.lock().unwrap(), remaining);
+    assert!(!missing_inventory
+        .path()
+        .join("common/runtime-inventory-v1.json")
+        .exists());
+}
+
+#[test]
+fn windows_reinstall_resumes_interrupted_legacy_tombstone() {
+    windows_reinstall_resumes_legacy_migration_at(MigrationPhase::Complete, false);
+}
+
+#[test]
+fn windows_reinstall_recovers_verified_legacy_migration_before_bootstrap() {
+    windows_reinstall_resumes_legacy_migration_at(MigrationPhase::Verified, false);
+}
+
+#[test]
+fn windows_reinstall_resumes_tombstone_before_replacing_legacy_auth() {
+    windows_reinstall_resumes_legacy_migration_at(MigrationPhase::Tombstoning, false);
+}
+
+#[test]
+fn windows_upgrade_uses_complete_migration_backup_over_stale_tombstone_file() {
+    windows_reinstall_resumes_legacy_migration_at(MigrationPhase::Complete, true);
+}
+
+fn windows_reinstall_resumes_legacy_migration_at(
+    interrupt: MigrationPhase,
+    keep_stale_disk_journal: bool,
+) {
+    struct InterruptMigration<'a> {
+        journal: FileMigrationJournal<'a>,
+        interrupt: MigrationPhase,
+    }
+    impl MigrationJournal for InterruptMigration<'_> {
+        fn load(&self) -> Result<Option<MigrationRecord>, StorageError> {
+            self.journal.load()
+        }
+
+        fn save(&self, record: &MigrationRecord) -> Result<(), StorageError> {
+            if record.phase == MigrationPhase::Complete {
+                return Err(StorageError::RecoveryRequired("synthetic process exit"));
+            }
+            self.journal.save(record)?;
+            if record.phase == self.interrupt {
+                return Err(StorageError::RecoveryRequired("synthetic process exit"));
+            }
+            Ok(())
+        }
+    }
+
+    let original = tempfile::tempdir().unwrap();
+    let lock = ContainerOwnerLock::try_acquire(original.path()).unwrap();
+    let records = Records::default();
+    let mut legacy = StoredAuth::new_install();
+    legacy.access_token = Some("synthetic-access".into());
+    legacy.refresh_token = Some("synthetic-refresh".into());
+    records.legacy.save(&legacy).unwrap();
+    let split = FileSplitTunnelStore::new(original.path());
+    split
+        .save(&StoredSplitTunnelState {
+            last_full_sync_unix: Some(12),
+            ..Default::default()
+        })
+        .unwrap();
+    let manifest = manifest_for_platform("0.5.1", Some(("windows", "x86_64")));
+    let ready = prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records).unwrap();
+    let mut auth = ready.auth.load().unwrap().unwrap();
+    auth.session_generation = Some(1);
+    auth.confirmed_identity = Some(manifest.identity(RuntimeSlot::Latest, Some(1)).unwrap());
+    ready.auth.save(&auth).unwrap();
+    let mut runtime = ready.runtime.load().unwrap().unwrap();
+    runtime.complete_legacy_cleanup();
+    ready.runtime.save(&runtime).unwrap();
+    let backup = records.record(FileMigrationJournal::BACKUP_NAMESPACE);
+    let journal_path = original.path().join("common/auth-migration-v1.json");
+    let journal = InterruptMigration {
+        journal: FileMigrationJournal::new(&journal_path).with_protected_backup(
+            &backup,
+            records.legacy(),
+            &split,
+        ),
+        interrupt,
+    };
+    let source = LegacyMigrationSource::new(records.legacy(), &split);
+    if interrupt != MigrationPhase::Verified {
+        assert!(matches!(
+            acknowledge_migration_bootstrap(&source, &ready.auth, &ready.runtime, &journal),
+            Err(StorageError::RecoveryRequired("synthetic process exit"))
+        ));
+    }
+    assert_eq!(
+        records
+            .legacy
+            .load()
+            .unwrap()
+            .unwrap()
+            .access_token
+            .is_none(),
+        interrupt == MigrationPhase::Complete,
+    );
+    assert_eq!(
+        journal.load().unwrap().unwrap().phase,
+        if interrupt == MigrationPhase::Verified {
+            MigrationPhase::Verified
+        } else {
+            MigrationPhase::Tombstoning
+        }
+    );
+    if keep_stale_disk_journal {
+        let tombstone_intent = std::fs::read(&journal_path).unwrap();
+        acknowledge_migration_bootstrap(&source, &ready.auth, &ready.runtime, &journal.journal)
+            .unwrap();
+        std::fs::write(&journal_path, tombstone_intent).unwrap();
+        let upgraded = manifest_for_platform("0.5.2", Some(("windows", "x86_64")));
+        let ready =
+            prepare_runtime_storage(&lock, &upgraded, RuntimeSlot::Latest, &records).unwrap();
+        assert_eq!(ready.auth.load().unwrap(), Some(auth));
+        assert_eq!(ready.retained[0].load().unwrap(), Some(runtime));
+        let disk_journal = FileMigrationJournal::new(&journal_path);
+        assert_eq!(
+            disk_journal.load().unwrap().unwrap().phase,
+            MigrationPhase::Complete
+        );
+        return;
+    }
+    drop(lock);
+
+    let reinstalled = tempfile::tempdir().unwrap();
+    let lock = ContainerOwnerLock::try_acquire(reinstalled.path()).unwrap();
+    let restored =
+        prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records).unwrap();
+    if interrupt == MigrationPhase::Verified {
+        assert_eq!(
+            restored.migration,
+            Some(MigrationOutcome::AwaitingBootstrap)
+        );
+        let split = FileSplitTunnelStore::new(reinstalled.path());
+        let source = LegacyMigrationSource::new(records.legacy(), &split);
+        let journal =
+            FileMigrationJournal::new(reinstalled.path().join("common/auth-migration-v1.json"))
+                .with_protected_backup(&backup, records.legacy(), &split);
+        let mut changed_legacy = legacy.clone();
+        changed_legacy.access_token = Some("different-synthetic-access".into());
+        records.legacy.save(&changed_legacy).unwrap();
+        assert!(matches!(
+            acknowledge_migration_bootstrap(&source, &restored.auth, &restored.runtime, &journal),
+            Err(StorageError::RecoveryRequired(
+                "legacy source changed before tombstone"
+            ))
+        ));
+        records.legacy.save(&legacy).unwrap();
+        split.save(&StoredSplitTunnelState::default()).unwrap();
+        assert!(matches!(
+            acknowledge_migration_bootstrap(&source, &restored.auth, &restored.runtime, &journal),
+            Err(StorageError::RecoveryRequired(
+                "legacy source changed before tombstone"
+            ))
+        ));
+        split.delete().unwrap();
+        assert_eq!(
+            acknowledge_migration_bootstrap(&source, &restored.auth, &restored.runtime, &journal)
+                .unwrap(),
+            MigrationOutcome::Complete
+        );
+    } else {
+        assert_eq!(restored.migration, Some(MigrationOutcome::Complete));
+    }
+    assert_eq!(restored.auth.load().unwrap(), Some(auth));
+    assert_eq!(restored.runtime.load().unwrap(), Some(runtime));
+    let reopened =
+        prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records).unwrap();
+    assert_eq!(reopened.migration, None);
+}
+
+#[test]
+fn malformed_windows_backup_does_not_replace_a_valid_inventory() {
+    let root = tempfile::tempdir().unwrap();
+    let records = Records::default();
+    let manifest = manifest_for_platform("0.5.1", Some(("windows", "x86_64")));
+    let lock = ContainerOwnerLock::try_acquire(root.path()).unwrap();
+    prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records).unwrap();
+    let backup = records.record("runtime-inventory-v1");
+    let original = backup.load_record().unwrap().unwrap();
+    let mut invalid: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let namespaces = invalid["payload"]["namespaces"].as_array_mut().unwrap();
+    namespaces.push(namespaces[0].clone());
+    // Keep the envelope checksum intact to exercise namespace validation.
+    let payload = serde_json::to_vec(&invalid["payload"]).unwrap();
+    invalid["checksum"] = format!("{:x}", Sha256::digest(payload)).into();
+    backup
+        .save_record(&serde_json::to_vec(&invalid).unwrap())
+        .unwrap();
+
+    let reinstalled = tempfile::tempdir().unwrap();
+    let reinstall_lock = ContainerOwnerLock::try_acquire(reinstalled.path()).unwrap();
+    assert!(matches!(
+        prepare_runtime_storage(&reinstall_lock, &manifest, RuntimeSlot::Latest, &records),
+        Err(StorageError::RecoveryRequired(_))
+    ));
+    prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records).unwrap();
+    assert_eq!(backup.load_record().unwrap(), Some(original));
+}
+
+#[test]
+fn windows_reopen_after_disk_commit_interruption_preserves_new_retained_namespace() {
+    let root = tempfile::tempdir().unwrap();
+    let records = Records::default();
+    let windows = Some(("windows", "x86_64"));
+    let lock = ContainerOwnerLock::try_acquire(root.path()).unwrap();
+    let older = manifest_for_platform("0.5.0", windows);
+    let prepared = prepare_runtime_storage(&lock, &older, RuntimeSlot::Latest, &records).unwrap();
+    let auth = prepared.auth.load().unwrap();
+    let path = root.path().join("common/runtime-inventory-v1.json");
+    let old_disk = std::fs::read(&path).unwrap();
+    let candidate = manifest_for_platform("0.5.1", windows);
+    prepare_runtime_storage(&lock, &candidate, RuntimeSlot::Latest, &records).unwrap();
+    // Same durable inputs as a crash after the protected write but before
+    // the replacement of the prior on-disk inventory.
+    std::fs::write(&path, old_disk).unwrap();
+    drop(lock);
+
+    let lock = ContainerOwnerLock::try_acquire(root.path()).unwrap();
+    let next = manifest_for_platform("0.5.2", windows);
+    let reopened = prepare_runtime_storage(&lock, &next, RuntimeSlot::Latest, &records).unwrap();
+    assert_eq!(reopened.auth.load().unwrap(), auth);
+    let versions: Vec<_> = reopened
+        .retained
+        .iter()
+        .map(|store| store.paths().runtime_version())
+        .collect();
+    assert_eq!(versions, ["0.5.0", "0.5.1"]);
+}
+
+#[test]
+fn windows_inventory_retries_a_failed_backup_write_without_forgetting_retained_state() {
+    let root = tempfile::tempdir().unwrap();
+    let records = Records::default();
+    let previous = manifest_for_platform("0.5.0", Some(("windows", "x86_64")));
+    let installed = manifest_for_platform("0.5.1", Some(("windows", "x86_64")));
+    let lock = ContainerOwnerLock::try_acquire(root.path()).unwrap();
+    let old = prepare_runtime_storage(&lock, &previous, RuntimeSlot::Latest, &records).unwrap();
+    let mut old_state = old.runtime.load().unwrap().unwrap();
+    old_state.compatibility = Some(StoredCompatibility {
+        update_required: true,
+        observed_at_unix: 1,
+    });
+    old.runtime.save(&old_state).unwrap();
+    let path = root.path().join("common/runtime-inventory-v1.json");
+    let inventory = std::fs::read(&path).unwrap();
+    let backup = records.record("runtime-inventory-v1");
+    let expected_auth = old.auth.load().unwrap();
+    // The new empty runtime is persisted before writing the new protected
+    // inventory. Fail that second write, then reopen normally.
+    records
+        .fail_at
+        .store(records.writes.load(Ordering::SeqCst) + 2, Ordering::SeqCst);
+    assert!(prepare_runtime_storage(&lock, &installed, RuntimeSlot::Latest, &records).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), inventory);
+    assert_eq!(backup.load_record().unwrap(), Some(inventory));
+    drop(lock);
+
+    let lock = ContainerOwnerLock::try_acquire(root.path()).unwrap();
+    let replayed =
+        prepare_runtime_storage(&lock, &installed, RuntimeSlot::Latest, &records).unwrap();
+    assert_eq!(replayed.auth.load().unwrap(), expected_auth);
+    assert_eq!(replayed.retained.len(), 1);
+    assert_eq!(replayed.retained[0].load().unwrap(), Some(old_state));
+    assert_eq!(
+        backup.load_record().unwrap(),
+        Some(std::fs::read(path).unwrap())
+    );
+}
+
+#[test]
+fn windows_reinstall_can_open_latest_after_the_first_stable_inventory_write_fails() {
+    let original = tempfile::tempdir().unwrap();
+    let lock = ContainerOwnerLock::try_acquire(original.path()).unwrap();
+    let records = Records::default();
+    let manifest = manifest_with_stable("0.5.1", Some(("windows", "x86_64")), Some("0.5.0"));
+    let latest = prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records).unwrap();
+    let expected_auth = latest.auth.load().unwrap();
+    records
+        .fail_at
+        .store(records.writes.load(Ordering::SeqCst) + 2, Ordering::SeqCst);
+    assert!(matches!(
+        prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Stable, &records),
+        Err(StorageError::RecoveryRequired(
+            "synthetic interrupted write"
+        ))
+    ));
+    drop(lock);
+
+    let reinstalled = tempfile::tempdir().unwrap();
+    let lock = ContainerOwnerLock::try_acquire(reinstalled.path()).unwrap();
+    let paths = RuntimePaths::new(reinstalled.path(), RuntimeSlot::Stable, "0.5.0").unwrap();
+    let store = ProtectedRuntimeStore::new(records.record(paths.namespace()), paths);
+    let empty = store.load().unwrap().unwrap();
+    let mut unanchored = empty.clone();
+    unanchored.compatibility = Some(StoredCompatibility {
+        update_required: true,
+        observed_at_unix: 1,
+    });
+    store.save(&unanchored).unwrap();
+    assert!(matches!(
+        prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records),
+        Err(StorageError::RecoveryRequired(_))
+    ));
+    assert_eq!(store.load().unwrap(), Some(unanchored));
+    store.save(&empty).unwrap();
+    let latest = prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records).unwrap();
+    assert_eq!(latest.auth.load().unwrap(), expected_auth);
+    assert!(latest.retained.is_empty());
+    let stable = prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Stable, &records).unwrap();
+    assert_eq!(stable.auth.load().unwrap(), expected_auth);
+    assert_eq!(stable.retained[0].paths().slot(), RuntimeSlot::Latest);
+}
+
+#[test]
 fn valid_unanchored_other_runtime_blocks_legacy_initialization_too() {
     let root = tempfile::tempdir().unwrap();
     let lock = ContainerOwnerLock::try_acquire(root.path()).unwrap();
@@ -627,7 +1135,60 @@ fn fresh_storage_child_process() {
             .unwrap(),
     };
     let lock = ContainerOwnerLock::try_acquire(&root).unwrap();
-    prepare_runtime_storage(&lock, &manifest(), RuntimeSlot::Latest, &records).unwrap();
+    let manifest = if std::env::var_os("NELOMAI_SYNTHETIC_FRESH_WINDOWS").is_some() {
+        manifest_for_platform("0.5.0", Some(("windows", "x86_64")))
+    } else {
+        manifest()
+    };
+    prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records).unwrap();
+}
+
+#[test]
+fn windows_upgrade_after_first_commit_recovers_before_or_after_appdata_removal() {
+    // The fourth write commits CredMan, the fifth removes staging after disk commit.
+    for (crash_after, remove_appdata) in [(4, false), (4, true), (5, false), (5, true)] {
+        let original = tempfile::tempdir().unwrap();
+        let directory = original.path().join("synthetic-records");
+        std::fs::create_dir(&directory).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "fresh_storage_child_process"])
+            .env("NELOMAI_SYNTHETIC_FRESH_ROOT", original.path())
+            .env("NELOMAI_SYNTHETIC_FRESH_WINDOWS", "1")
+            .env("NELOMAI_SYNTHETIC_FRESH_CRASH", crash_after.to_string())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(201));
+        let records = ProcessRecords {
+            directory,
+            legacy: Legacy::default(),
+            writes: Arc::default(),
+            crash_after: 0,
+        };
+        let reinstalled = tempfile::tempdir().unwrap();
+        let root = if remove_appdata {
+            reinstalled.path()
+        } else {
+            original.path()
+        };
+        let path = RuntimePaths::new(root, RuntimeSlot::Latest, "0.5.0").unwrap();
+        let staging = ProtectedTransactionStore::new(
+            records.record(&format!("{}:pending-write-v1", path.namespace())),
+            path,
+        );
+        let transaction = staging.load().unwrap().unwrap();
+        let lock = ContainerOwnerLock::try_acquire(root).unwrap();
+        let manifest = manifest_for_platform("0.5.1", Some(("windows", "x86_64")));
+        let restored = prepare_runtime_storage(&lock, &manifest, RuntimeSlot::Latest, &records)
+            .unwrap_or_else(|error| {
+                panic!("crash {crash_after}, removed AppData={remove_appdata}: {error}")
+            });
+        assert_eq!(restored.auth.load().unwrap(), Some(transaction.auth));
+        assert_eq!(
+            restored.retained[0].load().unwrap(),
+            Some(transaction.runtime)
+        );
+        assert!(staging.load().unwrap().is_none());
+    }
 }
 
 #[test]

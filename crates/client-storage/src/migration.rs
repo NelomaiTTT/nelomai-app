@@ -4,8 +4,9 @@
 use crate::{
     atomic_private_write,
     auth::{decode_record, digest, encode_record, valid_digest},
-    AuthStore, AuthStoreV1, LogoutState, ProtectedRecordStore, RuntimePaths, RuntimeStateStore,
-    RuntimeStateV1, SecretStore, SplitTunnelStore, StorageError, StoredAuth,
+    startup::mirror_committed_record,
+    AuthStore, AuthStoreV1, FileSplitTunnelStore, LogoutState, ProtectedRecordStore, RuntimePaths,
+    RuntimeStateStore, RuntimeStateV1, SecretStore, SplitTunnelStore, StorageError, StoredAuth,
     StoredSplitTunnelState, SystemSecretStore,
 };
 use nelomai_contracts::RuntimeIdentity;
@@ -69,32 +70,213 @@ pub struct MigrationRecord {
 pub trait MigrationJournal: Send + Sync {
     fn load(&self) -> Result<Option<MigrationRecord>, StorageError>;
     fn save(&self, record: &MigrationRecord) -> Result<(), StorageError>;
+    fn verifies_legacy_auth_without_split_file(
+        &self,
+        _record: &MigrationRecord,
+        _legacy: &StoredAuth,
+    ) -> Result<bool, StorageError> {
+        Ok(false)
+    }
 }
-pub struct FileMigrationJournal {
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProtectedMigrationBackup {
+    record: MigrationRecord,
+    legacy_auth_sha256: Option<String>,
+}
+
+impl ProtectedMigrationBackup {
+    fn matches_source(&self, record: &MigrationRecord) -> bool {
+        self.record.install_sha256 == record.install_sha256
+            && self.record.legacy_sha256 == record.legacy_sha256
+            && self.record.legacy_split_sha256 == record.legacy_split_sha256
+            && self.record.runtime_namespace == record.runtime_namespace
+    }
+}
+
+struct ProtectedMigrationStore<'a> {
+    record: &'a dyn ProtectedRecordStore,
+    legacy: &'a dyn SecretStore,
+    split: &'a FileSplitTunnelStore,
+}
+
+impl ProtectedMigrationStore<'_> {
+    fn load(&self) -> Result<Option<ProtectedMigrationBackup>, StorageError> {
+        let Some(bytes) = self.record.load_record()? else {
+            return Ok(None);
+        };
+        let backup: ProtectedMigrationBackup = decode_record(&bytes, "migration-backup-v1")
+            .or_else(|_| {
+                Ok::<_, StorageError>(ProtectedMigrationBackup {
+                    record: decode_record(&bytes, "migration-v1")?,
+                    legacy_auth_sha256: None,
+                })
+            })?;
+        validate_record(&backup.record)?;
+        if !FileMigrationJournal::can_back_up(&backup.record)
+            || backup
+                .legacy_auth_sha256
+                .as_deref()
+                .is_some_and(|sha| !valid_digest(sha))
+        {
+            return Err(StorageError::RecoveryRequired(
+                "invalid protected migration backup",
+            ));
+        }
+        Ok(Some(backup))
+    }
+
+    fn save(&self, record: &MigrationRecord, bytes: &[u8]) -> Result<(), StorageError> {
+        if record.phase == MigrationPhase::Complete {
+            return mirror_committed_record(self.record, bytes);
+        }
+        let previous = match self.load() {
+            Ok(previous) => previous,
+            Err(StorageError::RecoveryRequired(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let mut legacy_auth_sha256 = previous
+            .filter(|backup| backup.matches_source(record))
+            .and_then(|backup| backup.legacy_auth_sha256);
+        if legacy_auth_sha256.is_none() {
+            if let Some(legacy) = self.legacy.load()? {
+                let split = self.split.load()?;
+                if digest(&(&legacy, &split))? == record.legacy_sha256 {
+                    legacy_auth_sha256 = Some(digest(&legacy)?);
+                }
+            }
+        }
+        let protected = encode_record(
+            &ProtectedMigrationBackup {
+                record: record.clone(),
+                legacy_auth_sha256,
+            },
+            "migration-backup-v1",
+        )?;
+        mirror_committed_record(self.record, &protected)
+    }
+}
+pub struct FileMigrationJournal<'a> {
     path: PathBuf,
+    protected_backup: Option<ProtectedMigrationStore<'a>>,
 }
-impl FileMigrationJournal {
+impl<'a> FileMigrationJournal<'a> {
+    pub const BACKUP_NAMESPACE: &'static str = "auth-migration-v1";
+
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
             path: path.as_ref().into(),
+            protected_backup: None,
         }
     }
+
+    pub fn with_protected_backup(
+        mut self,
+        backup: &'a dyn ProtectedRecordStore,
+        legacy: &'a dyn SecretStore,
+        split: &'a FileSplitTunnelStore,
+    ) -> Self {
+        self.protected_backup = Some(ProtectedMigrationStore {
+            record: backup,
+            legacy,
+            split,
+        });
+        self
+    }
+
+    pub(crate) fn retain_completed_record(
+        &self,
+        record: &MigrationRecord,
+    ) -> Result<(), StorageError> {
+        let Some(backup) = self.backup_for(record) else {
+            return Ok(());
+        };
+        let bytes = encode_record(record, "migration-v1")?;
+        backup.save(record, &bytes)?;
+        match fs::read(&self.path) {
+            Ok(on_disk) if on_disk == bytes => return Ok(()),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        atomic_private_write(&self.path, &bytes)
+    }
+
+    fn can_back_up(record: &MigrationRecord) -> bool {
+        // Verification establishes provenance for both modern records.
+        matches!(
+            record.phase,
+            MigrationPhase::Verified | MigrationPhase::Tombstoning | MigrationPhase::Complete
+        ) && record.pending_write.is_none()
+    }
+
+    fn backup_for(&self, record: &MigrationRecord) -> Option<&ProtectedMigrationStore<'_>> {
+        self.protected_backup
+            .as_ref()
+            .filter(|_| Self::can_back_up(record))
+    }
 }
-impl MigrationJournal for FileMigrationJournal {
+impl MigrationJournal for FileMigrationJournal<'_> {
     fn load(&self) -> Result<Option<MigrationRecord>, StorageError> {
         match fs::read(&self.path) {
             Ok(bytes) => {
-                let value = decode_record(&bytes, "migration-v1")?;
+                let value: MigrationRecord = decode_record(&bytes, "migration-v1")?;
                 validate_record(&value)?;
+                // The protected copy commits first. Accept a completed
+                // tombstone before checking the selected runtime namespace.
+                if value.phase == MigrationPhase::Tombstoning && value.pending_write.is_none() {
+                    if let Some(backup) = &self.protected_backup {
+                        if let Ok(Some(saved)) = backup.load() {
+                            if saved.record.phase == MigrationPhase::Complete
+                                && saved.matches_source(&value)
+                                && saved.record.baseline_auth_sha256 == value.baseline_auth_sha256
+                                && saved.record.baseline_runtime_sha256
+                                    == value.baseline_runtime_sha256
+                                && saved.record.last_transaction_id == value.last_transaction_id
+                            {
+                                return Ok(Some(saved.record));
+                            }
+                        }
+                    }
+                }
                 Ok(Some(value))
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(backup) = &self.protected_backup else {
+                    return Ok(None);
+                };
+                Ok(backup.load()?.map(|backup| backup.record))
+            }
             Err(error) => Err(error.into()),
         }
     }
     fn save(&self, record: &MigrationRecord) -> Result<(), StorageError> {
         validate_record(record)?;
-        atomic_private_write(&self.path, &encode_record(record, "migration-v1")?)
+        let bytes = encode_record(record, "migration-v1")?;
+        if let Some(backup) = self.backup_for(record) {
+            backup.save(record, &bytes)?;
+        }
+        atomic_private_write(&self.path, &bytes)
+    }
+
+    fn verifies_legacy_auth_without_split_file(
+        &self,
+        record: &MigrationRecord,
+        legacy: &StoredAuth,
+    ) -> Result<bool, StorageError> {
+        let Some(backup) = self.backup_for(record) else {
+            return Ok(false);
+        };
+        match fs::symlink_metadata(backup.split.path()) {
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let legacy_sha256 = digest(legacy)?;
+        Ok(backup.load()?.is_some_and(|saved| {
+            saved.matches_source(record)
+                && saved.legacy_auth_sha256.as_ref() == Some(&legacy_sha256)
+        }))
     }
 }
 fn validate_record(record: &MigrationRecord) -> Result<(), StorageError> {
@@ -381,7 +563,7 @@ pub fn acknowledge_migration_bootstrap(
         && legacy == tombstone
         && (digest(&split)? == record.legacy_split_sha256
             || split == StoredSplitTunnelState::default());
-    if !intact && !partial {
+    if !intact && !partial && !journal.verifies_legacy_auth_without_split_file(&record, &legacy)? {
         return Err(StorageError::RecoveryRequired(
             "legacy source changed before tombstone",
         ));

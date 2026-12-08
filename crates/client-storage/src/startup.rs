@@ -14,6 +14,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const INVENTORY_RECORD: &str = "runtime-inventory-v1";
+
 pub trait ProtectedRecordFactory {
     type Record: ProtectedRecordStore;
     fn record(&self, namespace: &str) -> Self::Record;
@@ -92,12 +94,17 @@ fn inventory_path(root: &Path) -> PathBuf {
 fn read_inventory(root: &Path) -> Result<Option<Inventory>, StorageError> {
     let path = inventory_path(root);
     let bytes = match fs::read(path) {
-        Ok(bytes) if bytes.len() <= 64 * 1024 => bytes,
-        Ok(_) => return recovery(),
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let marker: Inventory = decode_record(&bytes, "runtime-inventory-v1")?;
+    parse_inventory(root, &bytes).map(Some)
+}
+fn parse_inventory(root: &Path, bytes: &[u8]) -> Result<Inventory, StorageError> {
+    if bytes.len() > 64 * 1024 {
+        return recovery();
+    }
+    let marker: Inventory = decode_record(bytes, INVENTORY_RECORD)?;
     #[cfg(target_os = "macos")]
     if let Some(authority) = marker.vault_authority.as_ref() {
         if !marker.committed
@@ -119,13 +126,90 @@ fn read_inventory(root: &Path) -> Result<Option<Inventory>, StorageError> {
     {
         return recovery();
     }
-    Ok(Some(marker))
+    let mut namespaces = BTreeSet::new();
+    for namespace in &marker.namespaces {
+        paths_from_namespace(root, namespace)?;
+        if !namespaces.insert(namespace) {
+            return recovery();
+        }
+    }
+    Ok(marker)
 }
 fn write_inventory(root: &Path, marker: &Inventory) -> Result<(), StorageError> {
-    atomic_private_write(
-        &inventory_path(root),
-        &encode_record(marker, "runtime-inventory-v1")?,
-    )
+    write_inventory_with_backup(root, marker, None)
+}
+fn write_inventory_with_backup(
+    root: &Path,
+    marker: &Inventory,
+    backup: Option<&dyn ProtectedRecordStore>,
+) -> Result<(), StorageError> {
+    let bytes = encode_record(marker, INVENTORY_RECORD)?;
+    if let Some(backup) = backup {
+        mirror_committed_record(backup, &bytes)?;
+    }
+    atomic_private_write(&inventory_path(root), &bytes)
+}
+
+pub(crate) fn mirror_committed_record(
+    backup: &dyn ProtectedRecordStore,
+    bytes: &[u8],
+) -> Result<(), StorageError> {
+    match backup.load_record() {
+        Ok(existing) if existing.as_deref() == Some(bytes) => return Ok(()),
+        Ok(_) => {}
+        Err(StorageError::RecoveryRequired(_)) => {
+            // Repair the redundant copy from validated data. If the backend
+            // is unavailable, the authoritative file remains usable.
+            let _ = backup.repair_backup_record(bytes);
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    }
+    backup.save_record(bytes)?;
+    if backup.load_record()?.as_deref() != Some(bytes) {
+        return recovery();
+    }
+    Ok(())
+}
+
+fn read_windows_inventory(
+    root: &Path,
+    disk: Option<Inventory>,
+    backup: &dyn ProtectedRecordStore,
+) -> Result<Option<Inventory>, StorageError> {
+    let protected = backup.load_record().and_then(|bytes| {
+        bytes
+            .map(|bytes| {
+                let marker = parse_inventory(root, &bytes)?;
+                if !marker.committed {
+                    return recovery();
+                }
+                Ok(marker)
+            })
+            .transpose()
+    });
+    let Some(disk) = disk else {
+        return protected;
+    };
+    // The backup is published before its file. It can prove the initial
+    // commit or extend a committed inventory for the same installation.
+    if let Ok(Some(protected)) = protected {
+        if disk.install_sha256 == protected.install_sha256
+            && disk.fresh_transaction_id == protected.fresh_transaction_id
+            && if disk.committed {
+                protected.namespaces.len() > disk.namespaces.len()
+                    && disk
+                        .namespaces
+                        .iter()
+                        .all(|namespace| protected.namespaces.contains(namespace))
+            } else {
+                protected.namespaces == disk.namespaces
+            }
+        {
+            return Ok(Some(protected));
+        }
+    }
+    Ok(Some(disk))
 }
 fn paths_from_namespace(root: &Path, namespace: &str) -> Result<RuntimePaths, StorageError> {
     let parts: Vec<_> = namespace.split('/').collect();
@@ -166,9 +250,37 @@ pub fn prepare_runtime_storage<F: ProtectedRecordFactory>(
         records.record(selected_paths.namespace()),
         selected_paths.clone(),
     );
+    let windows = manifest.latest().platform == "windows";
+    let split = FileSplitTunnelStore::new(root);
+    let migration_backup = windows.then(|| records.record(FileMigrationJournal::BACKUP_NAMESPACE));
     let journal = FileMigrationJournal::new(root.join("common/auth-migration-v1.json"));
+    let journal = match &migration_backup {
+        Some(backup) => journal.with_protected_backup(backup, records.legacy(), &split),
+        None => journal,
+    };
     let migration_record = journal.load()?;
-    let marker = read_inventory(root)?;
+    let protected_inventory = windows.then(|| records.record(INVENTORY_RECORD));
+    let backup = protected_inventory
+        .as_ref()
+        .map(|record| record as &dyn ProtectedRecordStore);
+    // Windows Credential Manager can outlive the app-data directory. Keep a
+    // copy of the exact inventory in that same store, including old runtimes
+    // no longer named by the installed release. Parse the disk copy first so
+    // invalid disk data never silently falls back.
+    let marker = match (read_inventory(root)?, backup) {
+        (disk, Some(backup)) => read_windows_inventory(root, disk, backup)?,
+        (marker, _) => marker,
+    };
+    if windows
+        && marker
+            .as_ref()
+            .zip(migration_record.as_ref())
+            .is_some_and(|(inventory, migration)| {
+                inventory.install_sha256 != migration.install_sha256
+            })
+    {
+        return recovery();
+    }
     #[cfg(target_os = "macos")]
     let vault_active = {
         let active = marker
@@ -201,14 +313,7 @@ pub fn prepare_runtime_storage<F: ProtectedRecordFactory>(
         );
     }
     if let Some(marker) = &marker {
-        for namespace in &marker.namespaces {
-            paths_from_namespace(root, namespace)?;
-            if !known.insert(namespace.clone())
-                && marker.namespaces.iter().filter(|v| *v == namespace).count() != 1
-            {
-                return recovery();
-            }
-        }
+        known.extend(marker.namespaces.iter().cloned());
     }
     if let Some(record) = &migration_record {
         paths_from_namespace(root, &record.runtime_namespace)?;
@@ -269,7 +374,24 @@ pub fn prepare_runtime_storage<F: ProtectedRecordFactory>(
         {
             return recovery();
         }
-        if loaded.is_some() {
+        // A crash before publishing a new Windows inventory can leave the
+        // exact empty bootstrap record for the other installed slot. It has
+        // no work or authority, and can be verified again when selected.
+        let unfinished_other_slot = windows
+            && namespace != selected_paths.namespace()
+            && loaded
+                .as_ref()
+                .is_some_and(|state| state == &RuntimeStateV1::empty(&paths, true))
+            && marker
+                .as_ref()
+                .is_some_and(|marker| marker.committed && !marker.namespaces.contains(namespace))
+            && active_runtime.is_none_or(|identity| {
+                identity.slot != paths.slot() || identity.runtime_version != paths.runtime_version()
+            })
+            && manifest
+                .identity(paths.slot(), None)
+                .is_ok_and(|identity| identity.runtime_version == paths.runtime_version());
+        if loaded.is_some() && !unfinished_other_slot {
             occupied.push(namespace.clone());
         }
         signed_out_inventory = signed_out_inventory
@@ -300,7 +422,6 @@ pub fn prepare_runtime_storage<F: ProtectedRecordFactory>(
             pending.push((namespace.clone(), value));
         }
     }
-    let split = FileSplitTunnelStore::new(root);
     let split_exists = match fs::symlink_metadata(split.path()) {
         Ok(_) => true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -372,7 +493,7 @@ pub fn prepare_runtime_storage<F: ProtectedRecordFactory>(
         }) {
             return recovery();
         }
-        write_inventory(
+        write_inventory_with_backup(
             root,
             &Inventory {
                 schema_version: 1,
@@ -383,6 +504,7 @@ pub fn prepare_runtime_storage<F: ProtectedRecordFactory>(
                 #[cfg(target_os = "macos")]
                 vault_authority: None,
             },
+            backup,
         )?;
         return Ok(PreparedRuntimeStorage {
             auth,
@@ -418,27 +540,39 @@ pub fn prepare_runtime_storage<F: ProtectedRecordFactory>(
             }) {
                 return recovery();
             }
-            if current_runtime.is_none() {
-                if marker
+            if current_runtime.is_none()
+                && (marker
                     .namespaces
                     .iter()
                     .any(|namespace| namespace == selected_paths.namespace())
-                    || occupied.is_empty()
-                    || !pending.is_empty()
-                {
-                    return recovery();
-                }
-                runtime.save(&expected_new_runtime)?;
+                    || occupied.is_empty())
+            {
+                return recovery();
             }
             if !pending.is_empty() {
-                if pending.len() != 1
-                    || pending[0].0 != selected_paths.namespace()
-                    || Some(&pending[0].1.transaction_id) != marker.fresh_transaction_id.as_ref()
+                let [(namespace, transaction)] = pending.as_slice() else {
+                    return recovery();
+                };
+                let paths = paths_from_namespace(root, namespace)?;
+                if (!windows && namespace != selected_paths.namespace())
+                    || Some(&transaction.transaction_id) != marker.fresh_transaction_id.as_ref()
+                    || !marker.namespaces.contains(namespace)
+                    || !occupied.contains(namespace)
+                    || transaction.runtime.slot != paths.slot()
+                    || transaction.runtime.runtime_version != paths.runtime_version()
+                    || digest(&transaction.auth.install_secret)? != marker.install_sha256
                 {
                     return recovery();
                 }
                 // A committed staging residue must never rewind newer broker data.
-                staging.clear()?;
+                ProtectedTransactionStore::new(
+                    records.record(&format!("{namespace}:pending-write-v1")),
+                    paths,
+                )
+                .clear()?;
+            }
+            if current_runtime.is_none() {
+                runtime.save(&expected_new_runtime)?;
             }
             // Version changes select Latest, whose namespace can already exist.
             // Protect an empty desktop record before committing the selection,
@@ -471,7 +605,10 @@ pub fn prepare_runtime_storage<F: ProtectedRecordFactory>(
                 }
                 next
             };
-            write_inventory(root, &next)?;
+            if let Some(migration) = &migration_record {
+                journal.retain_completed_record(migration)?;
+            }
+            write_inventory_with_backup(root, &next, backup)?;
             return Ok(PreparedRuntimeStorage {
                 auth,
                 runtime,
@@ -493,6 +630,9 @@ pub fn prepare_runtime_storage<F: ProtectedRecordFactory>(
                         .all(|namespace| occupied.contains(namespace)),
             });
         }
+    }
+    if migration_record.is_some() {
+        return recovery();
     }
     let absent = digest(&Option::<()>::None)?;
     let transaction = if pending.is_empty() {
@@ -575,7 +715,7 @@ pub fn prepare_runtime_storage<F: ProtectedRecordFactory>(
         return recovery();
     }
     marker.committed = true;
-    write_inventory(root, &marker)?;
+    write_inventory_with_backup(root, &marker, backup)?;
     staging.clear()?;
     Ok(PreparedRuntimeStorage {
         auth,

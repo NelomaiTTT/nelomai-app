@@ -173,10 +173,16 @@ export function buildApplicationRows(
       );
     })
     .sort((first, second) => {
-      const systemOrder = Number(first.system) - Number(second.system);
-      if (systemOrder !== 0) return systemOrder;
-      const statusOrder = rowPriority(first) - rowPriority(second);
-      if (statusOrder !== 0) return statusOrder;
+      const firstUserSelected = first.selected && !first.mandatory;
+      const secondUserSelected = second.selected && !second.mandatory;
+      if (firstUserSelected !== secondUserSelected) return firstUserSelected ? -1 : 1;
+
+      if (!firstUserSelected) {
+        const systemOrder = Number(first.system) - Number(second.system);
+        if (systemOrder !== 0) return systemOrder;
+        const statusOrder = unselectedRowPriority(first) - unselectedRowPriority(second);
+        if (statusOrder !== 0) return statusOrder;
+      }
       return (
         first.displayName.localeCompare(second.displayName, "ru", {
           sensitivity: "base",
@@ -240,11 +246,9 @@ export function settingsUpdate(
   };
 }
 
-function rowPriority(row: SplitTunnelApplicationRow): number {
+function unselectedRowPriority(row: SplitTunnelApplicationRow): number {
   if (row.mandatory) return 0;
-  if (row.selected) return 1;
-  if (row.suggested) return 2;
-  return 3;
+  return row.suggested ? 1 : 2;
 }
 
 function normalizeSearch(value: string): string {

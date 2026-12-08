@@ -71,6 +71,52 @@ describe("SplitTunnelSettings", () => {
     expect(body).toContain("Browser");
   });
 
+  it.each(["exclude_selected", "include_selected"] as const)(
+    "renders user-selected applications first in %s, including visible system selections",
+    (mode) => {
+      const { body } = render(SplitTunnelSettings, {
+        props: {
+          state: {
+            ...state(35),
+            mode,
+            mandatoryExcludedPackages: ["com.example.mandatory"],
+            selectedPackages: ["com.example.user", "com.example.system"],
+          },
+          applications: [
+            { packageId: "com.example.other", displayName: "Альфа", system: false },
+            { packageId: "com.example.user", displayName: "Яндекс", system: false },
+            { packageId: "com.example.mandatory", displayName: "Брокер", system: false },
+            { packageId: "com.example.system", displayName: "Ёлка", system: true },
+            { packageId: "com.example.hidden", displayName: "Система", system: true },
+          ],
+          busy: false,
+          onclose: () => {},
+          onsave: async () => true,
+          onrefresh: async () => {},
+        },
+      });
+
+      const renderedRows = body.matchAll(
+        /<label[^>]*class="[^"]*\bapplication-row\b[^"]*"[^>]*>([\s\S]*?)<\/label>/g,
+      );
+      const rows = Array.from(renderedRows, ([, row]) => {
+        const checkbox = row.match(/<input\b[^>]*>/)?.[0] ?? "";
+        return {
+          packageId: row.match(/<small\b[^>]*>([^<]+)<\/small>/)?.[1],
+          selected: /\bchecked\b/.test(checkbox),
+          locked: /\bdisabled\b/.test(checkbox),
+        };
+      });
+
+      expect(rows).toEqual([
+        { packageId: "com.example.system", selected: true, locked: false },
+        { packageId: "com.example.user", selected: true, locked: false },
+        { packageId: "com.example.mandatory", selected: mode === "exclude_selected", locked: true },
+        { packageId: "com.example.other", selected: false, locked: false },
+      ]);
+    },
+  );
+
   it("shows local-device choice independently of the policy value", () => {
     const { body } = render(SplitTunnelSettings, {
       props: {

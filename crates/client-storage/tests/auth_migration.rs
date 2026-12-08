@@ -68,7 +68,7 @@ fn split_state() -> StoredSplitTunnelState {
     }
 }
 struct CrashJournal {
-    inner: FileMigrationJournal,
+    inner: FileMigrationJournal<'static>,
     crash: Mutex<Option<MigrationPhase>>,
 }
 impl MigrationJournal for CrashJournal {

@@ -26,6 +26,9 @@ use nelomai_client_tunnel::{StallRebindGuard, WakeDispatchGuard, WAKE_DISPATCH_D
 use nelomai_unix_service::{Request, Response as NativeEngineResponse, ServiceTransport};
 #[cfg(windows)]
 use nelomai_windows_service::{Request, Response as NativeEngineResponse, ServiceTransport};
+#[cfg(windows)]
+#[path = "windows_restart.rs"]
+mod windows_restart;
 use std::{
     collections::VecDeque,
     io,
@@ -871,7 +874,18 @@ impl CommonState {
                 self.finishing.store(false, Ordering::Release);
             }
             #[cfg(windows)]
-            app.restart();
+            match windows_restart::spawn_after_exit() {
+                Ok(()) => app.exit(0),
+                Err(error) => {
+                    startup::error("common.restart_handoff", &error);
+                    self.finishing.store(false, Ordering::Release);
+                    let _ = show_startup_failure(
+                        &app,
+                        "common.restart_handoff",
+                        Some("restart_spawn_failed"),
+                    );
+                }
+            }
         } else {
             app.exit(0);
         }
@@ -1033,6 +1047,17 @@ pub fn run() {
             Some(reason)
         }
     };
+    #[cfg(windows)]
+    let pre_auth_reason = pre_auth_reason.or_else(|| {
+        // The predecessor owns both the single-instance endpoint and the
+        // protected storage lock until exit. Wait before either is opened.
+        windows_restart::wait_for_restart_owner()
+            .err()
+            .map(|error| {
+                startup::error("common.restart_handoff", &error);
+                "restart_owner_wait_failed"
+            })
+    });
     let diagnostics_only = pre_auth_reason.is_some();
     let builder = tauri::Builder::default();
     let builder = if diagnostics_only {

@@ -173,6 +173,10 @@ impl<F: ProtectedRecordFactory + Send> MigrationCompletion for HostMigration<F> 
             ProtectedRuntimeStore::new(records.record(self.paths.namespace()), self.paths.clone());
         let split = FileSplitTunnelStore::new(&self.root);
         let journal = FileMigrationJournal::new(self.root.join("common/auth-migration-v1.json"));
+        #[cfg(windows)]
+        let backup = records.record(FileMigrationJournal::BACKUP_NAMESPACE);
+        #[cfg(windows)]
+        let journal = journal.with_protected_backup(&backup, records.legacy(), &split);
         acknowledge_migration_bootstrap(
             &LegacyMigrationSource::new(records.legacy(), &split),
             &auth,

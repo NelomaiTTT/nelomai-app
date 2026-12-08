@@ -223,6 +223,11 @@ pub trait ProtectedRecordStore: Send + Sync {
     fn load_record(&self) -> Result<Option<Vec<u8>>, StorageError>;
     fn save_record(&self, bytes: &[u8]) -> Result<(), StorageError>;
     fn delete_record(&self) -> Result<(), StorageError>;
+
+    /// Replace a redundant copy using an independently validated original.
+    fn repair_backup_record(&self, bytes: &[u8]) -> Result<(), StorageError> {
+        self.save_record(bytes)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -496,6 +501,11 @@ impl ProtectedRecordStore for SystemSecretStore {
             Err(NativeStoreError::Unavailable) => self.fallback()?.save_record(bytes),
             Err(NativeStoreError::Fatal(error)) => Err(error),
         }
+    }
+
+    #[cfg(windows)]
+    fn repair_backup_record(&self, bytes: &[u8]) -> Result<(), StorageError> {
+        windows_records::repair_backup(&windows_records::WindowsEntries, &self.account, bytes)
     }
 
     fn delete_record(&self) -> Result<(), StorageError> {

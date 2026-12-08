@@ -140,8 +140,8 @@ describe("split-tunnel application model", () => {
         (row) => row.packageId,
       ),
     ).toEqual([
-      "com.example.mandatory",
       "com.example.selected",
+      "com.example.mandatory",
       "com.example.suggested",
       "com.example.system",
     ]);
@@ -157,6 +157,26 @@ describe("split-tunnel application model", () => {
       }),
     ]);
   });
+
+  it.each(["exclude_selected", "include_selected"] as const)(
+    "keeps a selected system application first among search matches in %s",
+    (mode) => {
+      const searchState = { ...state, mode, selectedPackages: ["com.example.system"] };
+      const rows = buildApplicationRows(searchState, applications, "COM.EXAMPLE", false);
+
+      expect(rows[0]).toMatchObject({
+        packageId: "com.example.system",
+        selected: true,
+        locked: false,
+      });
+      expect(rows.some((row) => row.packageId === "com.example.suggested")).toBe(true);
+      expect(
+        buildApplicationRows(searchState, applications, "Карты", false).map(
+          (row) => row.packageId,
+        ),
+      ).toEqual(["com.example.suggested"]);
+    },
+  );
 
   it("blocks include-only only when no available application is selected", () => {
     expect(
