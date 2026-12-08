@@ -3,4 +3,6 @@
 mod android;
 pub mod native_reply;
 #[cfg(any(target_os = "android", test))]
+mod owner_bootstrap;
+#[cfg(any(target_os = "android", test))]
 mod owner_lifecycle;

@@ -76,4 +76,18 @@ class PanelDnsTest {
             assertTrue(outcome.get(1, TimeUnit.SECONDS))
         } finally { release.countDown(); caller.join(1000) }
     }
+
+    @Test fun shortOwnerBudgetEndsTheWaitForSystemDnsEarly() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val dns = PanelDns { entered.countDown(); release.await(); emptyList() }
+        try {
+            val started = System.nanoTime()
+            assertThrows(UnknownHostException::class.java) {
+                dns.lookup("nelomai.top", TimeUnit.MILLISECONDS.toNanos(150))
+            }
+            assertTrue("DNS wait exceeded owner budget", System.nanoTime() - started < TimeUnit.MILLISECONDS.toNanos(600))
+            assertTrue(entered.await(1, TimeUnit.SECONDS))
+        } finally { release.countDown() }
+    }
 }

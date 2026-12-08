@@ -3924,7 +3924,13 @@ pub async fn app_start(
                     let current_bootstrap = if current_intent.lease_phase.is_some() {
                         None
                     } else {
-                        let bootstrap = rust_application.bootstrap(now).await.map_err(|error| {
+                        let bootstrap = async {
+                            // Android can leave pooled sockets established on a retired network.
+                            rust_application.reset_transport()?;
+                            rust_application.bootstrap(now).await
+                        }
+                        .await
+                        .map_err(|error| {
                             let error = CommandError::from(error);
                             record_start_preflight_failure(&start_diagnostics, "bootstrap", &error);
                             error
@@ -3942,14 +3948,19 @@ pub async fn app_start(
                         // Provision its background authority before either Start route can
                         // allocate a lease; an existing durable operation keeps its scope.
                         ANDROID_UI_START_STOP_COORDINATOR
-                            .run_start_side_effect(
-                                android_start_ticket,
+                            .run_start_side_effect(android_start_ticket, async {
                                 provision_android_background_serialized(
                                     &service_app,
                                     &rust_application,
                                     bootstrap,
-                                ),
-                            )
+                                )
+                                .await?;
+                                // Provision may have recovered over Wi-Fi while this
+                                // runtime's bootstrap socket is still tied to cellular.
+                                rust_application
+                                    .reset_transport()
+                                    .map_err(CommandError::from)
+                            })
                             .await
                             .map_err(|error| {
                                 record_start_preflight_failure(

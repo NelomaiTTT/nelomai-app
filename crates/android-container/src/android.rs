@@ -1,3 +1,4 @@
+use crate::owner_bootstrap::classify_owner_bootstrap_error;
 use crate::owner_lifecycle::{OwnerEntry, OwnerLease};
 use base64::Engine;
 use jni::{
@@ -21,7 +22,11 @@ use std::{
         atomic::{AtomicI64, Ordering},
         Arc, Mutex, OnceLock,
     },
+    time::Duration,
 };
+
+const OWNER_BOOTSTRAP_HEDGE_DELAY: Duration = Duration::from_millis(2_500);
+const OWNER_BOOTSTRAP_REPLY_MARGIN: Duration = Duration::from_millis(250);
 
 struct Host {
     owner: CommonHost,
@@ -400,13 +405,31 @@ impl PrivateBackgroundDispatcher for Native {
         let capability = if matches!(action, BackgroundAction::Provision) {
             // Owner-owned authenticated observation; the child cannot supply a
             // stale capability or another device's bootstrap to the native owner.
-            let api = ClientApi::new("https://nelomai.ru")
-                .and_then(|api| api.with_access_snapshot(&request.access))
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| NativeAuthFailure::NotIssued)?
+                .as_millis()
+                .try_into()
                 .map_err(|_| NativeAuthFailure::NotIssued)?;
-            let bootstrap = api
-                .bootstrap(request.access.access_token())
-                .await
-                .map_err(|_| NativeAuthFailure::NotIssued)?;
+            let remaining =
+                Duration::from_millis(request.expires_at_unix_ms.saturating_sub(now_ms))
+                    .min(Duration::from_secs(10));
+            let deadline = tokio::time::Instant::now()
+                + remaining.saturating_sub(OWNER_BOOTSTRAP_REPLY_MARGIN);
+            let bootstrap = crate::owner_bootstrap::owner_bootstrap_until(
+                deadline,
+                OWNER_BOOTSTRAP_HEDGE_DELAY,
+                || async {
+                    // Cloning a ClientApi would reuse its connection pool.
+                    let api = ClientApi::new("https://nelomai.ru")
+                        .and_then(|api| api.with_access_snapshot(&request.access))
+                        .map_err(|_| NativeAuthFailure::NotIssued)?;
+                    api.bootstrap(request.access.access_token())
+                        .await
+                        .map_err(classify_owner_bootstrap_error)
+                },
+            )
+            .await?;
             if Some(bootstrap.device.id.as_str()) != request.ticket.device_id.as_deref() {
                 return Err(NativeAuthFailure::NotIssued);
             }

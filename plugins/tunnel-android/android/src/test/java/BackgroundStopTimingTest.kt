@@ -147,7 +147,7 @@ class BackgroundStopTimingTest {
             override fun callStart(call: Call) { cancellation.complete(Unit) }
         }).build()
         expectCode("tunnel_start_cancelled") {
-            BackgroundHttpApiTransport(cancellation, client::newCall)
+            BackgroundHttpApiTransport(cancellation, newCall = client::newCall)
                 .execute(credential, "POST", "background/connections/start", payload)
         }
         assertEquals(0, dnsCalls.get())
@@ -160,7 +160,7 @@ class BackgroundStopTimingTest {
             response(chain.request())
         }.build()
         expectCode("tunnel_start_cancelled") {
-            BackgroundHttpApiTransport(cancellation, client::newCall)
+            BackgroundHttpApiTransport(cancellation, newCall = client::newCall)
                 .execute(credential, "POST", "background/connections/start", payload)
         }
     }

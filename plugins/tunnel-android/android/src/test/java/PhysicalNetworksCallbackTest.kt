@@ -29,6 +29,44 @@ import org.robolectric.util.ReflectionHelpers.ClassParameter.from
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], manifest = Config.NONE)
 class PhysicalNetworksCallbackTest {
+    @Test fun physicalAddressObserverSeesLossOfAnUnvalidatedNetworkWithoutARouteChange() {
+        val context = RuntimeEnvironment.getApplication()
+        val connectivity = shadowOf(context.getSystemService(ConnectivityManager::class.java))
+        connectivity.clearAllNetworks()
+        fun addNetwork(id: Int, transport: Int, type: Int, address: String, validated: Boolean): android.net.Network {
+            val network = ShadowNetwork.newInstance(id)
+            connectivity.addNetwork(network, ShadowNetworkInfo.newInstance(
+                NetworkInfo.DetailedState.CONNECTED, type, 0, true, true))
+            val caps = NetworkCapabilities()
+            shadowOf(caps).addTransportType(transport)
+            shadowOf(caps).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            if (validated) shadowOf(caps).addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            connectivity.setNetworkCapabilities(network, caps)
+            val link = LinkProperties()
+            val linkAddress = ReflectionHelpers.callConstructor(LinkAddress::class.java, from(String::class.java, "$address/24"))
+            ReflectionHelpers.callInstanceMethod<Boolean>(link, "addLinkAddress", from(LinkAddress::class.java, linkAddress))
+            connectivity.setLinkProperties(network, link)
+            return network
+        }
+        val cell = addNetwork(253, NetworkCapabilities.TRANSPORT_CELLULAR, ConnectivityManager.TYPE_MOBILE, "10.0.2.15", false)
+        val wifi = addNetwork(254, NetworkCapabilities.TRANSPORT_WIFI, ConnectivityManager.TYPE_WIFI, "10.0.2.16", true)
+        val monitor = PhysicalNetworks(context, observePhysicalAddresses = true)
+        val baseline = monitor.snapshotState()
+        assertEquals(listOf(wifi), baseline.networks)
+        assertEquals(setOf(InetAddress.getByName("10.0.2.15"), InetAddress.getByName("10.0.2.16")), baseline.localAddresses)
+        val updates = mutableListOf<PhysicalNetworkState>()
+        try {
+            monitor.start(baseline) { updates += it }
+            connectivity.removeNetwork(cell)
+            connectivity.networkCallbacks.single().onLost(cell)
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(301))
+            assertEquals(baseline.fingerprint, updates.single().fingerprint)
+            assertEquals(setOf(InetAddress.getByName("10.0.2.16")), updates.single().localAddresses)
+        } finally {
+            monitor.stop()
+        }
+    }
+
     @Test fun initialSnapshotDoesNotRebindHealthyPrimaryButRealChangesStillDo() {
         val context = RuntimeEnvironment.getApplication()
         val shadow = shadowOf(context.getSystemService(ConnectivityManager::class.java))

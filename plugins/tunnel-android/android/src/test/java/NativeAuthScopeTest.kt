@@ -6,6 +6,62 @@ import org.junit.Test
 import okhttp3.ResponseBody.Companion.toResponseBody
 
 class NativeAuthScopeTest {
+    @Test fun readFailureKeepsCredentialAndMutationFailureReplaysPending() {
+        val store = BackgroundCredentialStore(MemoryBackend())
+        val owner = operation()
+        var current = store.beginOwnerOperation(0, owner, false).value()
+        val capability = BackgroundCapabilitySnapshot(1, true, 9999999999)
+        current = store.configure(current.revision, BackgroundCredentialProvision(owner.scope.deviceId,
+            "https://synthetic.invalid", "existing-token", 9999999999, "install", 1, capability)).value()
+        val request = BackgroundUiProvisionRequest(current.revision, owner.scope.deviceId,
+            "https://synthetic.invalid", "bearer", "install", 1, capability.copy(revision = 2), owner.scope)
+        val begun = store.beginProvisionOperation(request, owner).value()
+        val scoped = request.copy(expectedRevision = begun.revision)
+        val credential = requireNotNull(begun.active)
+        val operations = BackgroundOperationClient(object : BackgroundApiTransport {
+            override fun execute(credential: BackgroundCredential, method: String, endpoint: String,
+                payload: JSONObject?, authorization: BackgroundAuthorization): JSONObject {
+                assertEquals("GET", method)
+                assertEquals("background/capabilities", endpoint)
+                throw BackgroundConnectionException("background_transport_unavailable")
+            }
+        })
+        val failure = runCatching {
+            store.withOwnerOperation(owner) {
+                provisionOwnedBackgroundCredential(store, scoped, "rotate", 100,
+                    provision = { error("transport failure must not trigger token provisioning") },
+                    rotate = { operations.capabilities(credential) },
+                    legacy = { error("transport failure must not trigger legacy token issuance") })
+            }
+        }.exceptionOrNull()
+        assertEquals("background_transport_unavailable", (failure as BackgroundConnectionException).code)
+        assertEquals(begun, store.read().value())
+
+        val staged = BackgroundPendingToken("staged-token", 3000, 2, "prepare-id", "activation-id", 1)
+        val saved = store.withOwnerOperation(owner) {
+            provisionOwnedBackgroundCredential(store, scoped, "rotate", 100,
+                provision = { fallback ->
+                    provisionBackgroundCredential(store, fallback, 100,
+                        operationIds = { error("must keep the durable operation IDs") },
+                        prepare = { _, _, _, _ -> error("must not prepare another token") },
+                        activate = { stagedCredential, pending, _ ->
+                            assertEquals(staged.token, stagedCredential.token)
+                            assertEquals(staged.activationOperationId, pending.activationOperationId)
+                            BackgroundActivationResult(pending.tokenGeneration, 2000)
+                        })
+                },
+                rotate = {
+                    prepareBackgroundTokenDurably(store, begun, credential, "install", 100,
+                        operationIds = { staged.prepareOperationId to staged.activationOperationId },
+                        prepare = { _, _, _, _ -> staged })
+                    throw BackgroundConnectionException("background_transport_unavailable")
+                },
+                legacy = { error("retry must activate the pending token") })
+        }
+        assertEquals(staged.token, saved.active?.token)
+        assertNull(saved.pending)
+    }
+
     @Test fun noopProvisionStillAppliesConservativeDotWithdrawalWithoutIssuingToken() {
         val store = BackgroundCredentialStore(MemoryBackend())
         val owner = operation()

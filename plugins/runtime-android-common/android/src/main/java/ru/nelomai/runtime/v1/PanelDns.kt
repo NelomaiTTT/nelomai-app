@@ -17,15 +17,19 @@ object PanelDirectIpRoute
 class PanelDns(private val systemLookup: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() }) {
     private val inFlight = ConcurrentHashMap<String, FutureTask<List<InetAddress>>>()
 
-    fun lookup(hostname: String): List<InetAddress> {
+    fun lookup(hostname: String): List<InetAddress> = lookup(hostname, TimeUnit.SECONDS.toNanos(1))
+
+    fun lookup(hostname: String, remainingNanos: Long): List<InetAddress> {
         val key = hostname.lowercase(Locale.ROOT)
         if (!isPanelHost(key)) return systemLookup(hostname)
+        val timeout = minOf(remainingNanos, TimeUnit.SECONDS.toNanos(1))
+        if (timeout <= 0) throw UnknownHostException("Panel DNS deadline")
         val candidate = object : FutureTask<List<InetAddress>>(Callable { systemLookup(hostname) }) {
             override fun done() { inFlight.remove(key, this) }
         }
         val task = inFlight.putIfAbsent(key, candidate) ?: candidate.also { workers.execute(it) }
         try {
-            return task.get(1, TimeUnit.SECONDS).takeIf { it.isNotEmpty() }
+            return task.get(timeout, TimeUnit.NANOSECONDS).takeIf { it.isNotEmpty() }
                 ?: throw UnknownHostException("Empty panel DNS answer")
         } catch (error: TimeoutException) {
             // OS resolution may ignore interrupts. Keep this one job shared until it finishes.

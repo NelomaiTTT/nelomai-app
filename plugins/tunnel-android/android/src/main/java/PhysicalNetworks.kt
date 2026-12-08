@@ -38,11 +38,12 @@ internal data class PhysicalNetworkState(
     val validated: Boolean,
     val fingerprint: String,
     val captivePortal: Boolean = false,
+    val localAddresses: Set<InetAddress> = emptySet(),
 ) {
     val available: Boolean get() = networks.isNotEmpty()
 }
 
-internal class PhysicalNetworks(context: Context) {
+internal class PhysicalNetworks(context: Context, private val observePhysicalAddresses: Boolean = false) {
     private val connectivityManager =
         context.applicationContext.getSystemService(ConnectivityManager::class.java)
     private val handler = Handler(Looper.getMainLooper())
@@ -50,15 +51,16 @@ internal class PhysicalNetworks(context: Context) {
 
     private var callback: ConnectivityManager.NetworkCallback? = null
     private var listener: ((PhysicalNetworkState) -> Unit)? = null
-    private var deliveredFingerprint: String? = null
+    private var deliveredState: Pair<String, Set<InetAddress>>? = null
     private val refresh = Runnable {
         val (currentCallback, currentListener) = synchronized(lock) { callback to listener }
         runCatching(::snapshotState)
             .onSuccess { state ->
+                val fingerprint = state.fingerprint to state.localAddresses
                 val deliver = synchronized(lock) {
                     currentListener != null && callback === currentCallback &&
                         listener === currentListener &&
-                        deliveredFingerprint != state.fingerprint
+                        deliveredState != fingerprint
                 }
                 if (deliver) {
                     // The VPN owner can stop this monitor while holding its own
@@ -66,7 +68,7 @@ internal class PhysicalNetworks(context: Context) {
                     currentListener?.invoke(state)
                     synchronized(lock) {
                         if (callback === currentCallback && listener === currentListener) {
-                            deliveredFingerprint = state.fingerprint
+                            deliveredState = fingerprint
                         }
                     }
                 }
@@ -114,6 +116,9 @@ internal class PhysicalNetworks(context: Context) {
             fingerprint = stateFingerprint(networkIds, routes, validated) + ":portal=" +
                 eligible.any { it.second.captivePortal },
             captivePortal = eligible.any { it.second.wifi && it.second.captivePortal },
+            localAddresses = if (observePhysicalAddresses) {
+                physical.flatMap { it.second.addresses }.map { it.address }.toSet()
+            } else emptySet(),
         )
     }
 
@@ -128,7 +133,7 @@ internal class PhysicalNetworks(context: Context) {
             this.listener = listener
             // The owner has already applied this exact snapshot. A changed
             // snapshot (including one racing registration) still gets delivered.
-            deliveredFingerprint = initialState?.fingerprint
+            deliveredState = initialState?.let { it.fingerprint to it.localAddresses }
             val networkCallback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     TunnelLog.info("network.available", mapOf("network" to network.toString()))
@@ -173,7 +178,7 @@ internal class PhysicalNetworks(context: Context) {
             val value = callback
             callback = null
             listener = null
-            deliveredFingerprint = null
+            deliveredState = null
             value
         }
         handler.removeCallbacks(refresh)

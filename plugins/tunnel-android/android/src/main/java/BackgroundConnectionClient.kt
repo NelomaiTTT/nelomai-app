@@ -2,10 +2,17 @@ package ru.nelomai.tunnel
 
 import java.util.concurrent.CompletableFuture
 import android.content.Context
+import java.io.EOFException
+import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.URI
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.Proxy
+import java.net.ProtocolException
+import java.net.Socket
+import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.concurrent.Callable
@@ -13,8 +20,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.Locale
 import java.util.UUID
+import javax.net.SocketFactory
 import javax.net.ssl.HttpsURLConnection
 import okhttp3.Call
+import okhttp3.Connection
 import okhttp3.ConnectionPool
 import okhttp3.EventListener
 import okhttp3.MediaType.Companion.toMediaType
@@ -79,11 +88,16 @@ internal fun backgroundAuthorizationHeaders(credential: BackgroundCredential, au
     return headers
 }
 
-internal class BackgroundConnectionException(
+internal open class BackgroundConnectionException(
     val code: String,
     val retryAfterHeader: String? = null,
     val logoutGenerationFloor: Long? = null,
 ) : RuntimeException(code)
+
+private class BackgroundCapabilityReadUnavailable(cause: BackgroundConnectionException) :
+    BackgroundConnectionException(cause.code) {
+    init { initCause(cause) }
+}
 
 internal enum class BackgroundAuthorization(val wireName: String) {
     DEVICE("Device"),
@@ -552,7 +566,12 @@ internal fun provisionOwnedBackgroundCredential(
         try {
             rotate(current.revision)
             return store.read().provisionEnvelopeOrThrow()
-        } catch (_: BackgroundConnectionException) { selected = "two_phase" }
+        } catch (error: BackgroundConnectionException) {
+            // A failed read does not invalidate the current token. A failed
+            // token mutation still needs the durable operation-ID replay below.
+            if (error is BackgroundCapabilityReadUnavailable || error.code == "background_owner_cancelled") throw error
+            selected = "two_phase"
+        }
     }
     if (selected == "two_phase") {
         try {
@@ -684,7 +703,12 @@ internal class BackgroundOperationClient(
     private val transport: BackgroundApiTransport,
 ) {
     fun capabilities(credential: BackgroundCredential): BackgroundCapabilitySnapshot {
-        val payload = transport.execute(credential, "GET", "background/capabilities")
+        val payload = try {
+            transport.execute(credential, "GET", "background/capabilities")
+        } catch (error: BackgroundConnectionException) {
+            if (error.code == "background_transport_unavailable") throw BackgroundCapabilityReadUnavailable(error)
+            throw error
+        }
         return parseResponse {
             BackgroundCapabilitySnapshot(
                 revision = payload.getLong("revision").also { require(it > 0) },
@@ -694,6 +718,14 @@ internal class BackgroundOperationClient(
                 dns46Dot = payload.optJSONObject("dns46_dot")?.let(Dns46DotMetadata::fromJson),
             )
         }
+    }
+
+    fun legacyTokenWithBearer(credential: BackgroundCredential): BackgroundCredential {
+        val payload = transport.execute(credential, "POST", "background/token", null, BackgroundAuthorization.BEARER)
+        val token = payload.getString("token")
+        val expiresIn = payload.getLong("expires_in")
+        require(token.isNotBlank() && expiresIn > 0)
+        return credential.copy(token = token, expiresAtUnix = Math.addExact(System.currentTimeMillis() / 1_000, expiresIn), ownerScope = null)
     }
 
     fun startExact(
@@ -967,13 +999,54 @@ internal class BackgroundOperationClient(
     }
 }
 
-// One client, synchronous calls on the existing credential worker. Do not retain
-// idle sockets across VPN/network changes. Keep standard alternate-address fallback.
-private class BackgroundRequestState {
+private class BackgroundRequestState(val ownerDeadlineNanos: Long?) {
     @Volatile var tracked = false
     @Volatile var httpStarted = false
+    @Volatile var physicalNetworkLost = false
+        private set
+    var observeSocketAddress = false
+    @Volatile private var socket: Socket? = null
+    @Volatile private var lostAddresses: Set<InetAddress> = emptySet()
+
+    fun trackSocket(socket: Socket) {
+        this.socket = socket
+    }
+
+    fun onConnectionAcquired(call: Call, connection: Connection) {
+        trackSocket(connection.socket())
+        cancelIfSocketLost(call)
+    }
+
+    fun onPhysicalAddressesLost(call: Call, addresses: Set<InetAddress>) {
+        lostAddresses = addresses
+        cancelIfSocketLost(call)
+    }
+
+    fun cancelIfSocketLost(call: Call) {
+        val address = socket?.takeIf { it.isBound }?.localAddress ?: return
+        if (address in lostAddresses) {
+            physicalNetworkLost = true
+            call.cancel()
+        }
+    }
 }
 
+// connectionAcquired is delivered after TLS. Capture the ordinary socket as
+// soon as OkHttp creates it so a lost network can also interrupt the handshake.
+private class ProvisionSocketFactory(
+    private val delegate: SocketFactory,
+    private val state: BackgroundRequestState,
+) : SocketFactory() {
+    override fun createSocket(): Socket = delegate.createSocket().also(state::trackSocket)
+    override fun createSocket(host: String, port: Int): Socket = delegate.createSocket(host, port).also(state::trackSocket)
+    override fun createSocket(host: InetAddress, port: Int): Socket = delegate.createSocket(host, port).also(state::trackSocket)
+    override fun createSocket(host: String, port: Int, local: InetAddress, localPort: Int): Socket =
+        delegate.createSocket(host, port, local, localPort).also(state::trackSocket)
+    override fun createSocket(host: InetAddress, port: Int, local: InetAddress, localPort: Int): Socket =
+        delegate.createSocket(host, port, local, localPort).also(state::trackSocket)
+}
+
+// Synchronous requests on the existing credential worker, with no idle sockets across network changes.
 internal val backgroundHttpClient = OkHttpClient.Builder()
     .dns(object : okhttp3.Dns { override fun lookup(hostname: String) = PanelDns.Default.lookup(hostname) })
     .connectTimeout(BACKGROUND_CONNECT_TIMEOUT_MILLIS.toLong(), TimeUnit.MILLISECONDS)
@@ -991,22 +1064,41 @@ internal val backgroundHttpClient = OkHttpClient.Builder()
             override fun requestHeadersStart(call: Call) {
                 call.request().tag(BackgroundRequestState::class.java)?.httpStarted = true
             }
+            override fun secureConnectStart(call: Call) {
+                call.request().tag(BackgroundRequestState::class.java)?.cancelIfSocketLost(call)
+            }
+            override fun connectionAcquired(call: Call, connection: Connection) {
+                call.request().tag(BackgroundRequestState::class.java)?.onConnectionAcquired(call, connection)
+            }
         }
     }
     .build()
 
 internal fun newBackgroundPanelCall(request: Request, client: OkHttpClient = backgroundHttpClient): Call {
-    val selected = if (request.tag(PanelDirectIpRoute::class.java) == null) client else {
-        require(request.url.isHttps && request.url.port == 443 && request.url.username.isEmpty() && request.url.password.isEmpty())
-        client.newBuilder().proxy(Proxy.NO_PROXY).dns(object : okhttp3.Dns {
-            override fun lookup(hostname: String) = PanelDns.Default.directAddresses(hostname)
+    val state = request.tag(BackgroundRequestState::class.java)
+    val deadline = state?.ownerDeadlineNanos
+    val selected = when {
+        request.tag(PanelDirectIpRoute::class.java) != null -> {
+            require(request.url.isHttps && request.url.port == 443 && request.url.username.isEmpty() && request.url.password.isEmpty())
+            client.newBuilder().proxy(Proxy.NO_PROXY).dns(object : okhttp3.Dns {
+                override fun lookup(hostname: String) = PanelDns.Default.directAddresses(hostname)
+            }).build()
+        }
+        deadline != null -> client.newBuilder().dns(object : okhttp3.Dns {
+            override fun lookup(hostname: String) = PanelDns.Default.lookup(hostname, deadline - System.nanoTime())
         }).build()
+        else -> client
     }
-    return selected.newCall(request)
+    return if (state?.observeSocketAddress == true) {
+        selected.newBuilder().socketFactory(ProvisionSocketFactory(selected.socketFactory, state)).build().newCall(request)
+    } else selected.newCall(request)
 }
 
 internal class BackgroundHttpApiTransport(
     private val cancellation: CompletableFuture<Unit>? = null,
+    private val ownerProvisionDeadlineNanos: Long? = null,
+    private val checkProvisionOwner: () -> Unit = {},
+    private val watchProvisionNetwork: ((onLost: (Set<InetAddress>) -> Unit) -> AutoCloseable)? = null,
     private val newCall: (Request) -> Call = { newBackgroundPanelCall(it) },
 ) : BackgroundApiTransport {
     override fun execute(
@@ -1046,9 +1138,13 @@ internal class BackgroundHttpApiTransport(
         val encoded = payload?.toString()?.toByteArray(StandardCharsets.UTF_8)
         var cancelCall: CompletableFuture<Void>? = null
         return try {
-            val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(
-                (BACKGROUND_CONNECT_TIMEOUT_MILLIS + BACKGROUND_READ_TIMEOUT_MILLIS).toLong())
-            val attempt = BackgroundRequestState()
+            val began = System.nanoTime()
+            val budget = minOf(
+                TimeUnit.MILLISECONDS.toNanos((BACKGROUND_CONNECT_TIMEOUT_MILLIS + BACKGROUND_READ_TIMEOUT_MILLIS).toLong()),
+                ownerProvisionDeadlineNanos?.minus(began) ?: Long.MAX_VALUE,
+            )
+            fun remainingBudget() = budget - (System.nanoTime() - began)
+            val attempt = BackgroundRequestState(ownerProvisionDeadlineNanos)
             val requestBody = if (encoded != null || method in setOf("POST", "PUT", "PATCH")) {
                 object : RequestBody() {
                     override fun contentType() = if (encoded != null) "application/json".toMediaType() else null
@@ -1072,43 +1168,7 @@ internal class BackgroundHttpApiTransport(
                 request.header(name, value)
             }
             if (encoded != null) recordPhase("request_body") else phase = "response_headers"
-            fun executePrepared(): okhttp3.Response {
-                var prepared = request.tag(BackgroundRequestState::class.java, attempt).build()
-                var backupStage = 0
-                while (true) {
-                    if (cancellation?.isDone == true || Thread.currentThread().isInterrupted) throw BackgroundConnectionException("tunnel_start_cancelled")
-                    val remaining = deadline - System.nanoTime()
-                    if (remaining <= 0) throw java.net.SocketTimeoutException("panel request deadline")
-                    val call = newCall(prepared)
-                    call.timeout().timeout(remaining, TimeUnit.NANOSECONDS)
-                    cancelCall?.cancel(false)
-                    // Cancellation remains sticky for either connection attempt.
-                    cancelCall = cancellation?.thenRun { call.cancel() }
-                    try { return call.execute() }
-                    catch (error: java.io.IOException) {
-                        val tlsFailure = error is javax.net.ssl.SSLHandshakeException || error is javax.net.ssl.SSLPeerUnverifiedException
-                        val knownConnectFailure = error is java.net.UnknownHostException ||
-                            error is java.net.ConnectException || error is java.net.NoRouteToHostException ||
-                            tlsFailure
-                        val origin = prepared.url
-                        val alternate = when (origin.host) { "nelomai.ru" -> "nelomai.top"; "nelomai.top" -> "nelomai.ru"; else -> null }
-                        if (backupStage >= 3 || (backupStage == 2 && !tlsFailure) || attempt.httpStarted || (!attempt.tracked && !knownConnectFailure) ||
-                            alternate == null || origin.scheme != "https" || origin.port != 443 ||
-                            origin.username.isNotEmpty() || origin.password.isNotEmpty() || cancellation?.isDone == true ||
-                            Thread.currentThread().isInterrupted) throw error
-                        prepared = prepared.newBuilder().apply {
-                            when (backupStage) {
-                                0 -> url(origin.newBuilder().host(alternate).build()).removeHeader("Host")
-                                1 -> tag(PanelDirectIpRoute::class.java, PanelDirectIpRoute)
-                                // Same IP, other approved TLS identity; no retry after HTTP starts.
-                                else -> url(origin.newBuilder().host(alternate).build()).removeHeader("Host")
-                            }
-                        }.build()
-                        backupStage++
-                    }
-                }
-            }
-            executePrepared().use { response ->
+            fun readResponse(response: okhttp3.Response): JSONObject {
                 val status = response.code
                 responseStatus = status
                 recordPhase("response_headers")
@@ -1147,9 +1207,74 @@ internal class BackgroundHttpApiTransport(
                         logoutGenerationFloor = json?.opt("logout_generation_floor"),
                     )
                 }
-                (json ?: throw BackgroundConnectionException("invalid_background_response"))
+                return (json ?: throw BackgroundConnectionException("invalid_background_response"))
                     .also { recordPhase("complete") }
             }
+
+            fun executePrepared(): JSONObject {
+                var prepared = request.tag(BackgroundRequestState::class.java, attempt).build()
+                var backupStage = 0
+                var canRetryRead = ownerProvisionDeadlineNanos != null && method == "GET" && endpoint == "background/capabilities"
+                while (true) {
+                    if (cancellation?.isDone == true || Thread.currentThread().isInterrupted) throw BackgroundConnectionException("tunnel_start_cancelled")
+                    if (remainingBudget() <= 0) throw SocketTimeoutException("panel request deadline")
+                    val state = requireNotNull(prepared.tag(BackgroundRequestState::class.java))
+                    state.observeSocketAddress = canRetryRead && watchProvisionNetwork != null
+                    responseStatus = null
+                    val call = newCall(prepared)
+                    cancelCall?.cancel(false)
+                    cancelCall = cancellation?.thenRun { call.cancel() }
+                    val networkWatch = if (canRetryRead) {
+                        watchProvisionNetwork?.invoke { addresses -> state.onPhysicalAddressesLost(call, addresses) }
+                    } else null
+                    try {
+                        val remaining = remainingBudget()
+                        if (remaining <= 0) throw SocketTimeoutException("panel request deadline")
+                        call.timeout().timeout(remaining, TimeUnit.NANOSECONDS)
+                        val result = call.execute().use(::readResponse)
+                        if (ownerProvisionDeadlineNanos != null && remainingBudget() <= 0) {
+                            throw SocketTimeoutException("panel request deadline")
+                        }
+                        return result
+                    } catch (error: IOException) {
+                        if (cancellation?.isDone == true || Thread.currentThread().isInterrupted || remainingBudget() <= 0) throw error
+                        val interruptedRead = error is InterruptedIOException || error is EOFException ||
+                            error is SocketException || error.cause is EOFException ||
+                            (error is ProtocolException && phase == "response_body")
+                        val successOrNoHeaders = responseStatus?.let { it in 200..299 } != false
+                        if (canRetryRead && successOrNoHeaders && (state.physicalNetworkLost || (state.httpStarted && interruptedRead))) {
+                            checkProvisionOwner()
+                            canRetryRead = false
+                            prepared = prepared.newBuilder().tag(BackgroundRequestState::class.java, BackgroundRequestState(ownerProvisionDeadlineNanos)).build()
+                            TunnelLog.info("background.capabilities_retry", mapOf(
+                                "network_lost" to state.physicalNetworkLost, "error_type" to error.javaClass.simpleName,
+                            ))
+                            continue
+                        }
+                        val tlsFailure = error is javax.net.ssl.SSLHandshakeException || error is javax.net.ssl.SSLPeerUnverifiedException
+                        val knownConnectFailure = error is java.net.UnknownHostException ||
+                            error is java.net.ConnectException || error is java.net.NoRouteToHostException || tlsFailure
+                        val origin = prepared.url
+                        val alternate = when (origin.host) { "nelomai.ru" -> "nelomai.top"; "nelomai.top" -> "nelomai.ru"; else -> null }
+                        if (backupStage >= 3 || (backupStage == 2 && !tlsFailure) || state.httpStarted || (!state.tracked && !knownConnectFailure) ||
+                            alternate == null || origin.scheme != "https" || origin.port != 443 ||
+                            origin.username.isNotEmpty() || origin.password.isNotEmpty()) throw error
+                        prepared = prepared.newBuilder().apply {
+                            if (canRetryRead) tag(BackgroundRequestState::class.java, BackgroundRequestState(ownerProvisionDeadlineNanos))
+                            when (backupStage) {
+                                0 -> url(origin.newBuilder().host(alternate).build()).removeHeader("Host")
+                                1 -> tag(PanelDirectIpRoute::class.java, PanelDirectIpRoute)
+                                // Same IP, other approved TLS identity; no retry after HTTP starts.
+                                else -> url(origin.newBuilder().host(alternate).build()).removeHeader("Host")
+                            }
+                        }.build()
+                        backupStage++
+                    } finally {
+                        networkWatch?.close()
+                    }
+                }
+            }
+            executePrepared()
         } catch (error: BackgroundConnectionException) {
             recordPhase("failed", error)
             throw error
@@ -1215,7 +1340,7 @@ internal data class BackgroundRedundantHealthProbe(
 
 internal object BackgroundConnectionClient {
     private val transport: BackgroundApiTransport = BackgroundHttpApiTransport()
-    private val operations = BackgroundOperationClient(transport)
+    val operations = BackgroundOperationClient(transport)
     fun start(
         context: Context,
         credential: BackgroundCredential,
@@ -1371,14 +1496,6 @@ internal object BackgroundConnectionClient {
         return BackgroundSessionRecoveryResult.fromPayload(payload)
     }
 
-    fun legacyTokenWithBearer(credential: BackgroundCredential): BackgroundCredential {
-        val payload = BackgroundHttpApiTransport().execute(credential, "POST", "background/token", null, BackgroundAuthorization.BEARER)
-        val token = payload.getString("token")
-        val expiresIn = payload.getLong("expires_in")
-        require(token.isNotBlank() && expiresIn > 0)
-        return credential.copy(token = token, expiresAtUnix = Math.addExact(System.currentTimeMillis() / 1_000, expiresIn), ownerScope = null)
-    }
-
     fun capabilities(credential: BackgroundCredential): BackgroundCapabilitySnapshot =
         operations.capabilities(credential)
 
@@ -1418,30 +1535,6 @@ internal object BackgroundConnectionClient {
         contractVersion,
         requestFingerprint,
         cancelIfAbsent,
-    )
-
-    fun prepareToken(
-        credential: BackgroundCredential,
-        prepareOperationId: String,
-        activationOperationId: String,
-        installSecret: String,
-    ): BackgroundPendingToken = operations.prepareToken(
-        credential,
-        prepareOperationId,
-        activationOperationId,
-        installSecret,
-    )
-
-    fun prepareTokenWithBearer(
-        credential: BackgroundCredential,
-        prepareOperationId: String,
-        activationOperationId: String,
-        installSecret: String,
-    ): BackgroundPendingToken = operations.prepareTokenWithBearer(
-        credential,
-        prepareOperationId,
-        activationOperationId,
-        installSecret,
     )
 
     fun activateToken(

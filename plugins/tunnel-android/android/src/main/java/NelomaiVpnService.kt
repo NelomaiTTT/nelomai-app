@@ -25,6 +25,7 @@ import androidx.core.content.ContextCompat
 import org.amnezia.awg.backend.GoBackend
 import org.amnezia.awg.config.Config
 import java.io.ByteArrayInputStream
+import java.net.InetAddress
 import java.nio.charset.StandardCharsets
 import ru.nelomai.client.RuntimeDispatchGuard
 import ru.nelomai.client.RuntimeProcessSelection
@@ -45,6 +46,7 @@ private const val LATE_SYSTEM_STOP_RECHECK_MILLIS = 60_000L
 private const val REDUNDANT_HEALTH_TICK_MILLIS = 1_000L
 private const val REDUNDANT_STOP_RETRY_MILLIS = 1_000L
 private const val BACKGROUND_REFRESH_WINDOW_SECONDS = 7L * 24 * 60 * 60
+private const val PROVISION_RESULT_MARGIN_MILLIS = 250L
 
 /** Serializes recovery-v2 work and coalesces high-frequency health/network callbacks. */
 internal class RedundantVpnWorkDispatcher(private val executor: Executor) {
@@ -4535,6 +4537,10 @@ class NelomaiVpnService(
         val ownerOperation = try {
             NativeOwnerOperation.fromJson(JSONObject(requireNotNull(intent.getStringExtra(EXTRA_OWNER_OPERATION))))
         } catch (_: Throwable) { receiver.sendError("background_owner_scope_mismatch"); return }
+        // Include time on the credential worker queue, leaving time to store the result and reply.
+        val remaining = (ownerOperation.expiresAtUnixMs - System.currentTimeMillis() - PROVISION_RESULT_MARGIN_MILLIS)
+            .coerceAtLeast(0)
+        val networkDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(remaining)
         val request = try {
             require(intent.getIntExtra(EXTRA_API_VERSION, 0) == TUNNEL_API_VERSION)
             val store = AndroidBackgroundCredentialStores.open(applicationContext)
@@ -4580,23 +4586,37 @@ class NelomaiVpnService(
                 val begun = store.beginProvisionOperation(request, ownerOperation).credentialOrThrow()
                 require(ownerOperation.scope.deviceId == request.deviceId)
                 store.withOwnerOperation(ownerOperation) {
-                provisionOwnedBackgroundCredential(store, request.copy(expectedRevision = begun.revision),
-                    requireNotNull(intent.getStringExtra(EXTRA_OWNER_PROVISION_MODE)), System.currentTimeMillis() / 1_000,
-                    provision = { scopedRequest ->
-                provisionBackgroundCredential(
-                    store = store,
-                    request = scopedRequest,
-                    nowUnix = System.currentTimeMillis() / 1_000,
-                    operationIds = { UUID.randomUUID().toString() to UUID.randomUUID().toString() },
-                    prepare = BackgroundConnectionClient::prepareTokenWithBearer,
-                    activate = BackgroundConnectionClient::activateToken,
-                )
-                    }, rotate = { revision ->
-                        try { rotateBackgroundCredential(revision) } catch (error: CredentialRotationFailure) {
-                            throw BackgroundConnectionException(error.code)
-                        }
-                    }, legacy = BackgroundConnectionClient::legacyTokenWithBearer)
-                store.read().credentialOrThrow()
+                    val operations = BackgroundOperationClient(BackgroundHttpApiTransport(
+                        ownerProvisionDeadlineNanos = networkDeadline,
+                        checkProvisionOwner = {
+                            val ownerState = store.read()
+                            if (ownerState is CredentialStoreResult.Failure) throw BackgroundConnectionException(ownerState.code)
+                        },
+                        watchProvisionNetwork = ::watchProvisionNetworkLoss,
+                    ))
+                    provisionOwnedBackgroundCredential(
+                        store,
+                        request.copy(expectedRevision = begun.revision),
+                        requireNotNull(intent.getStringExtra(EXTRA_OWNER_PROVISION_MODE)),
+                        System.currentTimeMillis() / 1_000,
+                        provision = { scopedRequest ->
+                            provisionBackgroundCredential(
+                                store = store,
+                                request = scopedRequest,
+                                nowUnix = System.currentTimeMillis() / 1_000,
+                                operationIds = { UUID.randomUUID().toString() to UUID.randomUUID().toString() },
+                                prepare = operations::prepareTokenWithBearer,
+                                activate = operations::activateToken,
+                            )
+                        },
+                        rotate = { revision ->
+                            try { rotateBackgroundCredential(revision, operations) } catch (error: CredentialRotationFailure) {
+                                throw BackgroundConnectionException(error.code)
+                            }
+                        },
+                        legacy = operations::legacyTokenWithBearer,
+                    )
+                    store.read().credentialOrThrow()
                 }
                 provisioned = true
                 runCatching { AutomaticDiagnostics.credentialUpdated(applicationContext) }
@@ -4620,7 +4640,24 @@ class NelomaiVpnService(
         }
     }
 
-    private fun rotateBackgroundCredential(expectedRevision: Long) {
+    private fun watchProvisionNetworkLoss(onLost: (Set<InetAddress>) -> Unit): AutoCloseable {
+        val monitor = PhysicalNetworks(applicationContext, observePhysicalAddresses = true)
+        runCatching {
+            val initial = monitor.snapshotState()
+            var observedAddresses = initial.localAddresses
+            monitor.start(initial) { current ->
+                observedAddresses = observedAddresses + current.localAddresses
+                // Android's validation can lag a usable route to the panel.
+                if (current.available) onLost(observedAddresses - current.localAddresses)
+            }
+        }.onFailure { monitor.stop() }
+        return AutoCloseable { monitor.stop() }
+    }
+
+    private fun rotateBackgroundCredential(
+        expectedRevision: Long,
+        operations: BackgroundOperationClient = BackgroundConnectionClient.operations,
+    ) {
         val store = AndroidBackgroundCredentialStores.open(applicationContext)
         var envelope = store.read().credentialOrThrow()
         if (envelope.revision != expectedRevision) {
@@ -4637,7 +4674,7 @@ class NelomaiVpnService(
 
         if (envelope.pending == null && envelope.reservation == null) {
             val capability = refreshBackgroundCapability(envelope.capability, nowUnix) {
-                BackgroundConnectionClient.capabilities(credential)
+                operations.capabilities(credential)
             }
             envelope = store.updateCapability(envelope.revision, capability).credentialOrThrow()
             synchronizeRedundantCapability(requireNotNull(envelope.capability))
@@ -4652,14 +4689,14 @@ class NelomaiVpnService(
             installSecret = installSecret,
             nowUnix = nowUnix,
             operationIds = { UUID.randomUUID().toString() to UUID.randomUUID().toString() },
-            prepare = BackgroundConnectionClient::prepareToken,
+            prepare = operations::prepareToken,
         )
         envelope = preparedState.envelope
         val pending = preparedState.pending
 
         credential = stagedBackgroundCredential(envelope, pending)
         val activation = try {
-            BackgroundConnectionClient.activateToken(credential, pending, installSecret)
+            operations.activateToken(credential, pending, installSecret)
         } catch (error: BackgroundConnectionException) {
             if (error.code == "activation_not_applied") {
                 store.discardNotApplied(
