@@ -22,7 +22,10 @@ class StableSourceGenerationTest(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.output = self.root / "output"
         app_java = self.root / "src-tauri/gen/android/app/src/main/java"
-        for name in ("LatestRuntimeActivity.kt", "BootstrapNetworkMonitor.kt", "StartupDiagnostics.kt", "RuntimeEntrypoint.kt", "VpnNotificationSettings.kt"):
+        for name in (
+            "LatestRuntimeActivity.kt", "BootstrapNetworkMonitor.kt", "StartNetworkMonitor.kt",
+            "StartupDiagnostics.kt", "RuntimeEntrypoint.kt", "VpnNotificationSettings.kt",
+        ):
             path = app_java / "ru/nelomai/client" / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("package ru.nelomai.client\n")
