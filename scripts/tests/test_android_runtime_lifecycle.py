@@ -97,7 +97,7 @@ class RuntimeLifecycleGeneratorTest(unittest.TestCase):
         self.app = self.root / "src-tauri/gen/android/app"
         self.app.mkdir(parents=True)
         self.generated = self.app / "src/main/java/ru/nelomai/client/generated"
-        for name in ("LatestRuntimeActivity", "BootstrapNetworkMonitor",
+        for name in ("LatestRuntimeActivity", "BootstrapNetworkMonitor", "StartNetworkMonitor",
                      "RuntimeEntrypoint", "StartupDiagnostics", "VpnNotificationSettings"):
             self.write(f"src-tauri/gen/android/app/src/main/java/ru/nelomai/client/{name}.kt", "package ru.nelomai.client\n")
         self.write("src-tauri/gen/android/app/src/main/java/io/crates/keyring/Keyring.kt", "package io.crates.keyring\n")
@@ -158,6 +158,11 @@ class RuntimeLifecycleGeneratorTest(unittest.TestCase):
         self.assertEqual(first, (output / "WryActivity.kt").read_bytes())
         self.assertEqual(WRY, (self.generated / "WryActivity.kt").read_text())
         self.assertEqual(TAURI, (self.generated / "TauriActivity.kt").read_text())
+
+    def test_stable_generator_relocates_start_network_monitor(self):
+        self.stable_generate()
+        generated = self.root / "stable/java/ru/nelomai/runtime/stable/StartNetworkMonitor.kt"
+        self.assertIn("package ru.nelomai.runtime.stable", generated.read_text())
 
     def test_both_generators_fail_closed_on_native_or_superclass_template_drift(self):
         for bad in (WRY.replace("Rust.onActivityCreate(this)", "Rust.onActivityCreate(this)\n        Rust.newCallback()"),
