@@ -94,6 +94,1048 @@ impl TunnelController for RecordingTunnel {
     }
 }
 
+enum BootstrapSocketReply {
+    Stall,
+    Disconnect(Duration),
+    Delayed {
+        status: StatusCode,
+        headers: Duration,
+        body: Duration,
+    },
+}
+
+struct BootstrapSocketFixture {
+    application: nelomai_client_application::ClientApplication<
+        ClientApi,
+        support::LegacyRuntime<MemoryStore>,
+        RecordingTunnel,
+        NoopLogger,
+    >,
+    replies: Arc<Mutex<std::collections::VecDeque<BootstrapSocketReply>>>,
+    peers: Arc<Mutex<Vec<SocketAddr>>>,
+    dispatched: Arc<tokio::sync::Notify>,
+    disconnected: Arc<tokio::sync::Notify>,
+    handoff: tokio::sync::watch::Sender<()>,
+    _availability: tokio::sync::watch::Sender<()>,
+    route: Arc<AtomicU64>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+async fn bootstrap_socket_fixture() -> BootstrapSocketFixture {
+    use axum::{
+        body::{Body, Bytes},
+        response::IntoResponse,
+    };
+    use futures_util::{stream, StreamExt};
+    use std::{collections::VecDeque, io, num::NonZeroU64};
+
+    let replies = Arc::new(Mutex::new(VecDeque::new()));
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let dispatched = Arc::new(tokio::sync::Notify::new());
+    let disconnected = Arc::new(tokio::sync::Notify::new());
+    let router = Router::new()
+        .route("/api/client/v1/auth/login", post(login))
+        .route(
+            "/api/client/v1/bootstrap",
+            get({
+                let replies = replies.clone();
+                let peers = peers.clone();
+                let dispatched = dispatched.clone();
+                let disconnected = disconnected.clone();
+                move |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                      state: State<Arc<MockPanelState>>,
+                      headers: HeaderMap| {
+                    let reply = replies.lock().unwrap().pop_front();
+                    peers.lock().unwrap().push(peer);
+                    let dispatched = dispatched.clone();
+                    let disconnected = disconnected.clone();
+                    async move {
+                        assert_authenticated(&headers);
+                        match reply {
+                            Some(BootstrapSocketReply::Stall) => {
+                                dispatched.notify_one();
+                                std::future::pending().await
+                            }
+                            Some(BootstrapSocketReply::Disconnect(delay)) => {
+                                let body = Body::from_stream(
+                                    stream::once(async { Ok(Bytes::from_static(b"{")) }).chain(
+                                        stream::once(async move {
+                                            tokio::time::sleep(delay).await;
+                                            disconnected.notify_one();
+                                            Err(io::Error::from(io::ErrorKind::ConnectionReset))
+                                        }),
+                                    ),
+                                );
+                                (StatusCode::OK, body).into_response()
+                            }
+                            Some(BootstrapSocketReply::Delayed {
+                                status,
+                                headers: header_delay,
+                                body: body_delay,
+                            }) => {
+                                let mut payload = if status.is_success() {
+                                    bootstrap(state, headers).await.0
+                                } else {
+                                    json!({
+                                        "code": "panel_unavailable",
+                                        "message": "Panel unavailable",
+                                    })
+                                };
+                                payload["request_id"] = json!("delayed-bootstrap");
+                                let payload = serde_json::to_string(&payload).unwrap();
+                                let tail = Bytes::copy_from_slice(&payload.as_bytes()[1..]);
+                                tokio::time::sleep(header_delay).await;
+                                let body = Body::from_stream(
+                                    stream::once(async { Ok(Bytes::from_static(b"{")) }).chain(
+                                        stream::once(async move {
+                                            dispatched.notify_one();
+                                            tokio::time::sleep(body_delay).await;
+                                            Ok::<_, io::Error>(tail)
+                                        }),
+                                    ),
+                                );
+                                (status, body).into_response()
+                            }
+                            None => bootstrap(state, headers).await.into_response(),
+                        }
+                    }
+                }
+            }),
+        )
+        .with_state(Arc::new(MockPanelState::default()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let (handoff, changes) = tokio::sync::watch::channel(());
+    let (availability, available) = tokio::sync::watch::channel(());
+    let route = Arc::new(AtomicU64::new(1));
+    let application = support::application(
+        Arc::new(ClientApi::new(&base_url).unwrap()),
+        Arc::new(MemoryStore::default()),
+        Arc::new(RecordingTunnel::default()),
+        Arc::new(NoopLogger),
+    )
+    .with_start_network_changes(changes)
+    .with_android_start_route(available, {
+        let route = route.clone();
+        move || NonZeroU64::new(route.load(Ordering::SeqCst))
+    });
+    application
+        .login(
+            LoginParameters {
+                login: "test".into(),
+                password: "password".into(),
+                device_name: "Test Mac".into(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+
+    BootstrapSocketFixture {
+        application,
+        replies,
+        peers,
+        dispatched,
+        disconnected,
+        handoff,
+        _availability: availability,
+        route,
+        server,
+    }
+}
+
+#[tokio::test]
+async fn android_start_bootstrap_waits_briefly_for_a_handoff_after_transport_failure() {
+    let BootstrapSocketFixture {
+        application,
+        replies,
+        peers,
+        disconnected,
+        handoff,
+        route,
+        server,
+        _availability,
+        ..
+    } = bootstrap_socket_fixture().await;
+    use BootstrapSocketReply::{Delayed, Disconnect};
+
+    replies
+        .lock()
+        .unwrap()
+        .push_back(Disconnect(Duration::from_millis(10)));
+    let epoch = application.begin_start_attempt();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(application.bootstrap_for_android_start(NOW, epoch), async {
+            disconnected.notified().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            route.store(2, Ordering::SeqCst);
+            handoff.send_replace(());
+        })
+    })
+    .await
+    .unwrap();
+    result.expect("validated handoff arrived after the old connection had already failed");
+    application.finish_start_attempt();
+    {
+        let peers = peers.lock().unwrap();
+        assert_eq!(peers.len(), 3);
+        assert_eq!(
+            peers[0], peers[1],
+            "the interrupted request reused the warmed socket"
+        );
+        assert_ne!(peers[1], peers[2], "the replay must open a new socket");
+    }
+
+    let epoch = application.begin_start_attempt();
+    replies.lock().unwrap().push_back(Delayed {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        headers: Duration::ZERO,
+        body: Duration::ZERO,
+    });
+    let refused = tokio::time::timeout(
+        Duration::from_secs(1),
+        application.bootstrap_for_android_start(NOW, epoch),
+    )
+    .await
+    .expect("a definite HTTP refusal waited for a handoff");
+    assert!(matches!(
+        refused,
+        Err(ApplicationError::Core(CoreError::Api(_)))
+    ));
+    application.finish_start_attempt();
+    assert_eq!(peers.lock().unwrap().len(), 4);
+
+    let epoch = application.begin_start_attempt();
+    replies
+        .lock()
+        .unwrap()
+        .push_back(Disconnect(Duration::from_millis(10)));
+    let (stopped, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(application.bootstrap_for_android_start(NOW, epoch), async {
+            disconnected.notified().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            application.signal_start_cancellation();
+        })
+    })
+    .await
+    .expect("Stop waited for the handoff grace period");
+    assert!(matches!(
+        stopped,
+        Err(ApplicationError::Core(CoreError::StartCancelled))
+    ));
+    application.finish_start_attempt();
+    assert_eq!(peers.lock().unwrap().len(), 5);
+
+    let epoch = application.begin_start_attempt();
+    // A changed route forces a fresh pool even before the callback arrives.
+    route.store(3, Ordering::SeqCst);
+    replies
+        .lock()
+        .unwrap()
+        .push_back(Disconnect(Duration::from_millis(1_100)));
+    let failed = tokio::time::timeout(
+        Duration::from_secs(3),
+        application.bootstrap_for_android_start(NOW, epoch),
+    )
+    .await
+    .expect("bootstrap did not end after the handoff grace period");
+    assert!(matches!(
+        failed,
+        Err(ApplicationError::Core(CoreError::Api(_)))
+    ));
+    application.finish_start_attempt();
+    assert_eq!(
+        peers.lock().unwrap().len(),
+        6,
+        "no route event authorised a replay"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn android_start_bootstrap_replaces_a_blackholed_warm_socket_without_a_route_change() {
+    let BootstrapSocketFixture {
+        application,
+        replies,
+        peers,
+        dispatched,
+        handoff,
+        route,
+        server,
+        _availability,
+        ..
+    } = bootstrap_socket_fixture().await;
+    use BootstrapSocketReply::{Disconnect, Stall};
+
+    replies.lock().unwrap().push_back(Stall);
+    let epoch = application.begin_start_attempt();
+    tokio::time::timeout(
+        Duration::from_secs(4),
+        application.bootstrap_for_android_start(NOW, epoch),
+    )
+    .await
+    .expect("an unchanged route kept the request on its blackholed warm socket")
+    .unwrap();
+    application.finish_start_attempt();
+    dispatched.notified().await;
+    {
+        let peers = peers.lock().unwrap();
+        assert_eq!(peers.len(), 3);
+        assert_eq!(
+            peers[0], peers[1],
+            "the blackholed socket must be the warm socket"
+        );
+        assert_ne!(
+            peers[1], peers[2],
+            "the retry must open a new TCP connection"
+        );
+    }
+
+    replies.lock().unwrap().extend([Stall, Stall]);
+    let epoch = application.begin_start_attempt();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(application.bootstrap_for_android_start(NOW, epoch), async {
+            dispatched.notified().await;
+            dispatched.notified().await;
+            route.store(2, Ordering::SeqCst);
+            handoff.send_replace(());
+        })
+    })
+    .await
+    .expect("the clean retry did not retain the confirmed handoff budget");
+    result.unwrap();
+    application.finish_start_attempt();
+    {
+        let peers = peers.lock().unwrap();
+        assert_eq!(peers.len(), 6);
+        assert_eq!(peers[2], peers[3]);
+        assert_ne!(peers[3], peers[4]);
+        assert_ne!(peers[4], peers[5]);
+    }
+
+    let epoch = application.begin_start_attempt();
+    replies.lock().unwrap().push_back(Stall);
+    let (stopped, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(application.bootstrap_for_android_start(NOW, epoch), async {
+            dispatched.notified().await;
+            application.signal_start_cancellation();
+        })
+    })
+    .await
+    .expect("Stop waited for the warm GET deadline");
+    assert!(matches!(
+        stopped,
+        Err(ApplicationError::Core(CoreError::StartCancelled))
+    ));
+    application.finish_start_attempt();
+    assert_eq!(peers.lock().unwrap().len(), 7);
+
+    // Warm a socket again, then keep failing before any HTTP response completes.
+    application.bootstrap(NOW).await.unwrap();
+    replies.lock().unwrap().extend([
+        Disconnect(Duration::from_millis(10)),
+        Disconnect(Duration::from_millis(10)),
+    ]);
+    let epoch = application.begin_start_attempt();
+    let failed = tokio::time::timeout(
+        Duration::from_secs(4),
+        application.bootstrap_for_android_start(NOW, epoch),
+    )
+    .await
+    .expect("the clean retry did not retain the bounded deadline");
+    assert!(matches!(
+        failed,
+        Err(ApplicationError::Core(CoreError::Api(_)))
+    ));
+    application.finish_start_attempt();
+    {
+        let peers = peers.lock().unwrap();
+        assert_eq!(
+            peers.len(),
+            10,
+            "the transient failure permits one clean retry"
+        );
+        assert_eq!(peers[7], peers[8]);
+        assert_ne!(peers[8], peers[9]);
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn android_start_bootstrap_honors_refusal_headers_before_the_warm_deadline() {
+    let BootstrapSocketFixture {
+        application,
+        replies,
+        peers,
+        dispatched,
+        handoff,
+        route,
+        server,
+        _availability,
+        ..
+    } = bootstrap_socket_fixture().await;
+    replies
+        .lock()
+        .unwrap()
+        .push_back(BootstrapSocketReply::Delayed {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            headers: Duration::ZERO,
+            body: Duration::from_millis(2_750),
+        });
+    let epoch = application.begin_start_attempt();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(application.bootstrap_for_android_start(NOW, epoch), async {
+            dispatched.notified().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            route.store(2, Ordering::SeqCst);
+            handoff.send_replace(());
+        })
+    })
+    .await
+    .expect("bootstrap did not complete its HTTP error response");
+    assert!(matches!(
+        result,
+        Err(ApplicationError::Core(CoreError::Api(_)))
+    ));
+    let peers = peers.lock().unwrap();
+    assert_eq!(
+        peers.len(),
+        2,
+        "an observed HTTP refusal must not be replayed"
+    );
+    assert_eq!(peers[0], peers[1]);
+    application.finish_start_attempt();
+    server.abort();
+}
+
+#[tokio::test]
+async fn android_start_bootstrap_keeps_a_slow_body_on_the_original_connection() {
+    let BootstrapSocketFixture {
+        application,
+        replies,
+        peers,
+        handoff: _handoff,
+        server,
+        _availability,
+        ..
+    } = bootstrap_socket_fixture().await;
+    replies
+        .lock()
+        .unwrap()
+        .push_back(BootstrapSocketReply::Delayed {
+            status: StatusCode::OK,
+            headers: Duration::ZERO,
+            body: Duration::from_millis(2_750),
+        });
+    let epoch = application.begin_start_attempt();
+    let result = tokio::time::timeout(
+        Duration::from_secs(4),
+        application.bootstrap_for_android_start(NOW, epoch),
+    )
+    .await
+    .expect("bootstrap abandoned a healthy slow body")
+    .unwrap();
+    assert_eq!(result.request_id, "delayed-bootstrap");
+    let peers = peers.lock().unwrap();
+    assert_eq!(
+        peers.len(),
+        2,
+        "received headers must suppress the warm hedge"
+    );
+    assert_eq!(peers[0], peers[1]);
+    application.finish_start_attempt();
+    server.abort();
+}
+
+#[tokio::test]
+async fn android_start_bootstrap_keeps_a_slow_original_when_the_clean_get_fails() {
+    let BootstrapSocketFixture {
+        application,
+        replies,
+        peers,
+        handoff: _handoff,
+        server,
+        _availability,
+        ..
+    } = bootstrap_socket_fixture().await;
+    replies.lock().unwrap().extend([
+        BootstrapSocketReply::Delayed {
+            status: StatusCode::OK,
+            headers: Duration::from_millis(2_850),
+            body: Duration::ZERO,
+        },
+        BootstrapSocketReply::Delayed {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            headers: Duration::ZERO,
+            body: Duration::ZERO,
+        },
+    ]);
+    let epoch = application.begin_start_attempt();
+    let result = tokio::time::timeout(
+        Duration::from_secs(4),
+        application.bootstrap_for_android_start(NOW, epoch),
+    )
+    .await
+    .expect("the clean attempt delayed the original response")
+    .expect("a transient clean response supplanted the original");
+    assert_eq!(result.request_id, "delayed-bootstrap");
+    let peers = peers.lock().unwrap();
+    assert_eq!(peers.len(), 3);
+    assert_eq!(peers[0], peers[1]);
+    assert_ne!(peers[1], peers[2], "the hedge must use a clean socket");
+    application.finish_start_attempt();
+    server.abort();
+}
+
+#[tokio::test]
+async fn android_start_bootstrap_preserves_the_original_refusal_during_a_hedge() {
+    let BootstrapSocketFixture {
+        application,
+        replies,
+        peers,
+        handoff: _handoff,
+        server,
+        _availability,
+        ..
+    } = bootstrap_socket_fixture().await;
+    replies.lock().unwrap().extend([
+        BootstrapSocketReply::Delayed {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            headers: Duration::from_millis(2_800),
+            body: Duration::from_millis(600),
+        },
+        BootstrapSocketReply::Delayed {
+            status: StatusCode::OK,
+            headers: Duration::from_millis(600),
+            body: Duration::ZERO,
+        },
+    ]);
+    let epoch = application.begin_start_attempt();
+    let result = tokio::time::timeout(
+        Duration::from_secs(4),
+        application.bootstrap_for_android_start(NOW, epoch),
+    )
+    .await
+    .expect("original bootstrap refusal did not complete");
+    assert!(matches!(
+        result,
+        Err(ApplicationError::Core(CoreError::Api(_)))
+    ));
+    assert_eq!(peers.lock().unwrap().len(), 3);
+    application.finish_start_attempt();
+    server.abort();
+}
+
+#[tokio::test]
+async fn android_start_bootstrap_reuses_a_stable_ipv4_pool_and_replays_on_handoff() {
+    assert_android_start_bootstrap_pool("127.0.0.1:0").await;
+}
+
+#[tokio::test]
+async fn android_start_bootstrap_reuses_a_stable_ipv6_pool_and_replays_on_handoff() {
+    assert_android_start_bootstrap_pool("[::1]:0").await;
+}
+
+async fn assert_android_start_bootstrap_pool(bind_address: &str) {
+    use axum::response::IntoResponse;
+    use std::num::NonZeroU64;
+
+    let panel_state = Arc::new(MockPanelState::default());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let hold_next = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let expire_next = Arc::new(AtomicBool::new(false));
+    let refresh_count = Arc::new(AtomicUsize::new(0));
+    let refresh_entered = Arc::new(tokio::sync::Notify::new());
+    let refresh_finished = Arc::new(tokio::sync::Notify::new());
+    let router = Router::new()
+        .route("/api/client/v1/auth/login", post(login))
+        .route(
+            "/api/client/v1/auth/refresh",
+            post({
+                let refresh_count = refresh_count.clone();
+                let refresh_entered = refresh_entered.clone();
+                let refresh_finished = refresh_finished.clone();
+                move |Json(request): Json<Value>| {
+                    let refresh_count = refresh_count.clone();
+                    let refresh_entered = refresh_entered.clone();
+                    let refresh_finished = refresh_finished.clone();
+                    async move {
+                        assert_eq!(request["refresh_token"], "refresh-token");
+                        refresh_count.fetch_add(1, Ordering::SeqCst);
+                        refresh_entered.notify_one();
+                        refresh_finished.notified().await;
+                        Json(issued_tokens("access-token"))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/client/v1/bootstrap",
+            get({
+                let requests = requests.clone();
+                let hold_next = hold_next.clone();
+                let entered = entered.clone();
+                let expire_next = expire_next.clone();
+                move |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                      state: State<Arc<MockPanelState>>,
+                      headers: HeaderMap| {
+                    let requests = requests.clone();
+                    let hold_next = hold_next.clone();
+                    let entered = entered.clone();
+                    let expire_next = expire_next.clone();
+                    async move {
+                        requests.lock().unwrap().push(peer);
+                        if hold_next.swap(false, Ordering::SeqCst) {
+                            entered.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        if expire_next.swap(false, Ordering::SeqCst) {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({
+                                    "request_id": "expired",
+                                    "code": "unauthorized",
+                                    "message": "Access token expired",
+                                })),
+                            )
+                                .into_response();
+                        }
+                        bootstrap(state, headers).await.into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/client/v1/device/bind-peer",
+            post({
+                let requests = requests.clone();
+                move |ConnectInfo(peer): ConnectInfo<SocketAddr>, state, headers, body| {
+                    requests.lock().unwrap().push(peer);
+                    bind_peer(state, headers, body)
+                }
+            }),
+        )
+        .with_state(panel_state);
+    let listener = tokio::net::TcpListener::bind(bind_address).await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let (network_change, network_changes) = tokio::sync::watch::channel(());
+    let (bootstrap_change, bootstrap_changes) = tokio::sync::watch::channel(());
+    let route = Arc::new(AtomicU64::new(1));
+    let change_during_snapshot = Arc::new(AtomicBool::new(false));
+    let application = support::application(
+        Arc::new(ClientApi::new(&base_url).unwrap()),
+        Arc::new(MemoryStore::default()),
+        Arc::new(RecordingTunnel::default()),
+        Arc::new(NoopLogger),
+    )
+    .with_start_network_changes(network_changes)
+    .with_android_start_route(bootstrap_changes, {
+        let route = route.clone();
+        let network_change = network_change.clone();
+        let change_during_snapshot = change_during_snapshot.clone();
+        move || {
+            let snapshot = NonZeroU64::new(route.load(Ordering::SeqCst));
+            if change_during_snapshot.swap(false, Ordering::SeqCst) {
+                network_change.send_replace(());
+            }
+            snapshot
+        }
+    });
+    application
+        .login(
+            LoginParameters {
+                login: "test".into(),
+                password: "password".into(),
+                device_name: "Test Mac".into(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let epoch = application.begin_start_attempt();
+    application
+        .bootstrap_for_android_start(NOW, epoch)
+        .await
+        .unwrap();
+    application
+        .prepare_android_start_transport(Duration::from_millis(1_999))
+        .unwrap();
+    application.bootstrap(NOW).await.unwrap();
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[0], requests[1],
+            "the first Start boundary discarded a warm socket"
+        );
+        assert_eq!(
+            requests[1], requests[2],
+            "the later Start boundary discarded a warm socket"
+        );
+    }
+
+    // The active default changes while idle, before the queued callback arrives.
+    route.store(2, Ordering::SeqCst);
+    application
+        .bootstrap_for_android_start(NOW, epoch)
+        .await
+        .unwrap();
+    {
+        let requests = requests.lock().unwrap();
+        assert_ne!(
+            requests[2], requests[3],
+            "idle handoff reused the retired socket"
+        );
+    }
+
+    hold_next.store(true, Ordering::SeqCst);
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(application.bootstrap_for_android_start(NOW, epoch), async {
+            entered.notified().await;
+            bootstrap_change.send_replace(());
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(
+                requests.lock().unwrap().len(),
+                5,
+                "quiet availability replayed a GET already on a known route"
+            );
+            route.store(3, Ordering::SeqCst);
+            network_change.send_replace(());
+        })
+    })
+    .await
+    .expect("preflight bootstrap remained on the retired socket");
+    response.unwrap();
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 6);
+        assert_eq!(requests[3], requests[4]);
+        assert_ne!(requests[4], requests[5], "the replay needs a fresh socket");
+    }
+
+    change_during_snapshot.store(true, Ordering::SeqCst);
+    application
+        .prepare_android_start_transport(Duration::ZERO)
+        .unwrap();
+    application.bootstrap(NOW).await.unwrap();
+    {
+        let requests = requests.lock().unwrap();
+        assert_ne!(
+            requests[5], requests[6],
+            "the snapshot raced a validated handoff"
+        );
+    }
+
+    // No validated default means a socket cannot be attributed to this route.
+    route.store(0, Ordering::SeqCst);
+    application
+        .prepare_android_start_transport(Duration::ZERO)
+        .unwrap();
+    application.bootstrap(NOW).await.unwrap();
+    {
+        let requests = requests.lock().unwrap();
+        assert_ne!(requests[6], requests[7]);
+    }
+
+    hold_next.store(true, Ordering::SeqCst);
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(application.bootstrap_for_android_start(NOW, epoch), async {
+            entered.notified().await;
+            hold_next.store(true, Ordering::SeqCst);
+            route.store(4, Ordering::SeqCst);
+            bootstrap_change.send_replace(());
+            entered.notified().await;
+            route.store(5, Ordering::SeqCst);
+            network_change.send_replace(());
+        })
+    })
+    .await
+    .expect("first validated route did not wake the preflight");
+    response.unwrap();
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 11);
+        assert_ne!(requests[8], requests[9]);
+        assert_ne!(
+            requests[9], requests[10],
+            "quiet availability spent the real handoff replay"
+        );
+    }
+
+    expire_next.store(true, Ordering::SeqCst);
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(application.bootstrap_for_android_start(NOW, epoch), async {
+            refresh_entered.notified().await;
+            route.store(6, Ordering::SeqCst);
+            refresh_finished.notify_one();
+        })
+    })
+    .await
+    .expect("the owner refresh did not complete");
+    response.unwrap();
+    assert_eq!(refresh_count.load(Ordering::SeqCst), 1);
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 13);
+        assert_eq!(requests[10], requests[11]);
+        assert_ne!(
+            requests[11], requests[12],
+            "GET after refresh used the retired socket"
+        );
+    }
+
+    hold_next.store(true, Ordering::SeqCst);
+    let (response, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(application.bootstrap_for_android_start(NOW, epoch), async {
+            entered.notified().await;
+            application.signal_start_cancellation();
+            route.store(7, Ordering::SeqCst);
+            network_change.send_replace(());
+        })
+    })
+    .await
+    .expect("Stop did not cancel the stalled bootstrap");
+    assert!(matches!(
+        response,
+        Err(ApplicationError::Core(CoreError::StartCancelled))
+    ));
+    assert_eq!(requests.lock().unwrap().len(), 14);
+    application.finish_start_attempt();
+
+    let epoch = application.begin_start_attempt();
+    let bootstrap = application
+        .bootstrap_for_android_start(NOW, epoch)
+        .await
+        .unwrap();
+    application
+        .prepare_android_start_transport(Duration::from_secs(2))
+        .unwrap();
+    application
+        .bind_peer_for_start(
+            BindPeerRequest {
+                peer_id: "3".into(),
+                expected_binding_id: None,
+                expected_preference_revision: None,
+                preferred_layer: Layer::Stray,
+                tic_connection_mode: TicConnectionMode::Dynamic,
+                route_mode: RouteMode::Standalone,
+                egress_mode: EgressMode::Ipv4,
+            },
+            bootstrap.binding.as_ref(),
+            epoch,
+        )
+        .await
+        .unwrap();
+    application.finish_start_attempt();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 16, "the binding is sent exactly once");
+    assert_ne!(
+        requests[14], requests[15],
+        "long provision needs a fresh socket before binding"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn android_legacy_start_bind_refreshes_before_each_send_without_handoff_replay() {
+    use axum::response::IntoResponse;
+    use std::num::NonZeroU64;
+
+    let bootstrap_peer = Arc::new(Mutex::new(None));
+    let posts = Arc::new(Mutex::new(Vec::new()));
+    let refresh_entered = Arc::new(tokio::sync::Notify::new());
+    let finish_refresh = Arc::new(tokio::sync::Notify::new());
+    let bind_held = Arc::new(tokio::sync::Notify::new());
+    let finish_bind = Arc::new(tokio::sync::Notify::new());
+    let router = Router::new()
+        .route("/api/client/v1/auth/login", post(login))
+        .route(
+            "/api/client/v1/bootstrap",
+            get({
+                let bootstrap_peer = bootstrap_peer.clone();
+                move |ConnectInfo(peer): ConnectInfo<SocketAddr>, state, headers| {
+                    *bootstrap_peer.lock().unwrap() = Some(peer);
+                    bootstrap(state, headers)
+                }
+            }),
+        )
+        .route(
+            "/api/client/v1/auth/refresh",
+            post({
+                let refresh_entered = refresh_entered.clone();
+                let finish_refresh = finish_refresh.clone();
+                move |Json(request): Json<Value>| async move {
+                    assert_eq!(request["refresh_token"], "refresh-token");
+                    refresh_entered.notify_one();
+                    finish_refresh.notified().await;
+                    Json(issued_tokens("refreshed-access-token"))
+                }
+            }),
+        )
+        .route(
+            "/api/client/v1/device/bind-peer",
+            post({
+                let posts = posts.clone();
+                let bind_held = bind_held.clone();
+                let finish_bind = finish_bind.clone();
+                move |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                      headers: HeaderMap,
+                      Json(request): Json<Value>| {
+                    let number = {
+                        let mut posts = posts.lock().unwrap();
+                        let token = headers.get(AUTHORIZATION).unwrap().to_str().unwrap();
+                        posts.push((peer, token.to_owned(), request));
+                        posts.len()
+                    };
+                    let bind_held = bind_held.clone();
+                    let finish_bind = finish_bind.clone();
+                    async move {
+                        if number == 1 {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({
+                                    "request_id": "expired",
+                                    "code": "unauthorized",
+                                    "message": "Access token expired",
+                                })),
+                            )
+                                .into_response();
+                        }
+                        if number == 3 {
+                            bind_held.notify_one();
+                            finish_bind.notified().await;
+                        }
+                        Json(json!({
+                            "api_version": "1",
+                            "request_id": "legacy-bound",
+                            "binding": binding(),
+                            "configuration": null,
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        )
+        .with_state(Arc::new(MockPanelState::default()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let (handoff, changes) = tokio::sync::watch::channel(());
+    let (_availability, available) = tokio::sync::watch::channel(());
+    let route = Arc::new(AtomicU64::new(1));
+    let application = support::application(
+        Arc::new(ClientApi::new(&base_url).unwrap()),
+        Arc::new(MemoryStore::default()),
+        Arc::new(RecordingTunnel::default()),
+        Arc::new(NoopLogger),
+    )
+    .with_start_network_changes(changes)
+    .with_android_start_route(available, {
+        let route = route.clone();
+        move || NonZeroU64::new(route.load(Ordering::SeqCst))
+    });
+    application
+        .login(
+            LoginParameters {
+                login: "test".into(),
+                password: "password".into(),
+                device_name: "Test Mac".into(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    application
+        .prepare_android_start_transport(Duration::ZERO)
+        .unwrap();
+    route.store(2, Ordering::SeqCst);
+    let request = BindPeerRequest {
+        peer_id: "3".into(),
+        expected_binding_id: Some("binding-1".into()),
+        expected_preference_revision: NonZeroU64::new(7),
+        preferred_layer: Layer::Stray,
+        tic_connection_mode: TicConnectionMode::Dynamic,
+        route_mode: RouteMode::Standalone,
+        egress_mode: EgressMode::Ipv4,
+    };
+    let (bound, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            application.bind_peer_for_android_legacy_start(request.clone()),
+            async {
+                refresh_entered.notified().await;
+                route.store(3, Ordering::SeqCst);
+                finish_refresh.notify_one();
+            }
+        )
+    })
+    .await
+    .expect("legacy bind waited on the retired socket after owner refresh");
+    assert_eq!(bound.unwrap().request_id, "legacy-bound");
+    {
+        let posts = posts.lock().unwrap();
+        assert_eq!(posts.len(), 2);
+        assert_ne!(
+            posts[0].0,
+            bootstrap_peer.lock().unwrap().unwrap(),
+            "legacy Bind reused the preflight socket after a route change"
+        );
+        assert_ne!(
+            posts[0].0, posts[1].0,
+            "legacy Bind reused the retired socket after 401 refresh"
+        );
+        assert_eq!(posts[0].1, "Bearer access-token");
+        assert_eq!(posts[1].1, "Bearer refreshed-access-token");
+    }
+
+    application.begin_start_attempt();
+    let (bound, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            application.bind_peer_for_android_legacy_start(request.clone()),
+            async {
+                bind_held.notified().await;
+                route.store(4, Ordering::SeqCst);
+                handoff.send_replace(());
+                assert!(application.signal_start_cancellation());
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                finish_bind.notify_one();
+            }
+        )
+    })
+    .await
+    .expect("legacy Bind did not complete its existing request");
+    assert_eq!(bound.unwrap().request_id, "legacy-bound");
+    application.finish_start_attempt();
+    let posts = posts.lock().unwrap();
+    assert_eq!(posts.len(), 3, "handoff must not replay legacy Bind");
+    let expected_request = serde_json::to_value(request).unwrap();
+    assert!(posts.iter().all(|(_, _, body)| body == &expected_request));
+    server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreground_start_binding_replays_only_the_exact_fresh_preference_revision() {
     use axum::response::IntoResponse;
@@ -177,13 +1219,15 @@ async fn foreground_start_binding_replays_only_the_exact_fresh_preference_revisi
         .unwrap();
     });
     let (network_change, network_changes) = tokio::sync::watch::channel(());
+    let (bootstrap_change, bootstrap_changes) = tokio::sync::watch::channel(());
     let application = support::application(
         Arc::new(ClientApi::new(&base_url).unwrap()),
         Arc::new(MemoryStore::default()),
         Arc::new(RecordingTunnel::default()),
         Arc::new(NoopLogger),
     )
-    .with_start_network_changes(network_changes);
+    .with_start_network_changes(network_changes)
+    .with_android_start_route(bootstrap_changes, || Some(NonZeroU64::MIN));
     let legacy = application
         .login(
             LoginParameters {
@@ -224,6 +1268,13 @@ async fn foreground_start_binding_replays_only_the_exact_fresh_preference_revisi
             application.bind_peer_for_start(request.clone(), Some(&fresh), epoch),
             async {
                 first_post.notified().await;
+                bootstrap_change.send_replace(());
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                assert_eq!(
+                    requests.lock().unwrap().len(),
+                    1,
+                    "first usable or same-route revalidation replayed a binding mutation"
+                );
                 network_change.send_replace(());
             },
         );

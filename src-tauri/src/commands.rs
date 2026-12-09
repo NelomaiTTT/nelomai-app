@@ -3921,20 +3921,31 @@ pub async fn app_start(
                         current_intent.desired_active,
                     );
                     ANDROID_UI_START_STOP_COORDINATOR.ensure_current(android_start_ticket)?;
-                    let current_bootstrap = if current_intent.lease_phase.is_some() {
-                        None
+                    let start_attempt = if current_intent.lease_phase.is_none() {
+                        Some(
+                            ANDROID_UI_START_STOP_COORDINATOR
+                                .run_start_side_effect(android_start_ticket, async {
+                                    Ok(AndroidStartAttempt::new(rust_application.clone()))
+                                })
+                                .await?,
+                        )
                     } else {
-                        let bootstrap = async {
-                            // Android can leave pooled sockets established on a retired network.
-                            rust_application.reset_transport()?;
-                            rust_application.bootstrap(now).await
-                        }
-                        .await
-                        .map_err(|error| {
-                            let error = CommandError::from(error);
-                            record_start_preflight_failure(&start_diagnostics, "bootstrap", &error);
-                            error
-                        })?;
+                        None
+                    };
+                    let start_epoch = start_attempt.as_ref().map(|attempt| attempt.epoch);
+                    let current_bootstrap = if let Some(epoch) = start_epoch {
+                        let bootstrap = rust_application
+                            .bootstrap_for_android_start(now, epoch)
+                            .await
+                            .map_err(|error| {
+                                let error = CommandError::from(error);
+                                record_start_preflight_failure(
+                                    &start_diagnostics,
+                                    "bootstrap",
+                                    &error,
+                                );
+                                error
+                            })?;
                         if bootstrap.device.id != device_id {
                             return Err(CommandError::new(
                                 "device_mismatch",
@@ -3942,11 +3953,14 @@ pub async fn app_start(
                             ));
                         }
                         Some(bootstrap)
+                    } else {
+                        None
                     };
                     if let Some(bootstrap) = &current_bootstrap {
                         // Resume after a cancelled installer rotates the panel session.
                         // Provision its background authority before either Start route can
                         // allocate a lease; an existing durable operation keeps its scope.
+                        let provision_started = Instant::now();
                         ANDROID_UI_START_STOP_COORDINATOR
                             .run_start_side_effect(android_start_ticket, async {
                                 provision_android_background_serialized(
@@ -3955,10 +3969,10 @@ pub async fn app_start(
                                     bootstrap,
                                 )
                                 .await?;
-                                // Provision may have recovered over Wi-Fi while this
-                                // runtime's bootstrap socket is still tied to cellular.
+                                ANDROID_UI_START_STOP_COORDINATOR
+                                    .ensure_current(android_start_ticket)?;
                                 rust_application
-                                    .reset_transport()
+                                    .prepare_android_start_transport(provision_started.elapsed())
                                     .map_err(CommandError::from)
                             })
                             .await
@@ -3982,10 +3996,9 @@ pub async fn app_start(
                                 now,
                                 reserve_enabled,
                             );
-                    if use_recovery_v2 {
+                    if let Some(start_epoch) = start_epoch.filter(|_| use_recovery_v2) {
                         return ANDROID_UI_START_STOP_COORDINATOR
                             .run_start_side_effect(android_start_ticket, async move {
-                                let attempt = AndroidStartAttempt::new(rust_application.clone());
                                 if let Some(binding_request) = binding_request {
                                     let fresh_binding = current_bootstrap
                                         .as_ref()
@@ -3994,7 +4007,7 @@ pub async fn app_start(
                                         .bind_peer_for_start(
                                             binding_request,
                                             fresh_binding,
-                                            attempt.epoch,
+                                            start_epoch,
                                         )
                                         .await
                                         .map_err(CommandError::from)?;
@@ -4004,7 +4017,7 @@ pub async fn app_start(
                                         options,
                                         now,
                                         true,
-                                        attempt.epoch,
+                                        start_epoch,
                                     )
                                     .await
                                     .map(StartCommandResponse::connected)
@@ -4012,12 +4025,6 @@ pub async fn app_start(
                             })
                             .await;
                     }
-                    let legacy_start_attempt = current_intent
-                        .lease_phase
-                        .is_none()
-                        .then(|| AndroidStartAttempt::new(rust_application.clone()));
-                    let legacy_start_epoch =
-                        legacy_start_attempt.as_ref().map(|attempt| attempt.epoch);
                     let begin_app = service_app.clone();
                     let recovery_application = rust_application.clone();
                     let recovery_device_id = device_id.clone();
@@ -4116,7 +4123,7 @@ pub async fn app_start(
                             Ok(acknowledged)
                         },
                         move || async move {
-                            let legacy_start_epoch = legacy_start_epoch.ok_or_else(|| {
+                            let legacy_start_epoch = start_epoch.ok_or_else(|| {
                                 CommandError::new(
                                     "connection_intent_generation_conflict",
                                     "Не удалось подтвердить устаревшее подключение",
@@ -4126,7 +4133,7 @@ pub async fn app_start(
                                 .run_start_side_effect(android_start_ticket, async move {
                                     if let Some(binding_request) = binding_request {
                                         rust_application
-                                            .bind_peer(binding_request)
+                                            .bind_peer_for_android_legacy_start(binding_request)
                                             .await
                                             .map_err(CommandError::from)?;
                                     }
@@ -4143,7 +4150,7 @@ pub async fn app_start(
                         },
                     )
                     .await;
-                    drop(legacy_start_attempt);
+                    drop(start_attempt);
                     response
                 })
                 .await?;

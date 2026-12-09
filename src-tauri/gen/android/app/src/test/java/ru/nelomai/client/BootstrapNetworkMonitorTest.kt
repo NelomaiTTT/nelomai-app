@@ -340,6 +340,69 @@ class BootstrapNetworkMonitorTest {
         assertEquals(1, changes)
     }
 
+    @Test fun startPoolIdentityRequiresTheStillSelectedValidatedDefault() {
+        val context = RuntimeEnvironment.getApplication()
+        val connectivity = shadowOf(context.getSystemService(ConnectivityManager::class.java)) as BootstrapConnectivityShadow
+        val cellular = ShadowNetwork.newInstance(66)
+        val wifi = ShadowNetwork.newInstance(67)
+        val cellularCaps = validatedCaps(NetworkCapabilities.TRANSPORT_CELLULAR)
+        val wifiCaps = validatedCaps(NetworkCapabilities.TRANSPORT_WIFI)
+        connectivity.setNetworkCapabilities(cellular, cellularCaps)
+        connectivity.setNetworkCapabilities(wifi, wifiCaps)
+        connectivity.legacyDefaultNetwork = cellular
+        var changes = 0
+        var wakes = 0
+        val monitor = StartNetworkMonitor(context, onUsable = { wakes++ }) { changes++ }
+        monitor.start()
+        val firstRoute = monitor.currentRouteIdentity()
+        assertTrue("the application can tag its pool before any request", firstRoute != 0L)
+        assertEquals(1, wakes)
+
+        connectivity.legacyDefaultNetwork = wifi
+        assertEquals("a queued callback cannot extend cellular pool reuse", 0L, monitor.currentRouteIdentity())
+        val callback = checkNotNull(connectivity.defaultCallback)
+        callback.onAvailable(wifi)
+        callback.onCapabilitiesChanged(wifi, wifiCaps)
+        callback.onBlockedStatusChanged(wifi, false)
+        shadowOf(Looper.getMainLooper()).idle()
+        val secondRoute = monitor.currentRouteIdentity()
+        assertTrue(secondRoute != 0L && secondRoute != firstRoute)
+        assertEquals(1, changes)
+
+        callback.onBlockedStatusChanged(wifi, true)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(0L, monitor.currentRouteIdentity())
+        callback.onBlockedStatusChanged(wifi, false)
+        shadowOf(Looper.getMainLooper()).idle()
+        val unblockedRoute = monitor.currentRouteIdentity()
+        assertTrue(unblockedRoute != 0L && unblockedRoute != secondRoute)
+        assertEquals("revalidation must wake a preflight started while blocked", 2, wakes)
+        assertEquals("revalidation must not count as a new default network", 1, changes)
+    }
+
+    @Test fun firstValidatedDefaultCanWakeAPreflightStartedWithoutRouteIdentity() {
+        val context = RuntimeEnvironment.getApplication()
+        val connectivity = shadowOf(context.getSystemService(ConnectivityManager::class.java)) as BootstrapConnectivityShadow
+        val wifi = ShadowNetwork.newInstance(68)
+        val wifiCaps = validatedCaps(NetworkCapabilities.TRANSPORT_WIFI)
+        var wakes = 0
+        var changes = 0
+        val monitor = StartNetworkMonitor(context, onUsable = { wakes++ }) { changes++ }
+        monitor.start()
+        assertEquals(0L, monitor.currentRouteIdentity())
+
+        connectivity.legacyDefaultNetwork = wifi
+        connectivity.setNetworkCapabilities(wifi, wifiCaps)
+        val callback = checkNotNull(connectivity.defaultCallback)
+        callback.onAvailable(wifi)
+        callback.onCapabilitiesChanged(wifi, wifiCaps)
+        callback.onBlockedStatusChanged(wifi, false)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(monitor.currentRouteIdentity() != 0L)
+        assertEquals(1, wakes)
+        assertEquals(0, changes)
+    }
+
     private fun validatedCaps(transport: Int) = NetworkCapabilities().also {
         val capabilities = shadowOf(it)
         capabilities.addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)

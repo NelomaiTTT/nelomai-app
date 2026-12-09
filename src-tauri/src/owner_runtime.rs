@@ -81,7 +81,11 @@ pub fn setup_android(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Err
             diagnostics.clone(),
             port.clone(),
         )
-        .with_start_network_changes(android_runtime::START_NETWORK_CHANGES.subscribe()),
+        .with_start_network_changes(android_runtime::START_NETWORK_CHANGES.subscribe())
+        .with_android_start_route(
+            android_runtime::START_NETWORK_AVAILABLE.subscribe(),
+            android_runtime::current_start_network_route,
+        ),
     );
     application.set_dns_servers(preferences.get().dns_provider.servers());
     let split = Arc::new(SplitTunnelScheduler::new());

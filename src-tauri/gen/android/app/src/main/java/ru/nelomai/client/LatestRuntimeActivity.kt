@@ -85,6 +85,7 @@ class LatestRuntimeActivity : TauriActivity() {
     )
     Keyring.initializeNdkContext(applicationContext)
     StartupDiagnostics.record(applicationContext, "startup.android.keyring_ready")
+    RuntimeEntrypoint.observeStartNetworkChanges(applicationContext)
     super.onCreate(savedInstanceState)
     val content = findViewById<android.view.View>(android.R.id.content)
     ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->

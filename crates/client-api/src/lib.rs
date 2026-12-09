@@ -1764,6 +1764,21 @@ impl ClientApi {
         self.send_json(self.bootstrap_request(access_token)?).await
     }
 
+    pub async fn bootstrap_observing_status(
+        &self,
+        access_token: &str,
+        status: &std::sync::atomic::AtomicU16,
+    ) -> Result<Bootstrap, ClientApiError> {
+        let response = self
+            .send_request(self.bootstrap_request(access_token)?)
+            .await?;
+        status.store(
+            response.status().as_u16(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        Self::json_response(response).await
+    }
+
     pub async fn bootstrap_for_update(
         &self,
         access_token: &str,

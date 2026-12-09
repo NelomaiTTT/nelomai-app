@@ -22,6 +22,7 @@ use nelomai_contracts::{
     SplitTunnelSettingsUpdate, TicConnectionMode, UpdateState,
 };
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 use thiserror::Error;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -593,6 +594,15 @@ where
         self
     }
 
+    pub fn with_android_start_route(
+        mut self,
+        network_available: tokio::sync::watch::Receiver<()>,
+        route: impl Fn() -> Option<std::num::NonZeroU64> + Send + Sync + 'static,
+    ) -> Self {
+        self.core = self.core.with_android_start_route(network_available, route);
+        self
+    }
+
     pub async fn login(
         &self,
         parameters: LoginParameters,
@@ -878,7 +888,15 @@ where
         request: BindPeerRequest,
         admission: &dyn nelomai_client_core::StartAdmission,
     ) -> Result<PeerBindingResponse, ApplicationError> {
-        self.bind_peer_with_cancellation(request, admission, None)
+        self.bind_peer_with_cancellation(request, admission, None, false)
+            .await
+    }
+
+    pub async fn bind_peer_for_android_legacy_start(
+        &self,
+        request: BindPeerRequest,
+    ) -> Result<PeerBindingResponse, ApplicationError> {
+        self.bind_peer_with_cancellation(request, &|| true, None, true)
             .await
     }
 
@@ -894,7 +912,7 @@ where
                     && request.peer_id == binding.peer_id
             })
             .and_then(|binding| binding.preference_revision);
-        self.bind_peer_with_cancellation(request, &|| true, Some(cancel_epoch))
+        self.bind_peer_with_cancellation(request, &|| true, Some(cancel_epoch), false)
             .await
     }
 
@@ -903,6 +921,7 @@ where
         request: BindPeerRequest,
         admission: &dyn nelomai_client_core::StartAdmission,
         cancel_epoch: Option<StartCancellationEpoch>,
+        refresh_legacy_start_transport: bool,
     ) -> Result<PeerBindingResponse, ApplicationError> {
         let allowed = || admission.allows_start();
         let _lifecycle_guard = self
@@ -930,6 +949,11 @@ where
         let response = loop {
             if !allowed() {
                 return Err(ApplicationError::RecoveryDeferred);
+            }
+            if refresh_legacy_start_transport {
+                // Check after the gates and again after owner refresh. A
+                // dispatched legacy bind keeps its existing reply handling.
+                self.prepare_android_start_transport(Duration::ZERO)?;
             }
             let observe_retry_after = network_changes.is_some();
             let retry_at = StdMutex::new(None);
@@ -1391,6 +1415,29 @@ where
     // Keep large Core futures off callers' inline state (notably Tauri JNI IPC).
     pub async fn bootstrap(&self, now_unix: i64) -> Result<Bootstrap, ApplicationError> {
         self.bootstrap_guarded(now_unix, &|| true).await
+    }
+
+    pub async fn bootstrap_for_android_start(
+        &self,
+        now_unix: i64,
+        epoch: StartCancellationEpoch,
+    ) -> Result<Bootstrap, ApplicationError> {
+        let _lifecycle_guard = self
+            .core
+            .await_with_start_cancellation(Some(epoch), self.lifecycle_gate.lock())
+            .await?;
+        Box::pin(self.core.bootstrap_for_android_start(now_unix, epoch))
+            .await
+            .map_err(Into::into)
+    }
+
+    pub fn prepare_android_start_transport(
+        &self,
+        provision_elapsed: Duration,
+    ) -> Result<(), ApplicationError> {
+        self.core
+            .prepare_android_start_transport(provision_elapsed)
+            .map_err(Into::into)
     }
 
     pub async fn bootstrap_guarded(

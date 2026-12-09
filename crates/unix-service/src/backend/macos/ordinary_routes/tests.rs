@@ -32,10 +32,12 @@ struct Kernel {
     // command construction remain under test.
     rows: BTreeMap<String, String>,
     mutations: Vec<Vec<String>>,
+    add_intent_counts: Vec<usize>,
     netstat_reads: Vec<String>,
     fail_netstat_ipv6: bool,
     fail_add: Option<String>,
     lost_add_ack: Option<String>,
+    crash_after_add: Option<IpNet>,
     no_op_add: Option<String>,
     fail_delete: bool,
     refuse_delete: Option<IpNet>,
@@ -118,6 +120,10 @@ impl MacNetworkCommands for Commands {
                 .unwrap();
         let state = &saved["state"]["network"];
         let destination = destination_arg(args);
+        if args[1] == "add" {
+            k.add_intent_counts
+                .push(state["route_intents"].as_array().unwrap().len());
+        }
         assert!(
             state["route_intents"]
                 .as_array()
@@ -161,6 +167,9 @@ impl MacNetworkCommands for Commands {
         };
         let row = format!("{destination} {gateway} USc {interface}");
         k.rows.insert(destination.clone(), row);
+        if k.crash_after_add == Some(destination_arg(args)) {
+            std::panic::resume_unwind(Box::new("simulated crash after route add"));
+        }
         if k.fail_commit_after.as_ref() == Some(destination) {
             std::fs::set_permissions(&k.journal, std::fs::Permissions::from_mode(0o644)).unwrap();
         }
@@ -286,6 +295,154 @@ fn installs_only_tunnel_routes_and_leaves_existing_uplink_unchanged() {
     owner.cleanup().unwrap();
     assert!(!owner.has_resources());
     assert_eq!(commands.0.borrow().rows.len(), 1);
+}
+
+#[test]
+fn fresh_install_journals_a_short_route_batch_before_all_native_adds() {
+    let (_dir, commands, mut owner) = setup();
+    owner
+        .install(
+            "utun10",
+            &["198.19.237.0/26".parse().unwrap()],
+            &endpoints(),
+            &split(&["198.19.237.21/32"], false),
+        )
+        .unwrap();
+    let kernel = commands.0.borrow();
+    assert_eq!(
+        kernel.rows.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "198.19.237.0/28",
+            "198.19.237.16/30",
+            "198.19.237.20",
+            "198.19.237.22/31",
+            "198.19.237.24/29",
+            "198.19.237.32/27",
+        ]
+    );
+    // Planning, preflight, one precheck and readback per add, final verification.
+    assert_eq!(
+        (
+            kernel.add_intent_counts.as_slice(),
+            kernel.netstat_reads.len()
+        ),
+        (&[6; 6][..], 15)
+    );
+}
+
+#[test]
+fn fresh_full_tunnel_batches_the_tail_after_two_complete_route_batches() {
+    let (_dir, commands, mut owner) = setup();
+    owner
+        .install(
+            "utun10",
+            &["0.0.0.0/0".parse().unwrap()],
+            &endpoints(),
+            &split(&["192.168.0.0/16"], false),
+        )
+        .unwrap();
+    let kernel = commands.0.borrow();
+    assert_eq!(kernel.rows.len(), 71);
+    assert_eq!(&kernel.add_intent_counts[..64], &[32; 64]);
+    assert_eq!(
+        (&kernel.add_intent_counts[64..], kernel.netstat_reads.len()),
+        (&[7; 7][..], 145)
+    );
+}
+
+#[test]
+fn interrupted_short_route_batch_waits_for_link_close_and_retries_after_restart() {
+    let (dir, commands, mut owner) = setup();
+    let install = |owner: &mut OrdinaryRoutes<Commands>| {
+        owner.install(
+            "utun10",
+            &["198.19.237.0/26".parse().unwrap()],
+            &endpoints(),
+            &split(&["198.19.237.21/32"], false),
+        )
+    };
+    commands.0.borrow_mut().lost_add_ack = Some("198.19.237.22/31".into());
+    assert!(install(&mut owner).is_err());
+    assert_eq!(commands.0.borrow().mutations.len(), 4);
+    assert_eq!(commands.0.borrow().rows.len(), 4);
+    drop(owner);
+
+    let mut recovered = OrdinaryRoutes::open(
+        dir.path(),
+        BOOT,
+        unsafe { libc::geteuid() },
+        commands.clone(),
+    )
+    .unwrap();
+    assert!(install(&mut recovered).is_err());
+    assert_eq!(
+        recovered.cleanup().unwrap_err().to_string(),
+        "network_route_ownership_unconfirmed"
+    );
+    assert_eq!(commands.0.borrow().mutations.len(), 4);
+
+    close_owned_link(&commands);
+    recovered.cleanup().unwrap();
+    assert!(commands.0.borrow().rows.is_empty());
+    commands.0.borrow_mut().lost_add_ack = None;
+    install(&mut recovered).unwrap();
+    assert_eq!(commands.0.borrow().rows.len(), 6);
+}
+
+#[test]
+fn crashed_short_route_batch_recovers_with_undispatched_intents() {
+    let (dir, commands, mut owner) = setup();
+    let install = |owner: &mut OrdinaryRoutes<Commands>| {
+        owner.install(
+            "utun10",
+            &["198.19.237.0/26".parse().unwrap()],
+            &endpoints(),
+            &split(&["198.19.237.21/32"], false),
+        )
+    };
+    commands.0.borrow_mut().crash_after_add = Some("198.19.237.16/30".parse().unwrap());
+    // Unwind past the operation's error handler so it cannot checkpoint
+    // which writes it reached before reopening the durable journal.
+    let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| install(&mut owner)))
+        .expect_err("the second route add must interrupt install");
+    assert_eq!(
+        crash.downcast_ref::<&str>().copied(),
+        Some("simulated crash after route add")
+    );
+    drop(owner);
+
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join(JOURNAL)).unwrap()).unwrap();
+    assert_eq!(
+        saved["state"]["network"]["route_intents"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6,
+        "all intents, including the undispatched suffix, must already be durable"
+    );
+    assert_eq!(commands.0.borrow().mutations.len(), 2);
+    assert_eq!(commands.0.borrow().rows.len(), 2);
+
+    let mut recovered = OrdinaryRoutes::open(
+        dir.path(),
+        BOOT,
+        unsafe { libc::geteuid() },
+        commands.clone(),
+    )
+    .unwrap();
+    assert!(recovered.has_resources());
+    assert!(install(&mut recovered).is_err());
+    assert!(recovered.cleanup().is_err());
+    assert_eq!(commands.0.borrow().mutations.len(), 2);
+
+    close_owned_link(&commands);
+    recovered.cleanup().unwrap();
+    assert!(!recovered.has_resources());
+    assert_eq!(commands.0.borrow().mutations.len(), 2);
+    commands.0.borrow_mut().crash_after_add = None;
+    install(&mut recovered).unwrap();
+    assert_eq!(commands.0.borrow().rows.len(), 6);
 }
 
 #[test]
@@ -1368,7 +1525,7 @@ fn native_ordinary_route_lifecycle() {
     let networks = if full {
         vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()]
     } else {
-        vec!["198.19.237.0/24".parse().unwrap()]
+        vec!["198.19.237.0/26".parse().unwrap()]
     };
     owner
         .install(

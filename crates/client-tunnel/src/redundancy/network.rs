@@ -157,6 +157,12 @@ pub trait NetworkSystem {
         false
     }
 
+    /// Permit short write-ahead batches for a fresh activation whose routes
+    /// are retired by closing the owned link.
+    fn batch_initial_route_adds(&self) -> bool {
+        false
+    }
+
     /// Check the complete FIB rows at the prefixes of a staged Linux plan.
     /// Both priorities are allowed only while both are in the owner ledger.
     fn check_main_routes(
@@ -1704,6 +1710,16 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                 .check_windows_cleanup_capacity(checkpoint)
                 .map_err(preflight_error)?;
         }
+        let min_route_batch_size = if self.system.batch_initial_route_adds()
+            && active.is_some()
+            && self.journal.active.is_none()
+            && self.journal.owned.is_empty()
+            && !self.journal.stopping
+        {
+            2
+        } else {
+            MIN_ROUTE_BATCH_SIZE
+        };
         self.store.save(&pending)?;
         self.journal = pending;
         let previous_active = self.journal.active;
@@ -1735,7 +1751,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                 } else {
                     0
                 };
-                if route_count >= MIN_ROUTE_BATCH_SIZE {
+                if route_count >= min_route_batch_size {
                     self.apply_route_batch(
                         &changes[attempted..attempted + route_count],
                         &mut attempted,

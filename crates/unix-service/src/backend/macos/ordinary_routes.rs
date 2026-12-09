@@ -54,6 +54,10 @@ impl<C: MacNetworkCommands> NetworkSystem for RoutesOnly<C> {
         true
     }
 
+    fn batch_initial_route_adds(&self) -> bool {
+        true
+    }
+
     fn read(&mut self, key: &ResourceKey) -> io::Result<Option<NetworkValue>> {
         if !matches!(key, ResourceKey::Route(_, RouteScope::Global)) {
             return Err(invalid());

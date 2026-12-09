@@ -1,19 +1,35 @@
 //! One-shot admitted Android child endpoint, received before Tauri starts.
 use jni::{
-    objects::{JClass, JObject, JString, JValue},
+    objects::{GlobalRef, JClass, JObject, JString, JValue},
     sys::{jboolean, jint},
     JNIEnv, JavaVM,
 };
 use nelomai_client_container::host::RuntimeBootstrapV1;
 use std::{
+    num::NonZeroU64,
     os::fd::{FromRawFd, OwnedFd},
     sync::{LazyLock, Mutex, OnceLock},
 };
 use tokio::sync::watch;
 
 static BOOTSTRAP: OnceLock<Mutex<Option<(OwnedFd, RuntimeBootstrapV1, u32)>>> = OnceLock::new();
+static START_NETWORK_ENTRYPOINT: OnceLock<(JavaVM, GlobalRef)> = OnceLock::new();
 pub(crate) static START_NETWORK_CHANGES: LazyLock<watch::Sender<()>> =
     LazyLock::new(|| watch::channel(()).0);
+pub(crate) static START_NETWORK_AVAILABLE: LazyLock<watch::Sender<()>> =
+    LazyLock::new(|| watch::channel(()).0);
+
+pub(crate) fn current_start_network_route() -> Option<NonZeroU64> {
+    let (vm, runtime) = START_NETWORK_ENTRYPOINT.get()?;
+    let mut env = vm.attach_current_thread().ok()?;
+    let route = env
+        .call_method(runtime.as_obj(), "currentStartNetworkRoute", "()J", &[])
+        .and_then(|value| value.j());
+    if route.is_err() {
+        let _ = env.exception_clear();
+    }
+    NonZeroU64::new(route.ok()? as u64)
+}
 
 /// Read through the container class loader and its collector's rotation lock.
 /// Diagnostics are optional: JNI failures must not prevent the existing report.
@@ -73,7 +89,7 @@ fn blocked() -> std::io::Error {
     std::io::Error::other("runtime_startup_blocked: Android owner admission is required")
 }
 
-fn attach(mut env: JNIEnv, fd: jint, bootstrap: JString, update_protocol: u32) {
+fn attach(mut env: JNIEnv, runtime: JObject, fd: jint, bootstrap: JString, update_protocol: u32) {
     let descriptor = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
     let result = (|| -> Result<(), ()> {
         let descriptor = descriptor.ok_or(())?;
@@ -95,28 +111,48 @@ fn attach(mut env: JNIEnv, fd: jint, bootstrap: JString, update_protocol: u32) {
             "java/lang/IllegalStateException",
             "runtime_admission_rejected",
         );
+    } else {
+        // Keep the admitted object so both Latest and relocated Stable resolve
+        // their own optional observer method even from a native worker.
+        match env
+            .get_java_vm()
+            .and_then(|vm| env.new_global_ref(runtime).map(|runtime| (vm, runtime)))
+        {
+            Ok(entrypoint) => {
+                let _ = START_NETWORK_ENTRYPOINT.set(entrypoint);
+            }
+            Err(_) => {
+                let _ = env.exception_clear();
+            }
+        }
     }
 }
 
 #[no_mangle]
 pub extern "system" fn Java_ru_nelomai_client_RuntimeEntrypoint_attach(
     env: JNIEnv,
-    _: JObject,
+    runtime: JObject,
     fd: jint,
     bootstrap: JString,
 ) {
-    attach(env, fd, bootstrap, 1)
+    attach(env, runtime, fd, bootstrap, 1)
 }
 
 #[no_mangle]
 pub extern "system" fn Java_ru_nelomai_client_RuntimeEntrypoint_attachWithUpdates(
     env: JNIEnv,
-    _: JObject,
+    runtime: JObject,
     fd: jint,
     bootstrap: JString,
     protocol: jint,
 ) {
-    attach(env, fd, bootstrap, if protocol == 2 { 2 } else { 1 })
+    attach(
+        env,
+        runtime,
+        fd,
+        bootstrap,
+        if protocol == 2 { 2 } else { 1 },
+    )
 }
 
 #[no_mangle]
@@ -153,6 +189,14 @@ pub extern "system" fn Java_ru_nelomai_client_RuntimeEntrypoint_reportStartNetwo
     _: JObject,
 ) {
     START_NETWORK_CHANGES.send_replace(());
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_nelomai_client_RuntimeEntrypoint_reportStartNetworkUsable(
+    _: JNIEnv,
+    _: JObject,
+) {
+    START_NETWORK_AVAILABLE.send_replace(());
 }
 
 // Stable build generation emits only its namespaced export, never both slots.

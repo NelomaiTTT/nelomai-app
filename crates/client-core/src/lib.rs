@@ -29,7 +29,8 @@ use split_tunnel::RestoredSplitOwner;
 use std::collections::HashSet;
 use std::future::Future;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -1047,6 +1048,21 @@ fn preserves_structured_recovery_error(code: &str) -> bool {
     )
 }
 
+fn start_bootstrap_network_down(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        let io = error.downcast_ref::<std::io::Error>();
+        if io.is_some_and(|error| error.kind() == std::io::ErrorKind::NetworkDown) {
+            return true;
+        }
+        cause = io
+            .and_then(std::io::Error::get_ref)
+            .map(|inner| inner as &(dyn std::error::Error + 'static))
+            .or_else(|| error.source());
+    }
+    false
+}
+
 fn start_api_error(error: ClientApiError, preserve_recovery_delay: bool) -> CoreApiError {
     match error {
         ClientApiError::Api {
@@ -1078,6 +1094,15 @@ pub trait CoreApi: Send + Sync {
     }
 
     async fn bootstrap(&self, access_token: &AccessSnapshot) -> Result<Bootstrap, CoreApiError>;
+
+    async fn start_bootstrap(
+        &self,
+        access_token: &AccessSnapshot,
+        _interrupted: &mut bool,
+        _status: &AtomicU16,
+    ) -> Result<Bootstrap, CoreApiError> {
+        self.bootstrap(access_token).await
+    }
     async fn start_connection(
         &self,
         access_token: &AccessSnapshot,
@@ -1263,6 +1288,27 @@ impl CoreApi for ClientApi {
         )
         .await
         .map_err(Into::into)
+    }
+
+    async fn start_bootstrap(
+        &self,
+        access_token: &AccessSnapshot,
+        interrupted: &mut bool,
+        status: &AtomicU16,
+    ) -> Result<Bootstrap, CoreApiError> {
+        let response = ClientApi::bootstrap_observing_status(
+            &self.clone().with_access_snapshot(access_token)?,
+            access_token.access_token(),
+            status,
+        )
+        .await;
+        // A ready HTTP refusal still governs the current attempt, even if a
+        // validated handoff arrives on the same wake.
+        *interrupted = matches!(&response, Err(ClientApiError::Transport(error))
+            if error.is_timeout()
+                || nelomai_client_api::is_transient_http_io_failure(error)
+                || start_bootstrap_network_down(error));
+        response.map_err(Into::into)
     }
 
     async fn start_connection(
@@ -1732,6 +1778,73 @@ pub struct NativeConnectionIntent {
     pub desired_active: bool,
 }
 
+#[derive(Clone)]
+struct StartNetworkTransport {
+    last_reset: watch::Receiver<()>,
+    route: Option<NonZeroU64>,
+}
+
+struct StartBootstrapTransport {
+    epoch: StartCancellationEpoch,
+    handoff_grace_until: Option<tokio::time::Instant>,
+    replayed_handoff: bool,
+    replayed_availability: bool,
+}
+
+const START_BOOTSTRAP_HANDOFF_GRACE: Duration = Duration::from_millis(2_500);
+
+enum BootstrapRetry {
+    Handoff,
+    Available,
+    WarmPoolExpired,
+}
+
+struct BootstrapGet {
+    response: Result<Bootstrap, CoreApiError>,
+    interrupted: bool,
+}
+
+impl BootstrapGet {
+    fn is_retryable(&self) -> bool {
+        matches!(&self.response, Err(CoreApiError::Retryable))
+    }
+}
+
+fn bootstrap_refused(status: &AtomicU16) -> bool {
+    let status = status.load(Ordering::Relaxed);
+    status != 0 && !(200..300).contains(&status)
+}
+
+async fn wait_for_start_bootstrap_network(
+    handoff: &mut watch::Receiver<()>,
+    available: Option<&mut watch::Receiver<()>>,
+) -> BootstrapRetry {
+    let availability = async {
+        match available {
+            Some(available) => available.changed().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        Ok(()) = handoff.changed() => BootstrapRetry::Handoff,
+        Ok(()) = availability => BootstrapRetry::Available,
+        else => std::future::pending().await,
+    }
+}
+
+async fn bootstrap_wake_unless<T>(
+    event: impl Future<Output = T>,
+    suppress: impl FnOnce() -> bool,
+) -> T {
+    let event = event.await;
+    if suppress() {
+        std::future::pending().await
+    } else {
+        event
+    }
+}
+
 pub struct ClientCore<A, S, T, L> {
     api: Arc<A>,
     store: Arc<S>,
@@ -1759,7 +1872,11 @@ pub struct ClientCore<A, S, T, L> {
     start_in_progress: AtomicBool,
     pending_start_active: AtomicBool,
     start_retry_wake: Arc<Notify>,
-    start_network_changes: Option<std::sync::Mutex<watch::Receiver<()>>>,
+    start_network_changes: Option<std::sync::Mutex<StartNetworkTransport>>,
+    android_start_route: Option<Box<dyn Fn() -> Option<NonZeroU64> + Send + Sync>>,
+    // The first validated route and recovery of the same handle can wake a
+    // safe GET. Only the separate handoff observer can replay a mutation.
+    android_start_network_available: Option<watch::Receiver<()>>,
     local_user_stop_pending: Arc<AtomicBool>,
     active_recovery_episode: Mutex<Option<ActiveRecoveryEpisode>>,
     connection_gate: Arc<Mutex<()>>,
@@ -1842,6 +1959,8 @@ where
             pending_start_active: AtomicBool::new(pending_start_active),
             start_retry_wake: local.wake.clone(),
             start_network_changes: None,
+            android_start_route: None,
+            android_start_network_available: None,
             local_user_stop_pending: local.user_stop_pending.clone(),
             active_recovery_episode: Mutex::new(None),
             connection_gate: local.writers.connection.clone(),
@@ -1868,7 +1987,26 @@ where
     }
 
     pub fn with_start_network_changes(mut self, network_changes: watch::Receiver<()>) -> Self {
-        self.start_network_changes = Some(std::sync::Mutex::new(network_changes));
+        self.start_network_changes = Some(std::sync::Mutex::new(StartNetworkTransport {
+            last_reset: network_changes,
+            route: None,
+        }));
+        self
+    }
+
+    pub fn with_android_start_route(
+        mut self,
+        network_available: watch::Receiver<()>,
+        route: impl Fn() -> Option<NonZeroU64> + Send + Sync + 'static,
+    ) -> Self {
+        self.android_start_route = Some(Box::new(route));
+        self.android_start_network_available = Some(network_available);
+        if let Some(transport) = &self.start_network_changes {
+            let mut transport = transport
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            transport.route = self.read_android_start_route(&transport.last_reset);
+        }
         self
     }
 
@@ -2608,7 +2746,7 @@ where
     }
 
     pub async fn bootstrap_for_foreground(&self, now_unix: i64) -> Result<Bootstrap, CoreError> {
-        self.bootstrap_with_local_presentation(now_unix, true, &|| true)
+        self.bootstrap_with_local_presentation(now_unix, true, &|| true, None)
             .await
     }
 
@@ -2621,7 +2759,17 @@ where
         now_unix: i64,
         allowed: &(impl Fn() -> bool + Sync),
     ) -> Result<Bootstrap, CoreError> {
-        self.bootstrap_with_local_presentation(now_unix, false, allowed)
+        self.bootstrap_with_local_presentation(now_unix, false, allowed, None)
+            .await
+    }
+
+    pub async fn bootstrap_for_android_start(
+        &self,
+        now_unix: i64,
+        epoch: StartCancellationEpoch,
+    ) -> Result<Bootstrap, CoreError> {
+        self.ensure_start_not_cancelled(epoch)?;
+        self.bootstrap_with_local_presentation(now_unix, false, &|| true, Some(epoch))
             .await
     }
 
@@ -2630,16 +2778,25 @@ where
         now_unix: i64,
         preserve_local_on_outage: bool,
         allowed: &(impl Fn() -> bool + Sync),
+        start_epoch: Option<StartCancellationEpoch>,
     ) -> Result<Bootstrap, CoreError> {
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
         }
-        let cancel_epoch = StartCancellationEpoch(self.start_cancel_epoch.load(Ordering::SeqCst));
+        let cancel_epoch = start_epoch.unwrap_or_else(|| self.start_cancellation_epoch());
+        let mut start = start_epoch.map(|epoch| StartBootstrapTransport {
+            epoch,
+            handoff_grace_until: None,
+            replayed_handoff: false,
+            replayed_availability: false,
+        });
         let access_token = self.access_snapshot().await?;
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
         }
-        let response = self.api.bootstrap(&access_token).await;
+        let response = self
+            .bootstrap_request_for_access(&access_token, start.as_mut())
+            .await?;
         self.ensure_start_not_cancelled(cancel_epoch)?;
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
@@ -2652,7 +2809,9 @@ where
                 if !allowed() {
                     return Err(CoreError::RecoveryDeferred);
                 }
-                let response = self.api.bootstrap(&access_token).await;
+                let response = self
+                    .bootstrap_request_for_access(&access_token, start.as_mut())
+                    .await?;
                 self.ensure_start_not_cancelled(cancel_epoch)?;
                 if !allowed() {
                     return Err(CoreError::RecoveryDeferred);
@@ -2674,6 +2833,168 @@ where
         };
         self.complete_bootstrap(response, now_unix, cancel_epoch, allowed)
             .await
+    }
+
+    async fn bootstrap_request_for_access(
+        &self,
+        access: &AccessSnapshot,
+        start: Option<&mut StartBootstrapTransport>,
+    ) -> Result<Result<Bootstrap, CoreApiError>, CoreError> {
+        let Some(start) = start else {
+            return Ok(self.api.bootstrap(access).await);
+        };
+        let epoch = start.epoch;
+        self.ensure_start_not_cancelled(epoch)?;
+        let mut available = self.android_start_network_available.clone();
+        if let Some(available) = &mut available {
+            available.borrow_and_update();
+        }
+        // The admitted access/refresh exchange can outlast the old route.
+        // Sample immediately before the safe, idempotent Panel read.
+        let mut transport = self.refresh_start_transport_with_reuse(false)?;
+        while let Some((observed, reused)) = &mut transport {
+            if start.replayed_handoff {
+                break;
+            }
+            let mut availability = available
+                .as_mut()
+                .filter(|_| !start.replayed_availability && observed.route.is_none());
+            let mut retry_warm_pool = start.handoff_grace_until.is_none() && *reused;
+            let handoff_grace_until = *start
+                .handoff_grace_until
+                .get_or_insert_with(|| tokio::time::Instant::now() + START_BOOTSTRAP_HANDOFF_GRACE);
+            let status = AtomicU16::new(0);
+            let wake = self
+                .await_with_start_cancellation(Some(epoch), async {
+                    let mut request = std::pin::pin!(self.send_start_bootstrap_get(access, &status));
+                    let mut network_wake = std::pin::pin!(wait_for_start_bootstrap_network(
+                        &mut observed.last_reset,
+                        availability.as_deref_mut(),
+                    ));
+                    tokio::select! {
+                        biased;
+                        response = request.as_mut() => Ok(response),
+                        wake = bootstrap_wake_unless(network_wake.as_mut(), || bootstrap_refused(&status)) => Err(wake),
+                        _ = bootstrap_wake_unless(async {
+                            tokio::time::sleep_until(handoff_grace_until).await;
+                        }, || status.load(Ordering::Relaxed) != 0), if retry_warm_pool => {
+                            retry_warm_pool = false;
+                            self.hedge_start_bootstrap(
+                                access, request.as_mut(), &status, network_wake.as_mut()
+                            ).await
+                        }
+                    }
+                })
+                .await?;
+            let wake = match wake {
+                Ok(get) if get.interrupted && !bootstrap_refused(&status) => {
+                    // A retired socket can fail before Android validates the replacement.
+                    // The initial GET's deadline puts a single bound on this wait.
+                    let next = self
+                        .await_with_start_cancellation(Some(epoch), async {
+                            tokio::select! {
+                                biased;
+                                wake = wait_for_start_bootstrap_network(&mut observed.last_reset, availability) => Some(wake),
+                                _ = tokio::time::sleep_until(handoff_grace_until) =>
+                                    retry_warm_pool.then_some(BootstrapRetry::WarmPoolExpired),
+                            }
+                        })
+                        .await?;
+                    let Some(next) = next else {
+                        return Ok(get.response);
+                    };
+                    next
+                }
+                Ok(get) => return Ok(get.response),
+                Err(wake) => wake,
+            };
+            self.ensure_start_not_cancelled(epoch)?;
+            let kind = match wake {
+                BootstrapRetry::Handoff => {
+                    start.replayed_handoff = true;
+                    "connection.start_bootstrap_network_replay"
+                }
+                BootstrapRetry::Available => {
+                    start.replayed_availability = true;
+                    "connection.start_bootstrap_network_available_replay"
+                }
+                BootstrapRetry::WarmPoolExpired => "connection.start_bootstrap_warm_pool_retry",
+            };
+            transport = self.refresh_start_transport_with_reuse(true)?;
+            self.logger.record(CoreLogEvent {
+                kind,
+                operation_id: None,
+                request_id: None,
+                code: None,
+            });
+        }
+        self.await_with_start_cancellation(Some(epoch), self.api.bootstrap(access))
+            .await
+    }
+
+    async fn send_start_bootstrap_get(
+        &self,
+        access: &AccessSnapshot,
+        status: &AtomicU16,
+    ) -> BootstrapGet {
+        let mut interrupted = false;
+        let response = self
+            .api
+            .start_bootstrap(access, &mut interrupted, status)
+            .await;
+        BootstrapGet {
+            response,
+            interrupted,
+        }
+    }
+
+    async fn hedge_start_bootstrap(
+        &self,
+        access: &AccessSnapshot,
+        mut original: std::pin::Pin<&mut (impl Future<Output = BootstrapGet> + Send)>,
+        original_status: &AtomicU16,
+        network_wake: impl Future<Output = BootstrapRetry>,
+    ) -> Result<BootstrapGet, BootstrapRetry> {
+        // The original still owns its client and can finish on the old socket.
+        // Keep its observation cursor so a concurrent handoff can retire both.
+        let clean_pool_ready = self.refresh_start_transport(true).is_ok();
+        if clean_pool_ready {
+            self.logger.record(CoreLogEvent {
+                kind: "connection.start_bootstrap_warm_pool_retry",
+                operation_id: None,
+                request_id: None,
+                code: None,
+            });
+        }
+        let clean_status = AtomicU16::new(0);
+        let mut clean = std::pin::pin!(self.send_start_bootstrap_get(access, &clean_status));
+        let mut network_wake = std::pin::pin!(bootstrap_wake_unless(network_wake, || {
+            bootstrap_refused(original_status)
+                || (300..500).contains(&clean_status.load(Ordering::Relaxed))
+        }));
+        let wait_for_original = tokio::select! {
+            biased;
+            reply = original.as_mut() => {
+                if !clean_pool_ready || !reply.is_retryable() || bootstrap_refused(original_status) {
+                    return Ok(reply);
+                }
+                false
+            }
+            reply = clean.as_mut(), if clean_pool_ready => {
+                if !reply.is_retryable() && !bootstrap_refused(original_status) {
+                    return Ok(reply);
+                }
+                true
+            }
+            wake = network_wake.as_mut() => return Err(wake),
+        };
+        tokio::select! {
+            biased;
+            reply = async {
+                if wait_for_original { original.await } else { clean.await }
+            } => Ok(reply),
+            wake = network_wake.as_mut() => Err(wake),
+        }
     }
 
     async fn apply_bootstrap_error(&self, error: &CoreApiError, preserve_local: bool) {
@@ -9020,12 +9341,93 @@ where
     }
 
     pub fn start_network_change_observer(&self) -> Option<watch::Receiver<()>> {
-        self.start_network_changes.as_ref().map(|last_reset| {
-            last_reset
+        self.start_network_changes.as_ref().map(|transport| {
+            transport
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .last_reset
                 .clone()
         })
+    }
+
+    fn read_android_start_route(&self, changes: &watch::Receiver<()>) -> Option<NonZeroU64> {
+        let route = self
+            .android_start_route
+            .as_ref()
+            .and_then(|route| route())?;
+        (!changes.has_changed().ok()?).then_some(route)
+    }
+
+    pub fn prepare_android_start_transport(
+        &self,
+        provision_elapsed: Duration,
+    ) -> Result<(), CoreError> {
+        const MAX_PROVISION_POOL_IDLE: Duration = Duration::from_secs(2);
+        // The preflight socket was idle while Common provisioned using its own pool.
+        // After a prolonged wait, start any following mutation on a fresh socket.
+        self.refresh_start_transport(provision_elapsed >= MAX_PROVISION_POOL_IDLE)
+            .map(|_| ())
+    }
+
+    fn refresh_start_transport(
+        &self,
+        force: bool,
+    ) -> Result<Option<StartNetworkTransport>, CoreError> {
+        self.refresh_start_transport_with_reuse(force)
+            .map(|transport| transport.map(|(transport, _)| transport))
+    }
+
+    fn refresh_start_transport_with_reuse(
+        &self,
+        force: bool,
+    ) -> Result<Option<(StartNetworkTransport, bool)>, CoreError> {
+        let Some(transport) = &self.start_network_changes else {
+            self.api.reset_transport()?;
+            return Ok(None);
+        };
+        let mut transport = transport
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reused = self.replace_start_transport(&mut transport, force)?;
+        Ok(Some((transport.clone(), reused)))
+    }
+
+    fn prepare_android_start_send(
+        &self,
+        network_changes: &mut Option<watch::Receiver<()>>,
+    ) -> Result<(), CoreError> {
+        if self.android_start_route.is_some() {
+            let transport = self.refresh_start_transport(false)?;
+            if network_changes.is_some() {
+                *network_changes = transport.map(|transport| transport.last_reset);
+            }
+        }
+        Ok(())
+    }
+
+    fn replace_start_transport(
+        &self,
+        transport: &mut StartNetworkTransport,
+        force: bool,
+    ) -> Result<bool, CoreError> {
+        if !force
+            && transport.route.is_some()
+            && self.read_android_start_route(&transport.last_reset) == transport.route
+        {
+            return Ok(true);
+        }
+        let mut next_reset = transport.last_reset.clone();
+        next_reset.borrow_and_update();
+        let route = self.read_android_start_route(&next_reset);
+        self.api
+            .reset_transport()
+            .map_err(|_| CoreApiError::Retryable)?;
+        // A route change during replacement must remain pending, and an
+        // unknown route cannot attest which network opened the next socket.
+        transport.route =
+            route.filter(|route| self.read_android_start_route(&next_reset) == Some(*route));
+        transport.last_reset = next_reset;
+        Ok(false)
     }
 
     /// Wait for a foreground binding request. The cursor follows the pool
@@ -9041,6 +9443,8 @@ where
     where
         F: Future<Output = Result<Response, CoreApiError>>,
     {
+        self.ensure_start_not_cancelled(cancel_epoch)?;
+        self.prepare_android_start_send(network_changes)?;
         let Some(changes) = network_changes.as_mut() else {
             return self
                 .await_with_start_cancellation(Some(cancel_epoch), send())
@@ -9110,13 +9514,8 @@ where
 
     fn reset_start_transport(&self, changes: &mut watch::Receiver<()>) -> Result<(), CoreError> {
         changes.borrow_and_update();
-        self.api
-            .reset_transport()
-            .map_err(|_| CoreApiError::Retryable)?;
-        if let Some(last_reset) = &self.start_network_changes {
-            *last_reset
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = changes.clone();
+        if let Some(transport) = self.refresh_start_transport(true)? {
+            *changes = transport.last_reset;
         }
         Ok(())
     }
@@ -9177,6 +9576,12 @@ where
                     code: None,
                 });
                 continue;
+            }
+            if self.android_start_route.is_some() {
+                self.prepare_android_start_send(&mut network_changes)?;
+                if self.start_cancel_epoch.load(Ordering::SeqCst) != cancel_epoch.0 || !allowed() {
+                    continue;
+                }
             }
             pending_unsent = false;
             let mut observed_retry_at = None;

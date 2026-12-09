@@ -5,12 +5,14 @@ import android.content.Intent
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
+import androidx.annotation.Keep
 
 object RuntimeEntrypoint {
     private var attached = false
     private var nativeAttachAttempted = false
-    private var startNetworkMonitor: StartNetworkMonitor? = null
+    @Volatile private var startNetworkMonitor: StartNetworkMonitor? = null
     private var startNetworkChangeSupported = true
+    private var startNetworkUsableSupported = true
     private var updateLifecycle = RuntimeUpdateLifecycle()
     private var updateProtocolVersion = 1
     @Synchronized fun supportsUpdates(): Boolean = attached && updateProtocolVersion == 2
@@ -20,12 +22,30 @@ object RuntimeEntrypoint {
     external fun attachWithUpdates(fd: Int, bootstrap: String, updateProtocol: Int)
     external fun updateUi(foreground: Boolean, newUserLaunch: Boolean, session: String?, reason: Int)
     private external fun reportStartNetworkChange()
+    private external fun reportStartNetworkUsable()
+
+    // Called with this admitted entrypoint's JNI object from the Rust runtime.
+    @Keep
+    private fun currentStartNetworkRoute(): Long = startNetworkMonitor?.currentRouteIdentity() ?: 0L
 
     @Synchronized internal fun observeStartNetworkChanges(context: Context) {
         if (!attached || !startNetworkChangeSupported) return
-        val monitor = startNetworkMonitor ?: StartNetworkMonitor(context, ::notifyStartNetworkChange)
+        val monitor = startNetworkMonitor ?: StartNetworkMonitor(
+            context,
+            onUsable = ::notifyStartNetworkUsable,
+            onChanged = ::notifyStartNetworkChange,
+        )
             .also { startNetworkMonitor = it }
         monitor.start()
+    }
+
+    @Synchronized private fun notifyStartNetworkUsable() {
+        if (!attached || !startNetworkUsableSupported) return
+        try {
+            reportStartNetworkUsable()
+        } catch (_: UnsatisfiedLinkError) {
+            startNetworkUsableSupported = false
+        }
     }
 
     @Synchronized private fun notifyStartNetworkChange() {
