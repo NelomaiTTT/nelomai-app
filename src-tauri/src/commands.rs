@@ -696,13 +696,13 @@ where
 }
 
 #[cfg(target_os = "android")]
-struct AndroidLegacyStartAttempt {
+struct AndroidStartAttempt {
     application: Arc<NativeApplication>,
     epoch: nelomai_client_core::StartCancellationEpoch,
 }
 
 #[cfg(target_os = "android")]
-impl AndroidLegacyStartAttempt {
+impl AndroidStartAttempt {
     fn new(application: Arc<NativeApplication>) -> Self {
         let epoch = application.begin_start_attempt();
         Self { application, epoch }
@@ -710,7 +710,7 @@ impl AndroidLegacyStartAttempt {
 }
 
 #[cfg(target_os = "android")]
-impl Drop for AndroidLegacyStartAttempt {
+impl Drop for AndroidStartAttempt {
     fn drop(&mut self) {
         self.application.finish_start_attempt();
     }
@@ -3985,14 +3985,27 @@ pub async fn app_start(
                     if use_recovery_v2 {
                         return ANDROID_UI_START_STOP_COORDINATOR
                             .run_start_side_effect(android_start_ticket, async move {
+                                let attempt = AndroidStartAttempt::new(rust_application.clone());
                                 if let Some(binding_request) = binding_request {
+                                    let fresh_binding = current_bootstrap
+                                        .as_ref()
+                                        .and_then(|bootstrap| bootstrap.binding.as_ref());
                                     rust_application
-                                        .bind_peer(binding_request)
+                                        .bind_peer_for_start(
+                                            binding_request,
+                                            fresh_binding,
+                                            attempt.epoch,
+                                        )
                                         .await
                                         .map_err(CommandError::from)?;
                                 }
                                 rust_application
-                                    .start_recovery_v2(options, now, true)
+                                    .start_recovery_v2_with_cancellation_epoch(
+                                        options,
+                                        now,
+                                        true,
+                                        attempt.epoch,
+                                    )
                                     .await
                                     .map(StartCommandResponse::connected)
                                     .map_err(CommandError::from)
@@ -4002,7 +4015,7 @@ pub async fn app_start(
                     let legacy_start_attempt = current_intent
                         .lease_phase
                         .is_none()
-                        .then(|| AndroidLegacyStartAttempt::new(rust_application.clone()));
+                        .then(|| AndroidStartAttempt::new(rust_application.clone()));
                     let legacy_start_epoch =
                         legacy_start_attempt.as_ref().map(|attempt| attempt.epoch);
                     let begin_app = service_app.clone();
@@ -4630,8 +4643,11 @@ pub async fn app_stop_protection(app: AppHandle) -> Result<(), CommandError> {
     #[cfg(target_os = "android")]
     {
         let local = app.state::<Arc<nelomai_client_core::CoreLocalStop<crate::platform::PlatformTunnelController>>>();
+        let application = app.state::<Arc<NativeApplication>>();
         let (ticket, ()) = ANDROID_UI_START_STOP_COORDINATOR.dispatch_projected_stop(|| ());
-        let result = local.stop_local_for_user().await;
+        let result = application
+            .stop_local_protection_for_user(local.inner())
+            .await;
         if result.is_ok() {
             ANDROID_UI_START_STOP_COORDINATOR.commit_projected_action(
                 ticket,
@@ -4641,11 +4657,15 @@ pub async fn app_stop_protection(app: AppHandle) -> Result<(), CommandError> {
         } else {
             ANDROID_UI_START_STOP_COORDINATOR.finish_projected_action(ticket);
         }
-        result.map_err(|_| {
-            CommandError::new(
-                "tunnel_stop_unconfirmed",
-                "Остановка VPN и блокировки не подтверждена. Повторите локальный Stop.",
-            )
+        result.map_err(|error| {
+            if matches!(error, ApplicationError::Core(CoreError::Tunnel(_))) {
+                CommandError::new(
+                    "tunnel_stop_unconfirmed",
+                    "Остановка VPN и блокировки не подтверждена. Повторите локальный Stop.",
+                )
+            } else {
+                CommandError::from(error)
+            }
         })
     }
     #[cfg(not(target_os = "android"))]

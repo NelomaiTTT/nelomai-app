@@ -1,14 +1,14 @@
 mod support;
 use async_trait::async_trait;
 use axum::{
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{header::AUTHORIZATION, HeaderMap, StatusCode},
     routing::{delete, get, post, put},
     Json, Router,
 };
 use nelomai_client_api::ClientApi;
-use nelomai_client_application::LoginParameters;
-use nelomai_client_core::{ConnectOptions, NoopLogger, Phase};
+use nelomai_client_application::{ApplicationError, LoginParameters};
+use nelomai_client_core::{ConnectOptions, CoreError, NoopLogger, Phase};
 use nelomai_client_storage::{SecretStore, StorageError, StoredAuth};
 use nelomai_client_tunnel::{TunnelController, TunnelError, TunnelStartRequest, TunnelStatus};
 use nelomai_contracts::{
@@ -20,10 +20,12 @@ use nelomai_contracts::{
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
+    net::SocketAddr,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
+    time::Duration,
 };
 
 const NOW: i64 = 1_800_000_000;
@@ -34,6 +36,7 @@ const CONFIGURATION: &str = "[Interface]\nPrivateKey = native-only-e2e-secret\n"
 struct MockPanelState {
     base_url: Mutex<String>,
     bound: AtomicBool,
+    binding_preference_revision: AtomicU64,
     candidate_requests: AtomicUsize,
     probe_requests: AtomicUsize,
     start_operations: Mutex<Vec<String>>,
@@ -92,6 +95,527 @@ impl TunnelController for RecordingTunnel {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreground_start_binding_replays_only_the_exact_fresh_preference_revision() {
+    use axum::response::IntoResponse;
+    use nelomai_contracts::PeerBinding;
+    use std::num::NonZeroU64;
+
+    let panel_state = Arc::new(MockPanelState::default());
+    panel_state.bound.store(true, Ordering::SeqCst);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let first_post = Arc::new(tokio::sync::Notify::new());
+    let router = Router::new()
+        .route("/api/client/v1/auth/login", post(login))
+        .route(
+            "/api/client/v1/auth/refresh",
+            post(|Json(request): Json<Value>| async move {
+                assert_eq!(request["refresh_token"], "refresh-token");
+                Json(issued_tokens("refreshed-access-token"))
+            }),
+        )
+        .route("/api/client/v1/bootstrap", get(bootstrap))
+        .route(
+            "/api/client/v1/device/bind-peer",
+            post({
+                let requests = requests.clone();
+                let first_post = first_post.clone();
+                move |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                      headers: HeaderMap,
+                      Json(request): Json<Value>| {
+                    let requests = requests.clone();
+                    let first_post = first_post.clone();
+                    async move {
+                        let post_number = {
+                            let mut requests = requests.lock().unwrap();
+                            requests.push((peer, request));
+                            requests.len()
+                        };
+                        let expected_token = if post_number <= 2 {
+                            "Bearer access-token"
+                        } else {
+                            "Bearer refreshed-access-token"
+                        };
+                        assert_eq!(
+                            headers.get(AUTHORIZATION).unwrap().to_str().unwrap(),
+                            expected_token,
+                        );
+                        if matches!(post_number, 1 | 4..=8) {
+                            first_post.notify_one();
+                            std::future::pending::<()>().await;
+                        }
+                        if post_number == 2 {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({
+                                    "request_id": "expired",
+                                    "code": "unauthorized",
+                                    "message": "Access token expired",
+                                })),
+                            )
+                                .into_response();
+                        }
+                        Json(json!({
+                            "api_version": "1",
+                            "request_id": "bind-handoff",
+                            "binding": binding(),
+                            "configuration": null
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        )
+        .with_state(panel_state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    let (network_change, network_changes) = tokio::sync::watch::channel(());
+    let application = support::application(
+        Arc::new(ClientApi::new(&base_url).unwrap()),
+        Arc::new(MemoryStore::default()),
+        Arc::new(RecordingTunnel::default()),
+        Arc::new(NoopLogger),
+    )
+    .with_start_network_changes(network_changes);
+    let legacy = application
+        .login(
+            LoginParameters {
+                login: "test".into(),
+                password: "password".into(),
+                device_name: "Test Mac".into(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap()
+        .binding
+        .unwrap();
+    assert_eq!(legacy.preference_revision, None);
+    panel_state
+        .binding_preference_revision
+        .store(7, Ordering::SeqCst);
+    let fresh = application.bootstrap(NOW).await.unwrap().binding.unwrap();
+
+    let request = BindPeerRequest {
+        peer_id: "3".into(),
+        expected_binding_id: Some("binding-1".into()),
+        // A revision supplied by the UI cannot authorize the retry.
+        expected_preference_revision: Some(NonZeroU64::MIN),
+        preferred_layer: Layer::Stray,
+        tic_connection_mode: TicConnectionMode::Dynamic,
+        route_mode: RouteMode::Standalone,
+        egress_mode: EgressMode::Ipv4,
+    };
+    let expected_request = serde_json::to_value(BindPeerRequest {
+        expected_preference_revision: NonZeroU64::new(7),
+        ..request.clone()
+    })
+    .unwrap();
+    let epoch = application.begin_start_attempt();
+    let response = tokio::time::timeout(Duration::from_secs(2), async {
+        let (response, ()) = tokio::join!(
+            application.bind_peer_for_start(request.clone(), Some(&fresh), epoch),
+            async {
+                first_post.notified().await;
+                network_change.send_replace(());
+            },
+        );
+        response
+    })
+    .await
+    .expect("binding waited for the response on the retired network")
+    .unwrap();
+    assert_eq!(response.request_id, "bind-handoff");
+    application.finish_start_attempt();
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|(_, body)| *body == expected_request));
+        assert_ne!(requests[0].0, requests[1].0);
+    }
+
+    let epoch = application.begin_start_attempt();
+    let stopped = tokio::time::timeout(Duration::from_secs(2), async {
+        let (stopped, ()) = tokio::join!(
+            application.bind_peer_for_start(request.clone(), Some(&fresh), epoch),
+            async {
+                first_post.notified().await;
+                application.signal_start_cancellation();
+            },
+        );
+        stopped
+    })
+    .await
+    .expect("Stop waited for the binding HTTP timeout");
+    assert!(matches!(
+        stopped,
+        Err(ApplicationError::Core(CoreError::StartCancelled))
+    ));
+    application.finish_start_attempt();
+    assert_eq!(requests.lock().unwrap().len(), 4);
+
+    let different_binding = PeerBinding {
+        id: "binding-2".into(),
+        ..fresh.clone()
+    };
+    let different_peer = PeerBinding {
+        peer_id: "4".into(),
+        ..fresh.clone()
+    };
+    let unguarded = BindPeerRequest {
+        expected_binding_id: None,
+        ..request.clone()
+    };
+    for (request, binding) in [
+        (request.clone(), &legacy),
+        (request.clone(), &different_binding),
+        (request.clone(), &different_peer),
+        (unguarded, &fresh),
+    ] {
+        let count_before = requests.lock().unwrap().len();
+        let epoch = application.begin_start_attempt();
+        let stopped = tokio::time::timeout(Duration::from_secs(2), async {
+            let (stopped, ()) = tokio::join!(
+                application.bind_peer_for_start(request, Some(binding), epoch),
+                async {
+                    first_post.notified().await;
+                    network_change.send_replace(());
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    application.signal_start_cancellation();
+                },
+            );
+            stopped
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            stopped,
+            Err(ApplicationError::Core(CoreError::StartCancelled))
+        ));
+        application.finish_start_attempt();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), count_before + 1);
+        assert!(requests
+            .last()
+            .unwrap()
+            .1
+            .get("expected_preference_revision")
+            .is_none());
+    }
+
+    let epoch = application.begin_start_attempt();
+    application
+        .bind_peer_for_start(request, Some(&legacy), epoch)
+        .await
+        .unwrap();
+    application.finish_start_attempt();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 9);
+    assert_eq!(requests[8].1["expected_binding_id"], "binding-1");
+    assert!(requests[8].1.get("expected_preference_revision").is_none());
+    server.abort();
+}
+
+#[tokio::test]
+async fn foreground_start_binding_handoff_respects_retry_after_from_service_unavailable() {
+    assert_foreground_start_binding_handoff_respects_retry_after(StatusCode::SERVICE_UNAVAILABLE)
+        .await;
+}
+
+#[tokio::test]
+async fn foreground_start_binding_handoff_respects_retry_after_from_conflict() {
+    assert_foreground_start_binding_handoff_respects_retry_after(StatusCode::CONFLICT).await;
+}
+
+async fn assert_foreground_start_binding_handoff_respects_retry_after(status: StatusCode) {
+    use axum::{body::Body, response::IntoResponse};
+    use futures_util::{stream, StreamExt};
+    use std::{convert::Infallible, num::NonZeroU64, time::Instant};
+
+    let panel_state = Arc::new(MockPanelState::default());
+    panel_state.bound.store(true, Ordering::SeqCst);
+    panel_state
+        .binding_preference_revision
+        .store(7, Ordering::SeqCst);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let first_body = Arc::new(tokio::sync::Notify::new());
+    let router = Router::new()
+        .route("/api/client/v1/auth/login", post(login))
+        .route("/api/client/v1/bootstrap", get(bootstrap))
+        .route(
+            "/api/client/v1/device/bind-peer",
+            post({
+                let requests = requests.clone();
+                let first_body = first_body.clone();
+                move |headers: HeaderMap, Json(request): Json<Value>| {
+                    let requests = requests.clone();
+                    let first_body = first_body.clone();
+                    async move {
+                        assert_authenticated(&headers);
+                        assert_eq!(request["expected_preference_revision"], 7);
+                        let request_number = {
+                            let mut requests = requests.lock().unwrap();
+                            requests.push((Instant::now(), request));
+                            requests.len()
+                        };
+                        if request_number == 1 {
+                            let body = Body::from_stream(
+                                stream::once(async move {
+                                    first_body.notify_one();
+                                    Ok::<_, Infallible>("{")
+                                })
+                                .chain(stream::pending()),
+                            );
+                            return (status, [("Retry-After", "1")], body).into_response();
+                        }
+                        if request_number == 3 {
+                            let code = if status == StatusCode::CONFLICT {
+                                "runtime_switch_pending"
+                            } else {
+                                "binding_busy"
+                            };
+                            return (
+                                status,
+                                [("Retry-After", "1")],
+                                Json(json!({
+                                    "request_id": "binding-rejected",
+                                    "code": code,
+                                    "message": "Binding temporarily blocked"
+                                })),
+                            )
+                                .into_response();
+                        }
+                        Json(json!({
+                            "api_version": "1",
+                            "request_id": "binding-replayed",
+                            "binding": binding(),
+                            "configuration": null
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        )
+        .with_state(panel_state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api =
+        Arc::new(ClientApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (network_change, network_changes) = tokio::sync::watch::channel(());
+    let application = support::application(
+        api,
+        Arc::new(MemoryStore::default()),
+        Arc::new(RecordingTunnel::default()),
+        Arc::new(NoopLogger),
+    )
+    .with_start_network_changes(network_changes);
+    let fresh = application
+        .login(
+            LoginParameters {
+                login: "test".into(),
+                password: "password".into(),
+                device_name: "Test Mac".into(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap()
+        .binding
+        .unwrap();
+    assert_eq!(fresh.preference_revision, NonZeroU64::new(7));
+    let request = BindPeerRequest {
+        peer_id: "3".into(),
+        expected_binding_id: Some("binding-1".into()),
+        expected_preference_revision: None,
+        preferred_layer: Layer::Stray,
+        tic_connection_mode: TicConnectionMode::Dynamic,
+        route_mode: RouteMode::Standalone,
+        egress_mode: EgressMode::Ipv4,
+    };
+    let epoch = application.begin_start_attempt();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            application.bind_peer_for_start(request.clone(), Some(&fresh), epoch),
+            async {
+                first_body.notified().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                network_change.send_replace(());
+            },
+        )
+    })
+    .await
+    .unwrap();
+    application.finish_start_attempt();
+    assert_eq!(result.unwrap().request_id, "binding-replayed");
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].1, requests[1].1);
+        assert!(
+            requests[1].0.duration_since(requests[0].0) >= Duration::from_secs(1),
+            "Binding replayed before the HTTP Retry-After elapsed"
+        );
+    }
+
+    let epoch = application.begin_start_attempt();
+    let rejected = application
+        .bind_peer_for_start(request, Some(&fresh), epoch)
+        .await;
+    application.finish_start_attempt();
+    server.abort();
+    let code = if status == StatusCode::CONFLICT {
+        "runtime_switch_pending"
+    } else {
+        "binding_busy"
+    };
+    assert!(matches!(
+        rejected,
+        Err(ApplicationError::Api(nelomai_client_core::CoreApiError::Rejected {
+            code: actual_code,
+            message,
+            retry_after_seconds: Some(1),
+        })) if actual_code == code && message == "Binding temporarily blocked"
+    ));
+    assert_eq!(requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn foreground_v2_start_handoff_respects_retry_after_while_body_is_pending() {
+    assert_foreground_v2_start_respects_retry_after(true).await;
+}
+
+#[tokio::test]
+async fn foreground_v2_start_respects_retry_after_when_error_body_is_invalid() {
+    assert_foreground_v2_start_respects_retry_after(false).await;
+}
+
+async fn assert_foreground_v2_start_respects_retry_after(handoff: bool) {
+    use axum::{body::Body, response::IntoResponse};
+    use futures_util::stream;
+    use std::{convert::Infallible, time::Instant};
+
+    let panel_state = Arc::new(MockPanelState::default());
+    panel_state.bound.store(true, Ordering::SeqCst);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let first_body = Arc::new(tokio::sync::Notify::new());
+    let router = Router::new()
+        .route("/api/client/v1/auth/login", post(login))
+        .route("/api/client/v1/bootstrap", get(bootstrap))
+        .route(
+            "/api/client/v1/connections/start",
+            post({
+                let requests = requests.clone();
+                let first_body = first_body.clone();
+                move |headers: HeaderMap, Json(request): Json<Value>| {
+                    let requests = requests.clone();
+                    let first_body = first_body.clone();
+                    async move {
+                        use futures_util::StreamExt;
+                        assert_authenticated(&headers);
+                        assert_eq!(request["recovery_contract_version"], 2);
+                        let first = {
+                            let mut requests = requests.lock().unwrap();
+                            requests.push((Instant::now(), request));
+                            requests.len() == 1
+                        };
+                        if !first {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                Json(json!({
+                                    "request_id": "next-start",
+                                    "code": "connection_access_expired",
+                                    "message": "test response"
+                                })),
+                            )
+                                .into_response();
+                        }
+                        let body = if handoff {
+                            Body::from_stream(
+                                stream::once(async move {
+                                    first_body.notify_one();
+                                    Ok::<_, Infallible>("{")
+                                })
+                                .chain(stream::pending()),
+                            )
+                        } else {
+                            Body::from("invalid JSON")
+                        };
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            [("Retry-After", "1")],
+                            body,
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        )
+        .with_state(panel_state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api =
+        Arc::new(ClientApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (network_change, network_changes) = tokio::sync::watch::channel(());
+    let application = support::application(
+        api,
+        Arc::new(MemoryStore::default()),
+        Arc::new(RecordingTunnel::default()),
+        Arc::new(NoopLogger),
+    )
+    .with_start_network_changes(network_changes);
+    application
+        .login(
+            LoginParameters {
+                login: "test".into(),
+                password: "password".into(),
+                device_name: "Test Mac".into(),
+            },
+            NOW,
+        )
+        .await
+        .unwrap();
+    let options = ConnectOptions {
+        layer: Layer::Stray,
+        tic_connection_mode: TicConnectionMode::Dynamic,
+        route_mode: RouteMode::Standalone,
+        egress_mode: EgressMode::Ipv4,
+        probes: Vec::new(),
+        allow_alternate: true,
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(application.start_recovery_v2(options, NOW, true), async {
+            if handoff {
+                first_body.notified().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                network_change.send_replace(());
+            }
+        })
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert!(matches!(
+        result,
+        Err(ApplicationError::Core(CoreError::Api(nelomai_client_core::CoreApiError::Rejected { code, .. })))
+            if code == "connection_access_expired"
+    ));
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].1, requests[1].1);
+    assert!(
+        requests[1].0.duration_since(requests[0].0) >= Duration::from_secs(1),
+        "Start replayed before the HTTP Retry-After elapsed"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_http_client_completes_dynamic_stray_warm_reconnect_flow() {
     let panel_state = Arc::new(MockPanelState::default());
     let router = Router::new()
@@ -144,6 +668,7 @@ async fn real_http_client_completes_dynamic_stray_warm_reconnect_flow() {
         .bind_peer(BindPeerRequest {
             peer_id: "3".to_string(),
             expected_binding_id: None,
+            expected_preference_revision: None,
             preferred_layer: Layer::Stray,
             tic_connection_mode: TicConnectionMode::Dynamic,
             route_mode: RouteMode::Standalone,
@@ -534,11 +1059,15 @@ async fn login(State(_state): State<Arc<MockPanelState>>, Json(body): Json<Value
     assert_eq!(body["device_name"], "Test Mac");
     assert_eq!(body["platform"], "macos");
     assert!(body["install_secret"].as_str().unwrap().len() >= 43);
-    Json(json!({
+    Json(issued_tokens("access-token"))
+}
+
+fn issued_tokens(access_token: &str) -> Value {
+    json!({
         "api_version": "1",
         "request_id": "login-request",
         "token_type": "Bearer",
-        "access_token": "access-token",
+        "access_token": access_token,
         "access_expires_in": 900,
         "refresh_token": "refresh-token",
         "refresh_expires_in": 7_776_000,
@@ -548,7 +1077,7 @@ async fn login(State(_state): State<Arc<MockPanelState>>, Json(body): Json<Value
             "name": "Test Mac",
             "platform": "macos"
         }
-    }))
+    })
 }
 
 async fn logout(headers: HeaderMap) -> Json<Value> {
@@ -744,7 +1273,14 @@ fn split_policy_hash() -> String {
 
 async fn bootstrap(State(state): State<Arc<MockPanelState>>, headers: HeaderMap) -> Json<Value> {
     assert_authenticated(&headers);
-    let binding = state.bound.load(Ordering::SeqCst).then(binding);
+    let binding = state.bound.load(Ordering::SeqCst).then(|| {
+        let mut binding = binding();
+        let revision = state.binding_preference_revision.load(Ordering::SeqCst);
+        if revision != 0 {
+            binding["preference_revision"] = json!(revision);
+        }
+        binding
+    });
     Json(json!({
         "api_version": "1",
         "request_id": "bootstrap-request",

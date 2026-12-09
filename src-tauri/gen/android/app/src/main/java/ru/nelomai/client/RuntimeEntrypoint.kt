@@ -1,5 +1,6 @@
 package ru.nelomai.client
 
+import android.content.Context
 import android.content.Intent
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -8,6 +9,8 @@ import android.util.Log
 object RuntimeEntrypoint {
     private var attached = false
     private var nativeAttachAttempted = false
+    private var startNetworkMonitor: StartNetworkMonitor? = null
+    private var startNetworkChangeSupported = true
     private var updateLifecycle = RuntimeUpdateLifecycle()
     private var updateProtocolVersion = 1
     @Synchronized fun supportsUpdates(): Boolean = attached && updateProtocolVersion == 2
@@ -16,6 +19,26 @@ object RuntimeEntrypoint {
     external fun attach(fd: Int, bootstrap: String)
     external fun attachWithUpdates(fd: Int, bootstrap: String, updateProtocol: Int)
     external fun updateUi(foreground: Boolean, newUserLaunch: Boolean, session: String?, reason: Int)
+    private external fun reportStartNetworkChange()
+
+    @Synchronized internal fun observeStartNetworkChanges(context: Context) {
+        if (!attached || !startNetworkChangeSupported) return
+        val monitor = startNetworkMonitor ?: StartNetworkMonitor(context, ::notifyStartNetworkChange)
+            .also { startNetworkMonitor = it }
+        monitor.start()
+    }
+
+    @Synchronized private fun notifyStartNetworkChange() {
+        if (!attached || !startNetworkChangeSupported) return
+        try {
+            reportStartNetworkChange()
+            Log.i("NelomaiStartup", "start.validated_default_network_changed")
+        } catch (_: UnsatisfiedLinkError) {
+            // Older paired native runtimes retain the existing request timeout.
+            startNetworkChangeSupported = false
+        }
+    }
+
     fun updateUiCreated(session: String?) { updateLifecycle.created(session) }
     fun updateUiResumed() { updateLifecycle.resume()?.let { updateUi(true, it.session != null, it.session, it.reason) } }
     fun updateUiPaused() { if (updateLifecycle.pause()) updateUi(false, false, null, 0) }

@@ -111,6 +111,7 @@ class LatestRuntimeActivity : TauriActivity() {
       RuntimeUpdateVisibility.resumed(this)
       RuntimeEntrypoint.updateUiResumed()
     }
+    RuntimeEntrypoint.observeStartNetworkChanges(applicationContext)
     bootstrapNetworks.start()
     wakeStartup()
     StartupDiagnostics.record(applicationContext, startupActivityLifecycleKind("resumed"))

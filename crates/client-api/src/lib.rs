@@ -1721,13 +1721,31 @@ impl ClientApi {
         access_token: &str,
         request: &BindPeerRequest,
     ) -> Result<PeerBindingResponse, ClientApiError> {
-        self.send_json(
-            self.http
-                .post(self.endpoint("device/bind-peer")?)
-                .bearer_auth(access_token)
-                .json(request),
-        )
-        .await
+        self.bind_peer_observing_retry_after(access_token, request, None)
+            .await
+    }
+
+    pub async fn bind_peer_observing_retry_after(
+        &self,
+        access_token: &str,
+        request: &BindPeerRequest,
+        retry_at: Option<&std::sync::Mutex<Option<tokio::time::Instant>>>,
+    ) -> Result<PeerBindingResponse, ClientApiError> {
+        let response = self
+            .send_request(
+                self.http
+                    .post(self.endpoint("device/bind-peer")?)
+                    .bearer_auth(access_token)
+                    .json(request),
+            )
+            .await?;
+        if let Some(retry_at) = retry_at {
+            *retry_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                retry_after_deadline(&response);
+        }
+        Self::json_response(response).await
     }
 
     pub async fn unbind_peer(
@@ -2060,13 +2078,28 @@ impl ClientApi {
         access_token: &str,
         request: &ConnectionStartRequest,
     ) -> Result<ConnectionStartResponse, ClientApiError> {
-        self.send_json(
-            self.http
-                .post(self.endpoint("connections/start")?)
-                .bearer_auth(access_token)
-                .json(request),
-        )
-        .await
+        self.start_connection_observing_retry_after(access_token, request, None)
+            .await
+    }
+
+    pub async fn start_connection_observing_retry_after(
+        &self,
+        access_token: &str,
+        request: &ConnectionStartRequest,
+        retry_at: Option<&mut Option<tokio::time::Instant>>,
+    ) -> Result<ConnectionStartResponse, ClientApiError> {
+        let response = self
+            .send_request(
+                self.http
+                    .post(self.endpoint("connections/start")?)
+                    .bearer_auth(access_token)
+                    .json(request),
+            )
+            .await?;
+        if let Some(retry_at) = retry_at {
+            *retry_at = retry_after_deadline(&response);
+        }
+        Self::json_response(response).await
     }
 
     pub async fn report_redundant_role(
@@ -2508,6 +2541,20 @@ impl ClientApi {
                 retry_after_seconds,
             },
         }
+    }
+}
+
+// A handoff can drop the response before its body arrives. Use acknowledged
+// protocol backpressure as soon as the reqwest response exposes its headers.
+fn retry_after_deadline(response: &Response) -> Option<tokio::time::Instant> {
+    if matches!(
+        response.status(),
+        StatusCode::CONFLICT | StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    ) {
+        parse_retry_after_seconds(response.headers().get(RETRY_AFTER))
+            .map(|seconds| tokio::time::Instant::now() + Duration::from_secs(seconds))
+    } else {
+        None
     }
 }
 

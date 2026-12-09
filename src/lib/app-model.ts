@@ -116,6 +116,7 @@ export interface Device {
 export interface PeerBinding {
   id: string;
   peer_id: string;
+  preference_revision?: number;
   interface_id: string;
   interface_name: string;
   slot: number;
@@ -327,6 +328,7 @@ export type DnsProvider = "auto" | "google" | "yandex" | "quad9";
 export interface BindPeerRequest {
   peer_id: string;
   expected_binding_id?: string;
+  expected_preference_revision?: number;
   preferred_layer: Layer;
   tic_connection_mode: TicConnectionMode;
   route_mode: RouteMode;

@@ -71,15 +71,18 @@ pub fn setup_android(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Err
         &selected.preferences,
         &bootstrap.data_root.join("preferences.json"),
     )?);
-    let application = Arc::new(ClientApplication::with_split_tunnel_store_and_preflight(
-        Arc::new(api),
-        Arc::new(record.operational()),
-        Arc::new(record.split()),
-        port.clone(),
-        local.clone(),
-        diagnostics.clone(),
-        port.clone(),
-    ));
+    let application = Arc::new(
+        ClientApplication::with_split_tunnel_store_and_preflight(
+            Arc::new(api),
+            Arc::new(record.operational()),
+            Arc::new(record.split()),
+            port.clone(),
+            local.clone(),
+            diagnostics.clone(),
+            port.clone(),
+        )
+        .with_start_network_changes(android_runtime::START_NETWORK_CHANGES.subscribe()),
+    );
     application.set_dns_servers(preferences.get().dns_provider.servers());
     let split = Arc::new(SplitTunnelScheduler::new());
     let push = Arc::new(PushRegistrationScheduler::new());

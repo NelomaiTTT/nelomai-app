@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{fmt, net::Ipv4Addr};
+use std::{fmt, net::Ipv4Addr, num::NonZeroU64};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 const MAX_CANDIDATES_OR_PROBES: usize = 20;
@@ -216,6 +216,9 @@ pub struct BindPeerRequest {
     /// Automatic preference changes may only update this exact active binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_binding_id: Option<String>,
+    /// Compare the preference state inside the active binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_preference_revision: Option<NonZeroU64>,
     pub preferred_layer: Layer,
     pub tic_connection_mode: TicConnectionMode,
     pub route_mode: RouteMode,
@@ -227,6 +230,8 @@ pub struct BindPeerRequest {
 pub struct PeerBinding {
     pub id: String,
     pub peer_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preference_revision: Option<NonZeroU64>,
     pub interface_id: String,
     pub interface_name: String,
     pub slot: u32,

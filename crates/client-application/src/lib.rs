@@ -16,8 +16,8 @@ use nelomai_client_tunnel::{TunnelController, TunnelPlatform};
 use nelomai_contracts::{
     AppNotificationList, AppNotificationReadResponse, BindPeerRequest, Bootstrap, Connection,
     ConnectionIntentCapabilityResponse, EgressMode, Layer, OperationReconcileRequest,
-    OperationReconcileResponse, PeerBindingResponse, PeerOptions, ProbeFailureCode, ProbeResult,
-    ProbeResults, RouteMode, ServerCandidatesResponse, SplitTunnelAddressRuleScope,
+    OperationReconcileResponse, PeerBinding, PeerBindingResponse, PeerOptions, ProbeFailureCode,
+    ProbeResult, ProbeResults, RouteMode, ServerCandidatesResponse, SplitTunnelAddressRuleScope,
     SplitTunnelAddressRuleUpdate, SplitTunnelPolicy, SplitTunnelSelectedPackage,
     SplitTunnelSettingsUpdate, TicConnectionMode, UpdateState,
 };
@@ -83,6 +83,14 @@ pub trait ApplicationApi: CoreApi {
         access_token: &AccessSnapshot,
         request: &BindPeerRequest,
     ) -> Result<PeerBindingResponse, CoreApiError>;
+    async fn bind_peer_observing_retry_after(
+        &self,
+        access_token: &AccessSnapshot,
+        request: &BindPeerRequest,
+        _retry_at: &StdMutex<Option<tokio::time::Instant>>,
+    ) -> Result<PeerBindingResponse, CoreApiError> {
+        self.bind_peer(access_token, request).await
+    }
     async fn unbind_peer(
         &self,
         access_token: &AccessSnapshot,
@@ -205,6 +213,44 @@ impl ApplicationApi for ClientApi {
         )
         .await
         .map_err(Into::into)
+    }
+
+    async fn bind_peer_observing_retry_after(
+        &self,
+        access_token: &AccessSnapshot,
+        request: &BindPeerRequest,
+        retry_at: &StdMutex<Option<tokio::time::Instant>>,
+    ) -> Result<PeerBindingResponse, CoreApiError> {
+        ClientApi::bind_peer_observing_retry_after(
+            &self.clone().with_access_snapshot(access_token)?,
+            access_token.access_token(),
+            request,
+            Some(retry_at),
+        )
+        .await
+        .map_err(|error| {
+            let acknowledged_delay = retry_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some();
+            match error {
+                ClientApiError::Api {
+                    status,
+                    code,
+                    message,
+                    retry_after_seconds,
+                    ..
+                } if acknowledged_delay && status.is_server_error() => CoreApiError::Rejected {
+                    code,
+                    message,
+                    retry_after_seconds,
+                },
+                ClientApiError::InvalidErrorResponse { .. } if acknowledged_delay => {
+                    CoreApiError::Retryable
+                }
+                other => other.into(),
+            }
+        })
     }
 
     async fn unbind_peer(
@@ -539,6 +585,14 @@ where
         }
     }
 
+    pub fn with_start_network_changes(
+        mut self,
+        network_changes: tokio::sync::watch::Receiver<()>,
+    ) -> Self {
+        self.core = self.core.with_start_network_changes(network_changes);
+        self
+    }
+
     pub async fn login(
         &self,
         parameters: LoginParameters,
@@ -824,27 +878,93 @@ where
         request: BindPeerRequest,
         admission: &dyn nelomai_client_core::StartAdmission,
     ) -> Result<PeerBindingResponse, ApplicationError> {
+        self.bind_peer_with_cancellation(request, admission, None)
+            .await
+    }
+
+    pub async fn bind_peer_for_start(
+        &self,
+        mut request: BindPeerRequest,
+        fresh_binding: Option<&PeerBinding>,
+        cancel_epoch: StartCancellationEpoch,
+    ) -> Result<PeerBindingResponse, ApplicationError> {
+        request.expected_preference_revision = fresh_binding
+            .filter(|binding| {
+                request.expected_binding_id.as_deref() == Some(binding.id.as_str())
+                    && request.peer_id == binding.peer_id
+            })
+            .and_then(|binding| binding.preference_revision);
+        self.bind_peer_with_cancellation(request, &|| true, Some(cancel_epoch))
+            .await
+    }
+
+    async fn bind_peer_with_cancellation(
+        &self,
+        request: BindPeerRequest,
+        admission: &dyn nelomai_client_core::StartAdmission,
+        cancel_epoch: Option<StartCancellationEpoch>,
+    ) -> Result<PeerBindingResponse, ApplicationError> {
         let allowed = || admission.allows_start();
-        let _lifecycle_guard = self.lifecycle_gate.lock().await;
+        let _lifecycle_guard = self
+            .core
+            .await_with_start_cancellation(cancel_epoch, self.lifecycle_gate.lock())
+            .await?;
         if !allowed() {
             return Err(ApplicationError::RecoveryDeferred);
         }
         self.core.prepare_binding_change_guarded(admission).await?;
-        let access_token = self.access_token().await?;
-        let _probe_guard = self.probe_gate.lock().await;
-        if !allowed() {
-            return Err(ApplicationError::RecoveryDeferred);
-        }
-        let response = match self.api.bind_peer(&access_token, &request).await {
-            Ok(response) => response,
-            Err(CoreApiError::Unauthorized) if allowed() => {
-                let access_token = self.core.refresh_access_token(&access_token).await?;
-                if !allowed() {
-                    return Err(ApplicationError::RecoveryDeferred);
-                }
-                self.api.bind_peer(&access_token, &request).await?
+        let mut access_token = self.access_token().await?;
+        let _probe_guard = self
+            .core
+            .await_with_start_cancellation(cancel_epoch, self.probe_gate.lock())
+            .await?;
+        // A delayed copy may only update the exact binding and preference revision.
+        let mut network_changes = cancel_epoch
+            .filter(|_| {
+                request.expected_binding_id.is_some()
+                    && request.expected_preference_revision.is_some()
+            })
+            .and_then(|_| self.core.start_network_change_observer());
+        let mut replayed_after_handoff = false;
+        let mut refreshed = false;
+        let response = loop {
+            if !allowed() {
+                return Err(ApplicationError::RecoveryDeferred);
             }
-            Err(error) => return Err(error.into()),
+            let observe_retry_after = network_changes.is_some();
+            let retry_at = StdMutex::new(None);
+            let send = || async {
+                if observe_retry_after {
+                    self.api
+                        .bind_peer_observing_retry_after(&access_token, &request, &retry_at)
+                        .await
+                } else {
+                    self.api.bind_peer(&access_token, &request).await
+                }
+            };
+            let result = if let Some(epoch) = cancel_epoch {
+                self.core
+                    .await_start_binding(
+                        epoch,
+                        &mut network_changes,
+                        &mut replayed_after_handoff,
+                        &retry_at,
+                        send,
+                    )
+                    .await?
+            } else {
+                send().await
+            };
+            match result {
+                Err(CoreApiError::Unauthorized) if !refreshed && allowed() => {
+                    if let Some(epoch) = cancel_epoch {
+                        self.core.check_start_cancellation(epoch)?;
+                    }
+                    access_token = self.core.refresh_access_token(&access_token).await?;
+                    refreshed = true;
+                }
+                result => break result?,
+            }
         };
         self.clear_probe_cache()?;
         Ok(response)
@@ -1369,16 +1489,32 @@ where
     ) -> Result<Connection, ApplicationError> {
         let cancel_epoch = self.core.begin_start_attempt();
         let result = self
-            .start_with_contract(
+            .start_recovery_v2_with_cancellation_epoch(
                 options,
                 now_unix,
+                reserve_enabled,
                 cancel_epoch,
-                Some(reserve_enabled),
-                &|| true,
             )
             .await;
         self.core.finish_start_attempt();
         result
+    }
+
+    pub async fn start_recovery_v2_with_cancellation_epoch(
+        &self,
+        options: ConnectOptions,
+        now_unix: i64,
+        reserve_enabled: bool,
+        cancel_epoch: StartCancellationEpoch,
+    ) -> Result<Connection, ApplicationError> {
+        self.start_with_contract(
+            options,
+            now_unix,
+            cancel_epoch,
+            Some(reserve_enabled),
+            &|| true,
+        )
+        .await
     }
 
     async fn start_with_contract(
@@ -1872,6 +2008,20 @@ where
                 }),
             );
         Ok(results)
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn stop_local_protection_for_user(
+        &self,
+        local: &nelomai_client_core::CoreLocalStop<T>,
+    ) -> Result<(), ApplicationError>
+    where
+        T: 'static,
+    {
+        if self.core.stop_local_protection_for_user(local).await? {
+            self.pending_stop_wake.notify_one();
+        }
+        Ok(())
     }
 
     pub async fn stop(&self) -> Result<Connection, ApplicationError> {

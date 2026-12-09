@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{watch, Mutex, Notify};
 use uuid::Uuid;
 
 pub const DESKTOP_KILLSWITCH_RESTORE_UNCONFIRMED: &str = "desktop_killswitch_restore_unconfirmed";
@@ -222,7 +222,10 @@ impl<T: TunnelController> CoreLocalStop<T> {
                 None
             };
             self.user_stop_pending.store(
-                connection.as_ref().is_some_and(|c| c.session_id.is_none()),
+                preserve_connection
+                    && (self.user_stop_pending.load(Ordering::SeqCst)
+                        || connection.as_ref().is_some_and(|c| c.session_id.is_none())
+                        || (connection.is_none() && state.phase == Phase::Connecting)),
                 Ordering::SeqCst,
             );
             *state = CoreState {
@@ -1044,7 +1047,7 @@ fn preserves_structured_recovery_error(code: &str) -> bool {
     )
 }
 
-fn start_api_error(error: ClientApiError) -> CoreApiError {
+fn start_api_error(error: ClientApiError, preserve_recovery_delay: bool) -> CoreApiError {
     match error {
         ClientApiError::Api {
             status,
@@ -1052,7 +1055,7 @@ fn start_api_error(error: ClientApiError) -> CoreApiError {
             message,
             retry_after_seconds,
             ..
-        } if cfg!(not(target_os = "android"))
+        } if preserve_recovery_delay
             && status.as_u16() == 503
             && code == "connection_retryable" =>
         {
@@ -1080,6 +1083,14 @@ pub trait CoreApi: Send + Sync {
         access_token: &AccessSnapshot,
         request: &ConnectionStartRequest,
     ) -> Result<ConnectionStartResponse, CoreApiError>;
+    async fn start_connection_observing_retry_after(
+        &self,
+        access_token: &AccessSnapshot,
+        request: &ConnectionStartRequest,
+        _retry_at: Option<&mut Option<tokio::time::Instant>>,
+    ) -> Result<ConnectionStartResponse, CoreApiError> {
+        self.start_connection(access_token, request).await
+    }
     async fn stop_connection(
         &self,
         access_token: &AccessSnapshot,
@@ -1259,13 +1270,27 @@ impl CoreApi for ClientApi {
         access_token: &AccessSnapshot,
         request: &ConnectionStartRequest,
     ) -> Result<ConnectionStartResponse, CoreApiError> {
-        ClientApi::start_connection(
+        CoreApi::start_connection_observing_retry_after(self, access_token, request, None).await
+    }
+
+    async fn start_connection_observing_retry_after(
+        &self,
+        access_token: &AccessSnapshot,
+        request: &ConnectionStartRequest,
+        retry_at: Option<&mut Option<tokio::time::Instant>>,
+    ) -> Result<ConnectionStartResponse, CoreApiError> {
+        ClientApi::start_connection_observing_retry_after(
             &self.clone().with_access_snapshot(access_token)?,
             access_token.access_token(),
             request,
+            retry_at,
         )
         .await
-        .map_err(start_api_error)
+        .map_err(|error| {
+            let preserve_recovery_delay =
+                cfg!(not(target_os = "android")) || request.recovery_contract_version == Some(2);
+            start_api_error(error, preserve_recovery_delay)
+        })
     }
 
     async fn stop_connection(
@@ -1734,6 +1759,7 @@ pub struct ClientCore<A, S, T, L> {
     start_in_progress: AtomicBool,
     pending_start_active: AtomicBool,
     start_retry_wake: Arc<Notify>,
+    start_network_changes: Option<std::sync::Mutex<watch::Receiver<()>>>,
     local_user_stop_pending: Arc<AtomicBool>,
     active_recovery_episode: Mutex<Option<ActiveRecoveryEpisode>>,
     connection_gate: Arc<Mutex<()>>,
@@ -1815,6 +1841,7 @@ where
             start_in_progress: AtomicBool::new(false),
             pending_start_active: AtomicBool::new(pending_start_active),
             start_retry_wake: local.wake.clone(),
+            start_network_changes: None,
             local_user_stop_pending: local.user_stop_pending.clone(),
             active_recovery_episode: Mutex::new(None),
             connection_gate: local.writers.connection.clone(),
@@ -1839,6 +1866,12 @@ where
         self.retry_policy = retry_policy;
         self
     }
+
+    pub fn with_start_network_changes(mut self, network_changes: watch::Receiver<()>) -> Self {
+        self.start_network_changes = Some(std::sync::Mutex::new(network_changes));
+        self
+    }
+
     pub fn runtime_writer_gates(&self) -> Arc<RuntimeWriterGates> {
         self.runtime_writers.clone()
     }
@@ -3593,6 +3626,21 @@ where
                 // not to the late outcome of the retired Start.
                 let mut state = self.state.lock().await;
                 if self.ensure_start_not_cancelled(cancel_epoch).is_err() {
+                    if self.can_cancel_unconfirmed_redundant_start()
+                        && contract == ConnectionStartContract::RecoveryV2
+                        && self.local_user_stop_pending.load(Ordering::SeqCst)
+                    {
+                        if let Some(mut pending) = self
+                            .load_runtime()?
+                            .pending_start
+                            .filter(|pending| pending.operation_id == operation_id)
+                        {
+                            // Local protection Stop does not wait on the panel.
+                            // The worker can cancel this exact operation once
+                            // the native stop has been confirmed.
+                            self.pending_cancel_operation_id(&mut pending, None)?;
+                        }
+                    }
                     if state.phase == Phase::Connecting {
                         state.phase = Phase::Ready;
                     }
@@ -4494,6 +4542,50 @@ where
         self.store.save(stored).map_err(|_| CoreError::Storage)
     }
 
+    /// Confirm native protection has stopped and seal the exact unconfirmed
+    /// operation. An abandoned Start future cannot be responsible for the
+    /// durable half of a successful user Stop.
+    pub async fn stop_local_protection_for_user(
+        &self,
+        local: &CoreLocalStop<T>,
+    ) -> Result<bool, CoreError>
+    where
+        T: 'static,
+    {
+        self.signal_start_cancellation();
+        let pending = self.read_runtime().map(|stored| {
+            stored
+                .pending_start
+                .filter(|pending| pending.recovery_contract_version == Some(2))
+                .map(|pending| pending.operation_id)
+        });
+        // Closing the native VPN must work even when its journal cannot be read.
+        local.stop_local_for_user().await?;
+
+        let operation_id = match pending {
+            Ok(Some(operation_id)) => operation_id,
+            Ok(None) | Err(CoreError::SignedOut | CoreError::AuthRecoveryRequired) => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        let _intent = self.intent_recovery_gate.lock().await;
+        let _split = self.split_tunnel_gate.lock().await;
+        let _writer = self.connection_gate.lock().await;
+        let stored = match self.load_runtime() {
+            Ok(stored) => stored,
+            Err(CoreError::SignedOut | CoreError::AuthRecoveryRequired) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let Some(mut pending) = stored.pending_start.filter(|pending| {
+            pending.recovery_contract_version == Some(2) && pending.operation_id == operation_id
+        }) else {
+            return Ok(false);
+        };
+        self.pending_cancel_operation_id(&mut pending, None)?;
+        Ok(true)
+    }
+
     pub async fn stop(&self) -> Result<Connection, CoreError> {
         self.signal_start_cancellation();
         let epoch = self.start_cancellation_epoch();
@@ -4533,7 +4625,17 @@ where
             }
             self.adopt_inferred_release_for_stop(&mut stored, projected)?;
         }
-        self.complete_pending_stop_locked(epoch, None, None).await
+        self.complete_pending_stop_locked(
+            epoch,
+            None,
+            None,
+            self.can_cancel_unconfirmed_redundant_start(),
+        )
+        .await
+    }
+
+    fn can_cancel_unconfirmed_redundant_start(&self) -> bool {
+        cfg!(target_os = "android") || self.start_network_changes.is_some()
     }
 
     /// Finish already requested cleanup. This worker does not express a new
@@ -4541,7 +4643,7 @@ where
     pub async fn complete_pending_stop(&self) -> Result<Connection, CoreError> {
         let cancel_epoch = StartCancellationEpoch(self.start_cancel_epoch.load(Ordering::SeqCst));
         let _intent_recovery_guard = self.intent_recovery_gate.lock().await;
-        self.complete_pending_stop_locked(cancel_epoch, None, None)
+        self.complete_pending_stop_locked(cancel_epoch, None, None, false)
             .await
     }
 
@@ -4604,9 +4706,14 @@ where
                     .await;
             }
         }
-        self.complete_pending_stop_locked(epoch, wake_stamp, Some(Arc::new(inferred_stop_allowed)))
-            .await
-            .map(Some)
+        self.complete_pending_stop_locked(
+            epoch,
+            wake_stamp,
+            Some(Arc::new(inferred_stop_allowed)),
+            false,
+        )
+        .await
+        .map(Some)
     }
 
     async fn complete_pending_stop_locked(
@@ -4614,6 +4721,7 @@ where
         cancel_epoch: StartCancellationEpoch,
         _wake_stamp: Option<i64>,
         inference: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        cancel_unconfirmed_redundant_start: bool,
     ) -> Result<Connection, CoreError> {
         let allowed = || inference.as_ref().is_none_or(|allowed| allowed());
         #[cfg(target_os = "macos")]
@@ -4726,7 +4834,9 @@ where
             if let Some(mut pending) =
                 pending_start.filter(|pending| pending.recovery_contract_version == Some(2))
             {
-                if pending.cancel_operation_id.is_some() {
+                // An explicit Android Stop owns the pending Start even when
+                // the panel's reply was lost before Android got a lease.
+                if pending.cancel_operation_id.is_some() || cancel_unconfirmed_redundant_start {
                     let mut auth_refresh_used = false;
                     let cancelled = self
                         .cancel_pending_start(
@@ -8909,6 +9019,108 @@ where
         Ok(access)
     }
 
+    pub fn start_network_change_observer(&self) -> Option<watch::Receiver<()>> {
+        self.start_network_changes.as_ref().map(|last_reset| {
+            last_reset
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        })
+    }
+
+    /// Wait for a foreground binding request. The cursor follows the pool
+    /// across authentication refresh; only the immediate replay is one-shot.
+    pub async fn await_start_binding<Response, F>(
+        &self,
+        cancel_epoch: StartCancellationEpoch,
+        network_changes: &mut Option<watch::Receiver<()>>,
+        replayed_after_handoff: &mut bool,
+        retry_at: &std::sync::Mutex<Option<tokio::time::Instant>>,
+        send: impl Fn() -> F,
+    ) -> Result<Result<Response, CoreApiError>, CoreError>
+    where
+        F: Future<Output = Result<Response, CoreApiError>>,
+    {
+        let Some(changes) = network_changes.as_mut() else {
+            return self
+                .await_with_start_cancellation(Some(cancel_epoch), send())
+                .await;
+        };
+        self.ensure_start_not_cancelled(cancel_epoch)?;
+        if changes.has_changed().unwrap_or(false) {
+            self.reset_start_transport(changes)?;
+        }
+        if *replayed_after_handoff {
+            return self
+                .await_with_start_cancellation(Some(cancel_epoch), send())
+                .await;
+        }
+        if let Some(response) = self
+            .await_start_request_or_network_change(cancel_epoch, changes, send())
+            .await?
+        {
+            return Ok(response);
+        }
+        let retry_at = *retry_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(retry_at) = retry_at {
+            self.await_with_start_cancellation(
+                Some(cancel_epoch),
+                tokio::time::sleep_until(retry_at),
+            )
+            .await?;
+        }
+        self.reset_start_transport(changes)?;
+        *replayed_after_handoff = true;
+        self.logger.record(CoreLogEvent {
+            kind: "connection.start_binding_network_replay",
+            operation_id: None,
+            request_id: None,
+            code: None,
+        });
+        self.await_with_start_cancellation(Some(cancel_epoch), send())
+            .await
+    }
+
+    async fn await_start_request_or_network_change<Response>(
+        &self,
+        cancel_epoch: StartCancellationEpoch,
+        changes: &mut watch::Receiver<()>,
+        send: impl Future<Output = Result<Response, CoreApiError>>,
+    ) -> Result<Option<Result<Response, CoreApiError>>, CoreError> {
+        let response = self
+            .await_with_start_cancellation(Some(cancel_epoch), async {
+                tokio::select! {
+                    biased;
+                    response = send => Some(response),
+                    Ok(()) = changes.changed() => None,
+                }
+            })
+            .await?;
+        // A socket error can become ready on the same wake as the new route.
+        // Completed replies such as Retry-After still govern the next send.
+        if matches!(&response, Some(Err(CoreApiError::Retryable)))
+            && changes.has_changed().unwrap_or(false)
+        {
+            return Ok(None);
+        }
+        Ok(response)
+    }
+
+    fn reset_start_transport(&self, changes: &mut watch::Receiver<()>) -> Result<(), CoreError> {
+        changes.borrow_and_update();
+        self.api
+            .reset_transport()
+            .map_err(|_| CoreApiError::Retryable)?;
+        if let Some(last_reset) = &self.start_network_changes {
+            *last_reset
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = changes.clone();
+        }
+        Ok(())
+    }
+
     async fn retry_start(
         &self,
         access_token: &AccessSnapshot,
@@ -8929,6 +9141,14 @@ where
         let mut replaced_finished_operation = false;
         let desktop_redundant =
             cfg!(not(target_os = "android")) && request.recovery_contract_version == Some(2);
+        let mut network_changes =
+            if allow_internal_retry && request.recovery_contract_version == Some(2) {
+                self.start_network_change_observer()
+            } else {
+                None
+            };
+        let cancel_network_send = network_changes.is_some().then_some(cancel_epoch);
+        let mut replayed_after_handoff = false;
         loop {
             let may_send = allowed();
             let cancelled = self.start_cancel_epoch.load(Ordering::SeqCst) != cancel_epoch.0;
@@ -8943,8 +9163,68 @@ where
                 };
                 return Err(error);
             }
+            if let Some(changes) = network_changes
+                .as_mut()
+                .filter(|changes| changes.has_changed().unwrap_or(false))
+            {
+                // A route change during preflight or Retry-After invalidates
+                // the idle connections before the next dispatch.
+                self.reset_start_transport(changes)?;
+                self.logger.record(CoreLogEvent {
+                    kind: "connection.start_network_transport_reset",
+                    operation_id: Some(request.operation_id.clone()),
+                    request_id: None,
+                    code: None,
+                });
+                continue;
+            }
             pending_unsent = false;
-            match self.api.start_connection(&access_token, request).await {
+            let mut observed_retry_at = None;
+            let send = self.api.start_connection_observing_retry_after(
+                &access_token,
+                request,
+                cancel_network_send.map(|_| &mut observed_retry_at),
+            );
+            let response = match network_changes.as_mut() {
+                Some(changes) if !replayed_after_handoff => {
+                    let response = self
+                        .await_start_request_or_network_change(cancel_epoch, changes, send)
+                        .await?;
+                    let Some(response) = response else {
+                        // The old send has been dropped. The panel may have
+                        // applied it, so replay the exact durable request.
+                        self.ensure_start_not_cancelled(cancel_epoch)?;
+                        if !allowed() {
+                            return Err(CoreError::RecoveryDeferred);
+                        }
+                        self.reset_start_transport(changes)?;
+                        // An expired backoff budget cannot strand the last
+                        // request on the retired network.
+                        retry_index = (retry_index + 1).min(delays.len());
+                        replayed_after_handoff = true;
+                        self.logger.record(CoreLogEvent {
+                            kind: "connection.start_network_replay",
+                            operation_id: Some(request.operation_id.clone()),
+                            request_id: None,
+                            code: None,
+                        });
+                        if let Some(retry_at) = observed_retry_at {
+                            self.await_with_start_cancellation(
+                                Some(cancel_epoch),
+                                tokio::time::sleep_until(retry_at),
+                            )
+                            .await?;
+                        }
+                        continue;
+                    };
+                    response
+                }
+                _ => {
+                    self.await_with_start_cancellation(cancel_network_send, send)
+                        .await?
+                }
+            };
+            match response {
                 Ok(response) => return Ok(response),
                 Err(_) if !allowed() => return Err(CoreError::RecoveryDeferred),
                 Err(CoreApiError::Unauthorized) if !refreshed => {
@@ -8954,7 +9234,33 @@ where
                 Err(CoreApiError::Retryable) if retry_index < delays.len() => {
                     let delay = delays[retry_index];
                     retry_index += 1;
-                    self.wait_for_start_retry(delay, cancel_epoch).await?;
+                    if let Some(retry_at) = observed_retry_at {
+                        let local_retry_at =
+                            tokio::time::Instant::now() + Duration::from_millis(delay);
+                        self.await_with_start_cancellation(
+                            Some(cancel_epoch),
+                            tokio::time::sleep_until(retry_at.max(local_retry_at)),
+                        )
+                        .await?;
+                    } else if let Some(mut changed) = network_changes
+                        .as_ref()
+                        .filter(|_| !replayed_after_handoff)
+                        .cloned()
+                    {
+                        // Only the local transport backoff can end early.
+                        // Leave the pool's cursor unread so the next dispatch refreshes it.
+                        replayed_after_handoff = self
+                            .await_with_start_cancellation(Some(cancel_epoch), async {
+                                tokio::select! {
+                                    biased;
+                                    Ok(()) = changed.changed() => true,
+                                    _ = tokio::time::sleep(Duration::from_millis(delay)) => false,
+                                }
+                            })
+                            .await?;
+                    } else {
+                        self.wait_for_start_retry(delay, cancel_epoch).await?;
+                    }
                 }
                 Err(error) => {
                     let code = match &error {
@@ -10106,9 +10412,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "android"))]
     fn start_cleanup_wait_keeps_its_code_and_retry_after() {
-        let error = ClientApiError::Api {
+        let error = || ClientApiError::Api {
             status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
             request_id: "req".into(),
             code: "connection_retryable".into(),
@@ -10116,10 +10421,11 @@ mod tests {
             retry_after_seconds: Some(2),
         };
         assert!(matches!(
-            start_api_error(error),
+            start_api_error(error(), true),
             CoreApiError::Rejected { code, retry_after_seconds: Some(2), .. }
                 if code == "connection_retryable"
         ));
+        assert_eq!(start_api_error(error(), false), CoreApiError::Retryable);
     }
 
     #[test]

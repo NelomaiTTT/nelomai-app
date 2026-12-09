@@ -1076,6 +1076,7 @@ impl CoreApi for MockApi {
             response.binding = Some(PeerBinding {
                 id: "binding-1".to_string(),
                 peer_id: "peer-1".to_string(),
+                preference_revision: None,
                 interface_id: "interface-1".to_string(),
                 interface_name: "Основной".to_string(),
                 slot: 1,
@@ -5634,6 +5635,586 @@ async fn desktop_helper_restart_unknown_or_foreign_status_cannot_authorize_stop(
         assert_eq!(tunnel.legacy.stops.load(Ordering::SeqCst), 0);
         assert!(tunnel.scopes.lock().unwrap().iter().all(|s| s == &scope));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_v2_replays_in_flight_start_on_the_new_network() {
+    let api = Arc::new(MockApi::new(0));
+    api.redundant_start.store(true, Ordering::SeqCst);
+    api.hold_start.store(true, Ordering::SeqCst);
+    let store = Arc::new(MemoryStore::new(auth()));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let (network_change, network_changes) = tokio::sync::watch::channel(());
+    let core = support::core(
+        api.clone(),
+        store.clone(),
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    )
+    .with_start_network_changes(network_changes);
+
+    let (result, ()) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            core.start_recovery_v2(options(), 1_700_000_000, true),
+        ),
+        async {
+            api.start_seen.notified().await;
+            let request = api.start_requests.lock().unwrap()[0].clone();
+            let journal = store.load().unwrap().unwrap().pending_start.unwrap();
+            assert_eq!(request.operation_id, journal.operation_id);
+            api.hold_start.store(false, Ordering::SeqCst);
+            // The first HTTP request never gets a reply, even after Wi-Fi is ready.
+            network_change.send_replace(());
+        },
+    );
+    result
+        .expect("Start still waits for the response on the retired network")
+        .expect("the replacement route should complete the same Start");
+
+    let requests = api.start_requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(api.transport_resets.load(Ordering::SeqCst), 1);
+    assert!(store.load().unwrap().unwrap().pending_start.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_v2_replays_on_handoff_after_ordinary_retries_are_exhausted() {
+    let delays = RetryPolicy::default().delays_millis();
+    let api = Arc::new(MockApi::new(delays.len()));
+    api.redundant_start.store(true, Ordering::SeqCst);
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let store = Arc::new(MemoryStore::new(auth()));
+    let (network_change, network_changes) = tokio::sync::watch::channel(());
+    let core = support::core(
+        api.clone(),
+        store.clone(),
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    )
+    .with_start_network_changes(network_changes);
+
+    let (result, ()) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            core.start_recovery_v2(options(), 1_700_000_000, true),
+        ),
+        async {
+            for _ in &delays {
+                api.start_seen.notified().await;
+            }
+            api.hold_start.store(true, Ordering::SeqCst);
+            api.start_seen.notified().await;
+            assert_eq!(api.start_calls.load(Ordering::SeqCst), delays.len() + 1);
+            api.hold_start.store(false, Ordering::SeqCst);
+            network_change.send_replace(());
+        },
+    );
+    result
+        .expect("the last ordinary request waited for the retired transport")
+        .unwrap();
+
+    let requests = api.start_requests.lock().unwrap();
+    assert_eq!(requests.len(), delays.len() + 2);
+    assert!(requests.iter().all(|request| request == &requests[0]));
+    assert_eq!(api.transport_resets.load(Ordering::SeqCst), 1);
+    assert_eq!(tunnel.starts.load(Ordering::SeqCst), 1);
+    assert!(store.load().unwrap().unwrap().pending_start.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_v2_replays_when_the_last_request_fails_at_the_handoff() {
+    let api = Arc::new(MockApi::new(0));
+    api.redundant_start.store(true, Ordering::SeqCst);
+    api.hold_start.store(true, Ordering::SeqCst);
+    api.start_errors
+        .lock()
+        .unwrap()
+        .push_back(CoreApiError::Retryable);
+    let (network_change, network_changes) = tokio::sync::watch::channel(());
+    let core = support::core(
+        api.clone(),
+        Arc::new(MemoryStore::new(auth())),
+        Arc::new(MemoryTunnel::default()),
+        Arc::new(MemoryLogger::default()),
+    )
+    .with_retry_policy(RetryPolicy::new(Vec::new()))
+    .with_start_network_changes(network_changes);
+
+    let (result, ()) = tokio::join!(
+        core.start_recovery_v2(options(), 1_700_000_000, true),
+        async {
+            api.start_seen.notified().await;
+            api.hold_start.store(false, Ordering::SeqCst);
+            api.release_start.notify_one();
+            network_change.send_replace(());
+        }
+    );
+    result.unwrap();
+    let requests = api.start_requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(api.transport_resets.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn foreground_start_binding_replays_transport_failure_at_the_handoff() {
+    let api = Arc::new(MockApi::new(0));
+    let (network_change, network_changes) = tokio::sync::watch::channel(());
+    let core = support::core(
+        api.clone(),
+        Arc::new(MemoryStore::new(auth())),
+        Arc::new(MemoryTunnel::default()),
+        Arc::new(MemoryLogger::default()),
+    )
+    .with_start_network_changes(network_changes);
+    let epoch = core.begin_start_attempt();
+    let mut observer = core.start_network_change_observer();
+    let requests = AtomicUsize::new(0);
+    let mut replayed = false;
+    let retry_at = Mutex::new(None);
+    let result = core
+        .await_start_binding(epoch, &mut observer, &mut replayed, &retry_at, || async {
+            if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                network_change.send_replace(());
+                Err(CoreApiError::Retryable)
+            } else {
+                Err::<(), _>(CoreApiError::Unauthorized)
+            }
+        })
+        .await;
+    assert_eq!(result.unwrap(), Err(CoreApiError::Unauthorized));
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(api.transport_resets.load(Ordering::SeqCst), 1);
+
+    // The application normally refreshes its credentials here. A new
+    // validated route must still be observed before that authorized resend.
+    network_change.send_replace(());
+    let result = core
+        .await_start_binding(epoch, &mut observer, &mut replayed, &retry_at, || async {
+            assert_eq!(api.transport_resets.load(Ordering::SeqCst), 2);
+            network_change.send_replace(());
+            requests.fetch_add(1, Ordering::SeqCst);
+            Err::<(), _>(CoreApiError::Retryable)
+        })
+        .await;
+    assert_eq!(result.unwrap(), Err(CoreApiError::Retryable));
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    core.finish_start_attempt();
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_v2_handoff_interrupts_only_transport_backoff() {
+    let api = Arc::new(MockApi::new(1));
+    api.redundant_start.store(true, Ordering::SeqCst);
+    let (network_change, network_changes) = tokio::sync::watch::channel(());
+    let core = support::core(
+        api.clone(),
+        Arc::new(MemoryStore::new(auth())),
+        Arc::new(MemoryTunnel::default()),
+        Arc::new(MemoryLogger::default()),
+    )
+    .with_retry_policy(RetryPolicy::new(vec![1_000]))
+    .with_start_network_changes(network_changes);
+
+    let (result, ()) = tokio::join!(
+        core.start_recovery_v2(options(), 1_700_000_000, true),
+        async {
+            api.start_seen.notified().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            network_change.send_replace(());
+            tokio::time::timeout(Duration::from_millis(100), api.start_seen.notified())
+                .await
+                .expect("validated network did not interrupt the transport retry delay");
+        },
+    );
+    result.unwrap();
+    let requests = api.start_requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(api.transport_resets.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_v2_accelerates_only_once_across_multiple_handoffs() {
+    let api = Arc::new(MockApi::new(0));
+    api.redundant_start.store(true, Ordering::SeqCst);
+    api.hold_start.store(true, Ordering::SeqCst);
+    let (network_change, network_changes) = tokio::sync::watch::channel(());
+    let core = support::core(
+        api.clone(),
+        Arc::new(MemoryStore::new(auth())),
+        Arc::new(MemoryTunnel::default()),
+        Arc::new(MemoryLogger::default()),
+    )
+    .with_start_network_changes(network_changes);
+
+    let (result, ()) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            core.start_recovery_v2(options(), 1_700_000_000, true),
+        ),
+        async {
+            api.start_seen.notified().await;
+            network_change.send_replace(());
+            api.start_seen.notified().await;
+            network_change.send_replace(());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(api.start_calls.load(Ordering::SeqCst), 2);
+
+            // The second route change must refresh a subsequent ordinary
+            // attempt while preserving the explicit wait from the panel.
+            api.start_errors
+                .lock()
+                .unwrap()
+                .push_back(CoreApiError::Rejected {
+                    code: "operation_in_progress".into(),
+                    message: "Start is still being applied".into(),
+                    retry_after_seconds: Some(2),
+                });
+            let retry_after = tokio::time::Instant::now();
+            api.hold_start.store(false, Ordering::SeqCst);
+            api.release_start.notify_one();
+            api.start_seen.notified().await;
+            assert!(retry_after.elapsed() >= Duration::from_secs(2));
+        },
+    );
+    result.unwrap().unwrap();
+    let requests = api.start_requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|request| request == &requests[0]));
+    assert_eq!(api.transport_resets.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_v2_uses_a_fresh_transport_if_the_network_changed_before_dispatch() {
+    let api = Arc::new(MockApi::new(0));
+    api.redundant_start.store(true, Ordering::SeqCst);
+    let (network_change, network_changes) = tokio::sync::watch::channel(());
+    let core = support::core(
+        api.clone(),
+        Arc::new(MemoryStore::new(auth())),
+        Arc::new(MemoryTunnel::default()),
+        Arc::new(MemoryLogger::default()),
+    )
+    .with_start_network_changes(network_changes);
+
+    // The existing pool may contain sockets from bootstrap or probing.
+    // This signal arrives before the first POST has been dispatched.
+    network_change.send_replace(());
+    let (result, ()) = tokio::join!(
+        core.start_recovery_v2(options(), 1_700_000_000, true),
+        async {
+            api.start_seen.notified().await;
+            assert_eq!(api.transport_resets.load(Ordering::SeqCst), 1);
+        }
+    );
+    result.unwrap();
+    assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn recovery_v2_rechecks_stop_after_refreshing_transport_before_dispatch() {
+    #[derive(Default)]
+    struct ResetLogger(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+    impl CoreLogger for ResetLogger {
+        fn record(&self, event: CoreLogEvent) {
+            if event.kind == "connection.start_network_transport_reset" {
+                if let Some(cancel) = self.0.lock().unwrap().take() {
+                    cancel();
+                }
+            }
+        }
+    }
+
+    let api = Arc::new(MockApi::new(0));
+    api.redundant_start.store(true, Ordering::SeqCst);
+    let store = Arc::new(MemoryStore::new(auth()));
+    let (network_change, network_changes) = tokio::sync::watch::channel(());
+    let logger = Arc::new(ResetLogger::default());
+    let core = Arc::new(
+        support::core(
+            api.clone(),
+            store.clone(),
+            Arc::new(MemoryTunnel::default()),
+            logger.clone(),
+        )
+        .with_start_network_changes(network_changes),
+    );
+    let pending = Arc::downgrade(&core);
+    *logger.0.lock().unwrap() = Some(Box::new(move || {
+        assert!(pending.upgrade().unwrap().signal_start_cancellation());
+    }));
+
+    network_change.send_replace(());
+    let result = core.start_recovery_v2(options(), 1_700_000_000, true).await;
+    assert!(matches!(result, Err(CoreError::StartCancelled)));
+    assert_eq!(api.transport_resets.load(Ordering::SeqCst), 1);
+    assert_eq!(api.start_calls.load(Ordering::SeqCst), 0);
+    assert!(store.load().unwrap().unwrap().pending_start.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_v2_stop_cancels_the_start_whose_reply_was_lost_during_handoff() {
+    let api = Arc::new(MockApi::new(0));
+    api.redundant_start.store(true, Ordering::SeqCst);
+    api.hold_start.store(true, Ordering::SeqCst);
+    api.reconcile_responses
+        .lock()
+        .unwrap()
+        .push_back(cleanup_reconciliation(OperationState::Cancelled));
+    let store = Arc::new(MemoryStore::new(auth()));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let (network_change, network_changes) = tokio::sync::watch::channel(());
+    let core = support::core(
+        api.clone(),
+        store.clone(),
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    )
+    .with_start_network_changes(network_changes);
+
+    let (start, stop) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(
+            core.start_recovery_v2(options(), 1_700_000_000, true),
+            async {
+                api.start_seen.notified().await;
+                core.stop().await
+            }
+        )
+    })
+    .await
+    .expect("Stop must release the blocked Start before the network comes back");
+    network_change.send_replace(());
+    assert!(matches!(start, Err(CoreError::StartCancelled)));
+    assert!(matches!(stop, Err(CoreError::SavedConnectionUnavailable)));
+    assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(api.transport_resets.load(Ordering::SeqCst), 0);
+    assert_eq!(tunnel.starts.load(Ordering::SeqCst), 0);
+    let reconciliations = api.reconcile_requests.lock().unwrap();
+    assert_eq!(reconciliations.len(), 1);
+    assert_eq!(
+        reconciliations[0].operation_id,
+        api.start_requests.lock().unwrap()[0].operation_id
+    );
+    assert!(reconciliations[0].cancel_if_absent);
+    assert!(store.load().unwrap().unwrap().pending_start.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_v2_handoff_keeps_the_panels_retry_after_delay() {
+    let api = Arc::new(MockApi::new(0));
+    api.redundant_start.store(true, Ordering::SeqCst);
+    api.hold_start.store(true, Ordering::SeqCst);
+    api.start_errors
+        .lock()
+        .unwrap()
+        .push_back(CoreApiError::Rejected {
+            code: "operation_in_progress".into(),
+            message: "Start is still being applied".into(),
+            retry_after_seconds: Some(2),
+        });
+    let (network_change, network_changes) = tokio::sync::watch::channel(());
+    let core = support::core(
+        api.clone(),
+        Arc::new(MemoryStore::new(auth())),
+        Arc::new(MemoryTunnel::default()),
+        Arc::new(MemoryLogger::default()),
+    )
+    .with_start_network_changes(network_changes);
+    let begun = tokio::time::Instant::now();
+
+    let (result, ()) = tokio::join!(
+        core.start_recovery_v2(options(), 1_700_000_000, true),
+        async {
+            api.start_seen.notified().await;
+            api.hold_start.store(false, Ordering::SeqCst);
+            api.release_start.notify_one();
+            network_change.send_replace(());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
+        }
+    );
+    result.unwrap();
+    assert!(begun.elapsed() >= Duration::from_secs(2));
+    let requests = api.start_requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(api.transport_resets.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn recovery_v2_android_stop_persists_cancellation_of_an_unconfirmed_start() {
+    let api = Arc::new(MockApi::new(0));
+    api.reconcile_responses.lock().unwrap().extend([
+        cleanup_reconciliation(OperationState::Compensating),
+        cleanup_reconciliation(OperationState::Cancelled),
+    ]);
+    let mut stored = auth();
+    let pending = StoredPendingStart {
+        issued_lease_id: None,
+        native_start_attempted: None,
+        cancel_operation_id: None,
+        ..pending_redundant_cleanup()
+    };
+    stored.pending_start = Some(pending.clone());
+    let store = Arc::new(MemoryStore::new(stored));
+    let (_network_change, network_changes) = tokio::sync::watch::channel(());
+    let core = support::core(
+        api.clone(),
+        store.clone(),
+        Arc::new(MemoryTunnel::default()),
+        Arc::new(MemoryLogger::default()),
+    )
+    .with_start_network_changes(network_changes);
+
+    // A worker wake alone cannot retire a resumable Start.
+    assert!(core.complete_pending_stop().await.is_err());
+    assert!(api.reconcile_requests.lock().unwrap().is_empty());
+    assert_eq!(
+        store.load().unwrap().unwrap().pending_start,
+        Some(pending.clone())
+    );
+
+    assert!(core.stop().await.is_err());
+    let durable = store.load().unwrap().unwrap().pending_start.unwrap();
+    assert_eq!(durable.operation_id, pending.operation_id);
+    assert!(durable.cancel_operation_id.is_some());
+
+    let reopened = support::core(
+        api.clone(),
+        store.clone(),
+        Arc::new(MemoryTunnel::default()),
+        Arc::new(MemoryLogger::default()),
+    );
+    assert!(reopened
+        .retry_pending_stop_cleanup()
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store.load().unwrap().unwrap().pending_start.is_none());
+    let requests = api.reconcile_requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(requests[0].operation_id, pending.operation_id);
+    assert!(requests[0].cancel_if_absent);
+}
+
+#[tokio::test]
+async fn local_protection_stop_seals_a_start_left_by_a_terminated_runtime() {
+    let pending = StoredPendingStart {
+        cancel_operation_id: None,
+        issued_lease_id: None,
+        native_start_attempted: None,
+        ..pending_redundant_cleanup()
+    };
+    let mut stored = auth();
+    stored.pending_start = Some(pending.clone());
+    let store = Arc::new(MemoryStore::new(stored));
+    let api = Arc::new(MockApi::new(0));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let local = nelomai_client_core::CoreLocalStop::new(tunnel.clone());
+    let owner = Arc::new(support::TestOwner::new(
+        api.clone(),
+        store.clone(),
+        local.clone(),
+    ));
+    let (_network_change, network_changes) = tokio::sync::watch::channel(());
+    let core = nelomai_client_core::ClientCore::new(
+        api.clone(),
+        Arc::new(support::LegacyRuntime::new(store.clone())),
+        owner,
+        local.clone(),
+        Arc::new(MemoryLogger::default()),
+    )
+    .with_start_network_changes(network_changes);
+
+    // Reconstructed journal, no Start future to persist cancellation on exit.
+    assert!(core.stop_local_protection_for_user(&local).await.unwrap());
+    let sealed = store.load().unwrap().unwrap().pending_start.unwrap();
+    assert_eq!(sealed.operation_id, pending.operation_id);
+    assert!(sealed.cancel_operation_id.is_some());
+    assert!(api.reconcile_requests.lock().unwrap().is_empty());
+    drop(core);
+
+    api.reconcile_responses
+        .lock()
+        .unwrap()
+        .push_back(cleanup_reconciliation(OperationState::Cancelled));
+    let reopened = support::core(
+        api.clone(),
+        store.clone(),
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    );
+    assert!(reopened
+        .retry_pending_stop_cleanup()
+        .await
+        .unwrap()
+        .is_none());
+    assert!(store.load().unwrap().unwrap().pending_start.is_none());
+    let reconciliations = api.reconcile_requests.lock().unwrap();
+    assert_eq!(reconciliations.len(), 1);
+    assert_eq!(reconciliations[0].operation_id, pending.operation_id);
+    assert!(reconciliations[0].cancel_if_absent);
+    assert_eq!(tunnel.starts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_v2_local_protection_stop_retires_lost_start_reply_in_background() {
+    let api = Arc::new(MockApi::new(0));
+    api.redundant_start.store(true, Ordering::SeqCst);
+    api.hold_start.store(true, Ordering::SeqCst);
+    let store = Arc::new(MemoryStore::new(auth()));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let local = nelomai_client_core::CoreLocalStop::new(tunnel.clone());
+    let auth_owner = Arc::new(support::TestOwner::new(
+        api.clone(),
+        store.clone(),
+        local.clone(),
+    ));
+    let (network_change, network_changes) = tokio::sync::watch::channel(());
+    let core = nelomai_client_core::ClientCore::new(
+        api.clone(),
+        Arc::new(support::LegacyRuntime::new(store.clone())),
+        auth_owner,
+        local.clone(),
+        Arc::new(MemoryLogger::default()),
+    )
+    .with_start_network_changes(network_changes);
+
+    let (start, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(
+            core.start_recovery_v2(options(), 1_700_000_000, true),
+            async {
+                api.start_seen.notified().await;
+                local.stop_local_for_user().await.unwrap();
+                local.stop_local_for_user().await.unwrap();
+                assert!(api.reconcile_requests.lock().unwrap().is_empty());
+                network_change.send_replace(());
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(start, Err(CoreError::StartCancelled)));
+    assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(tunnel.starts.load(Ordering::SeqCst), 0);
+
+    let durable = store.load().unwrap().unwrap().pending_start.unwrap();
+    assert!(durable.cancel_operation_id.is_some());
+    api.reconcile_responses
+        .lock()
+        .unwrap()
+        .push_back(cleanup_reconciliation(OperationState::Cancelled));
+    assert!(core.retry_pending_stop_cleanup().await.unwrap().is_none());
+    let requests = api.reconcile_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].operation_id, durable.operation_id);
+    assert!(requests[0].cancel_if_absent);
+    assert!(store.load().unwrap().unwrap().pending_start.is_none());
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -7808,6 +7808,7 @@ impl CoreApi for CoordinatorApi {
             binding: Some(PeerBinding {
                 id: "binding-1".to_string(),
                 peer_id: "peer-1".to_string(),
+                preference_revision: None,
                 interface_id: "interface-1".to_string(),
                 interface_name: "Tic".to_string(),
                 slot: 1,

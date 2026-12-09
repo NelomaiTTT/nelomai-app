@@ -7,10 +7,13 @@ use jni::{
 use nelomai_client_container::host::RuntimeBootstrapV1;
 use std::{
     os::fd::{FromRawFd, OwnedFd},
-    sync::{Mutex, OnceLock},
+    sync::{LazyLock, Mutex, OnceLock},
 };
+use tokio::sync::watch;
 
 static BOOTSTRAP: OnceLock<Mutex<Option<(OwnedFd, RuntimeBootstrapV1, u32)>>> = OnceLock::new();
+pub(crate) static START_NETWORK_CHANGES: LazyLock<watch::Sender<()>> =
+    LazyLock::new(|| watch::channel(()).0);
 
 /// Read through the container class loader and its collector's rotation lock.
 /// Diagnostics are optional: JNI failures must not prevent the existing report.
@@ -142,6 +145,14 @@ pub extern "system" fn Java_ru_nelomai_client_RuntimeEntrypoint_updateUi(
         launch_session_id: session,
         reason: reason as u8,
     });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ru_nelomai_client_RuntimeEntrypoint_reportStartNetworkChange(
+    _: JNIEnv,
+    _: JObject,
+) {
+    START_NETWORK_CHANGES.send_replace(());
 }
 
 // Stable build generation emits only its namespaced export, never both slots.

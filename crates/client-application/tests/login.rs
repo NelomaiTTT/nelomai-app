@@ -355,6 +355,7 @@ async fn binding_uses_the_peer_selected_by_the_user() {
     let request = BindPeerRequest {
         peer_id: "peer-chosen-by-user".to_string(),
         expected_binding_id: None,
+        expected_preference_revision: None,
         preferred_layer: Layer::Tic,
         tic_connection_mode: TicConnectionMode::Personal,
         route_mode: RouteMode::ViaTak,
@@ -628,6 +629,7 @@ fn binding_response(request: &BindPeerRequest) -> PeerBindingResponse {
         binding: Some(PeerBinding {
             id: "binding-1".to_string(),
             peer_id: request.peer_id.clone(),
+            preference_revision: None,
             interface_id: "interface-1".to_string(),
             interface_name: "Основной".to_string(),
             slot: 1,
