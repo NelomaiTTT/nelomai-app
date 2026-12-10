@@ -186,7 +186,10 @@ def assert_windows_release_member_file_gate(workflow: dict) -> None:
     set -euo pipefail
     test "$GITHUB_EVENT_NAME" = workflow_dispatch
     test "$GITHUB_REPOSITORY" = NelomaiTTT/nelomai-app
-    test "$GITHUB_REF" = refs/heads/main
+    if ! test "$GITHUB_REF" = refs/heads/main; then
+      test "$GITHUB_REF:$RELEASE_SCOPE:$RELEASE_VERSION:$RELEASE_REQUESTED_MODE" = refs/heads/Future/stable-050-selector-cancel:all:0.5.2:sign_candidate
+      test "$RELEASE_LOCAL_MACOS" = false
+    fi
     [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
     test "$SOURCE_SHA" = "$GITHUB_SHA"
     test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
@@ -256,7 +259,9 @@ def assert_windows_release_member_file_gate(workflow: dict) -> None:
     overwrite: true
     retention-days: 14''')
     source_guard = ("github.repository == 'NelomaiTTT/nelomai-app' && "
-                    "github.ref == 'refs/heads/main' && "
+                    "(github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/Future/stable-050-selector-cancel'"
+                    " && inputs.mode == 'sign_candidate' && inputs.version == '0.5.2'"
+                    " && inputs.release_scope == 'all' && !inputs.macos_local_vm)) && "
                     "github.event_name == 'workflow_dispatch' && github.sha == inputs.source_sha")
     steps = [{key: value for key, value in step.items() if key != "name"}
              for step in draft["steps"]]

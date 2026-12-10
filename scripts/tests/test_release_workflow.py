@@ -503,6 +503,31 @@ class ReleaseWorkflowTest(unittest.TestCase):
             with self.subTest(job=name):
                 self.assertEqual(workflow["jobs"][name]["runs-on"], "windows-latest")
 
+    def test_stable_052_branch_can_only_run_its_signed_candidate(self):
+        jobs = self.workflow()["jobs"]
+        sha = "a" * 40
+        branch = "refs/heads/Future/stable-050-selector-cancel"
+        def selected(*, mode="sign_candidate", version="0.5.2", scope="all", ref=branch,
+                     event="workflow_dispatch", event_sha=sha, repository="NelomaiTTT/nelomai-app",
+                     local_macos=False):
+            context = {
+                "inputs": SimpleNamespace(mode=mode, version=version, release_scope=scope, source_sha=sha,
+                                          macos_local_vm=local_macos),
+                "github": SimpleNamespace(repository=repository, ref=ref, event_name=event, sha=event_sha),
+                "needs": SimpleNamespace(**{name: SimpleNamespace(result="success") for name in jobs}),
+            }
+            return {name for name, job in jobs.items()
+                    if self.expression(job["if"], mode=mode, context=context)}
+        self.assertEqual(selected(), set(jobs) - {"publish"})
+        for changes in ({"mode": "build_and_publish"}, {"mode": "publish_approved_candidate"},
+                        {"mode": "build_only"}, {"version": "0.5.3"}, {"scope": "desktop"},
+                        {"ref": "refs/heads/Future/other"}, {"ref": "refs/tags/v0.5.2"},
+                        {"event": "push"}, {"event_sha": "b" * 40}, {"repository": "fork/nelomai-app"},
+                        {"local_macos": True}):
+            with self.subTest(changes=changes):
+                self.assertEqual(selected(**changes), set())
+        self.assertIn("publish", selected(ref="refs/heads/main", mode="build_and_publish"))
+
     def test_build_and_publish_uses_existing_signed_candidate_pipeline(self):
         workflow = self.workflow()
         self.assertIn("build_and_publish", workflow[True]["workflow_dispatch"]["inputs"]["mode"]["options"])

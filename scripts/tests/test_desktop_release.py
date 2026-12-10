@@ -68,7 +68,8 @@ class DesktopReleaseTest(ArtifactFixture):
 
     def test_source_guard_rejects_foreign_context_dirty_tree_and_invalid_notes(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
-        programs = {job["steps"][1]["run"] for job in workflow["jobs"].values()}
+        jobs = workflow["jobs"]
+        programs = {job["steps"][1]["run"] for name, job in jobs.items() if name != "publish"}
         self.assertEqual(len(programs), 1)
         program = programs.pop()
         repo = self.root / "repo"
@@ -80,13 +81,25 @@ class DesktopReleaseTest(ArtifactFixture):
         environment = {**os.environ, "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
             "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REPOSITORY": "NelomaiTTT/nelomai-app",
             "GITHUB_REF": "refs/heads/main", "SOURCE_SHA": source, "GITHUB_SHA": source,
-            "RELEASE_SCOPE": "desktop", "RELEASE_VERSION": "0.4.6", "RELEASE_NOTES": "- Исправлена ошибка"}
-        def run(changes):
-            return subprocess.run(["bash", "-c", program], cwd=repo,
+            "RELEASE_SCOPE": "desktop", "RELEASE_VERSION": "0.4.6", "RELEASE_NOTES": "- Исправлена ошибка",
+            "RELEASE_REQUESTED_MODE": "sign_candidate", "RELEASE_LOCAL_MACOS": "false"}
+        def run(changes, shell_program=program):
+            return subprocess.run(["bash", "-c", shell_program], cwd=repo,
                 env={**environment, **changes}, capture_output=True).returncode
         self.assertEqual(run({}), 0)
         self.assertEqual(run({"RELEASE_SCOPE": "all", "RELEASE_VERSION": "0.5.0"}), 0)
         self.assertEqual(run({"RELEASE_SCOPE": "all", "RELEASE_VERSION": "0.5.1"}), 0)
+        maintenance = {"GITHUB_REF": "refs/heads/Future/stable-050-selector-cancel",
+                       "RELEASE_SCOPE": "all", "RELEASE_VERSION": "0.5.2"}
+        self.assertEqual(run(maintenance), 0)
+        self.assertNotEqual(run(maintenance, jobs["publish"]["steps"][1]["run"]), 0)
+        for changes in ({"RELEASE_REQUESTED_MODE": "build_and_publish"},
+                        {"RELEASE_REQUESTED_MODE": "publish_approved_candidate"},
+                        {"RELEASE_REQUESTED_MODE": "build_only"}, {"RELEASE_VERSION": "0.5.3"},
+                        {"RELEASE_SCOPE": "desktop"}, {"GITHUB_SHA": "a" * 40},
+                        {"RELEASE_LOCAL_MACOS": "true"}):
+            with self.subTest(maintenance_changes=changes):
+                self.assertNotEqual(run({**maintenance, **changes}), 0)
         for changes in ({"GITHUB_EVENT_NAME": "push"}, {"GITHUB_REPOSITORY": "foreign/repo"},
                         {"GITHUB_REF": "refs/heads/Future/desktop-0.4.0"}, {"GITHUB_REF": "refs/tags/v0.4.0"},
                         {"SOURCE_SHA": "a" * 40}, {"GITHUB_SHA": "a" * 40}, {"SOURCE_SHA": "main"},
