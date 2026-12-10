@@ -462,17 +462,20 @@ class QuickTileLoggingTest {
     @Test fun pinnedStableStateChangesReachTheOpenShadeWithoutAnotherListeningCallback() {
         assumeTrue("Requires the linked stable runtime AAR",
             java.lang.Boolean.getBoolean("nelomai.test.hasStableRuntimeAar"))
-        val stable = selection.copy(slot = "stable", runtimeVersion = "0.2.21")
+        val stable = selection.copy(slot = "stable", runtimeVersion = "0.5.0")
         TileSelectionShadow.result = Result.success(stable)
         val controller = Robolectric.buildService(NelomaiQuickTileService::class.java).create()
         try {
             controller.get().onStartListening()
             val type = Class.forName("ru.nelomai.runtime.stable.tunnel.QuickTunnelController")
-            val write = type.declaredMethods.single { it.name.startsWith("updateState") && it.parameterCount == 4 }
+            val write = type.declaredMethods.single {
+                it.name.startsWith("updateState") && !it.isSynthetic && it.parameterCount == 8
+            }
             val states = Class.forName("ru.nelomai.runtime.stable.tunnel.SessionState").enumConstants
             for ((state, expected) in listOf("RUNNING" to Tile.STATE_ACTIVE, "STOPPED" to Tile.STATE_INACTIVE)) {
                 assertEquals(true, write.invoke(type.getField("INSTANCE").get(null),
-                    RuntimeEnvironment.getApplication(), states.single { (it as Enum<*>).name == state }, null, false))
+                    RuntimeEnvironment.getApplication(), states.single { (it as Enum<*>).name == state },
+                    null, false, { true }, null, /* expectedQuickStart */ null, { _: Long -> }))
                 idle()
                 assertEquals(state.lowercase(), RuntimeAdapters.quick(stable).state(RuntimeEnvironment.getApplication()))
                 assertEquals(messages().joinToString(), expected, LoggingTileServiceShadow.tile?.state)
