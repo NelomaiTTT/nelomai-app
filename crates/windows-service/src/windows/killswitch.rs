@@ -288,12 +288,23 @@ pub(super) fn retained_peer_policy(
     peer: SocketAddr,
     transport: Option<&Path>,
 ) -> io::Result<Option<u64>> {
-    Engine::open()?.transaction(FWPM_TXN_READ_ONLY, |engine| {
-        let Some(generation) = engine.read_sublayer()? else {
-            return Ok(None);
-        };
-        inspect_peer_policy(engine, generation, peer, transport)
-    })
+    let operation = Operation::Publish;
+    diagnostics::io(operation, Stage::WfpOpen, Engine::open())?.transaction_with_diagnostics(
+        Some(operation),
+        FWPM_TXN_READ_ONLY,
+        |engine| {
+            let Some(generation) =
+                diagnostics::io(operation, Stage::WfpInventory, engine.read_sublayer())?
+            else {
+                return Ok(None);
+            };
+            diagnostics::io(
+                operation,
+                Stage::WfpReadback,
+                inspect_peer_policy(engine, generation, peer, transport),
+            )
+        },
+    )
 }
 
 fn inspect_peer_policy(
@@ -1432,6 +1443,7 @@ impl Engine {
         Ok(Self(handle))
     }
 
+    #[cfg(test)]
     fn transaction<T>(&self, flags: u32, f: impl FnOnce(&Self) -> io::Result<T>) -> io::Result<T> {
         self.transaction_with_diagnostics(None, flags, f)
     }
