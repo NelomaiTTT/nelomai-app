@@ -344,6 +344,14 @@ impl PairKillSwitchRefresh {
     pub(crate) fn record(&self, error: &io::Error) {
         let failure =
             PairFailure::from_io(Stage::Firewall, error).at_stage(Stage::KillSwitchRefresh);
+        self.push(failure);
+    }
+
+    pub(crate) fn record_start(&self, error: &io::Error) {
+        self.push(PairFailure::kill_switch_start(Stage::Firewall, error));
+    }
+
+    fn push(&self, failure: PairFailure) {
         let now = Instant::now();
         if let Ok(mut state) = self.0.lock() {
             if same_recent_failure(state.last.as_ref(), Some(&failure), now) {

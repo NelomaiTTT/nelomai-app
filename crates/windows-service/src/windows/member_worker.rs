@@ -7,7 +7,7 @@ use super::{
     member_worker_guard::Guard,
 };
 use crate::{
-    kill_switch_diagnostics::{self as diagnostics, Operation, Outcome, Stage},
+    kill_switch_diagnostics::{self as diagnostics, Cause, Operation, Outcome, Stage},
     member_dns,
     member_owner::{InterfaceProof, ProcessProof},
     member_pair::{DnsRecord, MemberParameters},
@@ -1565,7 +1565,7 @@ fn verify_worker_peer_reply(
     slot: usize,
     generation: u64,
     expected: SocketAddr,
-) -> io::Result<()> {
+) -> Result<(), Cause> {
     let adapter = &reply["identity"];
     let stats = &reply["slot_stats"][slot];
     let peer = &reply["peer_endpoint"];
@@ -1579,12 +1579,15 @@ fn verify_worker_peer_reply(
         || stats["generation"].as_u64() != Some(generation)
         || peer["slot"].as_u64() != Some(slot as u64)
         || peer["generation"].as_u64() != Some(generation)
-        || peer["socket"]
-            .as_str()
-            .and_then(|socket| socket.parse().ok())
-            != Some(expected)
     {
-        return Err(failed());
+        return Err(Cause::PeerSessionIdentityChanged);
+    }
+    if peer["socket"]
+        .as_str()
+        .and_then(|socket| socket.parse().ok())
+        != Some(expected)
+    {
+        return Err(Cause::PeerEndpointMismatch);
     }
     Ok(())
 }
@@ -1595,30 +1598,50 @@ fn verify_worker_peer_endpoints(
     rpc: &RefCell<Option<Rpc>>,
     parameters: &[Option<MemberParameters>; 2],
     generations: [Option<u64>; 2],
+    operation: Operation,
+    stage: Stage,
 ) -> io::Result<()> {
+    let peer_failure = |cause| {
+        diagnostics::failure(operation, stage, cause);
+        failed()
+    };
     let authorize = || {
-        original.verify_live()?;
-        journal.borrow_mut().verify()
+        diagnostics::io(operation, Stage::WorkerIdentity, original.verify_live())?;
+        diagnostics::io(
+            operation,
+            Stage::WorkerIdentity,
+            journal.borrow_mut().verify(),
+        )
     };
     authorize()?;
-    let identity = original.interface.get().ok_or_else(failed)?;
+    let identity = original
+        .interface
+        .get()
+        .ok_or_else(|| peer_failure(Cause::PeerSessionIdentityChanged))?;
     if parameters.iter().all(Option::is_none) {
-        return Err(failed());
+        return Err(peer_failure(Cause::PeerPolicyMissing));
     }
     for (slot, (parameters, generation)) in parameters.iter().zip(generations).enumerate() {
         let (parameters, generation) = match (parameters, generation) {
             (None, None) => continue,
             (Some(parameters), Some(generation)) if generation != 0 => (parameters, generation),
-            _ => return Err(failed()),
+            _ => return Err(peer_failure(Cause::PeerSessionIdentityChanged)),
         };
-        let reply = rpc.borrow_mut().as_mut().ok_or_else(failed)?.call(
-            json!({
-                "op": "peer_endpoint",
-                "slot": slot,
-                "generation": generation,
-                "peer_key": STANDARD.encode(parameters.peer),
-            }),
-            Duration::from_secs(2),
+        let reply = diagnostics::io(
+            operation,
+            stage,
+            rpc.borrow_mut()
+                .as_mut()
+                .ok_or_else(|| peer_failure(Cause::PeerObservationUnavailable))?
+                .call(
+                    json!({
+                        "op": "peer_endpoint",
+                        "slot": slot,
+                        "generation": generation,
+                        "peer_key": STANDARD.encode(parameters.peer),
+                    }),
+                    Duration::from_secs(2),
+                ),
         )?;
         verify_worker_peer_reply(
             &reply,
@@ -1626,7 +1649,8 @@ fn verify_worker_peer_endpoints(
             slot,
             generation,
             SocketAddr::new(parameters.endpoint, parameters.endpoint_port),
-        )?;
+        )
+        .map_err(peer_failure)?;
     }
     authorize()
 }
@@ -2095,10 +2119,9 @@ impl Control {
         publish_worker_killswitch(
             include_link,
             || {
-                diagnostics::io(
+                self.verify_killswitch_peer_endpoints(
                     operation,
                     peer_stage.replace(Stage::PeerAfter),
-                    self.verify_killswitch_peer_endpoints(),
                 )
             },
             || {
@@ -2132,13 +2155,19 @@ impl Control {
         )
     }
 
-    fn verify_killswitch_peer_endpoints(&self) -> io::Result<()> {
+    fn verify_killswitch_peer_endpoints(
+        &self,
+        operation: Operation,
+        stage: Stage,
+    ) -> io::Result<()> {
         verify_worker_peer_endpoints(
             &self.original,
             &self.journal,
             &self.rpc,
             &self.parameters,
             self.generations,
+            operation,
+            stage,
         )
     }
 
@@ -2563,7 +2592,7 @@ impl Control {
     ) -> io::Result<()> {
         self.authorize()?;
         if self.killswitch.is_some() && killswitch::present_for(Operation::Publish)? {
-            self.verify_killswitch_peer_endpoints()?;
+            self.verify_killswitch_peer_endpoints(Operation::Publish, Stage::PeerBefore)?;
         }
         if dns_attempted {
             self.dns_policy
@@ -2576,7 +2605,7 @@ impl Control {
             self.replace_dns_policy(options, None)?;
         }
         if self.killswitch.is_some() && killswitch::present_for(Operation::Publish)? {
-            self.verify_killswitch_peer_endpoints()?;
+            self.verify_killswitch_peer_endpoints(Operation::Publish, Stage::PeerAfter)?;
         }
         self.routes
             .as_mut()
@@ -3311,7 +3340,7 @@ impl PairControl for Control {
             self.replace_dns_policy(&options, Some((&params, &path)))?;
             self.attach_device(member, params, &path, || attach_dispatched = true)?;
             if self.killswitch.is_some() && killswitch::present_for(Operation::Publish)? {
-                self.verify_killswitch_peer_endpoints()?;
+                self.verify_killswitch_peer_endpoints(Operation::Publish, Stage::PeerAfter)?;
             }
             Ok::<_, io::Error>(())
         })();
@@ -3428,6 +3457,8 @@ impl PairControl for Control {
                         &self.rpc,
                         &self.parameters,
                         self.generations,
+                        Operation::Publish,
+                        Stage::PeerBefore,
                     )
                 })
                 .map_err(io::Error::from)?;
@@ -4271,7 +4302,15 @@ mod killswitch_publication_tests {
         ] {
             let mut disputed = reply.clone();
             *disputed.pointer_mut(path).unwrap() = changed;
-            assert!(verify_worker_peer_reply(&disputed, identity, 1, 3, socket).is_err());
+            let expected = if path == "/peer_endpoint/socket" {
+                Cause::PeerEndpointMismatch
+            } else {
+                Cause::PeerSessionIdentityChanged
+            };
+            assert_eq!(
+                verify_worker_peer_reply(&disputed, identity, 1, 3, socket),
+                Err(expected)
+            );
         }
     }
 

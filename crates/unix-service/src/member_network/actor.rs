@@ -577,6 +577,7 @@ mod tests {
         fail_recover: bool,
         fail_start: bool,
         fail_kill_switch_start: bool,
+        fail_guarded_start_rollback: bool,
         fail_close: bool,
         residual_cleanup: bool,
         pending: bool,
@@ -756,7 +757,16 @@ mod tests {
             assert_eq!(w.saved.last().unwrap().phase, SessionPhase::Starting);
             w.events.push("primary".into());
             w.pending = true;
-            if w.fail_kill_switch_start {
+            if w.fail_guarded_start_rollback {
+                w.kill_switch_refresh.record_start(&context(
+                    Stage::FirewallOwnership,
+                    io::Error::from_raw_os_error(libc::EACCES),
+                ));
+                Err(context(
+                    Stage::RouteApply,
+                    io::Error::from_raw_os_error(libc::EIO),
+                ))
+            } else if w.fail_kill_switch_start {
                 let diagnostic = super::super::diagnostic::FailureSlot::default();
                 diagnostic.kill_switch_start(
                     Stage::FirewallRules,
@@ -948,6 +958,25 @@ mod tests {
             "nelomai_pair_failure: stage=kill_switch_start; origin=firewall_rules; cause=permission_denied; native_status=Some({}); timestamp_unix=",
             libc::EACCES,
         )));
+    }
+
+    #[test]
+    fn pair_start_keeps_route_error_and_guarded_rollback_reason() {
+        let (mut actor, world) = setup();
+        world.borrow_mut().fail_guarded_start_rollback = true;
+        assert_eq!(
+            actor.redundant(start()).unwrap_err().code(),
+            "service_unavailable"
+        );
+        let report: serde_json::Value =
+            serde_json::from_str(&actor.diagnostics().unwrap()).unwrap();
+        assert_eq!(report["failure"]["origin"], "route_apply");
+        assert_eq!(report["failure"]["native_status"], libc::EIO);
+        let event = report["kill_switch_log"][0].as_str().unwrap();
+        assert!(event.contains(
+            "stage=kill_switch_start; origin=firewall_ownership; cause=permission_denied"
+        ));
+        assert!(event.contains(&format!("native_status=Some({})", libc::EACCES)));
     }
 
     #[test]

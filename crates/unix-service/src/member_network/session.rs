@@ -350,6 +350,7 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         active: Slot,
         values: Vec<NetworkValue>,
         journal_each_write: bool,
+        starting: bool,
     ) -> Result<(), RouteRefreshError> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -357,17 +358,35 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
             let members = &self.members;
             let scope = &self.scope;
             let expected = &self.guard_peers;
+            let guard_refresh = &self.guard_refresh;
             self.network
                 .select_guarded(active, values, journal_each_write, &|| {
-                    if guard.as_ref().map(|guard| guard.has_claim()).transpose()? == Some(true) {
-                        let slots = [Slot::A, Slot::B]
-                            .into_iter()
-                            .filter(|&slot| slot == active || members.view(slot).is_some());
-                        members
-                            .verify_guard_endpoints(scope, expected, slots)
-                            .map_err(std::io::Error::other)?;
-                    }
-                    Ok(())
+                    let result = (|| {
+                        let claimed = guard
+                            .as_ref()
+                            .map(|guard| guard.has_claim())
+                            .transpose()
+                            .map_err(|error| context(Stage::FirewallOwnership, error))?;
+                        if claimed == Some(true) {
+                            let slots = [Slot::A, Slot::B]
+                                .into_iter()
+                                .filter(|&slot| slot == active || members.view(slot).is_some());
+                            members
+                                .verify_guard_endpoints(scope, expected, slots)
+                                .map_err(|error| {
+                                    context(Stage::PeerEndpoint, std::io::Error::other(error))
+                                })?;
+                        }
+                        Ok(())
+                    })();
+                    // The route owner defers rollback and returns the original route error.
+                    result.inspect_err(|error| {
+                        if starting {
+                            guard_refresh.record_start(error);
+                        } else {
+                            guard_refresh.record(error);
+                        }
+                    })
                 })
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -484,7 +503,7 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.restrict_guard(&policy)
             .map_err(|error| self.guard_selection_error(false, error))?;
-        self.select_routes(active, values, false)
+        self.select_routes(active, values, false, false)
             .map_err(|e| self.failure.network(Stage::Network, e.into()))?;
         self.verify_committed_endpoints(&policy)
             .map_err(|e| self.failure.network(Stage::Network, e))?;
@@ -546,7 +565,7 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
             .map_err(|error| self.guard_selection_error(starting, error))?;
         let policy = self.policy.clone().ok_or_else(fenced)?;
         let values = self.values(slot, &policy)?;
-        self.select_routes(slot, values, false)
+        self.select_routes(slot, values, false, starting)
             .map_err(|e| self.failure.network(Stage::Network, e.into()))?;
         self.verify_committed_endpoints(&policy)
             .map_err(|e| self.failure.network(Stage::Network, e))?;
@@ -610,7 +629,7 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         }
         let policy = self.policy.clone().ok_or_else(fenced)?;
         let values = self.values(active, &policy)?;
-        self.select_routes(active, values, false)
+        self.select_routes(active, values, false, false)
             .map_err(|e| self.failure.network(Stage::Network, e.into()))?;
         if let Some(interface) = self.retired_interfaces[i] {
             self.network
@@ -642,7 +661,7 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.restrict_guard(&policy)
             .map_err(|error| self.guard_selection_error(false, error))?;
-        self.select_routes(active, values, false)
+        self.select_routes(active, values, false, false)
             .map_err(|e| self.failure.network(Stage::Network, e.into()))?;
         self.verify_committed_endpoints(&policy)
             .map_err(|e| self.failure.network(Stage::Network, e))?;
@@ -693,7 +712,7 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         self.restrict_guard(&policy)
             .inspect_err(|error| self.guard_refresh.record(error))?;
-        match self.select_routes(active, values, true) {
+        match self.select_routes(active, values, true, false) {
             Ok(()) => (),
             Err(error @ RouteRefreshError::Unchanged(_)) => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]

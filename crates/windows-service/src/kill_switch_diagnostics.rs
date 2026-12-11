@@ -53,6 +53,7 @@ pub(crate) enum Cause {
     PeerPolicyMissing,
     PeerTransportMissing,
     PeerObservationUnavailable,
+    PeerSessionIdentityChanged,
     PeerEndpointMismatch,
     PeerHandshakeMissing,
     RouteRefreshPending,
