@@ -148,12 +148,14 @@ impl WindowsServiceBackend {
                 let transport = self.transport.ok_or_else(killswitch::unavailable)?;
                 let bypasses = bypasses(options)?;
                 let link = if connected {
-                    let owner = self
-                        .routes
-                        .live_owner()
-                        .ok_or_else(killswitch::unavailable)?;
-                    self.verify_live_split_owner(owner)
-                        .map_err(|_| killswitch::unavailable())?;
+                    let owner = self.routes.live_owner().ok_or_else(|| {
+                        diagnostics::failure(operation, Stage::Routes, Cause::RouteOwnerChanged);
+                        killswitch::unavailable()
+                    })?;
+                    self.verify_live_split_owner(owner).map_err(|error| {
+                        diagnostics::failure(operation, Stage::Routes, Cause::route(&error));
+                        killswitch::unavailable()
+                    })?;
                     Some(Link {
                         luid: owner.luid,
                         index: owner.index,
@@ -819,6 +821,9 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
         let protected_endpoint = self.protected_endpoint();
         let started_at_epoch_millis = unix_now_epoch_millis();
         if let Err(error) = self.routes.apply(options, protected_endpoint) {
+            if retain_killswitch {
+                diagnostics::failure(Operation::Publish, Stage::Routes, Cause::route(&error));
+            }
             self.endpoint = None;
             self.transport = None;
             self.started_at_epoch_millis = None;
@@ -835,7 +840,16 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
                 TunnelTransport::AmneziaWg3 => EnginePrimitive::StartAmneziawg,
             })?;
             self.routes
-                .verify_protected_endpoint(self.protected_endpoint())?;
+                .verify_protected_endpoint(self.protected_endpoint())
+                .inspect_err(|error| {
+                    if retain_killswitch {
+                        diagnostics::failure(
+                            Operation::Publish,
+                            Stage::Routes,
+                            Cause::route(error),
+                        );
+                    }
+                })?;
             self.remember_live_split_owner(transport);
             self.configured_peer = configured_peer;
             if retain_killswitch {

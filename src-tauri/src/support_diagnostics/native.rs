@@ -359,6 +359,8 @@ fn kill_switch_fact(record: &str) -> Option<Value> {
             | "identity_conflict"
             | "native_incomplete"
             | "route_conflict"
+            | "endpoint_route_lost"
+            | "endpoint_route_unavailable"
             | "not_running"
             | "desktop_killswitch_unavailable"
             | "desktop_killswitch_unconfirmed"
@@ -840,6 +842,8 @@ mod tests {
             "cause=macos_pf_states_unconfirmed; native_status=None; timestamp_unix=1796994940\n",
             "nelomai_pair_failure: stage=kill_switch_release; origin=session_journal; ",
             "cause=permission_denied; native_status=Some(13)\n",
+            "nelomai_pair_failure: stage=kill_switch_start; origin=route_read; ",
+            "cause=endpoint_route_lost; native_status=None\n",
             "nelomai_pair_failure: stage=kill_switch_status; origin=private.example; ",
             "cause=permission_denied; native_status=None\n",
             "nelomai_pair_failure: stage=kill_switch_status; origin=firewall; ",
@@ -850,14 +854,16 @@ mod tests {
             .as_bytes(),
         );
         let events = report["value"].as_array().unwrap();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0]["operation"], "release");
-        assert_eq!(events[0]["stage"], "session_journal");
-        assert_eq!(events[0]["native_status"], 13);
-        assert_eq!(events[1]["operation"], "arm");
-        assert_eq!(events[1]["stage"], "firewall");
-        assert_eq!(events[1]["cause"], "macos_pf_states_unconfirmed");
-        assert_eq!(events[1]["timestamp_unix"], 1796994940);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["operation"], "start");
+        assert_eq!(events[0]["cause"], "endpoint_route_lost");
+        assert_eq!(events[1]["operation"], "release");
+        assert_eq!(events[1]["stage"], "session_journal");
+        assert_eq!(events[1]["native_status"], 13);
+        assert_eq!(events[2]["operation"], "arm");
+        assert_eq!(events[2]["stage"], "firewall");
+        assert_eq!(events[2]["cause"], "macos_pf_states_unconfirmed");
+        assert_eq!(events[2]["timestamp_unix"], 1796994940);
         assert!(!report.to_string().contains("private.example"));
     }
 

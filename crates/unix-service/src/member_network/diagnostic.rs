@@ -245,6 +245,8 @@ impl PairFailure {
                     ("native_incomplete", Other)
                 }
                 "physical_route_changed" => ("route_conflict", Other),
+                "endpoint_route_lost" => ("endpoint_route_lost", Other),
+                "endpoint_route_unavailable" => ("endpoint_route_unavailable", Other),
                 "member_not_running" => ("not_running", Other),
                 "desktop_killswitch_unavailable" => ("desktop_killswitch_unavailable", Unsupported),
                 "desktop_killswitch_unconfirmed" => ("desktop_killswitch_unconfirmed", Other),
@@ -733,6 +735,21 @@ mod tests {
         let failure = PairFailure::io(Stage::Start, network.read_many(&[a, b, dns]).unwrap_err());
         assert_eq!(failure.origin, Stage::DnsRead);
         assert_eq!(failure.kind, io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn retained_start_records_the_actual_endpoint_route_result() {
+        for code in ["endpoint_route_lost", "endpoint_route_unavailable"] {
+            let mut trace = KillSwitchTrace::start();
+            let error = trace
+                .service::<()>(Stage::RouteRead, Err(ServiceError::Backend(code.into())))
+                .unwrap_err();
+            assert_eq!(error.code(), code);
+            let failure = trace.start_failure().unwrap();
+            assert_eq!(failure.stage, Stage::KillSwitchStart);
+            assert_eq!(failure.origin, Stage::RouteRead);
+            assert_eq!(failure.cause, code);
+        }
     }
 
     #[test]

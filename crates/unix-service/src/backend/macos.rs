@@ -456,7 +456,12 @@ impl MacosBackend {
             }
         }
         if configuration.transport == TunnelTransport::AmneziaWg3 {
-            verify_endpoint_routes(&self.endpoints)?;
+            let route = verify_endpoint_routes(&self.endpoints);
+            if retaining_killswitch {
+                trace.service(Stage::RouteRead, route)?;
+            } else {
+                route?;
+            }
         }
         self.apply_dns()?;
         if retaining_killswitch {
