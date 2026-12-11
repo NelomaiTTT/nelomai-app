@@ -180,6 +180,26 @@ fn arm(owner: &mut Owner<FakeNft>) -> io::Result<()> {
 }
 
 #[test]
+fn arm_reports_the_ownership_conflict_for_a_foreign_table() {
+    use crate::member_network::diagnostic::PairFailure;
+
+    let (dir, native) = fixture();
+    let foreign =
+        json!({"nftables": [{"table": {"family":"inet","name":"nelomai_killswitch","handle":12}}]});
+    native.0.borrow_mut().table = Some(foreign.clone());
+    let error = arm(&mut open(dir.path(), BOOT, &native)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(error.to_string(), "linux_killswitch_owner_conflict");
+    assert_eq!(
+        PairFailure::from_io(Stage::Firewall, &error).to_string(),
+        "stage=firewall; origin=firewall_ownership; cause=linux_nft_owner_conflict; native_status=None"
+    );
+    let kernel = native.0.borrow();
+    assert_eq!(kernel.table.as_ref(), Some(&foreign));
+    assert!(kernel.mutations.is_empty());
+}
+
+#[test]
 fn same_boot_reopen_keeps_rules_and_explicit_stop_removes_them_once() {
     let (dir, native) = fixture();
     let mut first = open(dir.path(), BOOT, &native);

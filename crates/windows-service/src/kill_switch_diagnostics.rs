@@ -57,7 +57,7 @@ struct Record {
     native_status: Option<u32>,
 }
 
-#[derive(Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Event {
     timestamp_unix: u64,
     #[serde(flatten)]
@@ -74,7 +74,7 @@ pub fn project(log: &str) -> Vec<Event> {
         .split("\n[")
         .next()
         .unwrap_or_default();
-    service
+    let mut events: Vec<Event> = service
         .lines()
         .rev()
         .filter_map(|line| {
@@ -88,8 +88,11 @@ pub fn project(log: &str) -> Vec<Event> {
                 record: serde_json::from_str(payload).ok()?,
             })
         })
-        .take(MAX_EVENTS)
-        .collect()
+        .collect();
+    events.sort_by(|a, b| b.timestamp_unix.cmp(&a.timestamp_unix));
+    events.dedup();
+    events.truncate(MAX_EVENTS);
+    events
 }
 
 #[cfg(any(windows, test))]
@@ -104,19 +107,41 @@ pub(crate) fn projected_log(log: &str) -> String {
     result
 }
 
+#[cfg(any(windows, test))]
+fn merge_events<'a>(log: &str, events: impl Iterator<Item = &'a Event>) -> String {
+    use std::fmt::Write as _;
+    let mut lines = String::new();
+    for event in events {
+        if let Ok(payload) = serde_json::to_string(&event.record) {
+            let _ = writeln!(lines, "{} {MARKER}{payload}", event.timestamp_unix);
+        }
+    }
+    let boundary = log.find("\n[").unwrap_or(log.len());
+    format!("{}\n{}{}", &log[..boundary], lines, &log[boundary..])
+}
+
 #[cfg(windows)]
-pub(crate) use native::{io, record, record_io, service};
+pub(crate) use native::{io, merge_pending, record, record_io, service};
 
 #[cfg(windows)]
 mod native {
     use super::*;
+    use std::collections::VecDeque;
     use std::io;
     use std::sync::{mpsc, Mutex, OnceLock};
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     static STATUS: Mutex<Option<(Record, Instant)>> = Mutex::new(None);
     static PUBLISH: Mutex<Option<(Record, Instant)>> = Mutex::new(None);
-    static WRITER: OnceLock<Option<mpsc::SyncSender<Record>>> = OnceLock::new();
+    static RECENT: Mutex<VecDeque<Event>> = Mutex::new(VecDeque::new());
+    static WRITER: OnceLock<Option<mpsc::SyncSender<Event>>> = OnceLock::new();
+
+    pub(crate) fn merge_pending(log: &str) -> String {
+        let Ok(recent) = RECENT.lock() else {
+            return log.to_owned();
+        };
+        merge_events(log, recent.iter())
+    }
 
     pub(crate) fn record(operation: Operation, stage: Stage, result: Outcome) {
         emit(Record {
@@ -184,14 +209,31 @@ mod native {
             }
             *previous = Some((record, now));
         }
+        let event = Event {
+            timestamp_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            record,
+        };
+        if let Ok(mut recent) = RECENT.lock() {
+            recent.push_back(event.clone());
+            if recent.len() > MAX_EVENTS {
+                recent.pop_front();
+            }
+        }
         if let Some(writer) = WRITER.get_or_init(|| {
-            let (sender, receiver) = mpsc::sync_channel::<Record>(32);
+            let (sender, receiver) = mpsc::sync_channel::<Event>(32);
             std::thread::Builder::new()
                 .name("nelomai-killswitch-journal".into())
                 .spawn(move || {
-                    for record in receiver {
-                        if let Ok(payload) = serde_json::to_string(&record) {
-                            crate::windows::record_service_message("killswitch", &payload);
+                    for event in receiver {
+                        if let Ok(payload) = serde_json::to_string(&event.record) {
+                            crate::windows::record_service_message_at(
+                                "killswitch",
+                                &payload,
+                                event.timestamp_unix,
+                            );
                         }
                     }
                 })
@@ -199,7 +241,7 @@ mod native {
             Some(sender)
         }) {
             // The protected journal must not hold up WFP rollback.
-            let _ = writer.try_send(record);
+            let _ = writer.try_send(event);
         }
     }
 }
@@ -207,6 +249,34 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_orders_events_by_occurrence_not_write_order() {
+        let written_late =
+            r#"10 killswitch: {"operation":"arm","stage":"wfp_open","result":"failed"}"#;
+        let written_first =
+            r#"20 killswitch: {"operation":"release","stage":"wfp_remove","result":"failed"}"#;
+        let events = project(&format!("{written_first}\n{written_late}\n"));
+        assert_eq!(events[0].timestamp_unix, 20);
+        assert_eq!(events[1].timestamp_unix, 10);
+    }
+
+    #[test]
+    fn pending_failure_is_visible_before_disk_writer_and_deduplicated_afterwards() {
+        let line = r#"10 killswitch: {"operation":"arm","stage":"wfp_install","result":"failed","native_status":5}"#;
+        let pending = project(line);
+        let before = merge_events(
+            "[nelomai.service]\n\n[amneziawg.ringlogger]\nprivate",
+            pending.iter(),
+        );
+        assert_eq!(project(&before), pending);
+        let after = merge_events(
+            &format!("[nelomai.service]\n{line}\n[amneziawg.ringlogger]\nprivate"),
+            pending.iter(),
+        );
+        assert_eq!(project(&after), pending);
+        assert!(!projected_log(&after).contains("private"));
+    }
 
     #[test]
     fn projects_only_recent_typed_records_from_the_service_section() {
@@ -224,6 +294,10 @@ mod tests {
             serde_json::json!({"timestamp_unix":100,"operation":"arm","stage":"wfp_install","result":"failed","native_status":2150760457u32})
         );
         assert_eq!(project(&projected_log(&payload)), projected);
-        assert_eq!(project(&format!("{valid}\n").repeat(25)).len(), MAX_EVENTS);
+        let many = (0..25)
+            .map(|timestamp| valid.replacen("100 ", &format!("{timestamp} "), 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(project(&many).len(), MAX_EVENTS);
     }
 }

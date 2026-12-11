@@ -2,7 +2,7 @@ use super::{
     conflict, invalid, numbered, safe_foreign_filter, valid_proc_name, Link, RefClaim,
     RefOwnership, UnconfirmedPfStates, ANCHOR,
 };
-use crate::member_network::diagnostic::{context, Stage};
+use crate::member_network::diagnostic::{context, FirewallCommandFailure, Stage};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -311,11 +311,15 @@ impl Native {
     }
 
     fn run(&self, args: &[&str], body: Option<&str>) -> io::Result<String> {
+        self.run_at(PF, args, body)
+    }
+
+    fn run_at(&self, program: &str, args: &[&str], body: Option<&str>) -> io::Result<String> {
         let timeout = self.deadline.saturating_duration_since(Instant::now());
         if timeout.is_zero() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "macos_pf_timeout"));
         }
-        let mut command = Command::new(PF);
+        let mut command = Command::new(program);
         command.args(args).env("LC_ALL", "C");
         let output = if let Some(body) = body {
             if body.len() > MAX_OUTPUT {
@@ -329,7 +333,17 @@ impl Native {
                     crate::process::output_with_limit(&mut command, timeout, Some(MAX_OUTPUT));
                 drop(command);
                 let written = write.join().map_err(|_| invalid())?;
-                output.and_then(|out| written.map(|()| out))
+                let output = output?;
+                if let Err(error) = written {
+                    // Early pfctl rejection can close the pipe before the
+                    // complete ruleset is written. Keep the write error kind.
+                    return Err(if output.status.success() {
+                        error
+                    } else {
+                        io::Error::new(error.kind(), FirewallCommandFailure::PfExit(output.status))
+                    });
+                }
+                Ok(output)
             })?
         } else {
             crate::process::output_with_limit(
@@ -339,7 +353,9 @@ impl Native {
             )?
         };
         if !output.status.success() {
-            return Err(io::Error::other("macos_pf_command_failed"));
+            return Err(io::Error::other(FirewallCommandFailure::PfExit(
+                output.status,
+            )));
         }
         let text = String::from_utf8(output.stdout).map_err(|_| invalid())?;
         if text.contains('\0') {
@@ -769,4 +785,46 @@ fn pipe() -> io::Result<(File, File)> {
 
 fn unsupported() -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, "macos_pf_incompatible")
+}
+
+#[cfg(test)]
+mod command_diagnostics_tests {
+    use super::*;
+    use crate::member_network::diagnostic::PairFailure;
+
+    #[test]
+    fn pf_command_records_signal_termination() {
+        let error = Native::new()
+            .run_at("/bin/sh", &["-c", "kill -TERM $$"], None)
+            .unwrap_err();
+        assert_eq!(
+            PairFailure::from_io(Stage::FirewallRules, &error).to_string(),
+            "stage=firewall_rules; origin=firewall_rules; cause=macos_pf_command_signaled; native_status=Some(15)"
+        );
+    }
+
+    #[test]
+    fn early_pf_failure_retains_exit_code_when_stdin_closes() {
+        let input = "private-input".repeat(100_000);
+        let error = Native::new()
+            .run_at("/bin/sh", &["-c", "exit 23"], Some(&input))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            PairFailure::from_io(Stage::FirewallRules, &error).to_string(),
+            "stage=firewall_rules; origin=firewall_rules; cause=macos_pf_command_failed; native_status=Some(23)"
+        );
+    }
+
+    #[test]
+    fn pf_command_failure_retains_the_exit_code_without_process_text() {
+        let error = Native::new()
+            .run_at("/bin/sh", &["-c", "echo private-output >&2; exit 23"], None)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            PairFailure::from_io(Stage::FirewallRules, &error).to_string(),
+            "stage=firewall_rules; origin=firewall_rules; cause=macos_pf_command_failed; native_status=Some(23)"
+        );
+    }
 }

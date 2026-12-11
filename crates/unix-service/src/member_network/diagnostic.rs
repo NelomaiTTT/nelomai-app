@@ -6,7 +6,9 @@ use nelomai_client_tunnel::{
     DesktopTunnelOptions, KillSwitchAction,
 };
 use serde::Serialize;
-use std::{cell::RefCell, fmt, io, net::IpAddr};
+use std::{
+    cell::RefCell, fmt, io, net::IpAddr, os::unix::process::ExitStatusExt, process::ExitStatus,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +64,19 @@ impl fmt::Display for Stage {
         let value = serde_json::to_value(self).map_err(|_| fmt::Error)?;
         f.write_str(value.as_str().ok_or(fmt::Error)?)
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum FirewallCommandFailure {
+    #[cfg(target_os = "macos")]
+    #[error("macos_pf_command_failed")]
+    PfExit(ExitStatus),
+    #[cfg(target_os = "linux")]
+    #[error("killswitch_nft_failed")]
+    NftExit(ExitStatus),
+    #[cfg(target_os = "linux")]
+    #[error("killswitch_nft_unavailable")]
+    NftUnavailable,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, thiserror::Error)]
@@ -132,6 +147,45 @@ impl PairFailure {
                     LegacyPolicy::Lan => "linux_legacy_lan_policy",
                 },
                 native_status: None,
+                kind: error.kind(),
+            };
+        }
+        #[cfg(any(target_os = "linux", test))]
+        if error
+            .get_ref()
+            .is_some_and(|error| error.is::<crate::backend::linux_killswitch::OwnershipConflict>())
+        {
+            return Self {
+                stage,
+                origin: Stage::FirewallOwnership,
+                cause: "linux_nft_owner_conflict",
+                native_status: None,
+                kind: error.kind(),
+            };
+        }
+        if let Some(command) = error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<FirewallCommandFailure>())
+        {
+            let (cause, native_status) = match command {
+                #[cfg(target_os = "macos")]
+                FirewallCommandFailure::PfExit(status) => match status.signal() {
+                    Some(signal) => ("macos_pf_command_signaled", Some(signal)),
+                    None => ("macos_pf_command_failed", status.code()),
+                },
+                #[cfg(target_os = "linux")]
+                FirewallCommandFailure::NftExit(status) => match status.signal() {
+                    Some(signal) => ("linux_nft_command_signaled", Some(signal)),
+                    None => ("linux_nft_command_failed", status.code()),
+                },
+                #[cfg(target_os = "linux")]
+                FirewallCommandFailure::NftUnavailable => ("linux_nft_unavailable", None),
+            };
+            return Self {
+                stage,
+                origin: stage,
+                cause,
+                native_status,
                 kind: error.kind(),
             };
         }

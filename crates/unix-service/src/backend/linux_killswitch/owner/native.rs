@@ -1,6 +1,7 @@
 use super::{entries, invalid, nft_row, unambiguous_index_literals, Nft, LAN_CHAINS, TABLE};
 use crate::{
-    backend::linux_owner::trusted_ip_file, forward_nat::valid_token, process::output_with_limit,
+    backend::linux_owner::trusted_ip_file, forward_nat::valid_token,
+    member_network::diagnostic::FirewallCommandFailure, process::output_with_limit,
 };
 use serde_json::Value;
 use std::{
@@ -37,8 +38,17 @@ impl NativeNft {
     }
 
     fn run(&self, args: &[&str], input: Option<&str>, deadline: Instant) -> io::Result<Vec<u8>> {
-        let path =
-            Self::executable().ok_or_else(|| io::Error::other("killswitch_nft_unavailable"))?;
+        let path = Self::executable()
+            .ok_or_else(|| io::Error::other(FirewallCommandFailure::NftUnavailable))?;
+        Self::run_at(path, args, input, deadline)
+    }
+
+    fn run_at(
+        path: &str,
+        args: &[&str],
+        input: Option<&str>,
+        deadline: Instant,
+    ) -> io::Result<Vec<u8>> {
         let stdin = match input {
             Some(data) => Stdio::from(transaction_input(data.as_bytes())?),
             None => Stdio::null(),
@@ -60,7 +70,9 @@ impl NativeNft {
             Some(MAX_OUTPUT),
         )?;
         if !output.status.success() {
-            return Err(io::Error::other("killswitch_nft_failed"));
+            return Err(io::Error::other(FirewallCommandFailure::NftExit(
+                output.status,
+            )));
         }
         Ok(output.stdout)
     }
@@ -732,5 +744,42 @@ mod packet_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod command_diagnostics_tests {
+    use super::*;
+    use crate::member_network::diagnostic::{PairFailure, Stage};
+
+    #[test]
+    fn nft_command_records_signal_termination() {
+        let error = NativeNft::run_at(
+            "/bin/sh",
+            &["-c", "kill -TERM $$"],
+            None,
+            Instant::now() + COMMAND_BUDGET,
+        )
+        .unwrap_err();
+        assert_eq!(
+            PairFailure::from_io(Stage::FirewallRules, &error).to_string(),
+            "stage=firewall_rules; origin=firewall_rules; cause=linux_nft_command_signaled; native_status=Some(15)"
+        );
+    }
+
+    #[test]
+    fn nft_command_failure_retains_the_exit_code_without_process_text() {
+        let error = NativeNft::run_at(
+            "/bin/sh",
+            &["-c", "echo private-output >&2; exit 23"],
+            None,
+            Instant::now() + COMMAND_BUDGET,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(
+            PairFailure::from_io(Stage::FirewallRules, &error).to_string(),
+            "stage=firewall_rules; origin=firewall_rules; cause=linux_nft_command_failed; native_status=Some(23)"
+        );
     }
 }

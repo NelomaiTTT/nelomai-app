@@ -1152,6 +1152,20 @@ impl AppDiagnostics {
     }
 
     #[cfg(desktop)]
+    pub fn retain_automatic_kill_switch_log(
+        &self,
+        candidate: &mut UploadCandidate,
+        section: &str,
+    ) -> io::Result<()> {
+        let combined = match candidate.report.helper_log.as_deref() {
+            Some(log) => format!("{log}\n{section}"),
+            None => section.to_owned(),
+        };
+        self.automatic
+            .retain_helper_log(candidate, bounded_helper_log(Some(combined)))
+    }
+
+    #[cfg(desktop)]
     pub fn automatic_upload_failed(&self, now: i64) -> io::Result<i64> {
         self.automatic.upload_failed(now)
     }
@@ -1937,6 +1951,47 @@ mod tests {
         let value = serde_json::to_value(unknown).unwrap();
         assert!(value.get("runtime_version").is_none());
         assert!(value.get("session_generation").is_none());
+    }
+
+    #[test]
+    fn automatic_report_keeps_kill_switch_details_in_the_retry_and_archive() {
+        let directory = tempfile::tempdir().unwrap();
+        let diagnostics = AppDiagnostics::new(
+            directory.path().into(),
+            ResourceSnapshot::capture_for_test(),
+        )
+        .unwrap();
+        diagnostics.set_automatic_device("device-1");
+        diagnostics
+            .queue_connection_intent_report(ConnectionIntentReportTrigger::TerminalFailure, 20)
+            .unwrap();
+        let mut candidate = diagnostics.automatic_upload_candidate(20).unwrap().unwrap();
+        let section = "[nelomai.kill_switch]\n{\"value\":[{\"cause\":\"macos_pf_command_failed\",\"native_status\":23}]}";
+        assert!(candidate.report.helper_log.is_none());
+        diagnostics
+            .retain_automatic_kill_switch_log(&mut candidate, section)
+            .unwrap();
+        let id = candidate.report.report_id.clone();
+        assert_eq!(candidate.report.helper_log.as_deref(), Some(section));
+        diagnostics.automatic_upload_failed(20).unwrap();
+        drop(candidate);
+        let retry = diagnostics
+            .automatic_upload_candidate(320)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.report.report_id, id);
+        assert_eq!(retry.report.helper_log.as_deref(), Some(section));
+        diagnostics.automatic_upload_succeeded(&retry, 320).unwrap();
+        let archived = std::fs::read(
+            directory
+                .path()
+                .join("automatic")
+                .join("sent")
+                .join(&retry.name),
+        )
+        .unwrap();
+        let report: DiagnosticUploadRequest = serde_json::from_slice(&archived).unwrap();
+        assert_eq!(report.helper_log.as_deref(), Some(section));
     }
 
     #[test]

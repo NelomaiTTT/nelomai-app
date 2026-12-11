@@ -21,6 +21,10 @@ const MAX_PEERS: usize = 16;
 const MAX_LAN_CHECK_RULES: usize = 2 * (32 + 128) + 2;
 const LAN_CHAINS: [&str; 2] = ["lan4", "lan6"];
 
+#[derive(Debug, thiserror::Error)]
+#[error("linux_killswitch_owner_conflict")]
+pub(crate) struct OwnershipConflict;
+
 #[cfg(target_os = "linux")]
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum LegacyPolicy {

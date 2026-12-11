@@ -764,7 +764,7 @@ fn invalid() -> io::Error {
 }
 
 fn conflict() -> io::Error {
-    io::Error::other("linux_killswitch_owner_conflict")
+    io::Error::other(super::OwnershipConflict)
 }
 
 #[cfg(test)]

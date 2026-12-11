@@ -78,7 +78,7 @@ mod service;
 pub use defender::configure_exclusion;
 pub use elevation::{repair_defender_exclusion, repair_installation, RepairError};
 pub use install::{install, uninstall, uninstall_from_bundle, uninstall_staged, InstallOptions};
-pub(crate) use install::{record_service_diagnostic, record_service_message};
+pub(crate) use install::{record_service_diagnostic, record_service_message_at};
 pub use ipc::{dispatcher_exchange, NamedPipeTransport};
 pub use service::{
     run_amneziawg_service, run_amneziawg_slot_service, run_engine_mode, run_manager_service,

@@ -453,6 +453,12 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
     }
     fn diagnostics(&mut self) -> Result<String, ServiceError> {
         if self.pair.is_some() {
+            #[cfg(windows)]
+            return self
+                .single
+                .diagnostics()
+                .map(|log| crate::kill_switch_diagnostics::projected_log(&log));
+            #[cfg(not(windows))]
             return Err(unsupported());
         }
         self.single.diagnostics()

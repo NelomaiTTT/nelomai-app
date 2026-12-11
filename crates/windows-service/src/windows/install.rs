@@ -771,6 +771,14 @@ pub(crate) fn read_service_diagnostics() -> Result<String, ServiceError> {
 }
 
 pub(crate) fn record_service_message(context: &str, message: &str) {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+    record_service_message_at(context, message, timestamp);
+}
+
+pub(crate) fn record_service_message_at(context: &str, message: &str, timestamp: u64) {
     let Ok(root) = state_directory() else {
         return;
     };
@@ -788,10 +796,6 @@ pub(crate) fn record_service_message(context: &str, message: &str) {
     else {
         return;
     };
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default();
     let message = message.replace(['\r', '\n'], " ");
     // Keep an individual record together when the manager and engine both
     // append to the protected journal.

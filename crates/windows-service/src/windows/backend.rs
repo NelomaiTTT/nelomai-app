@@ -967,7 +967,9 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
     }
 
     fn diagnostics(&mut self) -> Result<String, ServiceError> {
-        let service = read_service_diagnostics()?;
+        let service = crate::kill_switch_diagnostics::merge_pending(
+            &read_service_diagnostics().unwrap_or_default(),
+        );
         let ringlogger = match super::ringlogger::read_amneziawg_ringlogger() {
             Ok(value) => value,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),

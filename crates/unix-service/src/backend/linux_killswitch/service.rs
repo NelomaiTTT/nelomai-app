@@ -64,7 +64,9 @@ impl Guard {
         Ok(if self.owner.status()? {
             KillSwitchState::Enforced
         } else if NativeNft::executable().is_none() {
-            return Err(io::Error::other("desktop_killswitch_unavailable"));
+            return Err(io::Error::other(
+                crate::member_network::diagnostic::FirewallCommandFailure::NftUnavailable,
+            ));
         } else {
             KillSwitchState::Off
         })

@@ -394,6 +394,22 @@ impl DesktopAutomaticDiagnostics {
         })()
     }
 
+    pub(crate) fn retain_helper_log(
+        &self,
+        candidate: &mut UploadCandidate,
+        helper_log: Option<String>,
+    ) -> io::Result<()> {
+        let mut report = candidate.report.clone();
+        report.helper_log = helper_log;
+        write_json_atomically(
+            &self.pending_directory().join(&candidate.name),
+            &report,
+            MAX_REPORT_BYTES,
+        )?;
+        candidate.report = report;
+        Ok(())
+    }
+
     pub(crate) fn upload_failed(&self, now: i64) -> io::Result<i64> {
         (|| {
             let mut state = self.lock_state()?;

@@ -1,3 +1,4 @@
+use nelomai_client_api::DiagnosticUploadRequest;
 use serde_json::{json, Value};
 use std::path::Path;
 #[cfg(any(target_os = "macos", windows))]
@@ -8,6 +9,8 @@ use tokio::io::AsyncReadExt;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const PROBE_OUTPUT_LIMIT: usize = 32 * 1024;
+pub(crate) const KILL_SWITCH_LOG_HEADER: &str = "[nelomai.kill_switch]";
+const KILL_SWITCH_REPORT_LOOKBACK_SECONDS: i64 = 300;
 
 pub(super) struct NativeSnapshot {
     pub(super) service_available: bool,
@@ -49,13 +52,27 @@ fn unix_kill_switch_facts(log: &str) -> Vec<Value> {
             .into_iter()
             .flatten()
             .rev()
-            .filter_map(|entry| kill_switch_fact(entry.as_str()?))
+            .filter_map(|entry| {
+                let entry = entry.as_str()?;
+                kill_switch_fact(entry.strip_prefix("nelomai_pair_failure: ")?)
+            })
             .take(48)
             .collect();
     }
-    log.lines()
+    let Some((_, events)) = log.split_once("\n[nelomai.unix_helper.events]\n") else {
+        return Vec::new();
+    };
+    let events = events.split("\n[").next().unwrap_or_default();
+    events
+        .lines()
         .rev()
-        .filter_map(kill_switch_fact)
+        .filter_map(|line| {
+            let (time, event) = line
+                .strip_prefix("timestamp_epoch_millis=")?
+                .split_once(" event=kill_switch_failure nelomai_pair_failure: ")?;
+            time.parse::<u64>().ok()?;
+            kill_switch_fact(event)
+        })
         .take(48)
         .collect()
 }
@@ -124,7 +141,10 @@ fn log_facts(bytes: &[u8]) -> Value {
             continue;
         };
         let line = line.trim();
-        if let Some(event) = kill_switch_fact(line) {
+        if let Some(event) = line
+            .rsplit_once("nelomai_pair_failure: ")
+            .and_then(|(_, record)| kill_switch_fact(record))
+        {
             events.push(event);
             if events.len() == 48 {
                 return json!({"result": "truncated", "value": events});
@@ -190,8 +210,7 @@ fn log_facts(bytes: &[u8]) -> Value {
 }
 
 #[cfg(any(not(windows), test))]
-fn kill_switch_fact(line: &str) -> Option<Value> {
-    let (_, record) = line.rsplit_once("nelomai_pair_failure: ")?;
+fn kill_switch_fact(record: &str) -> Option<Value> {
     let mut fields = record.split("; ");
     let operation = match fields.next()?.strip_prefix("stage=")? {
         "kill_switch_arm" => "arm",
@@ -227,6 +246,12 @@ fn kill_switch_fact(line: &str) -> Option<Value> {
     if !matches!(
         cause,
         "macos_pf_states_unconfirmed"
+            | "macos_pf_command_failed"
+            | "macos_pf_command_signaled"
+            | "linux_nft_command_failed"
+            | "linux_nft_command_signaled"
+            | "linux_nft_owner_conflict"
+            | "linux_nft_unavailable"
             | "linux_legacy_oif_policy"
             | "linux_legacy_lan_policy"
             | "network_route_ownership_unconfirmed"
@@ -292,25 +317,82 @@ fn kill_switch_fact(line: &str) -> Option<Value> {
 
 #[cfg(target_os = "macos")]
 pub(crate) async fn macos_kill_switch_log() -> Option<String> {
-    let output = run(
-        "/usr/bin/log",
-        &[
-            "show",
-            "--last",
-            "5m",
-            "--style",
-            "compact",
-            "--predicate",
-            "process == \"nelomai-unix-service\" AND eventMessage CONTAINS \"nelomai_pair_failure: stage=kill_switch_\"",
-        ],
-    )
-    .await
-    .ok()?;
-    let facts = log_facts(&output);
+    let facts = macos_kill_switch_facts(&["--last", "5m"]).await?;
     if facts["value"].as_array()?.is_empty() {
         return None;
     }
-    Some(format!("[nelomai.kill_switch]\n{facts}"))
+    Some(format!("{KILL_SWITCH_LOG_HEADER}\n{facts}"))
+}
+
+#[cfg(target_os = "macos")]
+async fn macos_kill_switch_facts(window: &[&str]) -> Option<Value> {
+    let mut args = vec![
+        "show",
+        "--style",
+        "compact",
+        "--predicate",
+        "process == \"nelomai-unix-service\" AND eventMessage CONTAINS \"nelomai_pair_failure: stage=kill_switch_\"",
+    ];
+    args.extend_from_slice(window);
+    let output = run("/usr/bin/log", &args).await.ok()?;
+    Some(log_facts(&output))
+}
+
+pub(crate) async fn automatic_kill_switch_log(
+    _tunnel: &crate::platform::PlatformTunnelController,
+    report: &DiagnosticUploadRequest,
+) -> Option<String> {
+    if report
+        .helper_log
+        .as_ref()
+        .is_some_and(|log| log.lines().any(|line| line == KILL_SWITCH_LOG_HEADER))
+    {
+        return None;
+    }
+    let (start, end) = kill_switch_report_window(report);
+    #[cfg(target_os = "macos")]
+    let facts = {
+        let after = format!("@{}", start.max(0));
+        let before = format!("@{}", end.saturating_add(1));
+        macos_kill_switch_facts(&["--start", &after, "--end", &before]).await?
+    };
+    #[cfg(not(target_os = "macos"))]
+    let facts = {
+        // Desktop interval reports already capture the service diagnostic.
+        // An early Start failure otherwise carries only the application events.
+        if report.interval_started_at_unix.is_some() {
+            return None;
+        }
+        runtime_kill_switch(Some(_tunnel)).await
+    };
+    automatic_kill_switch_section(&facts, start, end)
+}
+
+fn kill_switch_report_window(report: &DiagnosticUploadRequest) -> (i64, i64) {
+    let end = report
+        .interval_ended_at_unix
+        .unwrap_or(report.generated_at_unix);
+    let start = report
+        .interval_started_at_unix
+        .unwrap_or_else(|| end.saturating_sub(KILL_SWITCH_REPORT_LOOKBACK_SECONDS));
+    (start, end)
+}
+
+fn automatic_kill_switch_section(facts: &Value, start: i64, end: i64) -> Option<String> {
+    let events = facts["value"]
+        .as_array()?
+        .iter()
+        .filter(|event| {
+            event["timestamp_unix"]
+                .as_i64()
+                .is_some_and(|time| (start..=end).contains(&time))
+        })
+        .collect::<Vec<_>>();
+    if events.is_empty() {
+        return None;
+    }
+    let facts = json!({"result": facts["result"], "value": events});
+    Some(format!("{KILL_SWITCH_LOG_HEADER}\n{facts}"))
 }
 
 #[cfg(target_os = "macos")]
@@ -582,6 +664,50 @@ async fn platform_snapshot() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_kill_switch_section_uses_the_frozen_report_window() {
+        let report: DiagnosticUploadRequest = serde_json::from_value(json!({
+            "trigger": "tunnel_stopped",
+            "generated_at_unix": 20,
+            "interval_started_at_unix": 10,
+            "interval_ended_at_unix": 20,
+            "architecture": "test",
+            "app_version": "test",
+            "application_log": "",
+        }))
+        .unwrap();
+        let output = log_facts(concat!(
+            "nelomai_pair_failure: stage=kill_switch_arm; origin=firewall_rules; cause=macos_pf_command_failed; native_status=Some(23); timestamp_unix=18\n",
+            "nelomai_pair_failure: stage=kill_switch_status; origin=firewall; cause=unsupported; native_status=None; timestamp_unix=9\n",
+            "nelomai_pair_failure: stage=kill_switch_release; origin=firewall; cause=permission_denied; native_status=None; timestamp_unix=21\n",
+        ).as_bytes());
+        let (start, end) = kill_switch_report_window(&report);
+        let section = automatic_kill_switch_section(&output, start, end).unwrap();
+        let (header, facts) = section.split_once('\n').unwrap();
+        assert_eq!(header, KILL_SWITCH_LOG_HEADER);
+        let facts: Value = serde_json::from_str(facts).unwrap();
+        assert_eq!(facts["value"].as_array().unwrap().len(), 1);
+        assert_eq!(facts["value"][0]["cause"], "macos_pf_command_failed");
+        assert_eq!(facts["value"][0]["native_status"], 23);
+    }
+
+    #[test]
+    fn helper_projection_ignores_native_looking_userspace_output() {
+        let log = concat!(
+            "[nelomai.unix_helper.snapshot]\n",
+            "snapshot=available\n",
+            "[nelomai.unix_helper.events]\n",
+            "timestamp_epoch_millis=1000 event=kill_switch_failure nelomai_pair_failure: ",
+            "stage=kill_switch_arm; origin=firewall_rules; cause=unsupported; native_status=None; timestamp_unix=1\n",
+            "[nelomai.userspace_tunnel.log]\n",
+            "timestamp_epoch_millis=2000 event=kill_switch_failure nelomai_pair_failure: ",
+            "stage=kill_switch_release; origin=firewall_ownership; cause=permission_denied; native_status=None; timestamp_unix=2\n",
+        );
+        let facts = unix_kill_switch_facts(log);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0]["operation"], "arm");
+    }
 
     #[test]
     fn pair_diagnostics_exports_only_known_kill_switch_failures() {

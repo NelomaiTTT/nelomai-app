@@ -10,6 +10,7 @@ use tauri::Manager;
 use uuid::Uuid;
 
 mod native;
+pub(crate) use native::automatic_kill_switch_log;
 #[cfg(target_os = "macos")]
 pub(crate) use native::macos_kill_switch_log;
 

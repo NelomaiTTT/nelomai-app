@@ -614,17 +614,24 @@ fn serve_owned_frame(
                 let relay = dispatcher.relay(frame, &mut |action, engine| {
                     super::install::engine_primitive(action, engine)
                 });
-                if relay.as_ref().is_ok_and(|bytes| {
-                    crate::decode_response(bytes)
-                        .is_ok_and(|response| response.ok && response.diagnostics.is_some())
-                }) {
-                    return relay;
+                if let Ok(bytes) = &relay {
+                    if let Ok(mut response) = crate::decode_response(bytes) {
+                        if response.ok {
+                            if let Some(log) = &mut response.diagnostics {
+                                *log = crate::kill_switch_diagnostics::merge_pending(log);
+                                return crate::encode_response(&response).map_err(|_| d::blocked());
+                            }
+                        }
+                    }
                 }
                 // The private pipe has already authenticated the installed
                 // broker. A stopped or paired engine need not start for this
                 // read-only fallback. Return only fixed, device-wide facts.
-                if let Ok(log) = super::install::read_service_diagnostics() {
-                    let projection = crate::kill_switch_diagnostics::projected_log(&log);
+                {
+                    let log = super::install::read_service_diagnostics().unwrap_or_default();
+                    let projection = crate::kill_switch_diagnostics::projected_log(
+                        &crate::kill_switch_diagnostics::merge_pending(&log),
+                    );
                     if !projection.is_empty() {
                         let mut response = crate::Response::success(None);
                         response.diagnostics = Some(projection);

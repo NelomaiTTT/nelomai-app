@@ -582,7 +582,7 @@ fn start_automatic_diagnostics_scheduler(
                 }
             }
 
-            upload_automatic_diagnostics_once(&application, &diagnostics).await;
+            upload_automatic_diagnostics_once(&application, &diagnostics, &tunnel).await;
         }
     });
 }
@@ -607,14 +607,16 @@ fn automatic_tunnel_state(
 pub(crate) async fn upload_automatic_diagnostics_once(
     application: &NativeApplication,
     diagnostics: &diagnostics::AppDiagnostics,
+    tunnel: &platform::PlatformTunnelController,
 ) {
-    let _ = upload_automatic_diagnostics(application, diagnostics, false).await;
+    let _ = upload_automatic_diagnostics(application, diagnostics, tunnel, false).await;
 }
 
 #[cfg(desktop)]
 async fn upload_automatic_diagnostics(
     application: &NativeApplication,
     diagnostics: &diagnostics::AppDiagnostics,
+    tunnel: &platform::PlatformTunnelController,
     latest: bool,
 ) -> bool {
     if application.current_access_token().await.is_err() {
@@ -626,7 +628,7 @@ async fn upload_automatic_diagnostics(
     } else {
         diagnostics.automatic_upload_candidate(now)
     };
-    let candidate = match candidate_result {
+    let mut candidate = match candidate_result {
         Ok(Some(candidate)) => candidate,
         Ok(None) => return false,
         Err(error) => {
@@ -640,6 +642,18 @@ async fn upload_automatic_diagnostics(
             return true;
         }
     };
+    if let Some(section) =
+        support_diagnostics::automatic_kill_switch_log(tunnel, &candidate.report).await
+    {
+        if let Err(error) = diagnostics.retain_automatic_kill_switch_log(&mut candidate, &section) {
+            diagnostics.record_named(
+                "diagnostics.automatic_helper_log_write_failed",
+                candidate.report.tunnel_session_id.as_deref(),
+                candidate.report.report_id.as_deref(),
+                Some(&error.kind().to_string()),
+            );
+        }
+    }
     let expected_report_id = candidate.report.report_id.clone();
     diagnostics.record_named(
         "diagnostics.automatic_upload_started",
