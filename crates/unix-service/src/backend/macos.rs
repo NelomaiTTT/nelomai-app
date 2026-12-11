@@ -299,6 +299,7 @@ impl MacosBackend {
         &mut self,
         configuration: &ParsedConfiguration,
         options: &DesktopTunnelOptions,
+        trace: &mut KillSwitchTrace,
     ) -> Result<(), ServiceError> {
         if self.mode.owns_network() && !self.transport_owner.manages_utun() {
             prepare_legacy_owner(
@@ -332,18 +333,33 @@ impl MacosBackend {
         let mut native = build_backend_configuration(configuration)?;
         let mut killswitch_policy = if self.mode.owns_network() && self.killswitch.is_some() {
             Some(
-                PeerPolicy::from_route_options(options, &native.interface.peers)
+                trace
+                    .io(
+                        Stage::Policy,
+                        PeerPolicy::from_route_options(options, &native.interface.peers),
+                    )
                     .map_err(killswitch_error)?,
             )
         } else {
             None
         };
-        let retaining_killswitch = killswitch_policy.is_some() && self.guard_has_claim()?;
+        let retaining_killswitch = killswitch_policy.is_some()
+            && trace
+                .io(
+                    Stage::FirewallOwnership,
+                    self.killswitch.as_ref().map(Guard::has_claim).transpose(),
+                )
+                .map_err(killswitch_error)?
+                .unwrap_or(false);
         if retaining_killswitch {
-            self.killswitch
-                .as_mut()
-                .expect("claimed guard")
-                .apply(killswitch_policy.as_ref().expect("prepared policy"), &[])
+            trace
+                .io(
+                    Stage::Firewall,
+                    self.killswitch
+                        .as_mut()
+                        .expect("claimed guard")
+                        .apply(killswitch_policy.as_ref().expect("prepared policy"), &[]),
+                )
                 .map_err(killswitch_error)?;
         }
         let split = nelomai_client_tunnel::Ipv4RoutePlan::from_options(options)
@@ -445,32 +461,34 @@ impl MacosBackend {
         self.apply_dns()?;
         if retaining_killswitch {
             let api = self.api.as_ref().ok_or_else(killswitch_unavailable)?;
-            verify_endpoint_routes(&self.endpoints)?;
-            verify_configured_endpoints(api, &self.endpoints).map_err(killswitch_error)?;
-            self.killswitch
-                .as_mut()
-                .expect("claimed guard")
-                .apply(
-                    killswitch_policy.as_ref().expect("prepared policy"),
-                    &[(&ifname, native_index)],
+            trace.service(Stage::RouteRead, verify_endpoint_routes(&self.endpoints))?;
+            trace
+                .io(
+                    Stage::PeerEndpoint,
+                    verify_configured_endpoints(api, &self.endpoints),
                 )
                 .map_err(killswitch_error)?;
-            verify_endpoint_routes(&self.endpoints)?;
-            verify_configured_endpoints(api, &self.endpoints).map_err(killswitch_error)?;
+            trace
+                .io(
+                    Stage::Firewall,
+                    self.killswitch.as_mut().expect("claimed guard").apply(
+                        killswitch_policy.as_ref().expect("prepared policy"),
+                        &[(&ifname, native_index)],
+                    ),
+                )
+                .map_err(killswitch_error)?;
+            trace.service(Stage::RouteRead, verify_endpoint_routes(&self.endpoints))?;
+            trace
+                .io(
+                    Stage::PeerEndpoint,
+                    verify_configured_endpoints(api, &self.endpoints),
+                )
+                .map_err(killswitch_error)?;
         }
         self.killswitch_policy = killswitch_policy;
         self.refresh_forward_nat()?;
         self.rebind_peers = rebind_peers_for_start(configuration, self.mode);
         Ok(())
-    }
-
-    fn guard_has_claim(&self) -> Result<bool, ServiceError> {
-        self.killswitch
-            .as_ref()
-            .map(Guard::has_claim)
-            .transpose()
-            .map(Option::unwrap_or_default)
-            .map_err(killswitch_error)
     }
 
     fn retire_exited_transport(&mut self) -> Result<(), ServiceError> {
@@ -1076,7 +1094,8 @@ impl ServiceTunnelBackend for MacosBackend {
                 transport_name(Some(configuration.transport))
             ),
         );
-        match self.start_inner(configuration, options) {
+        let mut trace = KillSwitchTrace::start();
+        match self.start_inner(configuration, options, &mut trace) {
             Ok(()) => {
                 self.state = ServiceTunnelState::Running;
                 let snapshot = self.diagnostic_snapshot().replace('\n', " ");
@@ -1085,6 +1104,9 @@ impl ServiceTunnelBackend for MacosBackend {
             }
             Err(error) => {
                 let _ = self.stop_inner();
+                if let Some(failure) = trace.start_failure() {
+                    failure.log_to_system();
+                }
                 self.state = ServiceTunnelState::Failed;
                 self.diagnostics
                     .record("start_error", &format!("code={}", error.code()));

@@ -347,6 +347,13 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
                 let failure = PairFailure::io(stage, error);
                 #[cfg(target_os = "macos")]
                 failure.log_to_system();
+                #[cfg(any(target_os = "linux", test))]
+                if failure.is_kill_switch_start() {
+                    let line = failure.log_line();
+                    #[cfg(target_os = "linux")]
+                    PairFailure::emit_line(&line);
+                    self.single.record_killswitch_diagnostic(&line);
+                }
                 self.diagnostic
                     .as_mut()
                     .expect("operation initialized")
@@ -555,6 +562,7 @@ mod tests {
         fail_prepare: bool,
         fail_recover: bool,
         fail_start: bool,
+        fail_kill_switch_start: bool,
         fail_close: bool,
         residual_cleanup: bool,
         pending: bool,
@@ -732,7 +740,14 @@ mod tests {
             assert_eq!(w.saved.last().unwrap().phase, SessionPhase::Starting);
             w.events.push("primary".into());
             w.pending = true;
-            if w.fail_start {
+            if w.fail_kill_switch_start {
+                let diagnostic = super::super::diagnostic::FailureSlot::default();
+                diagnostic.kill_switch_start(
+                    Stage::FirewallRules,
+                    &io::Error::from_raw_os_error(libc::EACCES),
+                );
+                Err(diagnostic.take().unwrap().into_io(Stage::Start))
+            } else if w.fail_start {
                 Err(io::Error::other("secret start detail"))
             } else {
                 Ok(())
@@ -871,6 +886,41 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("stage=kill_switch_arm"));
+    }
+
+    #[test]
+    fn retained_pair_start_cause_is_in_the_diagnostics_reply_after_stop() {
+        let (actor, w) = setup();
+        w.borrow_mut().fail_kill_switch_start = true;
+        let mut handler = crate::TunnelRequestHandler::new(actor, "test");
+        let request = |command| crate::Request::Redundant {
+            protocol_version: crate::PROTOCOL_VERSION,
+            request: command,
+        };
+        let response = handler.handle(request(start()));
+        assert_eq!(response.error_code.as_deref(), Some("service_unavailable"));
+
+        let report = |reply: crate::Response| -> serde_json::Value {
+            serde_json::from_str(&reply.diagnostics.unwrap()).unwrap()
+        };
+        let report_at_failure = report(handler.handle(crate::Request::diagnostics()));
+        assert_eq!(report_at_failure["operation"], "start");
+        assert_eq!(report_at_failure["failure"]["stage"], "kill_switch_start");
+        assert_eq!(report_at_failure["failure"]["origin"], "firewall_rules");
+        assert_eq!(report_at_failure["failure"]["cause"], "permission_denied");
+        assert_eq!(report_at_failure["failure"]["native_status"], libc::EACCES);
+
+        assert!(handler.handle(request(Command::Stop { scope: scope() })).ok);
+        let report_after_stop = report(handler.handle(crate::Request::diagnostics()));
+        assert_eq!(report_after_stop["operation"], "stop");
+        assert!(report_after_stop["failure"].is_null());
+        let events = report_after_stop["kill_switch_log"].as_array().unwrap();
+        let event = events[0].as_str().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(event.starts_with(&format!(
+            "nelomai_pair_failure: stage=kill_switch_start; origin=firewall_rules; cause=permission_denied; native_status=Some({}); timestamp_unix=",
+            libc::EACCES,
+        )));
     }
 
     #[test]

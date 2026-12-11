@@ -291,6 +291,7 @@ fn log_facts(bytes: &[u8]) -> Value {
 fn kill_switch_fact(record: &str) -> Option<Value> {
     let mut fields = record.split("; ");
     let operation = match fields.next()?.strip_prefix("stage=")? {
+        "kill_switch_start" => "start",
         "kill_switch_arm" => "arm",
         "kill_switch_status" => "status",
         "kill_switch_release" => "release",
@@ -300,7 +301,8 @@ fn kill_switch_fact(record: &str) -> Option<Value> {
     let stage = fields.next()?.strip_prefix("origin=")?;
     if !matches!(
         stage,
-        "kill_switch_arm"
+        "kill_switch_start"
+            | "kill_switch_arm"
             | "kill_switch_status"
             | "kill_switch_release"
             | "kill_switch_retain"
@@ -775,7 +777,7 @@ mod tests {
         }))
         .unwrap();
         let output = log_facts(concat!(
-            "nelomai_pair_failure: stage=kill_switch_arm; origin=firewall_rules; cause=macos_pf_command_failed; native_status=Some(23); timestamp_unix=18\n",
+            "nelomai_pair_failure: stage=kill_switch_start; origin=firewall_rules; cause=macos_pf_command_failed; native_status=Some(23); timestamp_unix=18\n",
             "nelomai_pair_failure: stage=kill_switch_status; origin=firewall; cause=unsupported; native_status=None; timestamp_unix=9\n",
             "nelomai_pair_failure: stage=kill_switch_release; origin=firewall; cause=permission_denied; native_status=None; timestamp_unix=21\n",
         ).as_bytes());
@@ -785,6 +787,7 @@ mod tests {
         assert_eq!(header, KILL_SWITCH_LOG_HEADER);
         let facts: Value = serde_json::from_str(facts).unwrap();
         assert_eq!(facts["value"].as_array().unwrap().len(), 1);
+        assert_eq!(facts["value"][0]["operation"], "start");
         assert_eq!(facts["value"][0]["cause"], "macos_pf_command_failed");
         assert_eq!(facts["value"][0]["native_status"], 23);
     }

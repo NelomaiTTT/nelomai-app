@@ -4343,6 +4343,28 @@ pub async fn app_set_killswitch(
     enabled: bool,
     confirmed: bool,
 ) -> Result<KillSwitchResponse, CommandError> {
+    let result = Box::pin(set_killswitch(&app, application, enabled, confirmed)).await;
+    #[cfg(desktop)]
+    if let (Err(error), Some(diagnostics)) = (&result, app.try_state::<Arc<AppDiagnostics>>()) {
+        let code = error.code();
+        if crate::support_diagnostics::safe_kill_switch_settings_code(code) {
+            let event = if enabled {
+                "kill_switch.enable_failed"
+            } else {
+                "kill_switch.disable_failed"
+            };
+            diagnostics.record_named(event, None, None, Some(code));
+        }
+    }
+    result
+}
+
+async fn set_killswitch(
+    app: &AppHandle,
+    application: State<'_, Arc<NativeApplication>>,
+    enabled: bool,
+    confirmed: bool,
+) -> Result<KillSwitchResponse, CommandError> {
     #[cfg(desktop)]
     if let Some(store) = app.try_state::<Arc<KillSwitchStore>>() {
         let application = application.inner().as_ref();
@@ -4378,7 +4400,7 @@ pub async fn app_set_killswitch(
                     error,
                     application.start_cancellation_epoch() == epoch
                         && store.stop_revision() == stop_revision,
-                    stop_connection(&app, application),
+                    stop_connection(app, application),
                 ))
                 .await);
             }
@@ -4395,7 +4417,7 @@ pub async fn app_set_killswitch(
                         || commit_disabled_killswitch(&store, stop_revision, publish),
                     )
                 },
-                || stop_connection(&app, application),
+                || stop_connection(app, application),
             ))
             .await;
             #[cfg(windows)]
@@ -4412,7 +4434,7 @@ pub async fn app_set_killswitch(
                 disabled,
                 application.start_cancellation_epoch() == epoch
                     && store.stop_revision() == stop_revision,
-                stop_connection_for_user(&app, application),
+                stop_connection_for_user(app, application),
             ))
             .await?;
         }

@@ -43,6 +43,7 @@ pub(crate) enum Stage {
     Metrics,
     Fingerprint,
     Probe,
+    KillSwitchStart,
     KillSwitchArm,
     KillSwitchStatus,
     KillSwitchRelease,
@@ -101,10 +102,7 @@ impl PairFailure {
 
     pub(crate) fn from_io(stage: Stage, error: &io::Error) -> Self {
         if let Some(previous) = error.get_ref().and_then(|e| e.downcast_ref::<Self>()) {
-            return Self {
-                stage,
-                ..previous.clone()
-            };
+            return previous.clone().at_stage(stage);
         }
         if let Some(service) = error
             .get_ref()
@@ -268,7 +266,23 @@ impl PairFailure {
         }
     }
     pub(crate) fn into_io(self, stage: Stage) -> io::Error {
-        io::Error::new(self.kind, Self { stage, ..self })
+        io::Error::new(self.kind, self.at_stage(stage))
+    }
+
+    fn at_stage(mut self, stage: Stage) -> Self {
+        // Preserve the specific guard failure through the enclosing pair Prepare/Start.
+        if !self.is_kill_switch_start() {
+            self.stage = stage;
+        }
+        self
+    }
+
+    fn kill_switch_start(origin: Stage, error: &io::Error) -> Self {
+        Self::from_io(origin, error).at_stage(Stage::KillSwitchStart)
+    }
+
+    pub(crate) fn is_kill_switch_start(&self) -> bool {
+        self.stage == Stage::KillSwitchStart
     }
 
     pub(crate) fn log_line(&self) -> String {
@@ -324,6 +338,17 @@ impl KillSwitchTrace {
             action: stage,
             failure: None,
         }
+    }
+
+    pub(crate) fn start() -> Self {
+        Self {
+            action: Stage::KillSwitchStart,
+            failure: None,
+        }
+    }
+
+    pub(crate) fn start_failure(self) -> Option<PairFailure> {
+        self.failure.map(|failure| failure.at_stage(self.action))
     }
 
     pub(crate) fn io<T>(&mut self, origin: Stage, result: io::Result<T>) -> io::Result<T> {
@@ -418,6 +443,12 @@ impl FailureSlot {
         self.io(stage, error);
         ServiceError::Backend("member_network_failed".into())
     }
+    pub(crate) fn kill_switch_start(&self, origin: Stage, error: &io::Error) {
+        self.0
+            .borrow_mut()
+            .get_or_insert_with(|| PairFailure::kill_switch_start(origin, error));
+    }
+
     pub(crate) fn io(&self, stage: Stage, error: io::Error) {
         self.0
             .borrow_mut()
@@ -643,6 +674,35 @@ mod tests {
         let failure = PairFailure::io(Stage::Start, network.read_many(&[a, b, dns]).unwrap_err());
         assert_eq!(failure.origin, Stage::DnsRead);
         assert_eq!(failure.kind, io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn retained_start_preserves_native_command_failure_through_pair_context() {
+        let status = ExitStatus::from_raw(23 << 8);
+        #[cfg(target_os = "macos")]
+        let (command, cause) = (
+            FirewallCommandFailure::PfExit(status),
+            "macos_pf_command_failed",
+        );
+        #[cfg(target_os = "linux")]
+        let (command, cause) = (
+            FirewallCommandFailure::NftExit(status),
+            "linux_nft_command_failed",
+        );
+        let failure = context(Stage::FirewallRules, io::Error::other(command));
+        let slot = FailureSlot::default();
+        slot.kill_switch_start(Stage::Firewall, &failure);
+        let failure = slot.take().unwrap().into_io(Stage::Start);
+        let failure = context(Stage::Prepare, failure);
+        let failure = PairFailure::io(Stage::Start, failure);
+        assert!(failure.is_kill_switch_start());
+        let line = failure.log_line();
+        let (fact, time) = line.rsplit_once("; timestamp_unix=").unwrap();
+        assert_eq!(
+            fact,
+            format!("nelomai_pair_failure: stage=kill_switch_start; origin=firewall_rules; cause={cause}; native_status=Some(23)")
+        );
+        assert!(time.parse::<u64>().unwrap() > 0);
     }
 
     #[test]

@@ -1173,15 +1173,20 @@ impl AppDiagnostics {
 
 fn bounded_helper_log(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.is_empty()).map(|value| {
-        const RINGLOGGER_HEADER: &str = "[amneziawg.ringlogger]\n";
-        if value.len() > MAX_HELPER_REPORT_BYTES && value.starts_with("[windows.defender]\n") {
-            if let Some((service, ringlogger)) = value.split_once(RINGLOGGER_HEADER) {
-                let available = MAX_HELPER_REPORT_BYTES - RINGLOGGER_HEADER.len();
-                // The Windows service limits its own log; reserve the remaining
-                // space for the newest ringlogger entries after preserving it.
+        if value.len() > MAX_HELPER_REPORT_BYTES {
+            let userspace_header = if value.starts_with("[windows.defender]\n") {
+                "[amneziawg.ringlogger]\n"
+            } else if value.starts_with("[nelomai.unix_helper.snapshot]\n") {
+                "[nelomai.userspace_tunnel.log]\n"
+            } else {
+                return tail_string(&value, MAX_HELPER_REPORT_BYTES);
+            };
+            if let Some((service, userspace)) = value.split_once(userspace_header) {
+                let available = MAX_HELPER_REPORT_BYTES - userspace_header.len();
+                // Preserve service diagnostic records before the noisier userspace output.
                 let service = tail_string(service, available);
-                let ringlogger = tail_string(ringlogger, available - service.len());
-                return format!("{service}{RINGLOGGER_HEADER}{ringlogger}");
+                let userspace = tail_string(userspace, available - service.len());
+                return format!("{service}{userspace_header}{userspace}");
             }
         }
         tail_string(&value, MAX_HELPER_REPORT_BYTES)
@@ -1532,6 +1537,23 @@ fn safe_connection_intent_log(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_helper_limit_keeps_the_native_failure_before_userspace_output() {
+        let native = concat!(
+            "[nelomai.unix_helper.snapshot]\nsource=live\n[nelomai.unix_helper.events]\n",
+            "timestamp_epoch_millis=1000 event=kill_switch_failure nelomai_pair_failure: ",
+            "stage=kill_switch_arm; origin=firewall_ownership; cause=linux_nft_owner_conflict; native_status=None; timestamp_unix=1\n",
+        );
+        let helper = "ordinary service message\n".repeat(1600);
+        let marker = "[nelomai.userspace_tunnel.log]\n";
+        let input = format!("{native}{helper}{marker}{}LATEST\n", "x".repeat(32 * 1024));
+        let report = bounded_helper_log(Some(input)).unwrap();
+        assert!(report.len() <= MAX_HELPER_REPORT_BYTES);
+        assert!(report.starts_with(native));
+        assert!(report.contains(marker));
+        assert!(report.ends_with("LATEST\n"));
+    }
 
     #[test]
     fn windows_helper_limit_keeps_service_and_defender_before_ringlogger_tail() {

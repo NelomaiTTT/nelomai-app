@@ -640,6 +640,16 @@ fn read_tail(mut file: File, limit: usize) -> io::Result<LogTail> {
     Ok(tail)
 }
 
+pub(super) fn safe_kill_switch_settings_code(code: &str) -> bool {
+    nelomai_client_core::is_killswitch_error_code(code)
+        || matches!(
+            code,
+            "tunnel_service_unavailable"
+                | nelomai_contracts::dispatcher::DISPATCHER_RECOVERY_PENDING
+                | "desktop_killswitch_enable_unconfirmed"
+        )
+}
+
 pub(super) fn safe_event(value: Value) -> Option<Map<String, Value>> {
     let mut event = Map::new();
     let kind = value["kind"].as_str()?;
@@ -698,6 +708,8 @@ pub(super) fn safe_event(value: Value) -> Option<Map<String, Value>> {
             | "kill_switch.arm"
             | "kill_switch.release"
             | "kill_switch.release_stopped"
+            | "kill_switch.enable_failed"
+            | "kill_switch.disable_failed"
             | "desktop.redundancy.primary_report_started"
             | "desktop.redundancy.primary_report_failed"
             | "desktop.redundancy.primary_report_confirmed"
@@ -834,6 +846,10 @@ pub(super) fn safe_event(value: Value) -> Option<Map<String, Value>> {
                         | "connection.start_failed"
                         | "connection.stop_failed"
                 ) && nelomai_client_core::is_killswitch_error_code(kill_switch_code))
+                    || (matches!(
+                        kind,
+                        "kill_switch.enable_failed" | "kill_switch.disable_failed"
+                    ) && safe_kill_switch_settings_code(code))
                     || (kind.starts_with("kill_switch.")
                         && (nelomai_client_core::is_killswitch_error_code(code)
                             || matches!(
@@ -1117,6 +1133,28 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(old_failure["code"], "desktop_killswitch_unconfirmed");
+    }
+
+    #[test]
+    fn support_projection_keeps_settings_failure_causes() {
+        for (kind, code) in [
+            ("kill_switch.enable_failed", "tunnel_service_unavailable"),
+            (
+                "kill_switch.enable_failed",
+                "killswitch_preference_not_durable",
+            ),
+            ("kill_switch.disable_failed", "killswitch_preference_failed"),
+        ] {
+            let event = safe_event(json!({"kind": kind, "code": code})).unwrap();
+            assert_eq!(event["kind"], kind);
+            assert_eq!(event["code"], code);
+        }
+        let event = safe_event(json!({
+            "kind": "kill_switch.enable_failed",
+            "code": "private error message"
+        }))
+        .unwrap();
+        assert!(!event.contains_key("code"));
     }
 
     #[cfg(target_os = "linux")]

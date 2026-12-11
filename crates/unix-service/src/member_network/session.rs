@@ -251,7 +251,11 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
                 Ok(())
             };
         };
-        if !arm && !guard.has_claim()? {
+        if !arm
+            && !guard
+                .has_claim()
+                .map_err(|error| context(Stage::FirewallOwnership, error))?
+        {
             return Ok(());
         }
         let links = [Slot::A, Slot::B]
@@ -318,7 +322,10 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         let Some(guard) = &self.guard else {
             return Ok(());
         };
-        if !guard.has_claim()? {
+        if !guard
+            .has_claim()
+            .map_err(|error| context(Stage::FirewallOwnership, error))?
+        {
             return Ok(());
         }
         let live_slots = [Slot::A, Slot::B]
@@ -326,7 +333,7 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
             .filter(|&slot| slot == required || self.members.check_live(&self.scope, slot).is_ok());
         self.members
             .verify_guard_endpoints(&self.scope, &self.guard_peers, live_slots)
-            .map_err(std::io::Error::other)
+            .map_err(|error| context(Stage::PeerEndpoint, std::io::Error::other(error)))
     }
 
     fn select_routes(
@@ -430,14 +437,14 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
             let policy = self.policy.as_ref().expect("prepared policy");
             let (bypass, lan) = (policy.split_bypasses.clone(), policy.lan_bypasses.clone());
             self.sync_guard(&bypass, &lan, GuardUpdate::Publish)
-                .map_err(guard_error)?;
+                .map_err(|error| self.guard_selection_error(true, error))?;
         }
         let view = self.members.start(scope, slot, config, probe)?;
         self.network
             .system_mut()
             .member_started(slot, view.routes.interface)
             .map_err(|e| self.failure.network(Stage::Network, e))?;
-        self.select_active(scope, slot)
+        self.select_active_with_guard(scope, slot, true)
     }
 
     pub fn add_standby(
@@ -500,13 +507,31 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
 
     /// Caller must supply current-epoch health evidence before promotion.
     pub fn select_active(&mut self, scope: &SessionScope, slot: Slot) -> Result<(), ServiceError> {
+        self.select_active_with_guard(scope, slot, false)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn guard_selection_error(&self, starting: bool, error: std::io::Error) -> ServiceError {
+        if starting {
+            self.failure.kill_switch_start(Stage::Firewall, &error);
+        }
+        guard_error(error)
+    }
+
+    fn select_active_with_guard(
+        &mut self,
+        scope: &SessionScope,
+        slot: Slot,
+        starting: bool,
+    ) -> Result<(), ServiceError> {
         self.check(scope)?;
         if cfg!(target_os = "macos") && self.retired_interfaces[index(slot)].is_some() {
             return Err(fenced());
         }
         self.members.check_live(scope, slot)?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        self.verify_live_guard_peers(slot).map_err(guard_error)?;
+        self.verify_live_guard_peers(slot)
+            .map_err(|error| self.guard_selection_error(starting, error))?;
         let policy = self.policy.clone().ok_or_else(fenced)?;
         let values = self.values(slot, &policy)?;
         self.select_routes(slot, values, false)
@@ -519,7 +544,7 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
             &policy.lan_bypasses,
             GuardUpdate::Publish,
         )
-        .map_err(guard_error)?;
+        .map_err(|error| self.guard_selection_error(starting, error))?;
         self.verify_committed_endpoints(&policy)
             .map_err(|e| self.failure.network(Stage::Network, e))?;
         Ok(())

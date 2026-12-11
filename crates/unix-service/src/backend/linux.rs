@@ -219,6 +219,7 @@ impl LinuxBackend {
         &mut self,
         configuration: &ParsedConfiguration,
         options: &DesktopTunnelOptions,
+        trace: &mut KillSwitchTrace,
     ) -> Result<(), ServiceError> {
         if self.forward_nat.has_resources()
             || self.active_transport.is_some()
@@ -236,17 +237,21 @@ impl LinuxBackend {
         let interface_name = self.mode.linux_interface(configuration.transport);
         let mut killswitch_policy = if self.killswitch.is_some() {
             Some(
-                PeerPolicy::from_route_options(options, &native.interface.peers)
+                trace
+                    .io(
+                        Stage::Policy,
+                        PeerPolicy::from_route_options(options, &native.interface.peers),
+                    )
                     .map_err(killswitch_error)?,
             )
         } else {
             None
         };
-        let retaining_killswitch = self
-            .killswitch
-            .as_ref()
-            .map(Guard::has_claim)
-            .transpose()
+        let retaining_killswitch = trace
+            .io(
+                Stage::FirewallOwnership,
+                self.killswitch.as_ref().map(Guard::has_claim).transpose(),
+            )
             .map_err(killswitch_error)?
             .unwrap_or(false);
         if retaining_killswitch {
@@ -255,13 +260,17 @@ impl LinuxBackend {
                 .iter()
                 .flat_map(|peer| &peer.allowed_ips)
                 .any(|network| network.addr().is_ipv6());
-            self.killswitch
-                .as_mut()
-                .expect("checked guard")
-                .apply_reconnect(
-                    killswitch_policy.as_mut().expect("prepared policy"),
-                    options,
-                    tunnel_ipv6,
+            trace
+                .io(
+                    Stage::Firewall,
+                    self.killswitch
+                        .as_mut()
+                        .expect("checked guard")
+                        .apply_reconnect(
+                            killswitch_policy.as_mut().expect("prepared policy"),
+                            options,
+                            tunnel_ipv6,
+                        ),
                 )
                 .map_err(killswitch_error)?;
         }
@@ -424,16 +433,23 @@ impl LinuxBackend {
             }
             let unconfirmed = || ServiceError::Backend("desktop_killswitch_unconfirmed".into());
             let store = self.ordinary_link.as_ref().ok_or_else(unconfirmed)?;
-            let read_peer_paths = || {
-                store
-                    .verify(configured_interface_index)
+            let read_peer_paths = |trace: &mut KillSwitchTrace| {
+                trace
+                    .service(
+                        Stage::NativeIdentity,
+                        store.verify(configured_interface_index),
+                    )
                     .map_err(|_| unconfirmed())?;
-                let host = Self::read_transport_interface(
-                    self.active_transport,
-                    &self.wireguard_api,
-                    &self.amneziawg_api,
-                )
-                .map_err(|_| unconfirmed())?;
+                let host = trace
+                    .service(
+                        Stage::PeerEndpoint,
+                        Self::read_transport_interface(
+                            self.active_transport,
+                            &self.wireguard_api,
+                            &self.amneziawg_api,
+                        ),
+                    )
+                    .map_err(|_| unconfirmed())?;
                 if host.peers.len() != native.interface.peers.len()
                     || !native.interface.peers.iter().all(|peer| {
                         host.peers
@@ -441,32 +457,39 @@ impl LinuxBackend {
                             .is_some_and(|live| live.endpoint == peer.endpoint)
                     })
                 {
-                    return Err(unconfirmed());
+                    return trace.service(Stage::PeerEndpoint, Err(unconfirmed()));
                 }
-                let paths = self
-                    .ordinary_routes
-                    .peer_paths(interface_name, host.peers.values())
+                let paths = trace
+                    .service(
+                        Stage::RouteRead,
+                        self.ordinary_routes
+                            .peer_paths(interface_name, host.peers.values()),
+                    )
                     .map_err(|_| unconfirmed())?;
-                store
-                    .verify(configured_interface_index)
+                trace
+                    .service(
+                        Stage::NativeIdentity,
+                        store.verify(configured_interface_index),
+                    )
                     .map_err(|_| unconfirmed())?;
                 Ok(paths)
             };
-            let paths = read_peer_paths()?;
-            self.killswitch
-                .as_mut()
-                .expect("checked guard")
-                .apply(
-                    killswitch_policy.as_ref().expect("prepared policy"),
-                    &[(interface_name, configured_interface_index)],
+            let paths = read_peer_paths(trace)?;
+            trace
+                .io(
+                    Stage::Firewall,
+                    self.killswitch.as_mut().expect("checked guard").apply(
+                        killswitch_policy.as_ref().expect("prepared policy"),
+                        &[(interface_name, configured_interface_index)],
+                    ),
                 )
                 .map_err(killswitch_error)?;
             #[cfg(test)]
             if let Some(after_apply) = self.after_retained_guard_apply.take() {
                 after_apply();
             }
-            if read_peer_paths()? != paths {
-                return Err(unconfirmed());
+            if read_peer_paths(trace)? != paths {
+                return trace.service(Stage::RouteRead, Err(unconfirmed()));
             }
         }
         self.killswitch_policy = killswitch_policy;
@@ -1239,7 +1262,8 @@ impl ServiceTunnelBackend for LinuxBackend {
                 transport_name(Some(configuration.transport))
             ),
         );
-        match self.start_inner(configuration, options) {
+        let mut trace = KillSwitchTrace::start();
+        match self.start_inner(configuration, options, &mut trace) {
             Ok(()) => {
                 self.state = ServiceTunnelState::Running;
                 let snapshot = self.diagnostic_snapshot().replace('\n', " ");
@@ -1248,6 +1272,11 @@ impl ServiceTunnelBackend for LinuxBackend {
             }
             Err(error) => {
                 let _ = self.stop_inner();
+                if let Some(failure) = trace.start_failure() {
+                    let line = failure.log_line();
+                    PairFailure::emit_line(&line);
+                    self.record_killswitch_diagnostic(&line);
+                }
                 self.state = ServiceTunnelState::Failed;
                 self.diagnostics
                     .record("start_error", &format!("code={}", error.code()));
