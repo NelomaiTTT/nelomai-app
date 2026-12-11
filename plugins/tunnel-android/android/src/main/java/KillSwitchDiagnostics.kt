@@ -41,6 +41,7 @@ internal data class KillSwitchDiagnostic(
             "boot_identity_unavailable", "recovery_store_unavailable",
             "connection_intent_not_active", "recovery_template_missing",
             "connection_intent_invalid", "redundant_recovery_invalid",
+            "android_stop_history_unavailable", "connection_intent_generation_conflict",
         )
 
         fun sanitized(source: JSONObject): JSONObject? {
@@ -59,5 +60,27 @@ internal data class KillSwitchDiagnostic(
                 }
             }
         }
+    }
+}
+
+internal fun killSwitchRecoveryReason(code: String): String = when (code) {
+    "recovery_record_corrupt", "recovery_record_read_failed", "recovery_record_write_failed",
+    "boot_identity_unavailable", "connection_intent_invalid", "redundant_recovery_invalid",
+    "android_stop_history_unavailable", "connection_intent_generation_conflict" -> code
+    else -> "recovery_store_unavailable"
+}
+
+internal class KillSwitchRecoveryDiagnostics {
+    private var lastReason: String? = null
+
+    @Synchronized fun observe(code: String?, requested: Boolean, state: String): KillSwitchDiagnostic? {
+        if (code == null || (!requested && state != "armed" && state != "blocked")) {
+            lastReason = null
+            return null
+        }
+        val reason = killSwitchRecoveryReason(code)
+        if (reason == lastReason) return null
+        lastReason = reason
+        return KillSwitchDiagnostic("recovery", "failed", state, reason)
     }
 }

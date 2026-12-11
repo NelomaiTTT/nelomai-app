@@ -85,7 +85,10 @@ fn included(value: Value) -> Value {
     json!({"result": "included", "value": value})
 }
 
-async fn run(executable: impl AsRef<Path>, args: &[&str]) -> Result<Vec<u8>, &'static str> {
+fn spawn_probe(
+    executable: impl AsRef<Path>,
+    args: &[&str],
+) -> Result<tokio::process::Child, &'static str> {
     let mut command = tokio::process::Command::new(executable.as_ref());
     command
         .args(args)
@@ -95,11 +98,15 @@ async fn run(executable: impl AsRef<Path>, args: &[&str]) -> Result<Vec<u8>, &'s
         .kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let mut child = command.spawn().map_err(|error| match error.kind() {
+    command.spawn().map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => "not_installed",
         std::io::ErrorKind::PermissionDenied => "access_denied",
         _ => "probe_unavailable",
-    })?;
+    })
+}
+
+async fn run(executable: impl AsRef<Path>, args: &[&str]) -> Result<Vec<u8>, &'static str> {
+    let mut child = spawn_probe(executable, args)?;
     tokio::time::timeout(PROBE_TIMEOUT, async {
         let mut stdout = child.stdout.take().ok_or("probe_unavailable")?;
         let mut bytes = Vec::new();
@@ -120,6 +127,77 @@ async fn run(executable: impl AsRef<Path>, args: &[&str]) -> Result<Vec<u8>, &'s
     })
     .await
     .map_err(|_| "timeout")?
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+async fn run_log(
+    executable: impl AsRef<Path>,
+    args: &[&str],
+) -> Result<(Vec<u8>, bool), &'static str> {
+    let mut child = spawn_probe(executable, args)?;
+    tokio::time::timeout(PROBE_TIMEOUT, async {
+        let mut stdout = child.stdout.take().ok_or("probe_unavailable")?;
+        let mut tail = Vec::new();
+        let mut chunk = vec![0u8; 4096];
+        let mut truncated = false;
+        let mut starts_mid_line = false;
+        loop {
+            let count = stdout
+                .read(&mut chunk)
+                .await
+                .map_err(|_| "probe_unavailable")?;
+            if count == 0 {
+                break;
+            }
+            tail.extend_from_slice(&chunk[..count]);
+            if tail.len() > PROBE_OUTPUT_LIMIT {
+                let removed = tail.len() - PROBE_OUTPUT_LIMIT;
+                starts_mid_line = tail[removed - 1] != b'\n';
+                tail.drain(..removed);
+                truncated = true;
+            }
+        }
+        if !child
+            .wait()
+            .await
+            .map_err(|_| "probe_unavailable")?
+            .success()
+        {
+            return Err("probe_failed");
+        }
+        if starts_mid_line {
+            let start = tail
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(tail.len(), |i| i + 1);
+            tail.drain(..start);
+        }
+        if !tail.is_empty() && !tail.ends_with(b"\n") {
+            let end = tail
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(0, |i| i + 1);
+            tail.truncate(end);
+            truncated = true;
+        }
+        Ok((tail, truncated))
+    })
+    .await
+    .map_err(|_| "timeout")?
+}
+
+#[cfg(target_os = "macos")]
+async fn run_log_probe(executable: impl AsRef<Path>, args: &[&str]) -> Value {
+    match run_log(executable, args).await {
+        Ok((output, truncated)) => {
+            let mut facts = log_facts(&output);
+            if truncated {
+                facts["result"] = json!("truncated");
+            }
+            facts
+        }
+        Err(reason) => unavailable(reason),
+    }
 }
 
 async fn run_probe(
@@ -334,8 +412,8 @@ async fn macos_kill_switch_facts(window: &[&str]) -> Option<Value> {
         "process == \"nelomai-unix-service\" AND eventMessage CONTAINS \"nelomai_pair_failure: stage=kill_switch_\"",
     ];
     args.extend_from_slice(window);
-    let output = run("/usr/bin/log", &args).await.ok()?;
-    Some(log_facts(&output))
+    let facts = run_log_probe("/usr/bin/log", &args).await;
+    (facts["result"] != "unavailable").then_some(facts)
 }
 
 pub(crate) async fn automatic_kill_switch_log(
@@ -470,13 +548,12 @@ async fn platform_snapshot() -> Value {
         helper_log(PathBuf::from("/private/var/log"), "nelomai-tunnel.log"),
         bundle("/Applications/Nelomai.app"),
         bundle("/Library/Application Support/Nelomai/common/Nelomai.app"),
-        run_probe(
+        run_log_probe(
             "/usr/bin/log",
             &[
                 "show", "--last", "5m", "--style", "compact", "--predicate",
                 "process == \"nelomai-unix-service\" AND (messageType == error OR messageType == fault OR eventMessage CONTAINS \"nelomai_pair_failure: stage=kill_switch_\")",
             ],
-            log_facts,
         ),
     );
     json!({
@@ -664,6 +741,26 @@ async fn platform_snapshot() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn oversized_log_preserves_newest_complete_kill_switch_fact() {
+        let script = "i=0; while [ $i -lt 500 ]; do printf '%080d old event\\n' \"$i\"; i=$((i+1)); done; printf '%s\\n' 'nelomai_pair_failure: stage=kill_switch_arm; origin=firewall_rules; cause=macos_pf_command_failed; native_status=Some(23); timestamp_unix=18'";
+        let (output, truncated) = run_log("/bin/sh", &["-c", script]).await.unwrap();
+        assert!(truncated);
+        assert!(output.len() <= PROBE_OUTPUT_LIMIT);
+        let facts = log_facts(&output);
+        assert_eq!(facts["value"][0]["native_status"], 23);
+        #[cfg(target_os = "macos")]
+        {
+            let facts = run_log_probe("/bin/sh", &["-c", script]).await;
+            assert_eq!(facts["result"], "truncated");
+            let section = automatic_kill_switch_section(&facts, 10, 20).unwrap();
+            assert!(section.contains("macos_pf_command_failed"));
+            assert!(section.contains("truncated"));
+            assert!(!section.contains("old event"));
+        }
+    }
 
     #[test]
     fn automatic_kill_switch_section_uses_the_frozen_report_window() {

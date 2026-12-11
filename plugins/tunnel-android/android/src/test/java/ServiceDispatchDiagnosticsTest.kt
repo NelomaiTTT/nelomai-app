@@ -19,6 +19,20 @@ import org.robolectric.shadows.ShadowLog
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], manifest = Config.NONE)
 class ServiceDispatchDiagnosticsTest {
+    @Test fun automaticRecoveryRecordsSafeReasonsOnlyWhileProtectionIsRequestedOrHeld() {
+        val diagnostics = KillSwitchRecoveryDiagnostics()
+        assertNull(diagnostics.observe("recovery_record_corrupt", requested = false, state = "off"))
+        val first = diagnostics.observe("recovery_record_corrupt", requested = true, state = "off")
+        assertEquals(KillSwitchDiagnostic("recovery", "failed", "off", "recovery_record_corrupt"), first)
+        assertNull(diagnostics.observe("recovery_record_corrupt", requested = true, state = "off"))
+        assertEquals(
+            KillSwitchDiagnostic("recovery", "failed", "blocked", "recovery_store_unavailable"),
+            diagnostics.observe("private-error", requested = false, state = "blocked"),
+        )
+        assertNull(diagnostics.observe(null, requested = true, state = "off"))
+        assertEquals(first, diagnostics.observe("recovery_record_corrupt", requested = true, state = "off"))
+    }
+
     @Test fun connectionIntentReportKeepsManualRecoveryFailureReasons() {
         val reasons = listOf(
             "recovery_record_corrupt", "recovery_record_read_failed", "recovery_record_write_failed",

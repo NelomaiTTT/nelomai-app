@@ -953,6 +953,14 @@ class NelomaiVpnService(
         }
     }
 
+    private val killSwitchRecoveryDiagnostics = KillSwitchRecoveryDiagnostics()
+
+    private fun recordAutomaticKillSwitchRecovery(code: String?) {
+        runCatching {
+            killSwitchRecoveryDiagnostics.observe(code, killSwitchPreference.enabled, tunRetention.state())?.record()
+        }
+    }
+
     private fun updateKillSwitchNotification() {
         if (serviceDestroyed) return
         runCatching {
@@ -1140,6 +1148,7 @@ class NelomaiVpnService(
 
     private fun finishSystemStopCheck() {
         systemStopChecked = true
+        recordAutomaticKillSwitchRecovery(null)
         coldRecoveryReadPending = false
         restoredStopTarget = null
         restoreHandler.removeCallbacks(recheckSystemStop)
@@ -1295,6 +1304,7 @@ class NelomaiVpnService(
                     try {
                         readSystemStopForRecovery()
                     } catch (error: RuntimeException) {
+                        recordAutomaticKillSwitchRecovery("android_stop_history_unavailable")
                         TunnelLog.warning("service.system_stop_history_unavailable", error = error)
                     }
                 }
@@ -1440,9 +1450,10 @@ class NelomaiVpnService(
         val result = recoveryStore.read()
         coldRecoveryReadPending = result is RecoveryStoreResult.Failure
         val recovered = when (result) {
-            is RecoveryStoreResult.Failure -> return result.code
+            is RecoveryStoreResult.Failure -> return result.code.also(::recordAutomaticKillSwitchRecovery)
             is RecoveryStoreResult.Success -> result.value
         }
+        recordAutomaticKillSwitchRecovery(null)
         pendingQuickStart = recovered.pendingQuickStart
         if (recovered.intent.desiredActive) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -1485,11 +1496,11 @@ class NelomaiVpnService(
             readSystemStopForRecovery()
         } catch (error: RuntimeException) {
             TunnelLog.warning("service.system_stop_history_unavailable", error = error)
-            return "android_stop_history_unavailable"
+            return "android_stop_history_unavailable".also(::recordAutomaticKillSwitchRecovery)
         }
         if (lastStop != null) {
             val current = recoveryStore.read()
-            if (current is RecoveryStoreResult.Failure) return current.code
+            if (current is RecoveryStoreResult.Failure) return current.code.also(::recordAutomaticKillSwitchRecovery)
             val envelope = (current as RecoveryStoreResult.Success).value
             val target = restoredStopTarget
             val queued = envelope.pendingQuickStart
@@ -1497,7 +1508,7 @@ class NelomaiVpnService(
                 recoveryStore.clearPendingQuickStart(queued)
             } else current
             val before = when (snapshot) {
-                is RecoveryStoreResult.Failure -> return snapshot.code
+                is RecoveryStoreResult.Failure -> return snapshot.code.also(::recordAutomaticKillSwitchRecovery)
                 is RecoveryStoreResult.Success -> snapshot.value
             }
             pendingQuickStart = before.pendingQuickStart
@@ -1517,7 +1528,7 @@ class NelomaiVpnService(
             val liveLegacy = TunnelRuntime.state() != SessionState.STOPPED
             val stopped = when (val result = recoveryStore.cancelSystemStoppedIntent(before,
                 pendingRedundantStop?.tombstone, stopLocalRuntime = liveLegacy)) {
-                is RecoveryStoreResult.Failure -> return result.code
+                is RecoveryStoreResult.Failure -> return result.code.also(::recordAutomaticKillSwitchRecovery)
                 is RecoveryStoreResult.Success -> result.value
             }
             if (liveLegacy || tunRetention.state() != "off") releaseProtection()
@@ -5564,13 +5575,7 @@ class NelomaiVpnService(
         val envelope = when (val recovery = recoveryStore.read()) {
             is RecoveryStoreResult.Success -> recovery.value
             is RecoveryStoreResult.Failure -> {
-                val reason = when (recovery.code) {
-                    "recovery_record_corrupt", "recovery_record_read_failed", "recovery_record_write_failed",
-                    "boot_identity_unavailable", "connection_intent_invalid", "redundant_recovery_invalid" ->
-                        recovery.code
-                    else -> "recovery_store_unavailable"
-                }
-                reportFailure(reason)
+                reportFailure(killSwitchRecoveryReason(recovery.code))
                 return
             }
         }
@@ -5614,9 +5619,13 @@ class NelomaiVpnService(
     private fun handleEnsureRunning(
         recovery: RecoveryStoreResult<AndroidRecoveryEnvelope>,
     ) {
-        if (recovery is RecoveryStoreResult.Success) {
-            unreadableRecoveryRetriesExhausted = false
-            reconcileRetiredStops()
+        when (recovery) {
+            is RecoveryStoreResult.Failure -> recordAutomaticKillSwitchRecovery(recovery.code)
+            is RecoveryStoreResult.Success -> {
+                recordAutomaticKillSwitchRecovery(null)
+                unreadableRecoveryRetriesExhausted = false
+                reconcileRetiredStops()
+            }
         }
         if (continueQuickStartAfterInterruptedStop(recovery)) return
         routeAndroidEnsureRunning(
@@ -5806,6 +5815,7 @@ class NelomaiVpnService(
             (recovery is RecoveryStoreResult.Success && recovery.value.pendingQuickStart != null &&
                 backgroundLogoutState() == BackgroundLogoutReadState.UNREADABLE)
         ) {
+            if (recovery is RecoveryStoreResult.Failure) recordAutomaticKillSwitchRecovery(recovery.code)
             scheduleUnreadableRecoveryRetry()
         } else {
             val envelope = (recovery as? RecoveryStoreResult.Success)?.value
@@ -5878,9 +5888,11 @@ class NelomaiVpnService(
         if (recovery is RecoveryStoreResult.Failure) {
             // No cleanup was observed. Re-read for recovery instead of handing
             // this wakeup to the completion callback of an unrelated Stop.
+            recordAutomaticKillSwitchRecovery(recovery.code)
             scheduleUnreadableRecoveryRetry()
             return true
         }
+        recordAutomaticKillSwitchRecovery(null)
         if (!shouldRouteConnectionIntentResumeThroughRedundantGate(
                 barrierPending = redundantStartBlocked(),
                 recovery = recovery,
