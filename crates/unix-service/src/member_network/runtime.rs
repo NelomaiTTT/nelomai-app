@@ -1,6 +1,7 @@
 //! Platform composition under the existing engine mutation lock.
 use super::{
     actor::PairFactory,
+    diagnostic::PairKillSwitchRefresh,
     driver::{open_session_store, SessionNativePair},
     journal::ScopedJournal,
     runtime_directory::RuntimeDirectory,
@@ -34,6 +35,7 @@ pub struct NativePairFactory {
     binaries: PathBuf,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     killswitch: Option<(PathBuf, u32)>,
+    kill_switch_refresh: PairKillSwitchRefresh,
 }
 impl NativePairFactory {
     pub fn new(root: &Path, runtime: RuntimeSlot, binaries: &Path) -> io::Result<Self> {
@@ -43,6 +45,7 @@ impl NativePairFactory {
             binaries: binaries.into(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             killswitch: None,
+            kill_switch_refresh: PairKillSwitchRefresh::default(),
         })
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -67,11 +70,10 @@ impl NativePairFactory {
         let pair = result.map_err(|_: crate::ServiceError| failed())?;
         if let Some((root, uid)) = &self.killswitch {
             let boot = crate::backend::platform_boot_identity().map_err(io::Error::other)?;
-            return Ok(
-                pair.with_guard(crate::backend::platform_killswitch::Guard::open(
-                    root, &boot, *uid,
-                )?),
-            );
+            return Ok(pair.with_guard(
+                crate::backend::platform_killswitch::Guard::open(root, &boot, *uid)?,
+                self.kill_switch_refresh.clone(),
+            ));
         }
         Ok(pair)
     }
@@ -79,6 +81,9 @@ impl NativePairFactory {
 impl PairFactory for NativePairFactory {
     type Native = Native;
     type Store = ScopedJournal<SessionSnapshot>;
+    fn take_killswitch_refresh_log(&self) -> Vec<String> {
+        self.kill_switch_refresh.take()
+    }
     fn recover(&mut self) -> Result<(), crate::ServiceError> {
         self.directory
             .recover(|root, scope| {
@@ -132,6 +137,7 @@ impl PairFactory for NativePairFactory {
         .map_err(|_| failed())?;
         self.recover().map_err(|_| failed())?;
         let root = self.directory.create(scope)?;
+        self.kill_switch_refresh = PairKillSwitchRefresh::default();
         // Bootstrap must precede the role journal: SessionDirectory refuses to
         // adopt nonempty unsealed directories, including a lone role snapshot.
         let pair = self.open_pair(&root, scope.clone())?;
@@ -163,6 +169,7 @@ mod tests {
             binaries: root.path().join("do-not-run"),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             killswitch: None,
+            kill_switch_refresh: PairKillSwitchRefresh::default(),
         };
         let scope = SessionScope {
             runtime: RuntimeSlot::Stable,

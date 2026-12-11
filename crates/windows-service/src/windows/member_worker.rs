@@ -2562,7 +2562,7 @@ impl Control {
         options: &DesktopTunnelOptions,
     ) -> io::Result<()> {
         self.authorize()?;
-        if self.killswitch.is_some() && killswitch::present()? {
+        if self.killswitch.is_some() && killswitch::present_for(Operation::Publish)? {
             self.verify_killswitch_peer_endpoints()?;
         }
         if dns_attempted {
@@ -2575,7 +2575,7 @@ impl Control {
         if dns_attempted {
             self.replace_dns_policy(options, None)?;
         }
-        if self.killswitch.is_some() && killswitch::present()? {
+        if self.killswitch.is_some() && killswitch::present_for(Operation::Publish)? {
             self.verify_killswitch_peer_endpoints()?;
         }
         self.routes
@@ -3049,7 +3049,7 @@ impl PairControl for Control {
         let _validated = uapi(member.configuration.expose(), params.mtu)?;
         // An existing policy remains installed across recovery. Keep its split
         // exclusions while the replacement adapter and route plan are staged.
-        if self.killswitch.is_some() && killswitch::present()? {
+        if self.killswitch.is_some() && killswitch::present_for(Operation::Publish)? {
             self.update_killswitch(
                 false,
                 || crate::split_bypasses::resolve_windows(options).map_err(io::Error::other),
@@ -3310,7 +3310,7 @@ impl PairControl for Control {
             dns_attempted = true;
             self.replace_dns_policy(&options, Some((&params, &path)))?;
             self.attach_device(member, params, &path, || attach_dispatched = true)?;
-            if self.killswitch.is_some() && killswitch::present()? {
+            if self.killswitch.is_some() && killswitch::present_for(Operation::Publish)? {
                 self.verify_killswitch_peer_endpoints()?;
             }
             Ok::<_, io::Error>(())
@@ -3419,7 +3419,7 @@ impl PairControl for Control {
             false,
         )?;
         let routes = self.routes.as_mut().ok_or_else(failed)?;
-        if self.killswitch.is_some() && killswitch::present()? {
+        if self.killswitch.is_some() && killswitch::present_for(Operation::Publish)? {
             routes
                 .select_guarded(active, values, false, &|| {
                     verify_worker_peer_endpoints(

@@ -248,6 +248,7 @@ fn repeated_guard_apply_requires_current_ipv6_lan_assignment() {
 #[test]
 #[ignore = "requires Linux with nft, ip, WireGuard and CAP_SYS_ADMIN for private network namespaces"]
 fn redundant_guard_refuses_a_member_whose_live_udp_peer_has_roamed() {
+    use crate::member_network::diagnostic::PairKillSwitchRefresh;
     use crate::member_network::session::NetworkPolicy;
     use nelomai_client_tunnel::redundancy::{
         network::{RouteScope, RouteValue},
@@ -271,13 +272,17 @@ fn redundant_guard_refuses_a_member_whose_live_udp_peer_has_roamed() {
         connection_generation: 1,
     };
     let boot = boot_identity().unwrap();
+    let refresh = PairKillSwitchRefresh::default();
     let mut pair = crate::member_network::factory::open_linux_pair(
         &pair_root,
         scope.clone(),
         Path::new("/no-userspace-backend"),
     )
     .unwrap()
-    .with_guard(Guard::open(root.path(), &boot, 1000).unwrap());
+    .with_guard(
+        Guard::open(root.path(), &boot, 1000).unwrap(),
+        refresh.clone(),
+    );
     let primary = Key::generate();
     let standby = Key::generate();
     let config_a = wireguard_configuration(
@@ -353,6 +358,11 @@ fn redundant_guard_refuses_a_member_whose_live_udp_peer_has_roamed() {
         pair.select_active(&scope, Slot::A).is_err(),
         "guard republish must also verify the still-live standby"
     );
+    let events = refresh.take();
+    assert_eq!(events.len(), 1);
+    assert!(events[0].contains(
+        "stage=kill_switch_refresh; origin=peer_endpoint; cause=member_endpoint_unconfirmed"
+    ));
     assert_eq!(guard.status().unwrap(), KillSwitchState::Enforced);
     set_endpoint_on(adapter(TunnelSlot::A), &primary, "198.18.5.4:49222");
     pair.remove_standby(&scope, Slot::B).unwrap();

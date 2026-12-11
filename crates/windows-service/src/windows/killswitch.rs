@@ -233,6 +233,10 @@ pub(crate) fn present() -> io::Result<bool> {
     inspect_protection(None).map(|readback| readback.installed)
 }
 
+pub(crate) fn present_for(operation: Operation) -> io::Result<bool> {
+    inspect_protection(Some(operation)).map(|readback| readback.installed)
+}
+
 pub(crate) fn status() -> io::Result<KillSwitchState> {
     let operation = Operation::Status;
     let state = diagnostics::io(
@@ -513,7 +517,7 @@ fn new_endpoint_policy() -> io::Result<u64> {
 pub(crate) fn update_blocked_split(
     options: &nelomai_client_tunnel::DesktopTunnelOptions,
 ) -> Result<KillSwitchState, ServiceError> {
-    if !present().map_err(service_error)? {
+    if !present_for(Operation::Publish).map_err(service_error)? {
         return Ok(KillSwitchState::Off);
     }
     update_scoped_bypasses(&crate::split_bypasses::resolve_windows(options)?).map_err(service_error)
@@ -650,7 +654,11 @@ pub(super) fn revalidate_automatic_lan(
     )?;
     // Report failed discovery after committing the empty LAN projection so
     // the caller can retry without keeping the old automatic permits open.
-    discovery_error.map_or(Ok(()), Err)
+    diagnostics::io(
+        Operation::Publish,
+        Stage::LanRoutes,
+        discovery_error.map_or(Ok(()), Err),
+    )
 }
 
 fn restricted_legacy_lan(legacy: &[IpNet], current: &[LanScope]) -> Vec<LanScope> {
@@ -688,45 +696,61 @@ fn revise_bypasses(
     desired: impl FnOnce(u64, &Bypasses, &[IpNet]) -> io::Result<Bypasses>,
     write_attempted: &mut bool,
 ) -> io::Result<Option<()>> {
-    let revision = Engine::open()?.transaction(0, |engine| {
-        let Some(old) = engine.read_sublayer()? else {
+    let operation = Operation::Publish;
+    let engine = diagnostics::io(operation, Stage::WfpOpen, Engine::open())?;
+    let readback_mismatch = || {
+        diagnostics::record(operation, Stage::WfpReadback, Outcome::Failed);
+        unconfirmed()
+    };
+    let revision = engine.transaction_with_diagnostics(Some(operation), 0, |engine| {
+        let Some(old) = diagnostics::io(operation, Stage::WfpInventory, engine.read_sublayer())?
+        else {
             return Ok(None);
         };
         let old_count = old.count;
-        engine.verify_priorities(old)?;
+        diagnostics::io(operation, Stage::WfpPriority, engine.verify_priorities(old))?;
         let mut retained = Vec::new();
         let mut old_links = BTreeSet::new();
         let mut layer_links = [0; LAYERS.len()];
         let mut layer_bypasses: [BTreeSet<IpNet>; LAYERS.len()] = Default::default();
         let mut layer_lan: [BTreeMap<LanScope, u8>; LAYERS.len()] = Default::default();
         for index in 0..old_count {
-            let rule = engine.get_filter(index)?;
-            let raw = rule.get()?;
-            let layer = layer_for_filter(raw, index)?;
+            let rule = diagnostics::io(operation, Stage::WfpReadback, engine.get_filter(index))?;
+            let raw = diagnostics::io(operation, Stage::WfpReadback, rule.get())?;
+            let layer =
+                diagnostics::io(operation, Stage::WfpReadback, layer_for_filter(raw, index))?;
             let block = index < LAYERS.len() as u32;
-            validates(raw, index, old_count, layer, block)?;
+            diagnostics::io(
+                operation,
+                Stage::WfpReadback,
+                validates(raw, index, old_count, layer, block),
+            )?;
             let layer_index = LAYERS
                 .iter()
                 .position(|known| same(known.native(), raw.layerKey))
-                .ok_or_else(unconfirmed)?;
-            match filter_role(raw, layer, block)? {
+                .ok_or_else(readback_mismatch)?;
+            match diagnostics::io(
+                operation,
+                Stage::WfpReadback,
+                filter_role(raw, layer, block),
+            )? {
                 FilterRole::Split(network) => {
                     if !layer_bypasses[layer_index].insert(network) {
-                        return Err(unconfirmed());
+                        return Err(readback_mismatch());
                     }
                 }
                 FilterRole::Lan(scope, arrival) => {
                     let directions = layer_lan[layer_index].entry(scope).or_default();
                     let bit = if arrival { 2 } else { 1 };
                     if old.automatic_lan.is_none() || *directions & bit != 0 {
-                        return Err(unconfirmed());
+                        return Err(readback_mismatch());
                     }
                     *directions |= bit;
                 }
                 FilterRole::Link(luid, index) => match link_revision {
                     LinkRevision::Verify(link) => {
                         if luid != link.luid || index.is_some_and(|index| index != link.index) {
-                            return Err(unconfirmed());
+                            return Err(readback_mismatch());
                         }
                         layer_links[layer_index] += 1;
                         retained.push(rule);
@@ -742,12 +766,12 @@ fn revise_bypasses(
         if matches!(link_revision, LinkRevision::Verify(_))
             && layer_links != [2, 2, 1, 1, 2, 2, 1, 1]
         {
-            return Err(unconfirmed());
+            return Err(readback_mismatch());
         }
         // The manager/engine also checks route ownership. Here independently
         // reject live instances of the exact old WFP interface permits.
         for &luid in &old_links {
-            require_absent_link(luid)?;
+            diagnostics::io(operation, Stage::WorkerIdentity, require_absent_link(luid))?;
         }
         if !layer_bypasses[..4]
             .iter()
@@ -756,7 +780,7 @@ fn revise_bypasses(
                 .iter()
                 .all(|layer| layer == &layer_bypasses[4])
         {
-            return Err(unconfirmed());
+            return Err(readback_mismatch());
         }
         for (index, directions) in layer_lan.iter().enumerate() {
             let first = index - index % 4;
@@ -764,7 +788,7 @@ fn revise_bypasses(
             if directions.values().any(|&observed| observed != expected)
                 || !directions.keys().eq(layer_lan[first].keys())
             {
-                return Err(unconfirmed());
+                return Err(readback_mismatch());
             }
         }
         let destination_only: Vec<_> = layer_bypasses[0]
@@ -795,42 +819,77 @@ fn revise_bypasses(
             .and_then(|filter| filter.get().ok())
             .map(|filter| filter.filterId)
             .filter(|&id| id != 0)
-            .ok_or_else(unconfirmed)?;
+            .ok_or_else(readback_mismatch)?;
         let endpoint_policy = old.endpoint_policy.unwrap_or(base_filter);
-        let mut bypasses = desired(endpoint_policy, &previous, &legacy)?;
+        let mut bypasses = diagnostics::io(
+            operation,
+            Stage::Policy,
+            desired(endpoint_policy, &previous, &legacy),
+        )?;
         bypasses.explicit.sort_unstable();
         bypasses.explicit.dedup();
         bypasses.lan.sort_unstable();
         bypasses.lan.dedup();
         if old.automatic_lan.is_some() && old_links.is_empty() && bypasses == previous {
-            verify_scoped_lan(&bypasses)?;
+            diagnostics::io(operation, Stage::LanRoutes, verify_scoped_lan(&bypasses))?;
             return Ok(Some(()));
         }
-        let split = bypass_rules(&bypasses)?;
+        let split = diagnostics::io(operation, Stage::Policy, bypass_rules(&bypasses))?;
         let count = u32::try_from(retained.len() + split.len()).map_err(|_| unconfirmed())?;
         if count > MAX_RULES {
+            diagnostics::record(operation, Stage::Policy, Outcome::Failed);
             return Err(unconfirmed());
         }
         // A failed native write or lost commit result still requires recovery.
         *write_attempted = true;
-        engine.delete_generation(old_count)?;
-        engine.create_generation(count, endpoint_policy, bypasses.automatic_lan)?;
+        diagnostics::io(
+            operation,
+            Stage::WfpRemove,
+            engine.delete_generation(old_count),
+        )?;
+        diagnostics::io(
+            operation,
+            Stage::WfpInstall,
+            engine.create_generation(count, endpoint_policy, bypasses.automatic_lan),
+        )?;
         for (index, filter) in retained.iter().enumerate() {
-            engine.add_filter(index as u32, count, *filter.get()?)?;
+            diagnostics::io(
+                operation,
+                Stage::WfpInstall,
+                engine.add_filter(index as u32, count, *filter.get()?),
+            )?;
         }
         for (index, rule) in split.iter().enumerate() {
-            engine.add_rule((retained.len() + index) as u32, count, rule, &[])?;
+            diagnostics::io(
+                operation,
+                Stage::WfpInstall,
+                engine.add_rule((retained.len() + index) as u32, count, rule, &[]),
+            )?;
         }
-        let generation = engine.read_sublayer()?.ok_or_else(unconfirmed)?;
+        let generation = diagnostics::io(
+            operation,
+            Stage::WfpReadback,
+            engine
+                .read_sublayer()
+                .and_then(|value| value.ok_or_else(unconfirmed)),
+        )?;
         if generation.count != count
             || generation.endpoint_policy != Some(endpoint_policy)
             || generation.automatic_lan != Some(bypasses.automatic_lan)
         {
-            return Err(unconfirmed());
+            return Err(readback_mismatch());
         }
-        engine.verify_generation(count)?;
-        engine.verify_priorities(generation)?;
-        verify_scoped_lan(&bypasses)?;
+        diagnostics::io(
+            operation,
+            Stage::WfpReadback,
+            engine.verify_generation(count),
+        )?;
+        diagnostics::io(
+            operation,
+            Stage::WfpPriority,
+            engine.verify_priorities(generation),
+        )?;
+        diagnostics::io(operation, Stage::LanRoutes, verify_scoped_lan(&bypasses))?;
         Ok(Some(()))
     })?;
     Ok(revision)

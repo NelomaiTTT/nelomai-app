@@ -325,6 +325,20 @@ class ServiceTunRetentionTest {
         )
     }
 
+    @Test fun establishmentKeepsPermissionDenialDistinctFromOtherFailures() {
+        val events = mutableListOf<KillSwitchDiagnostic>()
+        retention = ServiceTunRetention(true, diagnostic = { events.add(it) })
+        val denied = SecurityException("private Android error")
+        val failure = assertThrows(SecurityException::class.java) {
+            retention.establish(owner) { throw denied }
+        }
+        assertSame(denied, failure)
+        assertEquals(
+            KillSwitchDiagnostic("establish", "failed", "off", "tun_permission_denied"),
+            events.single(),
+        )
+    }
+
     @Test fun stopDoesNotWaitForEstablishAndRejectsItsLateResult() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)

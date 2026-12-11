@@ -1644,6 +1644,7 @@ class NelomaiVpnService(
                     val lastStop = try {
                         readSystemStopForRecovery()
                     } catch (error: RuntimeException) {
+                        recordAutomaticKillSwitchRecovery("android_stop_history_unavailable")
                         TunnelLog.warning("service.system_stop_history_unavailable", error = error)
                         if (!intent.hasExtra(EXTRA_QUICK_START_LAST_STOP)) {
                             stopIfIdle()
@@ -1690,6 +1691,7 @@ class NelomaiVpnService(
                     try {
                         VpnTaskRemovalLiveness.wasStoppedByAndroid(applicationContext, it)
                     } catch (error: RuntimeException) {
+                        recordAutomaticKillSwitchRecovery("android_stop_history_unavailable")
                         TunnelLog.warning("service.system_stop_history_unavailable", error = error)
                         finishUnacceptedStartIfIdle(startId)
                         return START_NOT_STICKY
@@ -1698,6 +1700,7 @@ class NelomaiVpnService(
                 val recovery = if (stoppedByAndroid) null else when (val result = QuickTunnelController.readRecovery(applicationContext)) {
                     is RecoveryStoreResult.Success -> result
                     is RecoveryStoreResult.Failure -> {
+                        recordAutomaticKillSwitchRecovery(result.code)
                         TunnelLog.warning("service.task_removal_recovery_unreadable", result.code)
                         finishUnacceptedStartIfIdle(startId)
                         return START_NOT_STICKY
@@ -5735,6 +5738,7 @@ class NelomaiVpnService(
         val systemStopped = try {
             VpnTaskRemovalLiveness.systemStoppedSince(applicationContext, request.requestedAtMillis)
         } catch (error: RuntimeException) {
+            recordAutomaticKillSwitchRecovery("android_stop_history_unavailable")
             TunnelLog.warning("service.system_stop_history_unavailable", error = error)
             if (!unreadableRecoveryRetriesExhausted) scheduleUnreadableRecoveryRetry()
             return true

@@ -67,7 +67,10 @@ internal class ServiceTunRetention(
             establish()
         } catch (failure: Throwable) {
             synchronized(gate) {
-                if (epoch == expected && enabled) report("establish", "failed", "tun_establish_failed")
+                if (epoch == expected && enabled) {
+                    val reason = if (failure is SecurityException) "tun_permission_denied" else "tun_establish_failed"
+                    report("establish", "failed", reason)
+                }
             }
             throw failure
         } ?: run {

@@ -368,6 +368,19 @@ impl WindowsServiceBackend {
             .map_err(|(error, _)| error)
     }
 
+    fn verify_killswitch_peer_for(
+        &self,
+        operation: Operation,
+        stage: Stage,
+        require_handshake: bool,
+    ) -> Result<PeerMetrics, ServiceError> {
+        self.verify_killswitch_peer_with_cause(require_handshake)
+            .map_err(|(error, cause)| {
+                diagnostics::failure(operation, stage, cause);
+                error
+            })
+    }
+
     fn verify_killswitch_peer_with_cause(
         &self,
         require_handshake: bool,
@@ -732,17 +745,10 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
                     diagnostics::record(operation, Stage::TunnelReadiness, Outcome::Failed);
                     return Err(killswitch::unavailable());
                 }
-                let verify_peer = |backend: &Self, stage| {
-                    backend
-                        .verify_killswitch_peer_with_cause(true)
-                        .map_err(|(error, cause)| {
-                            diagnostics::failure(operation, stage, cause);
-                            error
-                        })
-                };
-                verify_peer(self, Stage::PeerBefore)?;
+                self.verify_killswitch_peer_for(operation, Stage::PeerBefore, true)?;
                 self.update_killswitch(true, true, None)?;
-                let observation = verify_peer(self, Stage::PeerAfter)?;
+                let observation =
+                    self.verify_killswitch_peer_for(operation, Stage::PeerAfter, true)?;
                 // Manager Release can remove WFP without reaching this
                 // backend. A cached sample alone cannot authorize a new Arm.
                 if self.confirm_endpoint_pin(Some(&observation)).is_some() {
@@ -762,7 +768,7 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
     ) -> Result<ServiceTunnelState, ServiceError> {
         self.stop()?;
         let retain_killswitch = self.killswitch.is_some()
-            && killswitch::present().map_err(killswitch::service_error)?;
+            && killswitch::present_for(Operation::Publish).map_err(killswitch::service_error)?;
         let (peer, recovery_pin) =
             select_start_endpoint(resolve_socket_endpoint(configuration), transport, || {
                 retain_killswitch
@@ -835,10 +841,18 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
             if retain_killswitch {
                 publish_retained_start(
                     || {
-                        if !killswitch::present().map_err(killswitch::service_error)? {
+                        if !killswitch::present_for(Operation::Publish)
+                            .map_err(killswitch::service_error)?
+                        {
+                            diagnostics::record(Operation::Publish, Stage::Policy, Outcome::Off);
                             return Err(killswitch::unavailable());
                         }
-                        self.verify_killswitch_peer(false).map(drop)
+                        self.verify_killswitch_peer_for(
+                            Operation::Publish,
+                            Stage::PeerBefore,
+                            false,
+                        )
+                        .map(drop)
                     },
                     || {
                         link_publication_attempted = true;
@@ -1036,11 +1050,12 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
             self.remember_live_split_owner(TunnelTransport::AmneziaWg3);
             if self.killswitch.is_some()
                 && (carry_pin.is_some()
-                    || killswitch::present().map_err(killswitch::service_error)?)
+                    || killswitch::present_for(Operation::Publish)
+                        .map_err(killswitch::service_error)?)
             {
-                self.verify_killswitch_peer(false)?;
+                self.verify_killswitch_peer_for(Operation::Publish, Stage::PeerBefore, false)?;
                 self.update_killswitch(false, true, carry_pin)?;
-                self.verify_killswitch_peer(false)?;
+                self.verify_killswitch_peer_for(Operation::Publish, Stage::PeerAfter, false)?;
                 if let Some(pin) = carry_pin {
                     self.endpoint_pin = Some(pin);
                 }

@@ -73,6 +73,10 @@ pub trait PairFactory {
         command: &Command,
         now: u64,
     ) -> io::Result<SessionControl<Self::Native, Self::Store>>;
+
+    fn take_killswitch_refresh_log(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 pub struct CompositeBackend<B, F: PairFactory> {
@@ -120,6 +124,14 @@ impl<B: ServiceTunnelBackend, F: PairFactory> CompositeBackend<B, F> {
     fn pair_blocks_single(&mut self) -> bool {
         self.refresh();
         self.snapshot.as_ref().is_some_and(|s| !terminal(s))
+    }
+
+    fn record_killswitch_refresh_failures(&mut self) {
+        for line in self.factory.take_killswitch_refresh_log() {
+            PairFailure::emit_line(&line);
+            #[cfg(any(target_os = "linux", test))]
+            self.single.record_killswitch_diagnostic(&line);
+        }
     }
 
     /// Serialized with commands, before driver health polling. No additional
@@ -341,6 +353,7 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
                     .execute(command, self.now)
             }
         })();
+        self.record_killswitch_refresh_failures();
         self.refresh();
         result.map_err(|error| {
             if stage != Stage::Status {
@@ -377,6 +390,7 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
                     .expect("pair retained during poll")
                     .tick(now)
             })();
+            self.record_killswitch_refresh_failures();
             self.refresh();
             result.map(|_| ()).map_err(|error| {
                 if let Some(snapshot) = &self.snapshot {
@@ -576,6 +590,8 @@ mod tests {
         #[cfg(target_os = "macos")]
         lan_revalidations: usize,
         fail_rebind: bool,
+        fail_kill_switch_refresh: bool,
+        kill_switch_refresh: super::super::diagnostic::PairKillSwitchRefresh,
         unvalidated_rebind: bool,
         rebind_scopes: Vec<SessionScope>,
         fail_save: bool,
@@ -764,6 +780,14 @@ mod tests {
             let mut w = self.0.borrow_mut();
             w.events.push("rebind pair".into());
             w.rebind_scopes.push(scope.clone());
+            if w.fail_kill_switch_refresh {
+                let error = context(
+                    Stage::FirewallRules,
+                    io::Error::from_raw_os_error(libc::EACCES),
+                );
+                w.kill_switch_refresh.record(&error);
+                return Err(error);
+            }
             if w.fail_rebind {
                 return Err(io::Error::other("private rebind detail"));
             }
@@ -794,6 +818,9 @@ mod tests {
     impl PairFactory for Factory {
         type Native = Native;
         type Store = Store;
+        fn take_killswitch_refresh_log(&self) -> Vec<String> {
+            self.0.borrow().kill_switch_refresh.take()
+        }
         fn recover(&mut self) -> Result<(), ServiceError> {
             let mut w = self.0.borrow_mut();
             w.events.push("recover".into());
@@ -1366,6 +1393,29 @@ mod tests {
                 .iter()
                 .any(|e| e == "close" || e.starts_with("single ")));
         }
+    }
+
+    #[test]
+    fn pair_automatic_rebind_retains_native_kill_switch_failure() {
+        let (mut actor, world) = setup();
+        actor.redundant(start()).unwrap();
+        actor.tick(0).unwrap();
+        world.borrow_mut().fingerprint = Some("cd".repeat(32));
+        world.borrow_mut().fail_kill_switch_refresh = true;
+        actor.tick(2000).unwrap();
+        actor.tick(4000).unwrap();
+
+        let report: serde_json::Value =
+            serde_json::from_str(&actor.diagnostics().unwrap()).unwrap();
+        let entries = report["kill_switch_log"]
+            .as_array()
+            .expect("retained guard failure");
+        assert_eq!(entries.len(), 1);
+        let event = entries[0].as_str().unwrap();
+        assert!(event
+            .contains("stage=kill_switch_refresh; origin=firewall_rules; cause=permission_denied"));
+        assert!(event.contains(&format!("native_status=Some({})", libc::EACCES)));
+        assert_eq!(status(&mut actor).session.phase, SessionPhase::Running);
     }
 
     #[test]

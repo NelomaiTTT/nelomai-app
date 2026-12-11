@@ -12,6 +12,7 @@ use std::{
     net::IpAddr,
     os::unix::process::ExitStatusExt,
     process::ExitStatus,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -47,6 +48,7 @@ pub(crate) enum Stage {
     KillSwitchArm,
     KillSwitchStatus,
     KillSwitchRelease,
+    KillSwitchRefresh,
     #[cfg(target_os = "macos")]
     KillSwitchRetain,
     ForwardNat,
@@ -327,6 +329,58 @@ pub(crate) struct KillSwitchStatusFailure {
 
 const KILL_SWITCH_STATUS_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
+/// A pair may fail over and clean up before returning a generic error. Keep
+/// the guard failure available to its actor across that cleanup.
+#[derive(Clone, Default)]
+pub(crate) struct PairKillSwitchRefresh(Arc<Mutex<PairKillSwitchRefreshState>>);
+
+#[derive(Default)]
+struct PairKillSwitchRefreshState {
+    pending: Vec<PairFailure>,
+    last: Option<KillSwitchStatusFailure>,
+}
+
+impl PairKillSwitchRefresh {
+    pub(crate) fn record(&self, error: &io::Error) {
+        let failure =
+            PairFailure::from_io(Stage::Firewall, error).at_stage(Stage::KillSwitchRefresh);
+        let now = Instant::now();
+        if let Ok(mut state) = self.0.lock() {
+            if same_recent_failure(state.last.as_ref(), Some(&failure), now) {
+                return;
+            }
+            state.pending.push(failure.clone());
+            state.last = Some(KillSwitchStatusFailure {
+                failure,
+                recorded_at: now,
+            });
+        }
+    }
+
+    pub(crate) fn take(&self) -> Vec<String> {
+        self.0.lock().map_or_else(
+            |_| Vec::new(),
+            |mut state| {
+                std::mem::take(&mut state.pending)
+                    .into_iter()
+                    .map(|failure| failure.log_line())
+                    .collect()
+            },
+        )
+    }
+}
+
+fn same_recent_failure(
+    previous: Option<&KillSwitchStatusFailure>,
+    failure: Option<&PairFailure>,
+    now: Instant,
+) -> bool {
+    previous.is_some_and(|last| {
+        failure == Some(&last.failure)
+            && now.duration_since(last.recorded_at) < KILL_SWITCH_STATUS_LOG_INTERVAL
+    })
+}
+
 impl KillSwitchTrace {
     pub(crate) fn new(action: KillSwitchAction) -> Self {
         let stage = match action {
@@ -389,10 +443,7 @@ impl KillSwitchTrace {
             failure
         });
         if self.action == Stage::KillSwitchStatus {
-            if last_status_failure.as_ref().is_some_and(|last| {
-                failure.as_ref() == Some(&last.failure)
-                    && now.duration_since(last.recorded_at) < KILL_SWITCH_STATUS_LOG_INTERVAL
-            }) {
+            if same_recent_failure(last_status_failure.as_ref(), failure.as_ref(), now) {
                 return None;
             }
             *last_status_failure = failure.clone().map(|failure| KillSwitchStatusFailure {

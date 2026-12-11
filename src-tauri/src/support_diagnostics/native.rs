@@ -293,6 +293,7 @@ fn kill_switch_fact(record: &str) -> Option<Value> {
     let operation = match fields.next()?.strip_prefix("stage=")? {
         "kill_switch_start" => "start",
         "kill_switch_arm" => "arm",
+        "kill_switch_refresh" => "refresh",
         "kill_switch_status" => "status",
         "kill_switch_release" => "release",
         "kill_switch_retain" => "retain",
@@ -303,6 +304,7 @@ fn kill_switch_fact(record: &str) -> Option<Value> {
         stage,
         "kill_switch_start"
             | "kill_switch_arm"
+            | "kill_switch_refresh"
             | "kill_switch_status"
             | "kill_switch_release"
             | "kill_switch_retain"
@@ -815,14 +817,18 @@ mod tests {
             "operation": "start",
             "kill_switch_log": [
                 "nelomai_pair_failure: stage=kill_switch_arm; origin=firewall_rules; cause=linux_legacy_lan_policy; native_status=None",
+                "nelomai_pair_failure: stage=kill_switch_refresh; origin=firewall_rules; cause=linux_nft_command_failed; native_status=Some(23)",
                 "nelomai_pair_failure: stage=kill_switch_status; origin=firewall; cause=private.example; native_status=None"
             ],
             "unrelated": "nelomai_pair_failure: stage=kill_switch_release; origin=firewall; cause=unsupported; native_status=None"
         });
         let facts = unix_kill_switch_facts(&reply.to_string());
-        assert_eq!(facts.len(), 1);
-        assert_eq!(facts[0]["operation"], "arm");
-        assert_eq!(facts[0]["cause"], "linux_legacy_lan_policy");
+        assert_eq!(facts.len(), 2);
+        assert_eq!(facts[0]["operation"], "refresh");
+        assert_eq!(facts[0]["cause"], "linux_nft_command_failed");
+        assert_eq!(facts[0]["native_status"], 23);
+        assert_eq!(facts[1]["operation"], "arm");
+        assert_eq!(facts[1]["cause"], "linux_legacy_lan_policy");
     }
 
     #[test]
