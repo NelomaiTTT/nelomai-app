@@ -431,9 +431,9 @@ def package_android(staged, output, public_key, readelf, apkanalyzer, common_hos
     tasks = [":app:assembleArm64" + variant]
     skipped_rust = ["-x", ":app:rustBuildArm64" + variant]
     if variant == "Release" and stable is not None and stable["manifest"]["runtime_version"] == gates.STABLE_VERSION:
-        # Exercise the real stable tile producer once the verified AAR is on the classpath.
+        # Exercise tile updates and switch cancellation against the verified Stable AAR.
         tasks[:0] = [":app:testArm64DebugUnitTest", "--tests",
-                     "ru.nelomai.client.QuickTileLoggingTest.pinnedStableStateChangesReachTheOpenShadeWithoutAnotherListeningCallback"]
+                     "ru.nelomai.client.QuickTileLoggingTest.pinnedStable*"]
         skipped_rust += ["-x", ":app:rustBuildArm64Debug"]
     subprocess.run([str(gradle), *tasks, "--no-daemon", *(["--offline"] if offline else []), *arguments,
         "-PnelomaiRuntimeInputs=" + str(inputs), *skipped_rust],

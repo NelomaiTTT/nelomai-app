@@ -296,12 +296,13 @@ impl NativeOperationState {
                 record_killswitch_capability(capability, &response, target);
             }
         }
-        // The user confirmed the switch before this signed stable runtime
-        // became active. Its 0.5.0 engine predates desktop Kill Switch.
+        // The user confirmed the switch before this signed Stable runtime
+        // became active. Stable 0.5.2 still uses the 0.5.0 desktop engine,
+        // which predates Kill Switch.
         if capability.get() == Some(&true)
             || (capability.get() == Some(&false)
                 && target.runtime_slot == nelomai_contracts::RuntimeSlot::Stable
-                && target.runtime_version == "0.5.0"
+                && matches!(target.runtime_version.as_str(), "0.5.0" | "0.5.2")
                 && target.runtime_contract_version == 1)
         {
             return Ok(None);
@@ -2564,7 +2565,7 @@ mod lifecycle_tests {
         runtime_version: &str,
     ) -> RuntimeTarget {
         RuntimeTarget {
-            container_version: "0.5.1".into(),
+            container_version: env!("CARGO_PKG_VERSION").into(),
             runtime_version: runtime_version.into(),
             runtime_contract_version: 1,
             runtime_slot,
@@ -2708,37 +2709,52 @@ mod lifecycle_tests {
         assert_eq!(capability.get(), Some(&true));
         assert_eq!(transport.queries.load(Ordering::SeqCst), 2);
 
-        transport.version.service_version = Some("0.5.0".into());
         transport.version.desktop_killswitch_v1 = false;
         std::fs::write(&path, br#"{"enabled":true,"disclosed":true}"#).unwrap();
-        let stable = desktop_target(nelomai_contracts::RuntimeSlot::Stable, "0.5.0");
-        let capability = OnceLock::new();
-        for request in [&ordinary_start, &pair_start] {
-            assert!(operation
-                .start_killswitch_refusal(
-                    request,
-                    KillSwitchAdmission {
-                        enabled: killswitch_preference_enabled(Some(&path)),
-                        capability: &capability,
-                        target: &stable,
-                    },
-                    &transport,
-                )
-                .await
-                .unwrap()
-                .is_none());
+        for version in ["0.5.0", "0.5.2"] {
+            transport.version.service_version = Some(version.into());
+            let stable = desktop_target(nelomai_contracts::RuntimeSlot::Stable, version);
+            let capability = OnceLock::new();
+            let queries_before = transport.queries.load(Ordering::SeqCst);
+            for request in [&ordinary_start, &pair_start] {
+                assert!(
+                    operation
+                        .start_killswitch_refusal(
+                            request,
+                            KillSwitchAdmission {
+                                enabled: killswitch_preference_enabled(Some(&path)),
+                                capability: &capability,
+                                target: &stable,
+                            },
+                            &transport,
+                        )
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "blocked legacy Stable {version}"
+                );
+            }
+            assert_eq!(capability.get(), Some(&false));
+            assert_eq!(transport.queries.load(Ordering::SeqCst), queries_before + 1);
+            assert!(killswitch_preference_enabled(Some(&path)).unwrap());
         }
-        assert_eq!(capability.get(), Some(&false));
-        assert_eq!(transport.queries.load(Ordering::SeqCst), 3);
-        assert!(killswitch_preference_enabled(Some(&path)).unwrap());
 
+        let stable = desktop_target(nelomai_contracts::RuntimeSlot::Stable, "0.5.2");
+        let mut wrong_contract = stable.clone();
+        wrong_contract.runtime_contract_version = 2;
         for (target, version, cached) in [
             (
-                desktop_target(nelomai_contracts::RuntimeSlot::Latest, "0.5.1"),
+                desktop_target(nelomai_contracts::RuntimeSlot::Latest, "0.5.2"),
+                "0.5.2",
+                Some(&false),
+            ),
+            (
+                desktop_target(nelomai_contracts::RuntimeSlot::Stable, "0.5.1"),
                 "0.5.1",
                 Some(&false),
             ),
-            (stable.clone(), "0.4.6", None),
+            (wrong_contract, "0.5.2", Some(&false)),
+            (stable.clone(), "0.5.0", None),
         ] {
             transport.version.service_version = Some(version.into());
             let capability = OnceLock::new();

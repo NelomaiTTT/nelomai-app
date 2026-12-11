@@ -462,7 +462,7 @@ class QuickTileLoggingTest {
     @Test fun pinnedStableStateChangesReachTheOpenShadeWithoutAnotherListeningCallback() {
         assumeTrue("Requires the linked stable runtime AAR",
             java.lang.Boolean.getBoolean("nelomai.test.hasStableRuntimeAar"))
-        val stable = selection.copy(slot = "stable", runtimeVersion = "0.5.0")
+        val stable = selection.copy(slot = "stable", runtimeVersion = "0.5.2", containerVersion = BuildConfig.VERSION_NAME)
         TileSelectionShadow.result = Result.success(stable)
         val controller = Robolectric.buildService(NelomaiQuickTileService::class.java).create()
         try {
@@ -479,7 +479,7 @@ class QuickTileLoggingTest {
     @Test fun pinnedStableTileWaitsForCancelledSwitchToFinishReconciliation() {
         assumeTrue("Requires the linked stable runtime AAR",
             java.lang.Boolean.getBoolean("nelomai.test.hasStableRuntimeAar"))
-        val stable = selection.copy(slot = "stable", runtimeVersion = "0.5.0")
+        val stable = selection.copy(slot = "stable", runtimeVersion = "0.5.2", containerVersion = BuildConfig.VERSION_NAME)
         fun observation(blocked: Boolean = false, startBlocked: Boolean = false) = RuntimeSelectionStore.decode(
             org.json.JSONObject(RuntimeSelectionStore.encode(stable))
                 .put("vpn_authorization", org.json.JSONObject().put("scope", "a".repeat(64))

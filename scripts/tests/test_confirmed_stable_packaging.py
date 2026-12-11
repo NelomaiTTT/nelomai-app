@@ -130,6 +130,52 @@ class ConfirmedStablePackagingTest(ArtifactFixture):
                              f"{platform} stable digest must bind the downloaded 0.5.0 manifest")
             self.assertEqual(doc["slots"][1]["manifest"], json.loads(stable_manifest))
 
+    def test_053_uses_the_signed_052_release_instead_of_its_own_fallback(self):
+        downloader = module("download-confirmed-stable")
+        runtime = RuntimeReleaseSetTest.four_candidates(self, version="0.5.2")
+        root = self.root / "signed-root"
+        digest = module("build-runtime-release-set").build(
+            runtime, root, "0.5.2", SOURCE, self.keyfile, self.public)
+        files = [*runtime.iterdir(), *root.iterdir()]
+        archive = self.root / "signed-runtime.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            for path in files:
+                bundle.write(path, "release/" + path.name)
+            bundle.writestr("confirmed-stable/older-runtime", b"0.5.0")
+        checksum = downloader.gates.file_hash(archive)
+        run = dict(id=48656207656, head_sha=SOURCE, path=".github/workflows/release.yml",
+                   status="completed", conclusion="success", run_attempt=2)
+        artifact = dict(id=16462916554, name="signed-runtime", digest="sha256:" + checksum,
+                        expired=False, workflow_run=dict(id=run["id"], head_sha=SOURCE))
+        api = "repos/NelomaiTTT/nelomai-app/actions/"
+        responses = {api + "runs/48656207656": run, api + "artifacts/16462916554": artifact}
+        real_run = subprocess.run
+
+        def download_zip(command, **kwargs):
+            if command[0] != "gh":
+                return real_run(command, **kwargs)
+            self.assertEqual(command, ["gh", "api", api + "artifacts/16462916554/zip"])
+            kwargs["stdout"].write(archive.read_bytes())
+            return subprocess.CompletedProcess(command, 0)
+
+        output = self.root / "downloaded"
+        with patch.multiple(downloader.gates, VERSION="0.5.3", STABLE_VERSION="0.5.2",
+                            STABLE_SOURCE=SOURCE, STABLE_ROOT_SHA256=digest, github_get=responses.__getitem__), \
+             patch.object(downloader, "STABLE_052_ZIP_SHA256", checksum), \
+             patch.object(downloader.subprocess, "run", side_effect=download_zip):
+            with patch.dict(artifact, id=1), self.assertRaisesRegex(ValueError, "artifact"):
+                downloader.download(output, self.public)
+            self.assertFalse(output.exists())
+            original = archive.read_bytes()
+            archive.write_bytes(original + b"changed")
+            with self.assertRaisesRegex(ValueError, "ZIP digest"):
+                downloader.download(output, self.public)
+            self.assertFalse(output.exists())
+            archive.write_bytes(original)
+            downloader.download(output, self.public)
+            self.assertEqual({p.name: p.read_bytes() for p in output.iterdir()},
+                             {p.name: p.read_bytes() for p in files})
+
     def test_download_authenticates_archived_stable_before_exposing_output(self):
         _, stable, digest = self.inputs()
         downloader = module("download-confirmed-stable")
