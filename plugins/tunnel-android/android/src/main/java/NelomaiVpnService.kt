@@ -833,7 +833,7 @@ class NelomaiVpnService(
 
     private fun confirmLegacyTun(ticket: Long) {
         val owner = legacyTunOwner ?: return
-        if (!tunRetention.accepts(owner, ticket)) throw TunnelOperationException("tunnel_start_cancelled")
+        if (!tunRetention.confirm(owner, ticket)) throw TunnelOperationException("tunnel_start_cancelled")
     }
 
     @Synchronized internal fun onLegacyTransportReady(backend: GoBackend, handshake: Long? = null) {

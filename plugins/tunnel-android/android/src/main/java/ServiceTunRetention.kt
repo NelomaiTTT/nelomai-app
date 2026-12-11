@@ -120,17 +120,23 @@ internal class ServiceTunRetention(
     private fun isCurrentOwner(owner: Any?, expectedEpoch: Long): Boolean =
         expectedEpoch == epoch && accepting && !destroyed && currentOwner === owner
 
-    fun accepts(owner: Any, expectedEpoch: Long): Boolean = synchronized(gate) {
-        isCurrentOwner(owner, expectedEpoch) && closeFailure == null &&
-            (!enabled || current?.fileDescriptor?.valid() == true)
+    fun confirm(owner: Any, expectedEpoch: Long): Boolean = synchronized(gate) {
+        val reason = ownershipRejection(owner, expectedEpoch) ?: descriptorRejection()
+        if (reason != null && enabled) report("arm", "failed", reason)
+        reason == null
     }
 
-    private fun readinessRejection(owner: Any, expectedEpoch: Long): String? = when {
+    private fun ownershipRejection(owner: Any, expectedEpoch: Long): String? = when {
         closeFailure != null -> "descriptor_close_failed"
-        startRejected -> "start_cancelled"
         !isCurrentOwner(owner, expectedEpoch) -> "owner_changed"
         else -> null
     }
+
+    private fun readinessRejection(owner: Any, expectedEpoch: Long): String? =
+        if (startRejected && closeFailure == null) "start_cancelled" else ownershipRejection(owner, expectedEpoch)
+
+    private fun descriptorRejection(): String? =
+        "tun_unavailable".takeIf { enabled && current?.fileDescriptor?.valid() != true }
 
     fun ready(owner: Any, expectedEpoch: Long = ticket()): Boolean {
         val needsCopy = synchronized(gate) {
@@ -148,8 +154,7 @@ internal class ServiceTunRetention(
             catch (_: IOException) { synchronized(gate) { usable = false }; return false }
         }
         return synchronized(gate) {
-            val reason = readinessRejection(owner, expectedEpoch) ?:
-                "tun_unavailable".takeIf { enabled && current?.fileDescriptor?.valid() != true }
+            val reason = readinessRejection(owner, expectedEpoch) ?: descriptorRejection()
             if (reason != null) {
                 if (enabled) report("arm", "failed", reason)
                 return@synchronized false

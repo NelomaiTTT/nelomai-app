@@ -361,11 +361,11 @@ class ServiceTunRetentionTest {
         val ticket = retention.ticket()
         assertTrue(retention.ready(owner, ticket))
         RetentionDescriptor.files.keys.single { it.fileDescriptor.valid() }.close()
+        val failure = KillSwitchDiagnostic("arm", "failed", "unknown", "tun_unavailable")
+        assertFalse(retention.confirm(owner, ticket))
+        assertEquals(failure, events.last())
         assertFalse(retention.ready(owner, ticket))
-        assertEquals(
-            KillSwitchDiagnostic("arm", "failed", "unknown", "tun_unavailable"),
-            events.last(),
-        )
+        assertEquals(failure, events.last())
     }
 
     @Test fun stopDoesNotWaitForEstablishAndRejectsItsLateResult() {
