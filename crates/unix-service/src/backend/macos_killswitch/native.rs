@@ -1,6 +1,6 @@
 use super::{
     conflict, invalid, numbered, safe_foreign_filter, safe_states, valid_proc_name, Link, RefClaim,
-    RefOwnership, ANCHOR,
+    RefOwnership, UnconfirmedPfStates, ANCHOR,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -198,7 +198,10 @@ impl Native {
         // interface-bound state can survive reuse of a utun name in Darwin.
         // Our permits are stateless, so only loopback-bound states are safe.
         if !safe_states(&self.run(&["-ss"], None)?) {
-            return Err(unsupported());
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                UnconfirmedPfStates,
+            ));
         }
         // Validate that native reference ownership can be observed before any
         // anchor mutation. Unknown ABI/kernel readback is a failed admission.

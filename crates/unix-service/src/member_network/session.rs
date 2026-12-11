@@ -1,6 +1,8 @@
 //! Native session composition. The health coordinator, not this route owner,
 //! decides when a member is healthy. No GUI or IPC capability is enabled here.
-use super::diagnostic::{DiagnosticJournal, DiagnosticNetwork, FailureSlot, PairFailure, Stage};
+use super::diagnostic::{
+    context, DiagnosticJournal, DiagnosticNetwork, FailureSlot, PairFailure, Stage,
+};
 use super::members::SessionMembers;
 use super::policy::{LanBypass, PhysicalPolicyProvider};
 use crate::{ParsedConfiguration, ServiceError, ServiceTunnelBackend};
@@ -210,10 +212,10 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         let active = self.active().ok_or_else(guard_unavailable)?;
         self.members
             .check_live(scope, active)
-            .map_err(std::io::Error::other)?;
+            .map_err(|error| context(Stage::NativeIdentity, std::io::Error::other(error)))?;
         self.members
             .prepare_killswitch(scope)
-            .map_err(std::io::Error::other)?;
+            .map_err(|error| context(Stage::ForwardNat, std::io::Error::other(error)))?;
         self.verify_endpoint_paths(&policy)?;
         self.sync_guard(
             &policy.split_bypasses,
@@ -235,7 +237,7 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         let active = self.active();
         let Some(guard) = self.guard.as_mut() else {
             return if arm {
-                Err(guard_unavailable())
+                Err(context(Stage::Firewall, guard_unavailable()))
             } else {
                 Ok(())
             };
@@ -263,7 +265,9 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
             .collect::<Vec<_>>();
         // A selected link can disappear after the route commit. It must still
         // be present in the set verified before and after the guard write.
-        update.verify_active_link(active, links.iter().map(|(slot, _, _)| *slot))?;
+        update
+            .verify_active_link(active, links.iter().map(|(slot, _, _)| *slot))
+            .map_err(|error| context(Stage::NativeIdentity, error))?;
         let verify_peers = || {
             // Retirement removes the stopped standby's existing permission.
             // Cleanup cannot depend on the surviving member's live UAPI.
@@ -274,7 +278,7 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
                         &self.guard_peers,
                         links.iter().map(|(slot, _, _)| *slot),
                     )
-                    .map_err(std::io::Error::other)?;
+                    .map_err(|error| context(Stage::PeerEndpoint, std::io::Error::other(error)))?;
             }
             Ok(())
         };
@@ -288,7 +292,9 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
             bypass.to_vec(),
         )
         .with_lan_bypasses(lan.to_vec());
-        guard.apply(&policy, &links)?;
+        guard
+            .apply(&policy, &links)
+            .map_err(|error| context(Stage::Firewall, error))?;
         verify_peers()
     }
 

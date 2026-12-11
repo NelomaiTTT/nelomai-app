@@ -763,7 +763,9 @@ fn native_guard_rejects_an_existing_foreign_pf_state_without_deleting_it() {
     assert!(native.test_state_visible(tcp_peer.ip()).unwrap());
 
     let policy = PeerPolicy::from_endpoints(vec![transport], Vec::new());
-    assert!(guard.apply(&policy, &[]).is_err());
+    let error = guard.apply(&policy, &[]).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    assert_eq!(error.to_string(), "macos_pf_states_unconfirmed");
     assert_eq!(guard.status().unwrap(), KillSwitchState::Off);
     assert!(native.inspect_anchor().unwrap().is_empty());
     assert!(native.test_state_visible(tcp_peer.ip()).unwrap());

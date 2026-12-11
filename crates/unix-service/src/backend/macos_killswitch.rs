@@ -29,6 +29,10 @@ const MAX_LAN_BYPASSES: usize = 512;
 const MAX_PEERS: usize = 64;
 const JOURNAL: &str = "macos-pf.json";
 
+#[derive(Debug, thiserror::Error)]
+#[error("macos_pf_states_unconfirmed")]
+pub(crate) struct UnconfirmedPfStates;
+
 pub(crate) struct Guard {
     file: ScopedJournal<Record>,
     boot: String,

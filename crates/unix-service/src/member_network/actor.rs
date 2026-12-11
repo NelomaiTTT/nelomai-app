@@ -259,7 +259,11 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
                 .as_mut()
                 .expect("checked active pair")
                 .arm_killswitch()
-                .map_err(|_| ServiceError::Backend("desktop_killswitch_unconfirmed".into()))?;
+                .map_err(|_error| {
+                    #[cfg(target_os = "macos")]
+                    PairFailure::io(Stage::KillSwitchArm, _error).log_to_system();
+                    ServiceError::Backend("desktop_killswitch_unconfirmed".into())
+                })?;
             return Ok(KillSwitchState::Enforced);
         }
         self.single.killswitch(action)
@@ -336,13 +340,7 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
             if stage != Stage::Status {
                 let failure = PairFailure::io(stage, error);
                 #[cfg(target_os = "macos")]
-                if let Ok(message) =
-                    std::ffi::CString::new(format!("nelomai_pair_failure: {failure}"))
-                {
-                    unsafe {
-                        libc::syslog(libc::LOG_ERR, c"%s".as_ptr(), message.as_ptr());
-                    }
-                }
+                failure.log_to_system();
                 self.diagnostic
                     .as_mut()
                     .expect("operation initialized")

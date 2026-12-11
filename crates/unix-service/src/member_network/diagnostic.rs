@@ -36,6 +36,11 @@ pub(crate) enum Stage {
     Metrics,
     Fingerprint,
     Probe,
+    #[cfg(target_os = "macos")]
+    KillSwitchArm,
+    ForwardNat,
+    Firewall,
+    PeerEndpoint,
     RouteRead,
     RouteApply,
     RoutePlan,
@@ -79,6 +84,18 @@ impl PairFailure {
                 stage,
                 origin: stage,
                 cause: "network_route_ownership_unconfirmed",
+                native_status: None,
+                kind: error.kind(),
+            };
+        }
+        #[cfg(target_os = "macos")]
+        if error.get_ref().is_some_and(|error| {
+            error.is::<crate::backend::macos_killswitch::UnconfirmedPfStates>()
+        }) {
+            return Self {
+                stage,
+                origin: stage,
+                cause: "macos_pf_states_unconfirmed",
                 native_status: None,
                 kind: error.kind(),
             };
@@ -149,6 +166,15 @@ impl PairFailure {
     }
     pub(crate) fn into_io(self, stage: Stage) -> io::Error {
         io::Error::new(self.kind, Self { stage, ..self })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn log_to_system(&self) {
+        if let Ok(message) = std::ffi::CString::new(format!("nelomai_pair_failure: {self}")) {
+            unsafe {
+                libc::syslog(libc::LOG_ERR, c"%s".as_ptr(), message.as_ptr());
+            }
+        }
     }
 }
 pub(crate) fn context(stage: Stage, error: io::Error) -> io::Error {
@@ -423,6 +449,24 @@ mod tests {
             context(Stage::Start, error).kind(),
             io::ErrorKind::Unsupported
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn arm_diagnostics_distinguish_pf_states_from_other_unsupported_errors() {
+        let error = io::Error::new(
+            io::ErrorKind::Unsupported,
+            crate::backend::macos_killswitch::UnconfirmedPfStates,
+        );
+        let failure = PairFailure::io(Stage::KillSwitchArm, context(Stage::Firewall, error));
+        assert_eq!(failure.stage, Stage::KillSwitchArm);
+        assert_eq!(failure.origin, Stage::Firewall);
+        assert_eq!(failure.cause, "macos_pf_states_unconfirmed");
+        assert_eq!(failure.kind, io::ErrorKind::Unsupported);
+
+        let error = io::Error::new(io::ErrorKind::Unsupported, "macos_pf_states_unconfirmed");
+        let failure = PairFailure::io(Stage::KillSwitchArm, context(Stage::Firewall, error));
+        assert_eq!(failure.cause, "unsupported");
     }
 
     #[test]
