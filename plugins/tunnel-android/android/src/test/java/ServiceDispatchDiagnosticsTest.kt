@@ -20,14 +20,14 @@ import org.robolectric.shadows.ShadowLog
 @Config(sdk = [34], manifest = Config.NONE)
 class ServiceDispatchDiagnosticsTest {
     @Test fun automaticRecoveryRecordsSafeReasonsOnlyWhileProtectionIsRequestedOrHeld() {
-        val diagnostics = KillSwitchRecoveryDiagnostics()
+        val diagnostics = KillSwitchFailureDiagnostics("recovery")
         assertNull(diagnostics.observe("recovery_record_corrupt", requested = false, state = "off"))
         val first = diagnostics.observe("recovery_record_corrupt", requested = true, state = "off")
         assertEquals(KillSwitchDiagnostic("recovery", "failed", "off", "recovery_record_corrupt"), first)
         assertNull(diagnostics.observe("recovery_record_corrupt", requested = true, state = "off"))
         assertEquals(
             KillSwitchDiagnostic("recovery", "failed", "blocked", "recovery_store_unavailable"),
-            diagnostics.observe("private-error", requested = false, state = "blocked"),
+            diagnostics.observe(killSwitchRecoveryReason("private-error"), requested = false, state = "blocked"),
         )
         assertNull(diagnostics.observe(null, requested = true, state = "off"))
         assertEquals(first, diagnostics.observe("recovery_record_corrupt", requested = true, state = "off"))
@@ -54,6 +54,48 @@ class ServiceDispatchDiagnosticsTest {
             .filter(String::isNotBlank)
             .map { JSONObject(it).getString("reason") }
             .toList()
+        assertEquals(reasons, exported)
+    }
+
+    @Test fun terminalReportKeepsOnlyTheKnownForcedStopCause() {
+        val forced = JSONObject()
+            .put("event", "service.local_stop_forced")
+            .put("code", "local_teardown_timeout")
+            .put("timestamp", "2030-01-02T03:04:05Z")
+            .put("raw_error", "private-configuration")
+        val unrelated = JSONObject(forced.toString()).put("code", "private-reason")
+        val rows = automaticDiagnosticsSafeConnectionIntentLog("$forced\n$unrelated")
+            .lineSequence().filter(String::isNotBlank).map(::JSONObject).toList()
+        assertEquals(1, rows.size)
+        assertEquals("service.local_stop_forced", rows.single().getString("event"))
+        assertEquals("local_teardown_timeout", rows.single().getString("code"))
+        assertEquals("2030-01-02T03:04:05Z", rows.single().getString("timestamp"))
+        assertFalse(rows.single().has("raw_error"))
+    }
+
+    @Test fun localStopSeparatesFailuresAndOnlyRepeatsForANewStopScope() {
+        val stopped = AndroidRecoveryEnvelope.empty(1)
+        val desired = stopped.copy(intent = stopped.intent.copy(desiredActive = true))
+        val readFailure = RecoveryStoreResult.Failure("recovery_record_read_failed")
+        assertNull(localStopFailureReason(true, RecoveryStoreResult.Success(stopped)))
+        assertEquals("recovery_record_read_failed", localStopFailureReason(true, readFailure))
+        assertEquals("local_stop_process_unverified", localStopFailureReason(false, readFailure))
+        assertEquals("local_stop_intent_still_active", localStopFailureReason(true, RecoveryStoreResult.Success(desired)))
+
+        val diagnostics = KillSwitchFailureDiagnostics("release")
+        val reason = localStopFailureReason(true, readFailure)
+        val scope = 7L to 1L
+        assertNull(diagnostics.observe(reason, requested = false, state = "off", stopScope = scope))
+        val expected = KillSwitchDiagnostic("release", "failed", "unknown", "recovery_record_read_failed")
+        assertEquals(expected, diagnostics.observe(reason, requested = false, state = "unknown", stopScope = scope))
+        assertNull(diagnostics.observe(reason, requested = false, state = "unknown", stopScope = scope))
+        assertEquals(expected, diagnostics.observe(reason, requested = false, state = "unknown", stopScope = 8L to 1L))
+
+        val reasons = listOf("recovery_store_uninitialized", "local_stop_process_unverified", "local_stop_intent_still_active")
+        val log = reasons.joinToString("\n") { JSONObject().put("event", "kill_switch.operation").put("stage", "release")
+                .put("outcome", "failed").put("state", "unknown").put("reason", it).toString() }
+        val exported = automaticDiagnosticsSafeConnectionIntentLog(log).lineSequence()
+            .filter(String::isNotBlank).map { JSONObject(it).getString("reason") }.toList()
         assertEquals(reasons, exported)
     }
 

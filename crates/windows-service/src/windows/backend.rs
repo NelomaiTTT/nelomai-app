@@ -9,7 +9,7 @@ use super::routes::{
 };
 use super::service::request_primitive;
 use crate::endpoint_pin::{EndpointCandidate, EndpointPin, EndpointTime};
-use crate::kill_switch_diagnostics::{self as diagnostics, Operation, Outcome, Stage};
+use crate::kill_switch_diagnostics::{self as diagnostics, Cause, Operation, Outcome, Stage};
 use crate::member_metrics::PeerMetrics;
 use crate::{
     tunnel_configuration_value, wireguard_handshake_peer, DefenderStatus, ServiceError,
@@ -364,22 +364,35 @@ impl WindowsServiceBackend {
     }
 
     fn verify_killswitch_peer(&self, require_handshake: bool) -> Result<PeerMetrics, ServiceError> {
+        self.verify_killswitch_peer_with_cause(require_handshake)
+            .map_err(|(error, _)| error)
+    }
+
+    fn verify_killswitch_peer_with_cause(
+        &self,
+        require_handshake: bool,
+    ) -> Result<PeerMetrics, (ServiceError, Cause)> {
         let unconfirmed = || ServiceError::Backend("desktop_killswitch_unconfirmed".into());
-        let (_, expected) = self.killswitch_policy.as_ref().ok_or_else(unconfirmed)?;
+        let (_, expected) = self
+            .killswitch_policy
+            .as_ref()
+            .ok_or_else(|| (unconfirmed(), Cause::PeerPolicyMissing))?;
         let observation = match self.transport {
-            Some(TunnelTransport::WireGuard) => self.wireguard_peer_observation()?,
-            Some(TunnelTransport::AmneziaWg3) => {
-                self.awg_peer_observation().ok_or_else(unconfirmed)?
-            }
-            None => return Err(unconfirmed()),
+            Some(TunnelTransport::WireGuard) => self
+                .wireguard_peer_observation()
+                .map_err(|error| (error, Cause::PeerObservationUnavailable))?,
+            Some(TunnelTransport::AmneziaWg3) => self
+                .awg_peer_observation()
+                .ok_or_else(|| (unconfirmed(), Cause::PeerObservationUnavailable))?,
+            None => return Err((unconfirmed(), Cause::PeerTransportMissing)),
         };
         // The native peer may roam after a handshake. Only the configured
         // socket is permitted by WFP, so a different socket cannot attest it.
         if observation.endpoint() != Some(*expected) {
-            return Err(unconfirmed());
+            return Err((unconfirmed(), Cause::PeerEndpointMismatch));
         }
         if require_handshake && observation.recovery_handshake().is_none() {
-            return Err(killswitch::unavailable());
+            return Err((killswitch::unavailable(), Cause::PeerHandshakeMissing));
         }
         Ok(observation)
     }
@@ -680,27 +693,36 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
             KillSwitchAction::Arm => {
                 let operation = Operation::Arm;
                 let unconfirmed = || ServiceError::Backend("desktop_killswitch_unconfirmed".into());
-                if self.routes.has_pending_live_refresh()
-                    || self.routes.verify_retained_routes().is_err()
-                {
-                    diagnostics::record(operation, Stage::Routes, Outcome::Failed);
-                    return Err(unconfirmed());
+                let route_failure = |stage, cause| {
+                    diagnostics::failure(operation, stage, cause);
+                    unconfirmed()
+                };
+                if self.routes.has_pending_live_refresh() {
+                    return Err(route_failure(Stage::Routes, Cause::RouteRefreshPending));
+                }
+                if let Err(error) = self.routes.verify_retained_routes() {
+                    return Err(route_failure(Stage::Routes, Cause::route(&error)));
                 }
                 if let Some(rollback) = &self.live_split_rollback {
                     // Release can leave WFP-only recovery state in the engine.
-                    if rollback.routes.is_some()
-                        || self.routes.live_owner() != Some(rollback.owner)
-                        || self.verify_live_split_owner(rollback.owner).is_err()
-                        || diagnostics::io(operation, Stage::Cleanup, killswitch::present())
-                            .map_err(killswitch::service_error)?
-                        || (!rollback.retired.is_empty()
-                            && self
-                                .routes
-                                .verify_live_projection(rollback.owner, &rollback.retired)
-                                .is_err())
+                    if rollback.routes.is_some() {
+                        return Err(route_failure(Stage::Cleanup, Cause::RouteRollbackPending));
+                    }
+                    if self.routes.live_owner() != Some(rollback.owner) {
+                        return Err(route_failure(Stage::Cleanup, Cause::RouteOwnerChanged));
+                    }
+                    if let Err(error) = self.verify_live_split_owner(rollback.owner) {
+                        return Err(route_failure(Stage::Cleanup, Cause::route(&error)));
+                    }
+                    if diagnostics::io(operation, Stage::Cleanup, killswitch::present())
+                        .map_err(killswitch::service_error)?
                     {
-                        diagnostics::record(operation, Stage::Cleanup, Outcome::Failed);
-                        return Err(unconfirmed());
+                        return Err(route_failure(Stage::Cleanup, Cause::FirewallCleanupPending));
+                    }
+                    if !rollback.retired.is_empty() {
+                        self.routes
+                            .verify_live_projection(rollback.owner, &rollback.retired)
+                            .map_err(|error| route_failure(Stage::Cleanup, Cause::route(&error)))?;
                     }
                     self.live_split_rollback = None;
                 }
@@ -710,17 +732,17 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
                     diagnostics::record(operation, Stage::TunnelReadiness, Outcome::Failed);
                     return Err(killswitch::unavailable());
                 }
-                diagnostics::service(
-                    operation,
-                    Stage::PeerBefore,
-                    self.verify_killswitch_peer(true),
-                )?;
+                let verify_peer = |backend: &Self, stage| {
+                    backend
+                        .verify_killswitch_peer_with_cause(true)
+                        .map_err(|(error, cause)| {
+                            diagnostics::failure(operation, stage, cause);
+                            error
+                        })
+                };
+                verify_peer(self, Stage::PeerBefore)?;
                 self.update_killswitch(true, true, None)?;
-                let observation = diagnostics::service(
-                    operation,
-                    Stage::PeerAfter,
-                    self.verify_killswitch_peer(true),
-                )?;
+                let observation = verify_peer(self, Stage::PeerAfter)?;
                 // Manager Release can remove WFP without reaching this
                 // backend. A cached sample alone cannot authorize a new Arm.
                 if self.confirm_endpoint_pin(Some(&observation)).is_some() {

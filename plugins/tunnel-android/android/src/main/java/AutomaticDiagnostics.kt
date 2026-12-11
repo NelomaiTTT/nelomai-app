@@ -430,6 +430,15 @@ internal fun automaticDiagnosticsSafeConnectionIntentLog(value: String): String 
         if (source.optString("event") == KillSwitchDiagnostic.EVENT) {
             return@mapNotNull KillSwitchDiagnostic.sanitized(source)?.toString()
         }
+        if (source.optString("event") == "service.local_stop_forced") {
+            if (source.optString("code") != "local_teardown_timeout") return@mapNotNull null
+            return@mapNotNull JSONObject().apply {
+                put("event", "service.local_stop_forced")
+                put("code", "local_teardown_timeout")
+                runCatching { Instant.parse(source.optString("timestamp")).toString() }
+                    .getOrNull()?.let { put("timestamp", it) }
+            }.toString()
+        }
         val event = source.optString("event").takeIf(allowedEvents::contains)
             ?: return@mapNotNull null
         JSONObject().apply {

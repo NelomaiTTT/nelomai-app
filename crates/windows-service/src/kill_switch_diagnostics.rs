@@ -48,11 +48,53 @@ pub(crate) enum Outcome {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Cause {
+    PeerPolicyMissing,
+    PeerTransportMissing,
+    PeerObservationUnavailable,
+    PeerEndpointMismatch,
+    PeerHandshakeMissing,
+    RouteRefreshPending,
+    RouteConflict,
+    RouteTableUnavailable,
+    RouteStateInvalid,
+    RouteStateReadFailed,
+    RouteStateWriteFailed,
+    EndpointRouteUnavailable,
+    EndpointRouteLost,
+    LiveSplitUnconfirmed,
+    RouteVerificationFailed,
+    RouteRollbackPending,
+    RouteOwnerChanged,
+    FirewallCleanupPending,
+}
+
+#[cfg(any(windows, test))]
+impl Cause {
+    pub(crate) fn route(error: &crate::ServiceError) -> Self {
+        match error.code() {
+            "route_conflict" => Self::RouteConflict,
+            "route_table_unavailable" => Self::RouteTableUnavailable,
+            "route_state_invalid" => Self::RouteStateInvalid,
+            "route_state_read_failed" => Self::RouteStateReadFailed,
+            "route_state_write_failed" => Self::RouteStateWriteFailed,
+            "endpoint_route_unavailable" => Self::EndpointRouteUnavailable,
+            "endpoint_route_lost" => Self::EndpointRouteLost,
+            "desktop_live_split_unconfirmed" => Self::LiveSplitUnconfirmed,
+            _ => Self::RouteVerificationFailed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     operation: Operation,
     stage: Stage,
     result: Outcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cause: Option<Cause>,
     #[serde(skip_serializing_if = "Option::is_none")]
     native_status: Option<u32>,
 }
@@ -121,7 +163,7 @@ fn merge_events<'a>(log: &str, events: impl Iterator<Item = &'a Event>) -> Strin
 }
 
 #[cfg(windows)]
-pub(crate) use native::{io, merge_pending, record, record_io, service};
+pub(crate) use native::{failure, io, merge_pending, record, record_io, service};
 
 #[cfg(windows)]
 mod native {
@@ -148,6 +190,17 @@ mod native {
             operation,
             stage,
             result,
+            cause: None,
+            native_status: None,
+        });
+    }
+
+    pub(crate) fn failure(operation: Operation, stage: Stage, cause: Cause) {
+        emit(Record {
+            operation,
+            stage,
+            result: Outcome::Failed,
+            cause: Some(cause),
             native_status: None,
         });
     }
@@ -163,6 +216,7 @@ mod native {
             operation,
             stage,
             result: Outcome::Failed,
+            cause: None,
             native_status,
         });
     }
@@ -249,6 +303,39 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_distinguish_peer_and_route_failure_causes_at_the_same_stage() {
+        let payload = concat!(
+            "1 killswitch: {\"operation\":\"arm\",\"stage\":\"peer_before\",\"result\":\"failed\",\"cause\":\"peer_handshake_missing\"}\n",
+            "2 killswitch: {\"operation\":\"arm\",\"stage\":\"peer_before\",\"result\":\"failed\",\"cause\":\"peer_endpoint_mismatch\"}\n",
+            "3 killswitch: {\"operation\":\"arm\",\"stage\":\"routes\",\"result\":\"failed\",\"cause\":\"route_table_unavailable\"}\n",
+            "4 killswitch: {\"operation\":\"arm\",\"stage\":\"routes\",\"result\":\"failed\",\"cause\":\"route_conflict\"}\n",
+            "5 killswitch: {\"operation\":\"arm\",\"stage\":\"routes\",\"result\":\"failed\",\"cause\":\"private-path\"}\n",
+        );
+        let projected = project(payload);
+        assert_eq!(projected.len(), 4);
+        for (event, expected) in projected.iter().zip([
+            "route_conflict",
+            "route_table_unavailable",
+            "peer_endpoint_mismatch",
+            "peer_handshake_missing",
+        ]) {
+            assert_eq!(serde_json::to_value(event).unwrap()["cause"], expected);
+        }
+        assert_eq!(project(&projected_log(payload)), projected);
+    }
+
+    #[test]
+    fn route_verification_projects_only_known_causes() {
+        let cause = |code: &str| Cause::route(&crate::ServiceError::Backend(code.into()));
+        assert_eq!(cause("route_conflict"), Cause::RouteConflict);
+        assert_eq!(
+            cause("route_table_unavailable"),
+            Cause::RouteTableUnavailable
+        );
+        assert_eq!(cause("private-path"), Cause::RouteVerificationFailed);
+    }
 
     #[test]
     fn projection_orders_events_by_occurrence_not_write_order() {

@@ -892,6 +892,7 @@ class NelomaiVpnService(
             (localTransportClosed() && tunRetention.stopped())) return
         if (!::recoveryStore.isInitialized) {
             killSwitchError = "tunnel_stop_unconfirmed"
+            recordLocalStopFailure(ticket, startRevision, "recovery_store_uninitialized")
             scheduleLocalStopFallback(ticket, startRevision, retry = true)
             return
         }
@@ -903,6 +904,7 @@ class NelomaiVpnService(
             }
         }.getOrDefault(false)
         var retry = false
+        var failure: String? = null
         // Legacy Stop admission takes the journal before the TUN. Keep the
         // same order and the exact owner through the process boundary.
         recoveryStore.readObserved { result ->
@@ -911,11 +913,11 @@ class NelomaiVpnService(
                     if (serviceDestroyed || serviceGeneration != VPN_PROCESS_SERVICE_GENERATION.get() ||
                         startRevision != RuntimeProcessSelection.vpnStartRevision ||
                         (localTransportClosed() && tunRetention.stopped())) return@synchronized
-                    val envelope = (result as? RecoveryStoreResult.Success)?.value
-                    if (!ownVpn || envelope == null || envelope.intent.desiredActive ||
-                        envelope.redundantTransaction?.desiredActive == true) {
+                    val reason = localStopFailureReason(ownVpn, result)
+                    if (reason != null) {
                         killSwitchError = "tunnel_stop_unconfirmed"
-                        retry = !ownVpn || envelope == null
+                        failure = reason
+                        retry = !ownVpn || result is RecoveryStoreResult.Failure
                         return@synchronized
                     }
                     // Preserve durable cleanup and any queued tile Start.
@@ -924,6 +926,7 @@ class NelomaiVpnService(
                 }
             }
         }
+        failure?.let { recordLocalStopFailure(ticket, startRevision, it) }
         if (retry) scheduleLocalStopFallback(ticket, startRevision, retry = true)
     }
 
@@ -953,11 +956,26 @@ class NelomaiVpnService(
         }
     }
 
-    private val killSwitchRecoveryDiagnostics = KillSwitchRecoveryDiagnostics()
+    private val killSwitchRecoveryDiagnostics = KillSwitchFailureDiagnostics("recovery")
+    private val killSwitchReleaseDiagnostics = KillSwitchFailureDiagnostics("release")
 
     private fun recordAutomaticKillSwitchRecovery(code: String?) {
         runCatching {
-            killSwitchRecoveryDiagnostics.observe(code, killSwitchPreference.enabled, tunRetention.state())?.record()
+            killSwitchRecoveryDiagnostics.observe(
+                code?.let(::killSwitchRecoveryReason), killSwitchPreference.enabled, tunRetention.state(),
+            )?.record()
+        }
+    }
+
+    private fun recordLocalStopFailure(ticket: Long, startRevision: Long, reason: String) {
+        val scope = ticket to startRevision
+        if (localStopFallbackScope != scope || serviceDestroyed ||
+            serviceGeneration != VPN_PROCESS_SERVICE_GENERATION.get() ||
+            startRevision != RuntimeProcessSelection.vpnStartRevision || !tunRetention.stopRequested(ticket)) return
+        runCatching {
+            killSwitchReleaseDiagnostics.observe(reason, tunRetention.enabled(), tunRetention.state(), scope)?.let { event ->
+                restoreHandler.post { runCatching { event.record() } }
+            }
         }
     }
 

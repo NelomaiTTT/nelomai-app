@@ -42,6 +42,8 @@ internal data class KillSwitchDiagnostic(
             "connection_intent_not_active", "recovery_template_missing",
             "connection_intent_invalid", "redundant_recovery_invalid",
             "android_stop_history_unavailable", "connection_intent_generation_conflict",
+            "recovery_store_uninitialized", "local_stop_process_unverified",
+            "local_stop_intent_still_active",
         )
 
         fun sanitized(source: JSONObject): JSONObject? {
@@ -70,17 +72,34 @@ internal fun killSwitchRecoveryReason(code: String): String = when (code) {
     else -> "recovery_store_unavailable"
 }
 
-internal class KillSwitchRecoveryDiagnostics {
-    private var lastReason: String? = null
+internal fun localStopFailureReason(
+    ownVpn: Boolean,
+    result: RecoveryStoreResult<AndroidRecoveryEnvelope>,
+): String? = when {
+    !ownVpn -> "local_stop_process_unverified"
+    result is RecoveryStoreResult.Failure -> killSwitchRecoveryReason(result.code)
+    result is RecoveryStoreResult.Success && (result.value.intent.desiredActive ||
+        result.value.redundantTransaction?.desiredActive == true) -> "local_stop_intent_still_active"
+    else -> null
+}
 
-    @Synchronized fun observe(code: String?, requested: Boolean, state: String): KillSwitchDiagnostic? {
-        if (code == null || (!requested && state != "armed" && state != "blocked")) {
-            lastReason = null
+internal class KillSwitchFailureDiagnostics(private val stage: String) {
+    private var lastObservation: Pair<Pair<Long, Long>?, String>? = null
+
+    @Synchronized fun observe(
+        reason: String?,
+        requested: Boolean,
+        state: String,
+        stopScope: Pair<Long, Long>? = null,
+    ): KillSwitchDiagnostic? {
+        val held = state == "armed" || state == "blocked" || (stage == "release" && state == "unknown")
+        if (reason == null || (!requested && !held)) {
+            lastObservation = null
             return null
         }
-        val reason = killSwitchRecoveryReason(code)
-        if (reason == lastReason) return null
-        lastReason = reason
-        return KillSwitchDiagnostic("recovery", "failed", state, reason)
+        val observation = stopScope to reason
+        if (observation == lastObservation) return null
+        lastObservation = observation
+        return KillSwitchDiagnostic(stage, "failed", state, reason)
     }
 }
