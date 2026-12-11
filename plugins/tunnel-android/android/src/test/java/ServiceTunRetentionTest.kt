@@ -354,6 +354,20 @@ class ServiceTunRetentionTest {
         )
     }
 
+    @Test fun lostRetainedDescriptorDoesNotClaimItsOwnerChanged() {
+        val events = mutableListOf<KillSwitchDiagnostic>()
+        retention = ServiceTunRetention(true, diagnostic = { events.add(it) })
+        establish().close()
+        val ticket = retention.ticket()
+        assertTrue(retention.ready(owner, ticket))
+        RetentionDescriptor.files.keys.single { it.fileDescriptor.valid() }.close()
+        assertFalse(retention.ready(owner, ticket))
+        assertEquals(
+            KillSwitchDiagnostic("arm", "failed", "unknown", "tun_unavailable"),
+            events.last(),
+        )
+    }
+
     @Test fun stopDoesNotWaitForEstablishAndRejectsItsLateResult() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)

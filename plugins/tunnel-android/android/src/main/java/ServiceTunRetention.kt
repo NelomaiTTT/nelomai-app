@@ -117,17 +117,25 @@ internal class ServiceTunRetention(
         }
     }
 
+    private fun isCurrentOwner(owner: Any?, expectedEpoch: Long): Boolean =
+        expectedEpoch == epoch && accepting && !destroyed && currentOwner === owner
+
     fun accepts(owner: Any, expectedEpoch: Long): Boolean = synchronized(gate) {
-        if (expectedEpoch != epoch || !accepting || destroyed || closeFailure != null) return@synchronized false
-        if (!enabled) return@synchronized currentOwner === owner
-        currentOwner === owner && current?.fileDescriptor?.valid() == true
+        isCurrentOwner(owner, expectedEpoch) && closeFailure == null &&
+            (!enabled || current?.fileDescriptor?.valid() == true)
+    }
+
+    private fun readinessRejection(owner: Any, expectedEpoch: Long): String? = when {
+        closeFailure != null -> "descriptor_close_failed"
+        startRejected -> "start_cancelled"
+        !isCurrentOwner(owner, expectedEpoch) -> "owner_changed"
+        else -> null
     }
 
     fun ready(owner: Any, expectedEpoch: Long = ticket()): Boolean {
         val needsCopy = synchronized(gate) {
-            if (startRejected || expectedEpoch != epoch || !accepting || destroyed ||
-                closeFailure != null || currentOwner !== owner) {
-                if (enabled) report("arm", "failed", if (closeFailure == null) "owner_changed" else "descriptor_close_failed")
+            readinessRejection(owner, expectedEpoch)?.let { reason ->
+                if (enabled) report("arm", "failed", reason)
                 return false
             }
             usable = true
@@ -140,8 +148,10 @@ internal class ServiceTunRetention(
             catch (_: IOException) { synchronized(gate) { usable = false }; return false }
         }
         return synchronized(gate) {
-            if (startRejected || !accepts(owner, expectedEpoch)) {
-                if (enabled) report("arm", "failed", if (closeFailure == null) "owner_changed" else "descriptor_close_failed")
+            val reason = readinessRejection(owner, expectedEpoch) ?:
+                "tun_unavailable".takeIf { enabled && current?.fileDescriptor?.valid() != true }
+            if (reason != null) {
+                if (enabled) report("arm", "failed", reason)
                 return@synchronized false
             }
             usable = true
@@ -224,10 +234,15 @@ internal class ServiceTunRetention(
         }
         synchronized(gate) {
             owned.add(copy)
-            if (epoch != expected.first || currentOwner !== expected.second ||
-                !accepting || destroyed || !usable || !enabled) {
+            val rejected = when {
+                !isCurrentOwner(expected.second, expected.first) -> "owner_changed"
+                !enabled -> "preference_disabled"
+                !usable -> "path_unavailable"
+                else -> null
+            }
+            if (rejected != null) {
                 release(listOf(copy))
-                report("arm", "failed", "owner_changed")
+                report("arm", "failed", rejected)
                 throw IOException("TUN enable cancelled")
             }
             current = copy
