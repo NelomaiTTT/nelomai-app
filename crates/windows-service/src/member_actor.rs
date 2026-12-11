@@ -541,6 +541,8 @@ mod tests {
             1
         }
     }
+    const SINGLE_KILL_SWITCH_LINE: &str = r#"100 killswitch: {"operation":"arm","stage":"wfp_begin","result":"failed","native_status":2150760466}"#;
+
     struct Single(Shared);
     impl ServiceTunnelBackend for Single {
         fn start(
@@ -584,7 +586,9 @@ mod tests {
         }
         fn diagnostics(&mut self) -> Result<String, ServiceError> {
             self.0.borrow_mut().events.push("single diagnostics".into());
-            Ok("single diagnostics".into())
+            Ok(format!(
+                "[nelomai.service]\nprivate service line\n{SINGLE_KILL_SWITCH_LINE}\n[amneziawg.ringlogger]\nprivate engine line\n"
+            ))
         }
         fn defender_status(&mut self) -> Result<DefenderStatus, ServiceError> {
             self.0.borrow_mut().events.push("defender".into());
@@ -1114,13 +1118,24 @@ mod tests {
         );
     }
     #[test]
-    fn singleton_operations_are_fenced_but_readonly_defender_delegates() {
+    fn singleton_operations_are_fenced_but_readonly_diagnostics_delegate() {
         let (mut a, w) = setup();
         a.redundant(start(scope())).unwrap();
         w.borrow_mut().events.clear();
         assert!(single_start(&mut a).is_err());
         assert!(a.stop().is_err());
         assert!(a.rebind_udp().is_err());
+        assert!(w.borrow().events.is_empty());
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                a.diagnostics().unwrap(),
+                format!("{SINGLE_KILL_SWITCH_LINE}\n")
+            );
+            assert_eq!(w.borrow().events, ["single diagnostics"]);
+            w.borrow_mut().events.clear();
+        }
+        #[cfg(not(windows))]
         assert!(a.diagnostics().is_err());
         assert_eq!(a.metrics(true).unwrap().received_bytes, 100);
         assert_eq!(a.physical_network_fingerprint().unwrap(), "ab".repeat(32));
