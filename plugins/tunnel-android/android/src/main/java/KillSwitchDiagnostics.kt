@@ -34,6 +34,7 @@ internal data class KillSwitchDiagnostic(
         private val reasons = setOf(
             "confirmation_required", "preference_write_failed", "enforcement_failed",
             "tun_establish_failed", "tun_permission_denied", "tun_unavailable", "owner_changed", "descriptor_duplicate_failed",
+            "owner_proof_unavailable",
             "descriptor_close_failed", "local_stop_unconfirmed", "transport_closed", "path_unavailable",
             "protection_lost", "vpn_permission_revoked",
             "service_dispatch_unavailable", "service_timeout",

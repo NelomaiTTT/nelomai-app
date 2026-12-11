@@ -2,6 +2,7 @@ package ru.nelomai.tunnel
 
 import android.os.ParcelFileDescriptor
 import java.io.IOException
+import ru.nelomai.runtime.v1.RuntimeVpnEstablishDeferred
 
 /** Descriptor ownership only. Intent, recovery and readiness stay with their existing owners. */
 internal class ServiceTunRetention(
@@ -68,8 +69,11 @@ internal class ServiceTunRetention(
         } catch (failure: Throwable) {
             synchronized(gate) {
                 if (epoch == expected && enabled) {
-                    val reason = if (failure is SecurityException) "tun_permission_denied" else "tun_establish_failed"
-                    report("establish", "failed", reason)
+                    when (failure) {
+                        is RuntimeVpnEstablishDeferred -> report("establish", "deferred", "owner_proof_unavailable")
+                        is SecurityException -> report("establish", "failed", "tun_permission_denied")
+                        else -> report("establish", "failed", "tun_establish_failed")
+                    }
                 }
             }
             throw failure

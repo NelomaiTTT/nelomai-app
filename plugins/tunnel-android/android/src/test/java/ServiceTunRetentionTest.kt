@@ -19,6 +19,7 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.annotation.RealObject
 import org.robolectric.shadows.ShadowParcelFileDescriptor
+import ru.nelomai.runtime.v1.RuntimeVpnEstablishDeferred
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], manifest = Config.NONE, shadows = [RetentionDescriptor::class])
@@ -335,6 +336,20 @@ class ServiceTunRetentionTest {
         assertSame(denied, failure)
         assertEquals(
             KillSwitchDiagnostic("establish", "failed", "off", "tun_permission_denied"),
+            events.single(),
+        )
+    }
+
+    @Test fun brokerDeferralDoesNotClaimAndroidEstablishFailed() {
+        val events = mutableListOf<KillSwitchDiagnostic>()
+        retention = ServiceTunRetention(true, diagnostic = { events.add(it) })
+        val deferred = RuntimeVpnEstablishDeferred()
+        val failure = assertThrows(RuntimeVpnEstablishDeferred::class.java) {
+            retention.establish(owner) { throw deferred }
+        }
+        assertSame(deferred, failure)
+        assertEquals(
+            KillSwitchDiagnostic("establish", "deferred", "off", "owner_proof_unavailable"),
             events.single(),
         )
     }
