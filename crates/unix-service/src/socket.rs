@@ -655,24 +655,46 @@ fn serve_dispatcher_stream(
                     &mut |_, _| Err(d::blocked()),
                 );
                 if lifecycle.ok && !lifecycle.running {
+                    use crate::member_network::diagnostic::{KillSwitchTrace, PairFailure, Stage};
+                    let mut trace = match &request {
+                        Request::KillSwitch { action, .. } => Some(KillSwitchTrace::new(*action)),
+                        _ => None,
+                    };
                     let operation = (|| -> Result<_, ServiceError> {
-                        let _engine = d::MutationGuard::at(
+                        let engine = d::MutationGuard::at(
                             &dispatcher.installation.root.join("engine-owner.lock"),
-                        )
+                        );
+                        let _engine = match &mut trace {
+                            Some(trace) => trace.io(Stage::SessionJournal, engine),
+                            None => engine,
+                        }
                         .map_err(transport_error)?;
-                        let boot = crate::backend::platform_boot_identity()?;
-                        let mut guard = crate::backend::platform_killswitch::Guard::open(
+                        let boot = crate::backend::platform_boot_identity();
+                        let boot = match &mut trace {
+                            Some(trace) => trace.service(Stage::NativeIdentity, boot),
+                            None => boot,
+                        }?;
+                        let guard = crate::backend::platform_killswitch::Guard::open(
                             _runtime_directory,
                             &boot,
                             identity.uid,
-                        )
+                        );
+                        let mut guard = match &mut trace {
+                            Some(trace) => trace.io(Stage::NetworkJournal, guard),
+                            None => guard,
+                        }
                         .map_err(transport_error)?;
                         match request {
                             Request::KillSwitch {
                                 action: KillSwitchAction::Release,
                                 ..
                             } => {
-                                guard.release().map_err(transport_error)?;
+                                let result = guard.release();
+                                match &mut trace {
+                                    Some(trace) => trace.io(Stage::Firewall, result),
+                                    None => result,
+                                }
+                                .map_err(transport_error)?;
                                 Ok(KillSwitchState::Off)
                             }
                             Request::KillSwitch {
@@ -684,7 +706,12 @@ fn serve_dispatcher_stream(
                                     crate::backend::platform_killswitch::status_error;
                                 #[cfg(target_os = "macos")]
                                 let status_error = transport_error;
-                                guard.status().map_err(status_error)
+                                let result = guard.status();
+                                match &mut trace {
+                                    Some(trace) => trace.io(Stage::Firewall, result),
+                                    None => result,
+                                }
+                                .map_err(status_error)
                             }
                             Request::UpdateBlockedSplit { options, .. } => {
                                 options
@@ -697,6 +724,21 @@ fn serve_dispatcher_stream(
                             _ => Err(ServiceError::InvalidRequest),
                         }
                     })();
+                    if let Some(trace) = trace {
+                        static LAST_COLD_KILLSWITCH_STATUS_FAILURE: Mutex<Option<PairFailure>> =
+                            Mutex::new(None);
+                        let failure = LAST_COLD_KILLSWITCH_STATUS_FAILURE
+                            .lock()
+                            .ok()
+                            .and_then(|mut last| trace.failure_to_report(&operation, &mut last));
+                        if let Some(failure) = failure {
+                            let line = failure.log_line();
+                            PairFailure::emit_line(&line);
+                            #[cfg(target_os = "linux")]
+                            crate::backend::DiagnosticJournal::persistent(_runtime_directory)
+                                .record("kill_switch_failure", &line);
+                        }
+                    }
                     let mut response = match operation {
                         Ok(state) => {
                             let mut response = Response::success(None);

@@ -7,6 +7,7 @@ use super::{
     member_worker_guard::Guard,
 };
 use crate::{
+    kill_switch_diagnostics::{self as diagnostics, Operation, Outcome, Stage},
     member_dns,
     member_owner::{InterfaceProof, ProcessProof},
     member_pair::{DnsRecord, MemberParameters},
@@ -2064,14 +2065,20 @@ impl Control {
         additional: Option<&MemberParameters>,
         arm: bool,
     ) -> io::Result<()> {
+        let operation = if arm {
+            Operation::Arm
+        } else {
+            Operation::Publish
+        };
         let Some(images) = &self.killswitch else {
             return if arm {
+                diagnostics::record(operation, Stage::Policy, Outcome::Failed);
                 Err(io::ErrorKind::Unsupported.into())
             } else {
                 Ok(())
             };
         };
-        if !arm && !killswitch::present()? {
+        if !arm && !diagnostics::io(operation, Stage::WfpReadback, killswitch::present())? {
             return Ok(());
         }
         let mut peers = self
@@ -2083,13 +2090,24 @@ impl Control {
             .collect::<Vec<_>>();
         peers.sort_unstable();
         peers.dedup();
-        let bypasses = bypasses()?;
+        let bypasses = diagnostics::io(operation, Stage::LanRoutes, bypasses())?;
+        let peer_stage = Cell::new(Stage::PeerBefore);
         publish_worker_killswitch(
             include_link,
-            || self.verify_killswitch_peer_endpoints(),
+            || {
+                diagnostics::io(
+                    operation,
+                    peer_stage.replace(Stage::PeerAfter),
+                    self.verify_killswitch_peer_endpoints(),
+                )
+            },
             || {
                 let link = if include_link {
-                    let proof = self.original.interface.get().ok_or_else(failed)?;
+                    let proof = diagnostics::io(
+                        operation,
+                        Stage::WorkerIdentity,
+                        self.original.interface.get().ok_or_else(failed),
+                    )?;
                     Some(Link {
                         luid: proof.luid,
                         index: proof.index,
@@ -2102,7 +2120,11 @@ impl Control {
                     link,
                     &bypasses,
                     &peers,
-                    Some(checked(self.original.source.path())?),
+                    Some(diagnostics::io(
+                        operation,
+                        Stage::WorkerIdentity,
+                        checked(self.original.source.path()),
+                    )?),
                     arm,
                     None,
                 )
@@ -2907,10 +2929,12 @@ fn uapi(configuration: &str, mtu: u32) -> io::Result<Zeroizing<String>> {
 
 impl PairControl for Control {
     fn arm_killswitch(&mut self, scope: &SessionScope) -> io::Result<()> {
+        let operation = Operation::Arm;
         if scope != &self.scope || !self.ready || self.fenced || self.stopped {
+            diagnostics::record(operation, Stage::PairReadiness, Outcome::Failed);
             return Err(failed());
         }
-        self.check_integrity()?;
+        diagnostics::io(operation, Stage::WorkerIdentity, self.check_integrity())?;
         self.update_killswitch(true, || self.current_bypasses(), None, true)
     }
 

@@ -14,12 +14,50 @@ pub(super) struct NativeSnapshot {
     pub(super) log: Value,
 }
 
-pub(super) async fn snapshot() -> NativeSnapshot {
-    let log = platform_snapshot().await;
+pub(super) async fn snapshot(
+    tunnel: Option<&crate::platform::PlatformTunnelController>,
+) -> NativeSnapshot {
+    let (mut log, kill_switch) = tokio::join!(platform_snapshot(), runtime_kill_switch(tunnel));
+    log["kill_switch"] = kill_switch;
     NativeSnapshot {
         service_available: log["service"]["result"] == "included",
         log,
     }
+}
+
+async fn runtime_kill_switch(tunnel: Option<&crate::platform::PlatformTunnelController>) -> Value {
+    let Some(tunnel) = tunnel else {
+        return unavailable("runtime_unavailable");
+    };
+    let log = match tokio::time::timeout(PROBE_TIMEOUT, tunnel.diagnostics()).await {
+        Ok(Ok(log)) => log,
+        Ok(Err(_)) => return unavailable("runtime_diagnostics_unavailable"),
+        Err(_) => return unavailable("timeout"),
+    };
+    #[cfg(windows)]
+    let events = nelomai_windows_service::kill_switch_diagnostics::project(&log);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let events = unix_kill_switch_facts(&log);
+    included(json!(events))
+}
+
+#[cfg(any(not(windows), test))]
+fn unix_kill_switch_facts(log: &str) -> Vec<Value> {
+    if let Ok(report) = serde_json::from_str::<Value>(log) {
+        return report["kill_switch_log"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rev()
+            .filter_map(|entry| kill_switch_fact(entry.as_str()?))
+            .take(48)
+            .collect();
+    }
+    log.lines()
+        .rev()
+        .filter_map(kill_switch_fact)
+        .take(48)
+        .collect()
 }
 
 fn unavailable(reason: &str) -> Value {
@@ -86,6 +124,13 @@ fn log_facts(bytes: &[u8]) -> Value {
             continue;
         };
         let line = line.trim();
+        if let Some(event) = kill_switch_fact(line) {
+            events.push(event);
+            if events.len() == 48 {
+                return json!({"result": "truncated", "value": events});
+            }
+            continue;
+        }
         let mut reason = None;
         for prefix in [
             "private dispatcher broker rejected: ",
@@ -142,6 +187,130 @@ fn log_facts(bytes: &[u8]) -> Value {
         }
     }
     included(json!(events))
+}
+
+#[cfg(any(not(windows), test))]
+fn kill_switch_fact(line: &str) -> Option<Value> {
+    let (_, record) = line.rsplit_once("nelomai_pair_failure: ")?;
+    let mut fields = record.split("; ");
+    let operation = match fields.next()?.strip_prefix("stage=")? {
+        "kill_switch_arm" => "arm",
+        "kill_switch_status" => "status",
+        "kill_switch_release" => "release",
+        "kill_switch_retain" => "retain",
+        _ => return None,
+    };
+    let stage = fields.next()?.strip_prefix("origin=")?;
+    if !matches!(
+        stage,
+        "kill_switch_arm"
+            | "kill_switch_status"
+            | "kill_switch_release"
+            | "kill_switch_retain"
+            | "policy"
+            | "native_identity"
+            | "native_stop"
+            | "forward_nat"
+            | "peer_endpoint"
+            | "route_read"
+            | "route_apply"
+            | "network_journal"
+            | "session_journal"
+            | "firewall"
+            | "firewall_rules"
+            | "firewall_state"
+            | "firewall_ownership"
+    ) {
+        return None;
+    }
+    let cause = fields.next()?.strip_prefix("cause=")?;
+    if !matches!(
+        cause,
+        "macos_pf_states_unconfirmed"
+            | "linux_legacy_oif_policy"
+            | "linux_legacy_lan_policy"
+            | "network_route_ownership_unconfirmed"
+            | "permission_denied"
+            | "not_found"
+            | "invalid_data"
+            | "invalid_input"
+            | "timed_out"
+            | "would_block"
+            | "already_exists"
+            | "unsupported"
+            | "broken_pipe"
+            | "interrupted"
+            | "write_zero"
+            | "io_failure"
+            | "invalid_request"
+            | "invalid_configuration"
+            | "unauthorized"
+            | "native_timeout"
+            | "native_launch_failed"
+            | "native_untrusted"
+            | "fenced"
+            | "identity_conflict"
+            | "native_incomplete"
+            | "route_conflict"
+            | "not_running"
+            | "desktop_killswitch_unavailable"
+            | "desktop_killswitch_unconfirmed"
+            | "member_endpoint_unconfirmed"
+            | "backend_failure"
+            | "service_failure"
+    ) {
+        return None;
+    }
+    let status = fields.next()?.strip_prefix("native_status=")?;
+    let native_status = if status == "None" {
+        None
+    } else {
+        Some(
+            status
+                .strip_prefix("Some(")?
+                .strip_suffix(')')?
+                .parse::<i32>()
+                .ok()?,
+        )
+    };
+    let timestamp = match fields.next() {
+        Some(field) => Some(field.strip_prefix("timestamp_unix=")?.parse::<u64>().ok()?),
+        None => None,
+    };
+    if fields.next().is_some() {
+        return None;
+    }
+    Some(json!({
+        "reason": "kill_switch_native_failure",
+        "operation": operation,
+        "stage": stage,
+        "cause": cause,
+        "native_status": native_status,
+        "timestamp_unix": timestamp,
+    }))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn macos_kill_switch_log() -> Option<String> {
+    let output = run(
+        "/usr/bin/log",
+        &[
+            "show",
+            "--last",
+            "5m",
+            "--style",
+            "compact",
+            "--predicate",
+            "process == \"nelomai-unix-service\" AND eventMessage CONTAINS \"nelomai_pair_failure: stage=kill_switch_\"",
+        ],
+    )
+    .await
+    .ok()?;
+    let facts = log_facts(&output);
+    if facts["value"].as_array()?.is_empty() {
+        return None;
+    }
+    Some(format!("[nelomai.kill_switch]\n{facts}"))
 }
 
 #[cfg(target_os = "macos")]
@@ -223,7 +392,7 @@ async fn platform_snapshot() -> Value {
             "/usr/bin/log",
             &[
                 "show", "--last", "5m", "--style", "compact", "--predicate",
-                "process == \"nelomai-unix-service\" AND (messageType == error OR messageType == fault)",
+                "process == \"nelomai-unix-service\" AND (messageType == error OR messageType == fault OR eventMessage CONTAINS \"nelomai_pair_failure: stage=kill_switch_\")",
             ],
             log_facts,
         ),
@@ -413,6 +582,52 @@ async fn platform_snapshot() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pair_diagnostics_exports_only_known_kill_switch_failures() {
+        let reply = json!({
+            "operation": "start",
+            "kill_switch_log": [
+                "nelomai_pair_failure: stage=kill_switch_arm; origin=firewall_rules; cause=linux_legacy_lan_policy; native_status=None",
+                "nelomai_pair_failure: stage=kill_switch_status; origin=firewall; cause=private.example; native_status=None"
+            ],
+            "unrelated": "nelomai_pair_failure: stage=kill_switch_release; origin=firewall; cause=unsupported; native_status=None"
+        });
+        let facts = unix_kill_switch_facts(&reply.to_string());
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0]["operation"], "arm");
+        assert_eq!(facts[0]["cause"], "linux_legacy_lan_policy");
+    }
+
+    #[test]
+    fn kill_switch_logs_keep_only_known_native_operations_and_fields() {
+        let report = log_facts(
+            concat!(
+            "2026-12-11 13:15:40.444 Df nelomai-unix-service[123:abcd] ",
+            "nelomai_pair_failure: stage=kill_switch_arm; origin=firewall; ",
+            "cause=macos_pf_states_unconfirmed; native_status=None; timestamp_unix=1796994940\n",
+            "nelomai_pair_failure: stage=kill_switch_release; origin=session_journal; ",
+            "cause=permission_denied; native_status=Some(13)\n",
+            "nelomai_pair_failure: stage=kill_switch_status; origin=private.example; ",
+            "cause=permission_denied; native_status=None\n",
+            "nelomai_pair_failure: stage=kill_switch_status; origin=firewall; ",
+            "cause=private.example; native_status=None\n",
+            "nelomai_pair_failure: stage=attach; origin=firewall; ",
+            "cause=permission_denied; native_status=None\n",
+        )
+            .as_bytes(),
+        );
+        let events = report["value"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["operation"], "release");
+        assert_eq!(events[0]["stage"], "session_journal");
+        assert_eq!(events[0]["native_status"], 13);
+        assert_eq!(events[1]["operation"], "arm");
+        assert_eq!(events[1]["stage"], "firewall");
+        assert_eq!(events[1]["cause"], "macos_pf_states_unconfirmed");
+        assert_eq!(events[1]["timestamp_unix"], 1796994940);
+        assert!(!report.to_string().contains("private.example"));
+    }
 
     #[test]
     fn support_snapshot_reports_systemd_exit_failure_without_raw_output() {

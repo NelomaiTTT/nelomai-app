@@ -255,15 +255,21 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
 
     fn killswitch(&mut self, action: KillSwitchAction) -> Result<KillSwitchState, ServiceError> {
         if action == KillSwitchAction::Arm && self.pair_blocks_single() {
-            self.pair
+            let result = self
+                .pair
                 .as_mut()
                 .expect("checked active pair")
-                .arm_killswitch()
-                .map_err(|_error| {
-                    #[cfg(target_os = "macos")]
-                    PairFailure::io(Stage::KillSwitchArm, _error).log_to_system();
-                    ServiceError::Backend("desktop_killswitch_unconfirmed".into())
-                })?;
+                .arm_killswitch();
+            if let Err(error) = result {
+                let failure = PairFailure::io(Stage::KillSwitchArm, error);
+                let line = failure.log_line();
+                PairFailure::emit_line(&line);
+                #[cfg(any(target_os = "linux", test))]
+                self.single.record_killswitch_diagnostic(&line);
+                return Err(ServiceError::Backend(
+                    "desktop_killswitch_unconfirmed".into(),
+                ));
+            }
             return Ok(KillSwitchState::Enforced);
         }
         self.single.killswitch(action)
@@ -480,6 +486,22 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
     }
     fn diagnostics(&self) -> Result<String, ServiceError> {
         if let Some(report) = &self.diagnostic {
+            #[cfg(any(target_os = "linux", test))]
+            {
+                #[derive(serde::Serialize)]
+                struct PairDiagnostics<'a> {
+                    #[serde(flatten)]
+                    report: &'a OperationDiagnostic,
+                    #[serde(skip_serializing_if = "Vec::is_empty")]
+                    kill_switch_log: Vec<String>,
+                }
+                return serde_json::to_string(&PairDiagnostics {
+                    report,
+                    kill_switch_log: self.single.kill_switch_log(),
+                })
+                .map_err(|_| failed());
+            }
+            #[cfg(not(any(target_os = "linux", test)))]
             return serde_json::to_string(report).map_err(|_| failed());
         }
         self.single.diagnostics()
@@ -540,6 +562,7 @@ mod tests {
         closed_scopes: Vec<SessionScope>,
         prepared_at: Vec<u64>,
         fail_diagnostics: bool,
+        diagnostic_journal: crate::backend::DiagnosticJournal,
         fingerprint: Option<String>,
         fingerprint_unsupported: bool,
         #[cfg(target_os = "macos")]
@@ -587,6 +610,15 @@ mod tests {
         fn diagnostics(&self) -> Result<String, ServiceError> {
             self.0.borrow_mut().events.push("single diagnostics".into());
             Ok("single diagnostics".into())
+        }
+        fn record_killswitch_diagnostic(&mut self, line: &str) {
+            self.0
+                .borrow_mut()
+                .diagnostic_journal
+                .record("kill_switch_failure", line);
+        }
+        fn kill_switch_log(&self) -> Vec<String> {
+            self.0.borrow().diagnostic_journal.kill_switch_log()
         }
         fn physical_network_fingerprint(&self) -> Result<String, ServiceError> {
             self.0.borrow_mut().events.push("single fingerprint".into());
@@ -813,6 +845,32 @@ mod tests {
             session_id: "11111111-1111-4111-8111-111111111111".into(),
             connection_generation: 7,
         }
+    }
+
+    #[test]
+    fn diagnostics_reply_keeps_pair_arm_failure_with_existing_operation() {
+        let (mut actor, w) = setup();
+        actor.redundant(start()).unwrap();
+        w.borrow_mut().diagnostic_journal.record(
+            "unrelated",
+            "nelomai_pair_failure: stage=kill_switch_release; origin=firewall; cause=unsupported; native_status=None",
+        );
+        let mut handler = crate::TunnelRequestHandler::new(actor, "test");
+        let arm = handler.handle(crate::Request::killswitch(KillSwitchAction::Arm));
+        assert_eq!(
+            arm.error_code.as_deref(),
+            Some("desktop_killswitch_unconfirmed")
+        );
+        let reply = handler.handle(crate::Request::diagnostics());
+        let report: serde_json::Value = serde_json::from_str(&reply.diagnostics.unwrap()).unwrap();
+        assert_eq!(report["operation"], "start");
+        assert!(report["failure"].is_null());
+        let events = report["kill_switch_log"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0]
+            .as_str()
+            .unwrap()
+            .contains("stage=kill_switch_arm"));
     }
 
     #[test]

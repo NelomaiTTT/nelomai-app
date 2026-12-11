@@ -4753,7 +4753,18 @@ pub async fn app_send_diagnostics(
         .await
         .map(|context| context.session_id);
     let resource_snapshot = crate::resource_usage::ResourceSnapshot::capture(&app);
-    #[cfg(desktop)]
+    #[cfg(target_os = "macos")]
+    let helper_log = {
+        let (helper, kill_switch) = tokio::join!(
+            crate::platform::diagnostic_helper_log(&tunnel),
+            crate::support_diagnostics::macos_kill_switch_log(),
+        );
+        match (helper, kill_switch) {
+            (Some(helper), Some(kill_switch)) => Some(format!("{helper}\n{kill_switch}")),
+            (helper, kill_switch) => helper.or(kill_switch),
+        }
+    };
+    #[cfg(all(desktop, not(target_os = "macos")))]
     let helper_log = crate::platform::diagnostic_helper_log(&tunnel).await;
     #[cfg(not(desktop))]
     let helper_log = {

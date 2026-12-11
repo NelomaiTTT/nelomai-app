@@ -2,6 +2,7 @@
 //! restarting a Nelomai service. BFE stop and OS shutdown remove them.
 //! https://learn.microsoft.com/en-us/windows/win32/fwp/object-management
 use crate::{
+    kill_switch_diagnostics::{self as diagnostics, Operation, Outcome, Stage},
     split_bypasses::{Bypasses, LanScope},
     ServiceError,
 };
@@ -189,25 +190,38 @@ impl ProtectionReadback {
     }
 }
 
-fn inspect_protection() -> io::Result<ProtectionReadback> {
-    Engine::open()?.transaction(FWPM_TXN_READ_ONLY, |engine| {
-        let Some(generation) = engine.read_sublayer()? else {
+fn inspect_protection(operation: Option<Operation>) -> io::Result<ProtectionReadback> {
+    let engine = observe(operation, Stage::WfpOpen, Engine::open())?;
+    engine.transaction_with_diagnostics(operation, FWPM_TXN_READ_ONLY, |engine| {
+        let Some(generation) = observe(operation, Stage::WfpInventory, engine.read_sublayer())?
+        else {
             return Ok(ProtectionReadback::default());
         };
         // Losing a permit leaves a block. Losing or disabling any base block
         // means enforcement is unknown, even if the sublayer is still present.
-        for (index, layer) in LAYERS.into_iter().enumerate() {
-            let rule = engine.get_filter(index as u32)?;
-            validates(rule.get()?, index as u32, generation.count, layer, true)?;
-        }
+        observe(
+            operation,
+            Stage::WfpReadback,
+            (|| {
+                for (index, layer) in LAYERS.into_iter().enumerate() {
+                    let rule = engine.get_filter(index as u32)?;
+                    validates(rule.get()?, index as u32, generation.count, layer, true)?;
+                }
+                Ok(())
+            })(),
+        )?;
         let mut legacy_destination_permit = false;
-        engine.inspect_priorities(generation, |rule, _| {
-            // Legacy filters used the same destination-only shape for manual
-            // bypasses and automatic LAN, even after the LAN route changed.
-            if generation.automatic_lan.is_none() && is_destination_only_permit(rule) {
-                legacy_destination_permit = true;
-            }
-        })?;
+        observe(
+            operation,
+            Stage::WfpPriority,
+            engine.inspect_priorities(generation, |rule, _| {
+                // Legacy filters used the same destination-only shape for manual
+                // bypasses and automatic LAN, even after the LAN route changed.
+                if generation.automatic_lan.is_none() && is_destination_only_permit(rule) {
+                    legacy_destination_permit = true;
+                }
+            }),
+        )?;
         Ok(ProtectionReadback {
             installed: true,
             legacy_destination_permit,
@@ -216,19 +230,45 @@ fn inspect_protection() -> io::Result<ProtectionReadback> {
 }
 
 pub(crate) fn present() -> io::Result<bool> {
-    inspect_protection().map(|readback| readback.installed)
+    inspect_protection(None).map(|readback| readback.installed)
 }
 
 pub(crate) fn status() -> io::Result<KillSwitchState> {
-    inspect_protection()?.status()
+    let operation = Operation::Status;
+    let state = diagnostics::io(
+        operation,
+        Stage::LegacyPermits,
+        inspect_protection(Some(operation))?.status(),
+    )?;
+    let outcome = match state {
+        KillSwitchState::Off => Outcome::Off,
+        KillSwitchState::Enforced => Outcome::Enforced,
+    };
+    diagnostics::record(operation, Stage::Complete, outcome);
+    Ok(state)
 }
 
 pub(crate) fn release() -> io::Result<KillSwitchState> {
-    Engine::open()?.transaction(0, Engine::release_policy)?;
-    if present()? {
+    let operation = Operation::Release;
+    diagnostics::io(operation, Stage::WfpOpen, Engine::open())?.transaction_with_diagnostics(
+        Some(operation),
+        0,
+        |engine| diagnostics::io(operation, Stage::WfpRemove, engine.release_policy()),
+    )?;
+    if inspect_protection(Some(operation))?.installed {
+        diagnostics::record(operation, Stage::WfpReadback, Outcome::Failed);
         return Err(unconfirmed());
     }
+    diagnostics::record(operation, Stage::Complete, Outcome::Off);
     Ok(KillSwitchState::Off)
+}
+
+fn observe<T>(operation: Option<Operation>, stage: Stage, result: io::Result<T>) -> io::Result<T> {
+    if let Some(operation) = operation {
+        diagnostics::io(operation, stage, result)
+    } else {
+        result
+    }
 }
 
 fn is_destination_only_permit(rule: &FWPM_FILTER0) -> bool {
@@ -387,35 +427,69 @@ pub(crate) fn replace_scoped(
     arm: bool,
     retain_endpoint_policy: Option<u64>,
 ) -> io::Result<()> {
-    let rules = Policy::new(images, link, bypasses, peers, transport)?;
-    Engine::open()?.transaction(0, |engine| {
-        let previous = engine.read_sublayer()?;
+    let operation = if arm {
+        Operation::Arm
+    } else {
+        Operation::Publish
+    };
+    let rules = diagnostics::io(
+        operation,
+        Stage::Policy,
+        Policy::new(images, link, bypasses, peers, transport),
+    )?;
+    let engine = diagnostics::io(operation, Stage::WfpOpen, Engine::open())?;
+    engine.transaction_with_diagnostics(Some(operation), 0, |engine| {
+        let previous = diagnostics::io(operation, Stage::WfpInventory, engine.read_sublayer())?;
         if !arm && previous.is_none() && retain_endpoint_policy.is_none() {
             return Ok(());
         }
-        let endpoint_policy = if let Some(retained) = retain_endpoint_policy {
-            let [peer] = peers else {
-                return Err(unconfirmed());
-            };
-            let previous = previous.ok_or_else(unconfirmed)?;
-            if arm || inspect_peer_policy(engine, previous, *peer, transport)? != Some(retained) {
-                return Err(unconfirmed());
-            }
-            retained
-        } else {
-            new_endpoint_policy()?
-        };
-        engine.remove_policy()?;
-        engine.install(&rules, endpoint_policy, bypasses.automatic_lan)?;
-        let generation = engine.read_sublayer()?.ok_or_else(unconfirmed)?;
+        let endpoint_policy = diagnostics::io(
+            operation,
+            Stage::Policy,
+            (|| {
+                if let Some(retained) = retain_endpoint_policy {
+                    let [peer] = peers else {
+                        return Err(unconfirmed());
+                    };
+                    let previous = previous.ok_or_else(unconfirmed)?;
+                    if arm
+                        || inspect_peer_policy(engine, previous, *peer, transport)?
+                            != Some(retained)
+                    {
+                        return Err(unconfirmed());
+                    }
+                    Ok(retained)
+                } else {
+                    new_endpoint_policy()
+                }
+            })(),
+        )?;
+        diagnostics::io(operation, Stage::WfpRemove, engine.remove_policy())?;
+        diagnostics::io(
+            operation,
+            Stage::WfpInstall,
+            engine.install(&rules, endpoint_policy, bypasses.automatic_lan),
+        )?;
+        let generation = diagnostics::io(
+            operation,
+            Stage::WfpReadback,
+            engine
+                .read_sublayer()
+                .and_then(|value| value.ok_or_else(unconfirmed)),
+        )?;
         if generation.count as usize != rules.rows.len()
             || generation.endpoint_policy != Some(endpoint_policy)
             || generation.automatic_lan != Some(bypasses.automatic_lan)
         {
+            diagnostics::record(operation, Stage::WfpReadback, Outcome::Failed);
             return Err(unconfirmed());
         }
-        engine.verify_priorities(generation)?;
-        verify_scoped_lan(bypasses)
+        diagnostics::io(
+            operation,
+            Stage::WfpPriority,
+            engine.verify_priorities(generation),
+        )?;
+        diagnostics::io(operation, Stage::LanRoutes, verify_scoped_lan(bypasses))
     })
 }
 
@@ -1300,9 +1374,26 @@ impl Engine {
     }
 
     fn transaction<T>(&self, flags: u32, f: impl FnOnce(&Self) -> io::Result<T>) -> io::Result<T> {
-        check(unsafe { FwpmTransactionBegin0(self.0, flags) })?;
+        self.transaction_with_diagnostics(None, flags, f)
+    }
+
+    fn transaction_with_diagnostics<T>(
+        &self,
+        operation: Option<Operation>,
+        flags: u32,
+        f: impl FnOnce(&Self) -> io::Result<T>,
+    ) -> io::Result<T> {
+        observe(
+            operation,
+            Stage::WfpBegin,
+            check(unsafe { FwpmTransactionBegin0(self.0, flags) }),
+        )?;
         let result = f(self).and_then(|value| {
-            check(unsafe { FwpmTransactionCommit0(self.0) })?;
+            observe(
+                operation,
+                Stage::WfpCommit,
+                check(unsafe { FwpmTransactionCommit0(self.0) }),
+            )?;
             Ok(value)
         });
         if result.is_err() {

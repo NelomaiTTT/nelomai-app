@@ -922,6 +922,14 @@ pub trait ServiceTunnelBackend {
             "desktop_killswitch_unsupported".into(),
         ))
     }
+    /// Retain the composite actor's already bounded native diagnostic in the
+    /// same log as the ordinary backend, including after the engine stops.
+    #[cfg(any(target_os = "linux", test))]
+    fn record_killswitch_diagnostic(&mut self, _line: &str) {}
+    #[cfg(any(target_os = "linux", test))]
+    fn kill_switch_log(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn supports_redundancy(&self) -> bool {
         false
     }

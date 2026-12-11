@@ -6915,12 +6915,8 @@ async fn killswitch_rolls_back_first_arm_when_the_native_receipt_is_lost() {
         .store(true, Ordering::SeqCst);
     tunnel.metrics_supported.store(true, Ordering::SeqCst);
     tunnel.handshake_before_rebind.store(true, Ordering::SeqCst);
-    let core = support::core(
-        api,
-        store,
-        tunnel.clone(),
-        Arc::new(MemoryLogger::default()),
-    );
+    let logger = Arc::new(MemoryLogger::default());
+    let core = support::core(api, store, tunnel.clone(), logger.clone());
     core.set_killswitch_preference(true);
     assert!(matches!(
         core.start(options(), 1_700_000_000).await,
@@ -6932,6 +6928,26 @@ async fn killswitch_rolls_back_first_arm_when_the_native_receipt_is_lost() {
         Some(KillSwitchState::Off)
     );
     assert_ne!(core.state().await.phase, Phase::Connected);
+    let events = logger.0.lock().unwrap();
+    let mut protection = events
+        .iter()
+        .filter(|event| event.kind.starts_with("kill_switch."));
+    let start = protection.next().unwrap();
+    let arm = protection.next().unwrap();
+    let release = protection.next().unwrap();
+    assert_eq!(
+        (start.kind, start.code.as_deref()),
+        ("kill_switch.start_check", Some("off"))
+    );
+    assert_eq!(
+        (arm.kind, arm.code.as_deref()),
+        ("kill_switch.arm", Some("desktop_killswitch_unconfirmed"))
+    );
+    assert_eq!(
+        (release.kind, release.code.as_deref()),
+        ("kill_switch.release", Some("off"))
+    );
+    assert!(protection.next().is_none());
 }
 
 #[tokio::test]

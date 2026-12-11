@@ -49,15 +49,71 @@ enum StartingKillSwitch {
     Retained,
 }
 
-async fn release_killswitch(tunnel: &impl TunnelController) -> Result<(), TunnelError> {
-    if tunnel.desktop_killswitch_supported().await?
-        && tunnel.desktop_killswitch(KillSwitchAction::Release).await? != KillSwitchState::Off
+pub fn is_killswitch_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "desktop_killswitch_unconfirmed"
+            | "desktop_killswitch_unsupported"
+            | "desktop_killswitch_unavailable"
+            | "desktop_killswitch_restore_unconfirmed"
+            | "desktop_killswitch_requires_stop"
+            | "desktop_killswitch_stop_unconfirmed"
+            | "desktop_killswitch_split_busy"
+            | "killswitch_preference_failed"
+            | "killswitch_preference_not_durable"
+    )
+}
+
+fn record_killswitch(logger: &dyn CoreLogger, kind: &'static str, code: &str) {
+    logger.record(CoreLogEvent {
+        kind,
+        operation_id: None,
+        request_id: None,
+        code: Some(code.to_owned()),
+    });
+}
+
+fn killswitch_tunnel_diagnostic_code(code: &str) -> &str {
+    if is_killswitch_error_code(code)
+        || matches!(
+            code,
+            "service_unavailable"
+                | "unauthorized_client"
+                | "unsupported_protocol"
+                | "invalid_request"
+        )
     {
-        return Err(TunnelError::Backend(
-            "desktop_killswitch_unconfirmed".into(),
-        ));
+        code
+    } else {
+        "unclassified_failure"
     }
-    Ok(())
+}
+
+async fn release_killswitch(
+    tunnel: &impl TunnelController,
+    logger: Option<&dyn CoreLogger>,
+) -> Result<(), TunnelError> {
+    let result = async {
+        if !tunnel.desktop_killswitch_supported().await? {
+            return Ok("unsupported");
+        }
+        if tunnel.desktop_killswitch(KillSwitchAction::Release).await? != KillSwitchState::Off {
+            return Err(TunnelError::Backend(
+                "desktop_killswitch_unconfirmed".into(),
+            ));
+        }
+        Ok("off")
+    }
+    .await;
+    if let Some(logger) = logger {
+        let code = match &result {
+            Ok(code) => code,
+            Err(TunnelError::Backend(code)) => killswitch_tunnel_diagnostic_code(code),
+            Err(TunnelError::InvalidOptions { .. }) => "invalid_options",
+        };
+        record_killswitch(logger, "kill_switch.release", code);
+    }
+    result.map(|_| ())
 }
 
 mod connection_intent;
@@ -264,7 +320,7 @@ impl<T: TunnelController> CoreLocalStop<T> {
             };
             if result.is_ok() && success_phase == Phase::Ready && killswitch.load(Ordering::Acquire)
             {
-                result = release_killswitch(tunnel.as_ref()).await;
+                result = release_killswitch(tunnel.as_ref(), None).await;
             }
             let mut state = state.lock().await;
             // A later cancelled waiter may advance the epoch without ever
@@ -2112,7 +2168,7 @@ where
             }
             check_disable()?;
             let release = if requested {
-                release_killswitch(self.tunnel.as_ref())
+                release_killswitch(self.tunnel.as_ref(), Some(self.logger.as_ref()))
                     .await
                     .map_err(CoreError::from)
             } else {
@@ -2156,7 +2212,14 @@ where
         let _split = self.split_tunnel_gate.lock().await;
         let _connection = self.connection_gate.lock().await;
         check_disable()?;
-        self.tunnel.release_stopped_killswitch().await?;
+        let release = self.tunnel.release_stopped_killswitch().await;
+        let code = match &release {
+            Ok(()) => "off",
+            Err(TunnelError::Backend(code)) => killswitch_tunnel_diagnostic_code(code),
+            Err(TunnelError::InvalidOptions { .. }) => "invalid_options",
+        };
+        record_killswitch(self.logger.as_ref(), "kill_switch.release_stopped", code);
+        release?;
         commit_disable()
     }
 
@@ -2164,47 +2227,61 @@ where
         if !self.killswitch_requested() {
             return Ok(None);
         }
-        if !self.tunnel.desktop_killswitch_supported().await? {
-            return Err(killswitch_unavailable());
-        }
-        match self
-            .tunnel
-            .desktop_killswitch(KillSwitchAction::Status)
-            .await
-        {
-            Ok(KillSwitchState::Off) => Ok(Some(StartingKillSwitch::Off)),
-            Ok(KillSwitchState::Enforced) => Ok(Some(StartingKillSwitch::Retained)),
-            #[cfg(target_os = "linux")]
-            Err(TunnelError::Backend(code))
-                if matches!(
-                    code.as_str(),
-                    nelomai_client_tunnel::LEGACY_LINUX_OIF_POLICY
-                        | nelomai_client_tunnel::LEGACY_LINUX_LAN_POLICY
-                ) =>
-            {
-                // Native Start verifies ownership again and replaces the guard before routing.
-                Ok(Some(StartingKillSwitch::Retained))
+        let result = async {
+            if !self.tunnel.desktop_killswitch_supported().await? {
+                return Err(killswitch_unavailable());
             }
-            Err(error) => Err(error.into()),
+            match self
+                .tunnel
+                .desktop_killswitch(KillSwitchAction::Status)
+                .await
+            {
+                Ok(KillSwitchState::Off) => Ok(StartingKillSwitch::Off),
+                Ok(KillSwitchState::Enforced) => Ok(StartingKillSwitch::Retained),
+                #[cfg(target_os = "linux")]
+                Err(TunnelError::Backend(code))
+                    if matches!(
+                        code.as_str(),
+                        nelomai_client_tunnel::LEGACY_LINUX_OIF_POLICY
+                            | nelomai_client_tunnel::LEGACY_LINUX_LAN_POLICY
+                    ) =>
+                {
+                    // Native Start verifies ownership again and replaces the guard before routing.
+                    Ok(StartingKillSwitch::Retained)
+                }
+                Err(error) => Err(error.into()),
+            }
         }
+        .await;
+        let code = match &result {
+            Ok(StartingKillSwitch::Off) => "off",
+            Ok(StartingKillSwitch::Retained) => "retained",
+            Err(CoreError::Tunnel(code)) => killswitch_tunnel_diagnostic_code(code),
+            Err(_) => "unclassified_failure",
+        };
+        record_killswitch(self.logger.as_ref(), "kill_switch.start_check", code);
+        result.map(Some)
     }
 
     async fn arm_killswitch(&self) -> Result<(), CoreError> {
-        if self
-            .tunnel
-            .desktop_killswitch(KillSwitchAction::Arm)
-            .await?
-            != KillSwitchState::Enforced
-        {
-            return Err(killswitch_unavailable());
-        }
-        Ok(())
+        let result = match self.tunnel.desktop_killswitch(KillSwitchAction::Arm).await {
+            Ok(KillSwitchState::Enforced) => Ok(()),
+            Ok(KillSwitchState::Off) => Err(killswitch_unavailable()),
+            Err(error) => Err(error.into()),
+        };
+        let code = match &result {
+            Ok(()) => "enforced",
+            Err(CoreError::Tunnel(code)) => killswitch_tunnel_diagnostic_code(code),
+            Err(_) => "unclassified_failure",
+        };
+        record_killswitch(self.logger.as_ref(), "kill_switch.arm", code);
+        result
     }
 
     #[cfg(not(target_os = "android"))]
     async fn release_requested_killswitch(&self) -> Result<(), CoreError> {
         if self.killswitch_requested.load(Ordering::Acquire) {
-            release_killswitch(self.tunnel.as_ref()).await?;
+            release_killswitch(self.tunnel.as_ref(), Some(self.logger.as_ref())).await?;
         }
         Ok(())
     }
@@ -7530,7 +7607,7 @@ where
             if let Err(error) = self.arm_killswitch().await {
                 self.tunnel.stop_if_unowned().await?;
                 if initial_killswitch == Some(StartingKillSwitch::Off) {
-                    release_killswitch(self.tunnel.as_ref()).await?;
+                    release_killswitch(self.tunnel.as_ref(), Some(self.logger.as_ref())).await?;
                 }
                 let mut state = self.state.lock().await;
                 if self.ensure_start_not_cancelled(cancel_epoch).is_ok() {
@@ -7550,7 +7627,7 @@ where
                 if matches!(result, Err(CoreError::StartCancelled))
                     && initial_killswitch == Some(StartingKillSwitch::Off)
                 {
-                    release_killswitch(self.tunnel.as_ref()).await?;
+                    release_killswitch(self.tunnel.as_ref(), Some(self.logger.as_ref())).await?;
                 }
                 return result.map(|()| saved.lease_id);
             }
@@ -8955,7 +9032,7 @@ where
             }
             let local_cleanup = match native_stop {
                 Ok(()) if initial_killswitch == Some(StartingKillSwitch::Off) => {
-                    release_killswitch(self.tunnel.as_ref())
+                    release_killswitch(self.tunnel.as_ref(), Some(self.logger.as_ref()))
                         .await
                         .map_err(CoreError::from)
                 }

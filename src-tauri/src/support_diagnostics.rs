@@ -10,6 +10,8 @@ use tauri::Manager;
 use uuid::Uuid;
 
 mod native;
+#[cfg(target_os = "macos")]
+pub(crate) use native::macos_kill_switch_log;
 
 const MAX_WIRE_BYTES: usize = 384 * 1024;
 const MAX_APPLICATION_BYTES: usize = 128 * 1024;
@@ -114,7 +116,10 @@ pub(crate) async fn app_collect_support_diagnostics(
             (window.label() == "startup-failure")
                 .then_some(CommonFailureStage("common.setup", None))
         });
-    let native = native::snapshot().await;
+    let tunnel = window
+        .try_state::<Arc<crate::platform::PlatformTunnelController>>()
+        .map(|state| Arc::clone(state.inner()));
+    let native = native::snapshot(tunnel.as_deref()).await;
     let report = tauri::async_runtime::spawn_blocking(move || {
         let data_dir = support_data_root(verified_root, fallback_root);
         collect_with_native(
@@ -688,6 +693,10 @@ pub(super) fn safe_event(value: Value) -> Option<Map<String, Value>> {
             | "connection.stop_accepted"
             | "connection.stopped"
             | "connection.stop_failed"
+            | "kill_switch.start_check"
+            | "kill_switch.arm"
+            | "kill_switch.release"
+            | "kill_switch.release_stopped"
             | "desktop.redundancy.primary_report_started"
             | "desktop.redundancy.primary_report_failed"
             | "desktop.redundancy.primary_report_confirmed"
@@ -814,6 +823,35 @@ pub(super) fn safe_event(value: Value) -> Option<Map<String, Value>> {
     }
     for field in ["code", "reason_class", "error_code"] {
         if let Some(code) = value[field].as_str() {
+            let kill_switch_code = code
+                .strip_prefix("не удалось изменить состояние туннеля: ")
+                .unwrap_or(code);
+            if field == "code"
+                && ((matches!(
+                    kind,
+                    "connection.local_start_failed"
+                        | "connection.start_failed"
+                        | "connection.stop_failed"
+                ) && nelomai_client_core::is_killswitch_error_code(kill_switch_code))
+                    || (kind.starts_with("kill_switch.")
+                        && (nelomai_client_core::is_killswitch_error_code(code)
+                            || matches!(
+                                code,
+                                "off"
+                                    | "retained"
+                                    | "enforced"
+                                    | "unsupported"
+                                    | "service_unavailable"
+                                    | "unauthorized_client"
+                                    | "unsupported_protocol"
+                                    | "invalid_request"
+                                    | "invalid_options"
+                                    | "unclassified_failure"
+                            ))))
+            {
+                event.insert(field.into(), json!(kill_switch_code));
+                continue;
+            }
             let owner_login_reason = field == "code"
                 && kind == "auth.login.failed"
                 && matches!(
@@ -1054,6 +1092,31 @@ mod tests {
     use super::*;
     use serde_json::Value;
     use std::fs;
+
+    #[test]
+    fn support_projection_keeps_bounded_kill_switch_codes() {
+        let event = safe_event(json!({
+            "kind": "kill_switch.arm",
+            "timestamp_unix": 1796994940,
+            "code": "desktop_killswitch_unconfirmed",
+            "endpoint": "secret.example"
+        }))
+        .unwrap();
+        assert_eq!(event["code"], "desktop_killswitch_unconfirmed");
+        assert!(!event.contains_key("endpoint"));
+        let raw = safe_event(json!({
+            "kind": "kill_switch.arm",
+            "code": "raw error for secret.example"
+        }))
+        .unwrap();
+        assert!(!raw.contains_key("code"));
+        let old_failure = safe_event(json!({
+            "kind": "connection.local_start_failed",
+            "code": "не удалось изменить состояние туннеля: desktop_killswitch_unconfirmed"
+        }))
+        .unwrap();
+        assert_eq!(old_failure["code"], "desktop_killswitch_unconfirmed");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

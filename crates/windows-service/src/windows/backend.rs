@@ -9,6 +9,7 @@ use super::routes::{
 };
 use super::service::request_primitive;
 use crate::endpoint_pin::{EndpointCandidate, EndpointPin, EndpointTime};
+use crate::kill_switch_diagnostics::{self as diagnostics, Operation, Outcome, Stage};
 use crate::member_metrics::PeerMetrics;
 use crate::{
     tunnel_configuration_value, wireguard_handshake_peer, DefenderStatus, ServiceError,
@@ -127,35 +128,47 @@ impl WindowsServiceBackend {
             &DesktopTunnelOptions,
         ) -> Result<crate::split_bypasses::Bypasses, ServiceError>,
     ) -> Result<(), ServiceError> {
-        let images = self
-            .killswitch
-            .as_ref()
-            .ok_or_else(killswitch::unavailable)?;
-        let (options, peer) = self
-            .killswitch_policy
-            .as_ref()
-            .ok_or_else(killswitch::unavailable)?;
-        let transport = self.transport.ok_or_else(killswitch::unavailable)?;
-        let bypasses = bypasses(options)?;
-        let link = if connected {
-            let owner = self
-                .routes
-                .live_owner()
-                .ok_or_else(killswitch::unavailable)?;
-            self.verify_live_split_owner(owner)
-                .map_err(|_| killswitch::unavailable())?;
-            Some(Link {
-                luid: owner.luid,
-                index: owner.index,
-            })
+        let operation = if arm {
+            Operation::Arm
         } else {
-            None
+            Operation::Publish
         };
+        let (images, peer, transport, bypasses, link) = diagnostics::service(
+            operation,
+            Stage::Policy,
+            (|| {
+                let images = self
+                    .killswitch
+                    .as_ref()
+                    .ok_or_else(killswitch::unavailable)?;
+                let (options, peer) = self
+                    .killswitch_policy
+                    .as_ref()
+                    .ok_or_else(killswitch::unavailable)?;
+                let transport = self.transport.ok_or_else(killswitch::unavailable)?;
+                let bypasses = bypasses(options)?;
+                let link = if connected {
+                    let owner = self
+                        .routes
+                        .live_owner()
+                        .ok_or_else(killswitch::unavailable)?;
+                    self.verify_live_split_owner(owner)
+                        .map_err(|_| killswitch::unavailable())?;
+                    Some(Link {
+                        luid: owner.luid,
+                        index: owner.index,
+                    })
+                } else {
+                    None
+                };
+                Ok((images, *peer, transport, bypasses, link))
+            })(),
+        )?;
         killswitch::replace_scoped(
             images,
             link,
             &bypasses,
-            &[*peer],
+            &[peer],
             // WireGuardNT creates a kernel UDP socket. The AWG userspace
             // transport can additionally be fenced to the service image.
             (transport == TunnelTransport::AmneziaWg3).then_some(images.engine()),
@@ -665,10 +678,12 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
                 Ok(state)
             }
             KillSwitchAction::Arm => {
+                let operation = Operation::Arm;
                 let unconfirmed = || ServiceError::Backend("desktop_killswitch_unconfirmed".into());
                 if self.routes.has_pending_live_refresh()
                     || self.routes.verify_retained_routes().is_err()
                 {
+                    diagnostics::record(operation, Stage::Routes, Outcome::Failed);
                     return Err(unconfirmed());
                 }
                 if let Some(rollback) = &self.live_split_rollback {
@@ -676,28 +691,42 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
                     if rollback.routes.is_some()
                         || self.routes.live_owner() != Some(rollback.owner)
                         || self.verify_live_split_owner(rollback.owner).is_err()
-                        || killswitch::present().map_err(killswitch::service_error)?
+                        || diagnostics::io(operation, Stage::Cleanup, killswitch::present())
+                            .map_err(killswitch::service_error)?
                         || (!rollback.retired.is_empty()
                             && self
                                 .routes
                                 .verify_live_projection(rollback.owner, &rollback.retired)
                                 .is_err())
                     {
+                        diagnostics::record(operation, Stage::Cleanup, Outcome::Failed);
                         return Err(unconfirmed());
                     }
                     self.live_split_rollback = None;
                 }
-                if self.status()? != ServiceTunnelState::Running {
+                if diagnostics::service(operation, Stage::TunnelReadiness, self.status())?
+                    != ServiceTunnelState::Running
+                {
+                    diagnostics::record(operation, Stage::TunnelReadiness, Outcome::Failed);
                     return Err(killswitch::unavailable());
                 }
-                self.verify_killswitch_peer(true)?;
+                diagnostics::service(
+                    operation,
+                    Stage::PeerBefore,
+                    self.verify_killswitch_peer(true),
+                )?;
                 self.update_killswitch(true, true, None)?;
-                let observation = self.verify_killswitch_peer(true)?;
+                let observation = diagnostics::service(
+                    operation,
+                    Stage::PeerAfter,
+                    self.verify_killswitch_peer(true),
+                )?;
                 // Manager Release can remove WFP without reaching this
                 // backend. A cached sample alone cannot authorize a new Arm.
                 if self.confirm_endpoint_pin(Some(&observation)).is_some() {
                     self.persist_endpoint_pin();
                 }
+                diagnostics::record(operation, Stage::Complete, Outcome::Enforced);
                 Ok(KillSwitchState::Enforced)
             }
         }

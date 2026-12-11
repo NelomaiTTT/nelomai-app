@@ -12,6 +12,8 @@ pub mod broker_diagnostics;
 mod endpoint_pin;
 #[cfg(any(windows, test))]
 mod install_recovery;
+#[cfg(any(windows, test))]
+pub mod kill_switch_diagnostics;
 pub mod member_actor;
 mod member_carrier;
 mod member_carrier_control;
@@ -245,6 +247,9 @@ pub fn exchange_selected(
         *identity = Some(expected.unwrap_or(&reported).clone());
         return private(request);
     }
+    if matches!(request, Request::Diagnostics { .. }) {
+        return private(request);
+    }
     // Carry known cleanup through Common as a product response. Transport
     // failure would look like a broken IPC channel to the runtime.
     if recovery_pending {
@@ -320,6 +325,48 @@ mod selected_transport_tests {
             container_version: "0.3.3".into(),
             manifest_sha256: "a".repeat(64),
         }
+    }
+
+    #[test]
+    fn diagnostics_reaches_the_authenticated_manager_without_starting_an_engine() {
+        let expected = identity();
+        for recovery_pending in [false, true] {
+            let response = exchange_selected(
+                Request::diagnostics(),
+                Some(&expected),
+                |request| {
+                    assert!(matches!(
+                        request,
+                        dispatcher::DispatcherRequest::Version { .. }
+                    ));
+                    let mut ready =
+                        dispatcher::DispatcherResponse::success(expected.clone(), false);
+                    if recovery_pending {
+                        ready.ok = false;
+                        ready.error = Some(dispatcher::DISPATCHER_RECOVERY_PENDING.into());
+                    }
+                    Ok(ready)
+                },
+                |request| {
+                    assert!(matches!(request, Request::Diagnostics { .. }));
+                    let mut response = Response::success(None);
+                    response.diagnostics = Some("diagnostics".into());
+                    Ok(response)
+                },
+            )
+            .unwrap();
+            assert_eq!(response.diagnostics.as_deref(), Some("diagnostics"));
+        }
+
+        assert!(matches!(
+            exchange_selected(
+                Request::diagnostics(),
+                Some(&expected),
+                |_| Ok(dispatcher::DispatcherResponse::failure()),
+                |_| panic!("unconfirmed broker identity must not reach diagnostics"),
+            ),
+            Err(ServiceError::UnauthorizedClient)
+        ));
     }
 
     #[test]

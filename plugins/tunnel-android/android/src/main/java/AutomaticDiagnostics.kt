@@ -427,6 +427,9 @@ internal fun automaticDiagnosticsSafeConnectionIntentLog(value: String): String 
     )
     val lines = value.lineSequence().mapNotNull { line ->
         val source = runCatching { JSONObject(line) }.getOrNull() ?: return@mapNotNull null
+        if (source.optString("event") == KillSwitchDiagnostic.EVENT) {
+            return@mapNotNull KillSwitchDiagnostic.sanitized(source)?.toString()
+        }
         val event = source.optString("event").takeIf(allowedEvents::contains)
             ?: return@mapNotNull null
         JSONObject().apply {

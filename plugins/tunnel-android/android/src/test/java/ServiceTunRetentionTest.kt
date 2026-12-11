@@ -198,6 +198,32 @@ class ServiceTunRetentionTest {
         assertTrue(RetentionDescriptor.files.keys.none { it.fileDescriptor.valid() })
     }
 
+    @Test fun diagnosticsRecordBlockedAndRecoveredTransitionsWithoutHealthPollNoise() {
+        val events = mutableListOf<KillSwitchDiagnostic>()
+        retention = ServiceTunRetention(true, diagnostic = { events.add(it) })
+        val first = establish()
+        assertTrue(retention.ready(owner))
+        repeat(3) { assertTrue(retention.ready(owner)) }
+        first.close()
+        retention.transportClosed(owner)
+        repeat(3) { retention.unavailable(owner) }
+        establish().close()
+        assertTrue(retention.ready(owner))
+        retention.stop()
+
+        assertEquals(
+            listOf(
+                KillSwitchDiagnostic("establish", "ok", "off"),
+                KillSwitchDiagnostic("arm", "ok", "armed"),
+                KillSwitchDiagnostic("retain", "ok", "blocked", "transport_closed"),
+                KillSwitchDiagnostic("establish", "ok", "blocked"),
+                KillSwitchDiagnostic("recovery", "ok", "armed"),
+                KillSwitchDiagnostic("release", "ok", "off"),
+            ),
+            events,
+        )
+    }
+
     @Test fun rejectedHandshakeCannotRearmInitialStartAndCleanupCanRetry() {
         retention.beginStart("initial")
         establish().close()
@@ -288,9 +314,15 @@ class ServiceTunRetentionTest {
     }
 
     @Test fun duplicationFailureOnInitialStartDoesNotLeaveBlock() {
+        val events = mutableListOf<KillSwitchDiagnostic>()
+        retention = ServiceTunRetention(true, diagnostic = { events.add(it) })
         RetentionDescriptor.failDup = true
         assertThrows(IOException::class.java) { establish() }
         assertFalse(retention.hasTun())
+        assertEquals(
+            listOf(KillSwitchDiagnostic("establish", "failed", "off", "descriptor_duplicate_failed")),
+            events,
+        )
     }
 
     @Test fun stopDoesNotWaitForEstablishAndRejectsItsLateResult() {

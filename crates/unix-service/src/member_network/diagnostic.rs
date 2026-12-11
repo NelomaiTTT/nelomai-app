@@ -3,7 +3,7 @@ use super::{policy::PhysicalPolicyProvider, session::NetworkPolicy};
 use crate::ServiceError;
 use nelomai_client_tunnel::{
     redundancy::{driver::RouteRefreshError, network::*, Slot},
-    DesktopTunnelOptions,
+    DesktopTunnelOptions, KillSwitchAction,
 };
 use serde::Serialize;
 use std::{cell::RefCell, fmt, io, net::IpAddr};
@@ -36,10 +36,16 @@ pub(crate) enum Stage {
     Metrics,
     Fingerprint,
     Probe,
-    #[cfg(target_os = "macos")]
     KillSwitchArm,
+    KillSwitchStatus,
+    KillSwitchRelease,
+    #[cfg(target_os = "macos")]
+    KillSwitchRetain,
     ForwardNat,
     Firewall,
+    FirewallRules,
+    FirewallState,
+    FirewallOwnership,
     PeerEndpoint,
     RouteRead,
     RouteApply,
@@ -58,7 +64,7 @@ impl fmt::Display for Stage {
     }
 }
 
-#[derive(Clone, Debug, Serialize, thiserror::Error)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, thiserror::Error)]
 #[error("stage={stage}; origin={origin}; cause={cause}; native_status={native_status:?}")]
 pub(crate) struct PairFailure {
     stage: Stage,
@@ -70,10 +76,23 @@ pub(crate) struct PairFailure {
 }
 impl PairFailure {
     pub(crate) fn io(stage: Stage, error: io::Error) -> Self {
+        Self::from_io(stage, &error)
+    }
+
+    pub(crate) fn from_io(stage: Stage, error: &io::Error) -> Self {
         if let Some(previous) = error.get_ref().and_then(|e| e.downcast_ref::<Self>()) {
             return Self {
                 stage,
                 ..previous.clone()
+            };
+        }
+        if let Some(service) = error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<ServiceError>())
+        {
+            return Self {
+                kind: error.kind(),
+                ..Self::service(stage, service)
             };
         }
         if error
@@ -94,8 +113,24 @@ impl PairFailure {
         }) {
             return Self {
                 stage,
-                origin: stage,
+                origin: Stage::FirewallState,
                 cause: "macos_pf_states_unconfirmed",
+                native_status: None,
+                kind: error.kind(),
+            };
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(policy) = error.get_ref().and_then(|error| {
+            error.downcast_ref::<crate::backend::linux_killswitch::LegacyPolicy>()
+        }) {
+            use crate::backend::linux_killswitch::LegacyPolicy;
+            return Self {
+                stage,
+                origin: Stage::FirewallRules,
+                cause: match policy {
+                    LegacyPolicy::InterfaceIndex => "linux_legacy_oif_policy",
+                    LegacyPolicy::Lan => "linux_legacy_lan_policy",
+                },
                 native_status: None,
                 kind: error.kind(),
             };
@@ -152,6 +187,15 @@ impl PairFailure {
                 }
                 "physical_route_changed" => ("route_conflict", Other),
                 "member_not_running" => ("not_running", Other),
+                "desktop_killswitch_unavailable" => ("desktop_killswitch_unavailable", Unsupported),
+                "desktop_killswitch_unconfirmed" => ("desktop_killswitch_unconfirmed", Other),
+                "member_endpoint_unconfirmed" => ("member_endpoint_unconfirmed", Other),
+                nelomai_client_tunnel::LEGACY_LINUX_OIF_POLICY => {
+                    ("linux_legacy_oif_policy", Other)
+                }
+                nelomai_client_tunnel::LEGACY_LINUX_LAN_POLICY => {
+                    ("linux_legacy_lan_policy", Other)
+                }
                 _ => ("backend_failure", Other),
             },
             _ => ("service_failure", Other),
@@ -168,15 +212,105 @@ impl PairFailure {
         io::Error::new(self.kind, Self { stage, ..self })
     }
 
+    pub(crate) fn log_line(&self) -> String {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        format!("nelomai_pair_failure: {self}; timestamp_unix={timestamp}")
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn log_to_system(&self) {
-        if let Ok(message) = std::ffi::CString::new(format!("nelomai_pair_failure: {self}")) {
+        Self::emit_line(&self.log_line());
+    }
+
+    pub(crate) fn emit_line(line: &str) {
+        #[cfg(target_os = "macos")]
+        if let Ok(message) = std::ffi::CString::new(line) {
             unsafe {
                 libc::syslog(libc::LOG_ERR, c"%s".as_ptr(), message.as_ptr());
             }
         }
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Write;
+            let _ = writeln!(io::stderr().lock(), "{line}");
+        }
     }
 }
+
+/// Keep the original result, including errors inspected by callers, separate
+/// from the bounded diagnostic emitted for the operation.
+pub(crate) struct KillSwitchTrace {
+    action: Stage,
+    failure: Option<PairFailure>,
+}
+
+impl KillSwitchTrace {
+    pub(crate) fn new(action: KillSwitchAction) -> Self {
+        let stage = match action {
+            KillSwitchAction::Arm => Stage::KillSwitchArm,
+            KillSwitchAction::Status => Stage::KillSwitchStatus,
+            KillSwitchAction::Release => Stage::KillSwitchRelease,
+        };
+        Self {
+            action: stage,
+            failure: None,
+        }
+    }
+
+    pub(crate) fn io<T>(&mut self, origin: Stage, result: io::Result<T>) -> io::Result<T> {
+        result.inspect_err(|error| {
+            self.failure = Some(PairFailure::from_io(origin, error));
+        })
+    }
+
+    pub(crate) fn service<T>(
+        &mut self,
+        origin: Stage,
+        result: Result<T, ServiceError>,
+    ) -> Result<T, ServiceError> {
+        result.inspect_err(|error| {
+            self.failure = Some(PairFailure::service(origin, error));
+        })
+    }
+
+    pub(crate) fn failure_to_report<T>(
+        self,
+        result: &Result<T, ServiceError>,
+        last_status_failure: &mut Option<PairFailure>,
+    ) -> Option<PairFailure> {
+        let failure = result.as_ref().err().map(|error| {
+            let mut failure = self
+                .failure
+                .unwrap_or_else(|| PairFailure::service(Stage::Policy, error));
+            failure.stage = self.action;
+            failure
+        });
+        if self.action == Stage::KillSwitchStatus {
+            if &failure == last_status_failure {
+                return None;
+            }
+            *last_status_failure = failure.clone();
+        } else if result.is_ok() {
+            *last_status_failure = None;
+        }
+        failure
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn report<T>(
+        self,
+        result: &Result<T, ServiceError>,
+        last_status_failure: &mut Option<PairFailure>,
+    ) {
+        if let Some(failure) = self.failure_to_report(result, last_status_failure) {
+            failure.log_to_system();
+        }
+    }
+}
+
 pub(crate) fn context(stage: Stage, error: io::Error) -> io::Error {
     PairFailure::io(stage, error).into_io(stage)
 }
@@ -460,13 +594,47 @@ mod tests {
         );
         let failure = PairFailure::io(Stage::KillSwitchArm, context(Stage::Firewall, error));
         assert_eq!(failure.stage, Stage::KillSwitchArm);
-        assert_eq!(failure.origin, Stage::Firewall);
+        assert_eq!(failure.origin, Stage::FirewallState);
         assert_eq!(failure.cause, "macos_pf_states_unconfirmed");
         assert_eq!(failure.kind, io::ErrorKind::Unsupported);
 
         let error = io::Error::new(io::ErrorKind::Unsupported, "macos_pf_states_unconfirmed");
         let failure = PairFailure::io(Stage::KillSwitchArm, context(Stage::Firewall, error));
         assert_eq!(failure.cause, "unsupported");
+    }
+
+    #[test]
+    fn killswitch_status_reports_changes_without_replacing_native_errors() {
+        let service_error = || {
+            Err::<(), _>(ServiceError::Backend(
+                "desktop_killswitch_unconfirmed".into(),
+            ))
+        };
+        let status_failure = |last: &mut Option<PairFailure>| {
+            let mut trace = KillSwitchTrace::new(KillSwitchAction::Status);
+            let original = trace
+                .io::<()>(Stage::Firewall, Err(io::Error::from_raw_os_error(13)))
+                .unwrap_err();
+            assert_eq!(original.raw_os_error(), Some(13));
+            trace.failure_to_report(&service_error(), last)
+        };
+        let mut last = None;
+        let diagnostic = status_failure(&mut last).unwrap();
+        let line = diagnostic.log_line();
+        let (diagnostic, timestamp) = line.rsplit_once("; timestamp_unix=").unwrap();
+        assert_eq!(
+            diagnostic,
+            "nelomai_pair_failure: stage=kill_switch_status; origin=firewall; cause=permission_denied; native_status=Some(13)"
+        );
+        assert!(timestamp.parse::<u64>().unwrap() > 0);
+        assert!(status_failure(&mut last).is_none());
+        assert!(KillSwitchTrace::new(KillSwitchAction::Status)
+            .failure_to_report(&Ok(()), &mut last)
+            .is_none());
+        assert!(status_failure(&mut last).is_some());
+        assert!(KillSwitchTrace::new(KillSwitchAction::Release)
+            .failure_to_report(&service_error(), &mut last)
+            .is_some());
     }
 
     #[test]

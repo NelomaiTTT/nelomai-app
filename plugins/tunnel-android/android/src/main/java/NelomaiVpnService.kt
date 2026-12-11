@@ -798,6 +798,7 @@ class NelomaiVpnService(
     private val tunRetention = ServiceTunRetention(
         retainTunDescriptor ?: KillSwitchPreference(runtimeHost.service).enabled,
         beforeEstablish = { localStopReceipts.invalidateConfirmed() },
+        diagnostic = { event -> restoreHandler.post { runCatching { event.record() } } },
     ) {
         restoreHandler.post { updateKillSwitchNotification() }
     }
@@ -944,6 +945,14 @@ class NelomaiVpnService(
         }
     }
 
+    private fun recordKillSwitch(stage: String, outcome: String, reason: String? = null) {
+        runCatching {
+            val state = tunRetention.state()
+            val result = if (stage == "enable" && outcome == "ok" && state == "off") "deferred" else outcome
+            KillSwitchDiagnostic(stage, result, state, reason).record()
+        }
+    }
+
     private fun updateKillSwitchNotification() {
         if (serviceDestroyed) return
         runCatching {
@@ -998,6 +1007,7 @@ class NelomaiVpnService(
         if (!intent.hasExtra("enabled")) { receiver.sendError("invalid_kill_switch_preference"); return }
         val enabled = intent.getBooleanExtra("enabled", false)
         val confirmed = intent.getBooleanExtra("confirmed", false)
+        val stage = if (enabled) "enable" else "disable"
         fun reply() = receiver?.send(SERVICE_RESULT_OK, Bundle().also(::appendKillSwitchStatus))
         fun apply() {
             try {
@@ -1011,6 +1021,7 @@ class NelomaiVpnService(
                     throw error
                 }
                 killSwitchError = null
+                recordKillSwitch(stage, "ok")
                 reply()
             } catch (error: Throwable) {
                 val code = when (error.message) {
@@ -1018,10 +1029,17 @@ class NelomaiVpnService(
                     else -> "kill_switch_enforcement_failed"
                 }
                 killSwitchError = code
+                val reason = when (code) {
+                    "kill_switch_confirmation_required" -> "confirmation_required"
+                    "kill_switch_preference_write_failed" -> "preference_write_failed"
+                    else -> "enforcement_failed"
+                }
+                recordKillSwitch(stage, "failed", reason)
                 if (enabled && code == "kill_switch_enforcement_failed") {
                     handleClientStop(Intent(ACTION_CLIENT_STOP).putExtra(EXTRA_API_VERSION, TUNNEL_API_VERSION)
                         .putExtra(EXTRA_RESULT_RECEIVER, object : ResultReceiver(restoreHandler) {
                             override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+                                if (resultCode != SERVICE_RESULT_OK) recordKillSwitch("release", "failed", "local_stop_unconfirmed")
                                 receiver.sendError(if (resultCode == SERVICE_RESULT_OK) code else "tunnel_cleanup_failed")
                             }
                         }))
@@ -1034,7 +1052,10 @@ class NelomaiVpnService(
                     override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
                         if (resultCode == SERVICE_RESULT_OK && resultData?.getString(EXTRA_STATE) == "stopped" &&
                             tunRetention.stopped()) apply()
-                        else receiver.sendError(resultData?.getString(EXTRA_ERROR_CODE) ?: "tunnel_cleanup_failed")
+                        else {
+                            recordKillSwitch(stage, "failed", "local_stop_unconfirmed")
+                            receiver.sendError(resultData?.getString(EXTRA_ERROR_CODE) ?: "tunnel_cleanup_failed")
+                        }
                     }
                 }))
         } else apply()
@@ -1440,6 +1461,7 @@ class NelomaiVpnService(
         protectionAtRestart = null
         if (!stopped && killSwitchError == null && tunRetention.state() == "off") {
             killSwitchError = "protection_lost"
+            recordKillSwitch("recovery", "failed", "protection_lost")
         }
         updateKillSwitchNotification()
         return lastStop
@@ -4888,6 +4910,9 @@ class NelomaiVpnService(
 
     override fun onRevoke() {
         killSwitchError = "vpn_permission_revoked"
+        runCatching {
+            if (killSwitchPreference.enabled) recordKillSwitch("permission", "failed", "vpn_permission_revoked")
+        }
         releaseProtection(permanent = true)
         updateKillSwitchNotification()
         discardPendingQuickStart()

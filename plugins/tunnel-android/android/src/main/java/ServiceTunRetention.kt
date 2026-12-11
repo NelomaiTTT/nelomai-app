@@ -7,6 +7,7 @@ import java.io.IOException
 internal class ServiceTunRetention(
     private var enabled: Boolean,
     private val beforeEstablish: () -> Unit = {},
+    private val diagnostic: (KillSwitchDiagnostic) -> Unit = {},
     private val changed: () -> Unit = {},
 ) {
     private val gate = Any()
@@ -23,6 +24,8 @@ internal class ServiceTunRetention(
     private var source: (() -> ParcelFileDescriptor?)? = null
     private val owned = mutableListOf<ParcelFileDescriptor>()
     private var closeFailure: IOException? = null
+    private var lastDiagnostic: KillSwitchDiagnostic? = null
+    private var lastReportedState = "off"
 
     fun ticket(): Long = synchronized(gate) { epoch }
 
@@ -60,11 +63,24 @@ internal class ServiceTunRetention(
             epoch
         }
         // Android establishment may block. Stop fences its result without waiting for it.
-        val tun = establish() ?: return null
+        val tun = try {
+            establish()
+        } catch (failure: Throwable) {
+            synchronized(gate) {
+                if (epoch == expected && enabled) report("establish", "failed", "tun_establish_failed")
+            }
+            throw failure
+        } ?: run {
+            synchronized(gate) {
+                if (epoch == expected && enabled) report("establish", "failed", "tun_unavailable")
+            }
+            return null
+        }
         return synchronized(gate) {
             if (epoch != expected || !accepting || destroyed) {
                 owned.add(tun)
                 release(listOf(tun))
+                if (enabled) report("establish", "failed", "owner_changed")
                 throw IOException("TUN establishment cancelled")
             }
             currentOwner = owner
@@ -78,7 +94,12 @@ internal class ServiceTunRetention(
             currentOwner = owner
             try {
                 release(owned.filter { it !== tun })
-                tun.dup()
+                try {
+                    tun.dup().also { observeProtection("establish", reportUnchanged = true) }
+                } catch (failure: Throwable) {
+                    report("establish", "failed", "descriptor_duplicate_failed")
+                    throw failure
+                }
             } catch (failure: Throwable) {
                 if (!armed) {
                     try { release(listOf(tun)) }
@@ -98,7 +119,10 @@ internal class ServiceTunRetention(
     fun ready(owner: Any, expectedEpoch: Long = ticket()): Boolean {
         val needsCopy = synchronized(gate) {
             if (startRejected || expectedEpoch != epoch || !accepting || destroyed ||
-                closeFailure != null || currentOwner !== owner) return false
+                closeFailure != null || currentOwner !== owner) {
+                if (enabled) report("arm", "failed", if (closeFailure == null) "owner_changed" else "descriptor_close_failed")
+                return false
+            }
             usable = true
             enabled && current?.fileDescriptor?.valid() != true
         }
@@ -109,10 +133,13 @@ internal class ServiceTunRetention(
             catch (_: IOException) { synchronized(gate) { usable = false }; return false }
         }
         return synchronized(gate) {
-            if (startRejected || !accepts(owner, expectedEpoch)) return@synchronized false
+            if (startRejected || !accepts(owner, expectedEpoch)) {
+                if (enabled) report("arm", "failed", if (closeFailure == null) "owner_changed" else "descriptor_close_failed")
+                return@synchronized false
+            }
             usable = true
             armed = enabled
-            changed()
+            notifyProtectionChange("arm")
             true
         }
     }
@@ -123,15 +150,20 @@ internal class ServiceTunRetention(
         if (currentOwner === owner) {
             usable = false
             if (!armed) release(owned.toList())
-            changed()
+            notifyProtectionChange("retain", "transport_closed")
         }
     }
 
     fun unavailable(owner: Any) = synchronized(gate) {
-        if (currentOwner === owner) { usable = false; changed() }
+        if (currentOwner === owner) {
+            usable = false
+            notifyProtectionChange("retain", "path_unavailable")
+        }
     }
 
-    fun state(): String = synchronized(gate) {
+    fun state(): String = synchronized(gate) { protectionState() }
+
+    private fun protectionState(): String =
         when {
             closeFailure != null -> "unknown"
             !armed || !enabled -> "off"
@@ -139,7 +171,6 @@ internal class ServiceTunRetention(
             usable -> "armed"
             else -> "blocked"
         }
-    }
 
     fun stopRequested(ticket: Long): Boolean = synchronized(gate) { !accepting && epoch == ticket && !destroyed }
 
@@ -165,7 +196,7 @@ internal class ServiceTunRetention(
                 enabled = false
                 armed = false
                 armedBeforeStart = false
-                changed()
+                notifyProtectionChange("disable")
                 return
             }
             enabled = true // Explicit enable intent survives an arming failure.
@@ -175,17 +206,26 @@ internal class ServiceTunRetention(
             epoch to currentOwner
         }
         // Acquire through the backend's short descriptor gate, outside this gate.
-        val copy = duplicate?.invoke() ?: throw IOException("Active TUN unavailable")
+        val copy = try {
+            duplicate?.invoke()
+        } catch (failure: Throwable) {
+            synchronized(gate) { report("arm", "failed", "descriptor_duplicate_failed") }
+            throw failure
+        } ?: run {
+            synchronized(gate) { report("arm", "failed", "tun_unavailable") }
+            throw IOException("Active TUN unavailable")
+        }
         synchronized(gate) {
             owned.add(copy)
             if (epoch != expected.first || currentOwner !== expected.second ||
                 !accepting || destroyed || !usable || !enabled) {
                 release(listOf(copy))
+                report("arm", "failed", "owner_changed")
                 throw IOException("TUN enable cancelled")
             }
             current = copy
             armed = true
-            changed()
+            notifyProtectionChange("arm")
         }
     }
 
@@ -198,7 +238,9 @@ internal class ServiceTunRetention(
     fun retryStop(expectedEpoch: Long, confirm: () -> Boolean = { true }): Boolean = synchronized(gate) {
         if (epoch != expectedEpoch || accepting) return@synchronized false
         release(owned.toList())
-        owned.isEmpty() && confirm()
+        val confirmed = owned.isEmpty() && confirm()
+        if (confirmed) observeProtection("release")
+        confirmed
     }
 
     fun stop(permanent: Boolean = false) = synchronized(gate) {
@@ -209,7 +251,7 @@ internal class ServiceTunRetention(
         usable = false
         startId = null
         source = null
-        try { release(owned.toList()) } finally { changed() }
+        try { release(owned.toList()) } finally { notifyProtectionChange("release") }
     }
 
     private fun checkAccepting() {
@@ -231,6 +273,39 @@ internal class ServiceTunRetention(
             }
         }
         if (failure != null || owned.isEmpty()) closeFailure = failure
-        failure?.let { throw it }
+        failure?.let {
+            report("release", "failed", "descriptor_close_failed")
+            throw it
+        }
+    }
+
+    private fun notifyProtectionChange(stage: String, reason: String? = null) {
+        observeProtection(stage, reason)
+        changed()
+    }
+
+    private fun observeProtection(stage: String, reason: String? = null, reportUnchanged: Boolean = false) {
+        runCatching {
+            val state = protectionState()
+            if (reportUnchanged || state != lastReportedState) {
+                val operation = if (stage == "arm" && lastReportedState == "blocked") "recovery" else stage
+                lastReportedState = state
+                if (state == "unknown") {
+                    report(operation, "failed", if (closeFailure == null) "tun_unavailable" else "descriptor_close_failed")
+                } else {
+                    report(operation, "ok", reason)
+                }
+            }
+        }
+    }
+
+    private fun report(stage: String, outcome: String, reason: String? = null) {
+        runCatching {
+            val event = KillSwitchDiagnostic(stage, outcome, protectionState(), reason)
+            if (event != lastDiagnostic) {
+                lastDiagnostic = event
+                diagnostic(event)
+            }
+        }
     }
 }

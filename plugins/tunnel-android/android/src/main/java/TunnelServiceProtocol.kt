@@ -314,13 +314,26 @@ internal object TunnelServiceClient {
     fun retryProtectedConnection(context: Context, onSuccess: () -> Unit, onError: (String) -> Unit) =
         requestBundle(context, ru.nelomai.runtime.v1.RuntimeServiceIntents.vpn(context)
             .setAction(NelomaiVpnService.ACTION_ENSURE_RUNNING).putExtra("manual_retry", true),
-            { onSuccess() }, onError)
+            { onSuccess() }, killSwitchTransportError("recovery", onError))
 
     fun setKillSwitchPreference(context: Context, enabled: Boolean, confirmed: Boolean,
         onSuccess: (Bundle) -> Unit, onError: (String) -> Unit) = requestBundle(context,
         ru.nelomai.runtime.v1.RuntimeServiceIntents.vpn(context)
             .setAction(NelomaiVpnService.ACTION_KILL_SWITCH_PREFERENCE)
-            .putExtra("enabled", enabled).putExtra("confirmed", confirmed), onSuccess, onError)
+            .putExtra("enabled", enabled).putExtra("confirmed", confirmed),
+        onSuccess, killSwitchTransportError(if (enabled) "enable" else "disable", onError))
+
+    private fun killSwitchTransportError(stage: String, onError: (String) -> Unit): (String) -> Unit = { code ->
+        val reason = when (code) {
+            androidServiceDispatchErrorCode() -> "service_dispatch_unavailable"
+            SERVICE_REQUEST_TIMEOUT_ERROR -> "service_timeout"
+            else -> null
+        }
+        if (reason != null) {
+            runCatching { KillSwitchDiagnostic(stage, "failed", "unknown", reason).record() }
+        }
+        onError(code)
+    }
 
     fun stop(
         context: Context,

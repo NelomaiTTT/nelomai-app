@@ -2,6 +2,7 @@ use super::{
     conflict, invalid, numbered, safe_foreign_filter, valid_proc_name, Link, RefClaim,
     RefOwnership, UnconfirmedPfStates, ANCHOR,
 };
+use crate::member_network::diagnostic::{context, Stage};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -111,28 +112,33 @@ impl Native {
     }
 
     pub(super) fn dry_run(&self, body: &str) -> io::Result<Vec<String>> {
-        Ok(lines(&self.run(
-            &[
-                "-n",
-                "-v",
-                "-p",
-                "/dev/null",
-                "-a",
-                ANCHOR,
-                "-R",
-                "-o",
-                "none",
-                "-f",
-                "-",
-            ],
-            Some(body),
-        )?)
+        Ok(lines(
+            &self
+                .run(
+                    &[
+                        "-n",
+                        "-v",
+                        "-p",
+                        "/dev/null",
+                        "-a",
+                        ANCHOR,
+                        "-R",
+                        "-o",
+                        "none",
+                        "-f",
+                        "-",
+                    ],
+                    Some(body),
+                )
+                .map_err(|error| context(Stage::FirewallRules, error))?,
+        )
         .map(str::to_owned)
         .collect())
     }
 
     pub(super) fn load_rules(&self, body: &str) -> io::Result<()> {
-        self.run(&["-a", ANCHOR, "-R", "-o", "none", "-f", "-"], Some(body))?;
+        self.run(&["-a", ANCHOR, "-R", "-o", "none", "-f", "-"], Some(body))
+            .map_err(|error| context(Stage::FirewallRules, error))?;
         Ok(())
     }
 
@@ -150,17 +156,20 @@ impl Native {
     }
 
     pub(super) fn verify_enabled_reference(&self, owner: &RefOwnership) -> io::Result<()> {
-        let status = self.run(&["-si"], None)?;
+        let status = self
+            .run(&["-si"], None)
+            .map_err(|error| context(Stage::FirewallOwnership, error))?;
         let mut status = lines(&status).filter(|line| line.starts_with("Status:"));
         if !status
             .next()
             .is_some_and(|line| line.split_whitespace().take(2).eq(["Status:", "Enabled"]))
             || status.next().is_some()
         {
-            return Err(conflict());
+            return Err(context(Stage::FirewallOwnership, conflict()));
         }
-        self.resolve_reference(owner)?
-            .ok_or_else(conflict)
+        self.resolve_reference(owner)
+            .map_err(|error| context(Stage::FirewallOwnership, error))?
+            .ok_or_else(|| context(Stage::FirewallOwnership, conflict()))
             .map(drop)
     }
 
@@ -170,6 +179,16 @@ impl Native {
     }
 
     pub(super) fn verify_compatible_environment(&self) -> io::Result<()> {
+        self.verify_rule_environment()
+            .map_err(|error| context(Stage::FirewallRules, error))?;
+        // Validate that native reference ownership can be observed before any
+        // anchor or state mutation. Unknown ABI/kernel readback fails admission.
+        self.references()
+            .map_err(|error| context(Stage::FirewallOwnership, error))?;
+        Ok(())
+    }
+
+    fn verify_rule_environment(&self) -> io::Result<()> {
         let root = self.run(&["-sr"], None)?;
         let mut hooks = 0;
         for rule in lines(&root) {
@@ -199,17 +218,13 @@ impl Native {
         {
             return Err(unsupported());
         }
-        self.verify_children()?;
-        // Validate that native reference ownership can be observed before any
-        // anchor or state mutation. Unknown ABI/kernel readback fails admission.
-        self.references()?;
-        Ok(())
+        self.verify_children()
     }
 
     fn verify_states(&self) -> io::Result<()> {
         // PF checks existing state before walking the rules. Even an
         // interface-bound state can survive reuse of a utun name in Darwin.
-        if non_loopback_state_interfaces(&self.run(&["-ss"], None)?)?.is_empty() {
+        if non_loopback_state_interfaces(&self.read_states()?)?.is_empty() {
             Ok(())
         } else {
             Err(unconfirmed_states())
@@ -217,7 +232,7 @@ impl Native {
     }
 
     pub(super) fn retire_non_loopback_states(&self) -> io::Result<()> {
-        let output = self.run(&["-ss"], None)?;
+        let output = self.read_states()?;
         let interfaces = non_loopback_state_interfaces(&output)?;
         if interfaces.is_empty() {
             return Ok(());
@@ -225,9 +240,15 @@ impl Native {
         // Darwin uses the exact state interface name, including uppercase
         // ALL for floating states. Never omit the interface selector.
         for interface in interfaces {
-            self.run(&["-i", interface, "-F", "states"], None)?;
+            self.run(&["-i", interface, "-F", "states"], None)
+                .map_err(|error| context(Stage::FirewallState, error))?;
         }
         self.verify_states()
+    }
+
+    fn read_states(&self) -> io::Result<String> {
+        self.run(&["-ss"], None)
+            .map_err(|error| context(Stage::FirewallState, error))
     }
 
     fn verify_children(&self) -> io::Result<()> {

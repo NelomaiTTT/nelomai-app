@@ -1,6 +1,8 @@
 //! Serialized Windows single/pair ownership inside the existing engine actor.
 //! Native factory construction is restricted to the authenticated service owner.
 
+#[cfg(windows)]
+use crate::kill_switch_diagnostics::{self as diagnostics, Operation, Outcome, Stage};
 use crate::{DefenderStatus, ServiceError, ServiceTunnelBackend, ServiceTunnelState};
 use nelomai_client_tunnel::{
     redundancy::{
@@ -229,12 +231,24 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
         if action == KillSwitchAction::Arm {
             if let Some(pair) = self.pair.as_mut() {
                 if !self.single.supports_killswitch() {
+                    #[cfg(windows)]
+                    diagnostics::record(Operation::Arm, Stage::PairReadiness, Outcome::Failed);
                     return Err(ServiceError::Backend(
                         "desktop_killswitch_unsupported".into(),
                     ));
                 }
-                pair.arm_killswitch()
-                    .map_err(|_| ServiceError::Backend("desktop_killswitch_unconfirmed".into()))?;
+                pair.arm_killswitch().map_err(|_error| {
+                    #[cfg(windows)]
+                    if matches!(
+                        _error.to_string().as_str(),
+                        "killswitch_requires_ready_tunnel" | "redundant_session_fenced"
+                    ) {
+                        diagnostics::record_io(Operation::Arm, Stage::PairReadiness, &_error);
+                    }
+                    ServiceError::Backend("desktop_killswitch_unconfirmed".into())
+                })?;
+                #[cfg(windows)]
+                diagnostics::record(Operation::Arm, Stage::Complete, Outcome::Enforced);
                 return Ok(KillSwitchState::Enforced);
             }
         }

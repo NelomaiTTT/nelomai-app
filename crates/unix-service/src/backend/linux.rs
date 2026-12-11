@@ -7,6 +7,7 @@ use super::{
     rebind_peers_from_host, rebind_userspace_udp, state_name, transport_name,
     userspace_log_streams, userspace_socket_path, DiagnosticJournal, RebindPeer,
 };
+use crate::member_network::diagnostic::{KillSwitchTrace, PairFailure, Stage};
 use crate::process::{status_with_timeout, COMMAND_TIMEOUT};
 use crate::routes::{
     LinuxOrdinaryRoutes, OrdinaryRouteDevice, OrdinaryRouteFilter, RouteManager, SystemRouteBackend,
@@ -38,6 +39,7 @@ pub struct LinuxBackend {
     mode: ResourceMode,
     killswitch: Option<Guard>,
     killswitch_policy: Option<PeerPolicy>,
+    last_killswitch_status_failure: Option<PairFailure>,
     #[cfg(test)]
     after_split_filter_apply: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
@@ -182,6 +184,7 @@ impl LinuxBackend {
             mode,
             killswitch: None,
             killswitch_policy: None,
+            last_killswitch_status_failure: None,
             #[cfg(test)]
             after_split_filter_apply: None,
             #[cfg(test)]
@@ -1028,68 +1031,113 @@ impl ServiceTunnelBackend for LinuxBackend {
     }
 
     fn killswitch(&mut self, action: KillSwitchAction) -> Result<KillSwitchState, ServiceError> {
-        if action == KillSwitchAction::Arm {
-            let unconfirmed = || ServiceError::Backend("desktop_killswitch_unconfirmed".into());
-            if self.ordinary_routes.rollback_pending() {
-                return Err(unconfirmed());
+        let mut trace = KillSwitchTrace::new(action);
+        let result = (|| {
+            if action == KillSwitchAction::Arm {
+                let unconfirmed = || ServiceError::Backend("desktop_killswitch_unconfirmed".into());
+                if self.ordinary_routes.rollback_pending() {
+                    return trace.service(Stage::NetworkJournal, Err(unconfirmed()));
+                }
+                let policy = self
+                    .killswitch_policy
+                    .clone()
+                    .ok_or_else(killswitch_unavailable)?;
+                let (name, index) = self
+                    .nat_interface
+                    .as_ref()
+                    .ok_or_else(killswitch_unavailable)?;
+                let ordinary = self
+                    .ordinary_link
+                    .as_ref()
+                    .ok_or_else(killswitch_unavailable)?;
+                if self.state != ServiceTunnelState::Running {
+                    return Err(killswitch_unavailable());
+                }
+                trace.service(Stage::NativeIdentity, ordinary.verify(*index))?;
+                let host = trace.service(Stage::PeerEndpoint, self.read_active_interface())?;
+                let mut policy = trace
+                    .io(
+                        Stage::PeerEndpoint,
+                        policy.with_current_peers(host.peers.values()),
+                    )
+                    .map_err(killswitch_error)?;
+                crate::member_network::linux::retain_current_ipv6_lan(&mut policy.lan);
+                let paths = trace
+                    .service(
+                        Stage::RouteRead,
+                        self.ordinary_routes.peer_paths(name, host.peers.values()),
+                    )
+                    .map_err(|_| unconfirmed())?;
+                trace
+                    .service(Stage::NativeIdentity, ordinary.verify(*index))
+                    .map_err(|_| unconfirmed())?;
+                let guard = self
+                    .killswitch
+                    .as_mut()
+                    .ok_or_else(killswitch_unavailable)?;
+                trace
+                    .io(
+                        Stage::Firewall,
+                        guard.apply(&policy, &[(name.as_str(), *index)]),
+                    )
+                    .map_err(killswitch_error)?;
+                let current = trace
+                    .service(Stage::PeerEndpoint, self.read_active_interface())
+                    .map_err(|_| unconfirmed())?;
+                let current_paths = trace
+                    .service(
+                        Stage::RouteRead,
+                        self.ordinary_routes
+                            .peer_paths(name, current.peers.values()),
+                    )
+                    .map_err(|_| unconfirmed())?;
+                if current_paths != paths {
+                    return trace
+                        .service(
+                            Stage::RouteRead,
+                            Err(ServiceError::Backend("physical_route_changed".into())),
+                        )
+                        .map_err(|_| unconfirmed());
+                }
+                trace
+                    .service(Stage::NativeIdentity, ordinary.verify(*index))
+                    .map_err(|_| unconfirmed())?;
+                self.killswitch_policy = Some(policy);
+                return Ok(KillSwitchState::Enforced);
             }
-            let policy = self
-                .killswitch_policy
-                .clone()
-                .ok_or_else(killswitch_unavailable)?;
-            let (name, index) = self
-                .nat_interface
-                .as_ref()
-                .ok_or_else(killswitch_unavailable)?;
-            let ordinary = self
-                .ordinary_link
-                .as_ref()
-                .ok_or_else(killswitch_unavailable)?;
-            if self.state != ServiceTunnelState::Running {
-                return Err(killswitch_unavailable());
-            }
-            ordinary.verify(*index)?;
-            let host = self.read_active_interface()?;
-            let mut policy = policy
-                .with_current_peers(host.peers.values())
-                .map_err(killswitch_error)?;
-            crate::member_network::linux::retain_current_ipv6_lan(&mut policy.lan);
-            let paths = self
-                .ordinary_routes
-                .peer_paths(name, host.peers.values())
-                .map_err(|_| unconfirmed())?;
-            ordinary.verify(*index).map_err(|_| unconfirmed())?;
-            self.killswitch
+            let guard = self
+                .killswitch
                 .as_mut()
-                .ok_or_else(killswitch_unavailable)?
-                .apply(&policy, &[(name.as_str(), *index)])
-                .map_err(killswitch_error)?;
-            let current = self.read_active_interface().map_err(|_| unconfirmed())?;
-            let current_paths = self
-                .ordinary_routes
-                .peer_paths(name, current.peers.values())
-                .map_err(|_| unconfirmed())?;
-            if current_paths != paths {
-                return Err(unconfirmed());
+                .ok_or_else(killswitch_unavailable)?;
+            match action {
+                KillSwitchAction::Status => trace
+                    .io(Stage::Firewall, guard.status())
+                    .map_err(super::linux_killswitch::status_error),
+                KillSwitchAction::Release => {
+                    trace
+                        .io(Stage::Firewall, guard.release())
+                        .map_err(killswitch_error)?;
+                    Ok(KillSwitchState::Off)
+                }
+                KillSwitchAction::Arm => unreachable!("arm handled with link proof above"),
             }
-            ordinary.verify(*index).map_err(|_| unconfirmed())?;
-            self.killswitch_policy = Some(policy);
-            return Ok(KillSwitchState::Enforced);
+        })();
+        if let Some(failure) =
+            trace.failure_to_report(&result, &mut self.last_killswitch_status_failure)
+        {
+            let line = failure.log_line();
+            PairFailure::emit_line(&line);
+            self.record_killswitch_diagnostic(&line);
         }
-        let guard = self
-            .killswitch
-            .as_mut()
-            .ok_or_else(killswitch_unavailable)?;
-        match action {
-            KillSwitchAction::Status => guard
-                .status()
-                .map_err(super::linux_killswitch::status_error),
-            KillSwitchAction::Release => {
-                guard.release().map_err(killswitch_error)?;
-                Ok(KillSwitchState::Off)
-            }
-            KillSwitchAction::Arm => unreachable!("arm handled with link proof above"),
-        }
+        result
+    }
+
+    fn record_killswitch_diagnostic(&mut self, line: &str) {
+        self.diagnostics.record("kill_switch_failure", line);
+    }
+
+    fn kill_switch_log(&self) -> Vec<String> {
+        self.diagnostics.kill_switch_log()
     }
 
     fn member_recovery_scope(&self) -> Option<SessionScope> {

@@ -23,7 +23,7 @@ const LAN_CHAINS: [&str; 2] = ["lan4", "lan6"];
 
 #[cfg(target_os = "linux")]
 #[derive(Debug, thiserror::Error)]
-enum LegacyPolicy {
+pub(crate) enum LegacyPolicy {
     #[error("legacy Linux interface-index policy requires replacement")]
     InterfaceIndex,
     #[error("legacy Linux LAN policy requires replacement")]

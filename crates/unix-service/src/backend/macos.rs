@@ -43,7 +43,10 @@ mod dns;
 mod launch_listener;
 mod ordinary_routes;
 mod utun;
-use crate::member_network::macos::{MacNetworkCommands, NativeMacCommands};
+use crate::member_network::{
+    diagnostic::{KillSwitchTrace, PairFailure, Stage},
+    macos::{MacNetworkCommands, NativeMacCommands},
+};
 use launch_listener::ListenerOwner;
 use ordinary_routes::OrdinaryRoutes;
 
@@ -51,6 +54,7 @@ pub struct MacosBackend {
     mode: ResourceMode,
     killswitch: Option<Guard>,
     killswitch_policy: Option<PeerPolicy>,
+    last_killswitch_status_failure: Option<PairFailure>,
     pf_retirement_pending: bool,
     forward_nat: crate::forward_nat::Owner<
         crate::forward_nat::macos::Adapter<crate::forward_nat::NativeCommands>,
@@ -261,6 +265,7 @@ impl MacosBackend {
             mode,
             killswitch: None,
             killswitch_policy: None,
+            last_killswitch_status_failure: None,
             pf_retirement_pending: false,
             forward_nat,
             nat_refresh_at: None,
@@ -547,7 +552,10 @@ impl MacosBackend {
             self.killswitch
                 .as_mut()
                 .map_or(Ok(()), Guard::retain_blocked)
-                .map_err(killswitch_error)
+                .map_err(|error| {
+                    PairFailure::from_io(Stage::KillSwitchRetain, &error).log_to_system();
+                    killswitch_error(error)
+                })
         } else {
             Ok(())
         };
@@ -908,61 +916,93 @@ impl ServiceTunnelBackend for MacosBackend {
     }
 
     fn killswitch(&mut self, action: KillSwitchAction) -> Result<KillSwitchState, ServiceError> {
-        if !self.supports_killswitch() {
-            return Err(killswitch_unavailable());
-        }
-        if action == KillSwitchAction::Arm {
-            if self.state != ServiceTunnelState::Running || self.killswitch_policy.is_none() {
+        let mut trace = KillSwitchTrace::new(action);
+        let result = (|| {
+            if !self.supports_killswitch() {
                 return Err(killswitch_unavailable());
             }
-            let (name, index) = self
-                .nat_interface
-                .clone()
-                .ok_or_else(killswitch_unavailable)?;
-            let identity = self.verified_identity()?.clone();
-            if name != identity.interface || index != identity.index {
-                return Err(killswitch_unavailable());
+            if action == KillSwitchAction::Arm {
+                if self.state != ServiceTunnelState::Running || self.killswitch_policy.is_none() {
+                    return Err(killswitch_unavailable());
+                }
+                let (name, index) = self
+                    .nat_interface
+                    .clone()
+                    .ok_or_else(killswitch_unavailable)?;
+                let identity = trace
+                    .service(Stage::NativeIdentity, self.verified_identity())?
+                    .clone();
+                if name != identity.interface || index != identity.index {
+                    return trace.service(Stage::NativeIdentity, Err(killswitch_unavailable()));
+                }
+                trace
+                    .io(Stage::ForwardNat, self.forward_nat.cleanup())
+                    .map_err(killswitch_error)?;
+                let api = self.api.as_ref().ok_or_else(killswitch_unavailable)?;
+                let routes = self
+                    .ordinary_routes
+                    .as_mut()
+                    .ok_or_else(killswitch_unavailable)?;
+                trace
+                    .io(Stage::RouteRead, routes.verify_live_projection())
+                    .map_err(killswitch_error)?;
+                trace.service(Stage::RouteRead, verify_endpoint_routes(&self.endpoints))?;
+                trace
+                    .io(
+                        Stage::PeerEndpoint,
+                        verify_configured_endpoints(api, &self.endpoints),
+                    )
+                    .map_err(killswitch_error)?;
+                let guard = self
+                    .killswitch
+                    .as_mut()
+                    .ok_or_else(killswitch_unavailable)?;
+                trace
+                    .io(
+                        Stage::Firewall,
+                        guard.arm(
+                            self.killswitch_policy.as_ref().expect("checked policy"),
+                            &[(name.as_str(), index)],
+                        ),
+                    )
+                    .map_err(killswitch_error)?;
+                trace
+                    .io(Stage::RouteRead, routes.verify_live_projection())
+                    .map_err(killswitch_error)?;
+                trace.service(Stage::RouteRead, verify_endpoint_routes(&self.endpoints))?;
+                trace
+                    .io(
+                        Stage::PeerEndpoint,
+                        verify_configured_endpoints(api, &self.endpoints),
+                    )
+                    .map_err(killswitch_error)?;
+                if trace.service(Stage::NativeIdentity, self.verified_identity())? != &identity {
+                    return trace.service(Stage::NativeIdentity, Err(killswitch_unavailable()));
+                }
+                return Ok(KillSwitchState::Enforced);
             }
-            self.prepare_killswitch()?;
-            let api = self.api.as_ref().ok_or_else(killswitch_unavailable)?;
-            let routes = self
-                .ordinary_routes
+            if action == KillSwitchAction::Status {
+                trace.service(Stage::Firewall, self.retire_exited_transport())?;
+            }
+            let guard = self
+                .killswitch
                 .as_mut()
                 .ok_or_else(killswitch_unavailable)?;
-            routes.verify_live_projection().map_err(killswitch_error)?;
-            verify_endpoint_routes(&self.endpoints)?;
-            verify_configured_endpoints(api, &self.endpoints).map_err(killswitch_error)?;
-            self.killswitch
-                .as_mut()
-                .ok_or_else(killswitch_unavailable)?
-                .arm(
-                    self.killswitch_policy.as_ref().expect("checked policy"),
-                    &[(name.as_str(), index)],
-                )
-                .map_err(killswitch_error)?;
-            routes.verify_live_projection().map_err(killswitch_error)?;
-            verify_endpoint_routes(&self.endpoints)?;
-            verify_configured_endpoints(api, &self.endpoints).map_err(killswitch_error)?;
-            if self.verified_identity()? != &identity {
-                return Err(killswitch_unavailable());
+            match action {
+                KillSwitchAction::Status => trace
+                    .io(Stage::Firewall, guard.status())
+                    .map_err(killswitch_error),
+                KillSwitchAction::Release => {
+                    trace
+                        .io(Stage::Firewall, guard.release())
+                        .map_err(killswitch_error)?;
+                    Ok(KillSwitchState::Off)
+                }
+                KillSwitchAction::Arm => unreachable!("arm verified with owned utun"),
             }
-            return Ok(KillSwitchState::Enforced);
-        }
-        if action == KillSwitchAction::Status {
-            self.retire_exited_transport()?;
-        }
-        let guard = self
-            .killswitch
-            .as_mut()
-            .ok_or_else(killswitch_unavailable)?;
-        match action {
-            KillSwitchAction::Status => guard.status().map_err(killswitch_error),
-            KillSwitchAction::Release => {
-                guard.release().map_err(killswitch_error)?;
-                Ok(KillSwitchState::Off)
-            }
-            KillSwitchAction::Arm => unreachable!("arm verified with owned utun"),
-        }
+        })();
+        trace.report(&result, &mut self.last_killswitch_status_failure);
+        result
     }
 
     fn member_recovery_scope(&self) -> Option<nelomai_client_tunnel::redundancy::SessionScope> {

@@ -2,7 +2,13 @@ use super::{
     lan_families, policy_header, render_batch, RecoveryTraffic, LAN_CHAINS, MAX_LAN_CHECK_RULES,
     RULE_HEAD, RULE_TABLE_HEAD, TABLE,
 };
-use crate::{forward_nat::valid_token, member_network::journal::ScopedJournal};
+use crate::{
+    forward_nat::valid_token,
+    member_network::{
+        diagnostic::{context, Stage},
+        journal::ScopedJournal,
+    },
+};
 use ipnet::IpNet;
 use nelomai_client_tunnel::redundancy::SessionScope;
 use serde::{Deserialize, Serialize};
@@ -112,7 +118,7 @@ impl<N: Nft> Owner<N> {
         let (mut claim, batch) = render_claim(protected, bypass, links, traffic, saved.as_ref())?;
 
         self.nft.begin_operation();
-        let table = match self.nft.inspect()? {
+        let table = match self.inspect_table()? {
             Some(table) if saved.is_some() => table,
             Some(_) => return Err(conflict()),
             None if claim.handle.is_some() => return Err(conflict()),
@@ -122,8 +128,8 @@ impl<N: Nft> Owner<N> {
                 if saved.is_none() {
                     self.persist(Some(claim.clone()))?;
                 }
-                let applied = self.nft.apply(&batch);
-                match self.nft.inspect()? {
+                let applied = self.apply_batch(&batch);
+                match self.inspect_table()? {
                     Some(table) => table,
                     None => {
                         applied?;
@@ -132,7 +138,8 @@ impl<N: Nft> Owner<N> {
                 }
             }
         };
-        let (handle, count) = owned_table(&self.nft, &table, &claim)?;
+        let (handle, count) = owned_table(&self.nft, &table, &claim)
+            .map_err(|error| context(Stage::FirewallOwnership, error))?;
         if count != claim.rule_count {
             return Err(conflict());
         }
@@ -169,7 +176,7 @@ impl<N: Nft> Owner<N> {
             .filter(|claim| claim.handle.is_some())
             .ok_or_else(conflict)?;
         self.nft.begin_operation();
-        let table = self.nft.inspect()?.ok_or_else(conflict)?;
+        let table = self.inspect_table()?.ok_or_else(conflict)?;
         if let Some(pending) = record.replacement.as_ref() {
             if let Ok((handle, count)) = owned_table(&self.nft, &table, pending) {
                 if count != pending.rule_count {
@@ -181,7 +188,8 @@ impl<N: Nft> Owner<N> {
                 return self.persist(Some(applied));
             }
         }
-        let (handle, count, legacy_index) = recover_owned_table(&self.nft, &table, current)?;
+        let (handle, count, legacy_index) = recover_owned_table(&self.nft, &table, current)
+            .map_err(|error| context(Stage::FirewallOwnership, error))?;
         if count != current.rule_count {
             return Err(conflict());
         }
@@ -201,13 +209,13 @@ impl<N: Nft> Owner<N> {
         )?;
         if record.replacement.is_none() {
             record.replacement = Some(desired.clone());
-            self.journal.save_state(&record)?;
+            self.journal
+                .save_state(&record)
+                .map_err(|error| context(Stage::NetworkJournal, error))?;
         }
 
-        let submitted = self
-            .nft
-            .apply(&format!("delete table inet handle {handle}\n{batch}"));
-        let table = self.nft.inspect()?.ok_or_else(conflict)?;
+        let submitted = self.apply_batch(&format!("delete table inet handle {handle}\n{batch}"));
+        let table = self.inspect_table()?.ok_or_else(conflict)?;
         match owned_table(&self.nft, &table, &desired) {
             Ok((handle, count)) if count == desired.rule_count => {
                 desired.handle = Some(handle);
@@ -246,7 +254,7 @@ impl<N: Nft> Owner<N> {
             return Ok(None);
         }
         self.nft.begin_operation();
-        let table = self.nft.inspect()?.ok_or_else(conflict)?;
+        let table = self.inspect_table()?.ok_or_else(conflict)?;
         let replacing = record.replacement.is_some();
         let (mut claim, handle, legacy_index) = record
             .replacement
@@ -258,7 +266,7 @@ impl<N: Nft> Owner<N> {
                     .filter(|(_, count, _)| *count == claim.rule_count)
                     .map(|(handle, _, legacy_index)| (claim, handle, legacy_index))
             })
-            .ok_or_else(conflict)?;
+            .ok_or_else(|| context(Stage::FirewallOwnership, conflict()))?;
         if claim.handle.is_none() || replacing {
             claim.handle = Some(handle);
             self.persist(Some(claim.clone()))?;
@@ -290,7 +298,7 @@ impl<N: Nft> Owner<N> {
         }
         let claim = self.record()?.claim.ok_or_else(conflict)?;
         self.nft.begin_operation();
-        let table = self.nft.inspect()?.ok_or_else(conflict)?;
+        let table = self.inspect_table()?.ok_or_else(conflict)?;
         if recover_owned_table(&self.nft, &table, &claim)?.1 != claim.rule_count {
             return Err(conflict());
         }
@@ -324,7 +332,7 @@ impl<N: Nft> Owner<N> {
     pub(super) fn disarm(&mut self) -> io::Result<()> {
         let record = self.record()?;
         self.nft.begin_operation();
-        let current = self.nft.inspect()?;
+        let current = self.inspect_table()?;
         if let Some(table) = current {
             let (mut claim, handle) = record
                 .replacement
@@ -335,7 +343,7 @@ impl<N: Nft> Owner<N> {
                         .ok()
                         .map(|(handle, _, _)| (claim, handle))
                 })
-                .ok_or_else(conflict)?;
+                .ok_or_else(|| context(Stage::FirewallOwnership, conflict()))?;
             if claim.handle.is_none() {
                 claim.handle = Some(handle);
                 self.persist(Some(claim))?;
@@ -343,10 +351,8 @@ impl<N: Nft> Owner<N> {
             // Use the verified kernel handle. If the table was replaced
             // after inspection, the command cannot target the replacement
             // by name.
-            let removed = self
-                .nft
-                .apply(&format!("delete table inet handle {handle}\n"));
-            if self.nft.inspect()?.is_some() {
+            let removed = self.apply_batch(&format!("delete table inet handle {handle}\n"));
+            if self.inspect_table()?.is_some() {
                 removed?;
                 return Err(conflict());
             }
@@ -355,7 +361,11 @@ impl<N: Nft> Owner<N> {
     }
 
     fn record(&self) -> io::Result<Record> {
-        if let Some(record) = self.journal.load()? {
+        if let Some(record) = self
+            .journal
+            .load()
+            .map_err(|error| context(Stage::NetworkJournal, error))?
+        {
             if !valid_boot(&record.boot)
                 || record
                     .claim
@@ -403,7 +413,21 @@ impl<N: Nft> Owner<N> {
     }
 
     fn persist(&mut self, claim: Option<Claim>) -> io::Result<()> {
-        self.journal.save_state(&self.new_record(claim))
+        self.journal
+            .save_state(&self.new_record(claim))
+            .map_err(|error| context(Stage::NetworkJournal, error))
+    }
+
+    fn inspect_table(&mut self) -> io::Result<Option<Value>> {
+        self.nft
+            .inspect()
+            .map_err(|error| context(Stage::FirewallState, error))
+    }
+
+    fn apply_batch(&mut self, batch: &str) -> io::Result<()> {
+        self.nft
+            .apply(batch)
+            .map_err(|error| context(Stage::FirewallRules, error))
     }
 }
 

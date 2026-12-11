@@ -788,15 +788,16 @@ pub(crate) fn record_service_message(context: &str, message: &str) {
     else {
         return;
     };
-    if write_bom {
-        let _ = log.write_all(&[0xEF, 0xBB, 0xBF]);
-    }
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or_default();
     let message = message.replace(['\r', '\n'], " ");
-    let _ = writeln!(log, "{timestamp} {context}: {message}");
+    // Keep an individual record together when the manager and engine both
+    // append to the protected journal.
+    let bom = if write_bom { "\u{feff}" } else { "" };
+    let line = format!("{bom}{timestamp} {context}: {message}\n");
+    let _ = log.write_all(line.as_bytes());
 }
 
 pub(crate) fn create_or_replace_tunnel_service(

@@ -207,22 +207,31 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn arm_killswitch(&mut self, scope: &SessionScope) -> std::io::Result<()> {
-        self.check(scope).map_err(std::io::Error::other)?;
-        let policy = self.policy.as_ref().ok_or_else(guard_unavailable)?.clone();
-        let active = self.active().ok_or_else(guard_unavailable)?;
+        self.check(scope)
+            .map_err(|error| context(Stage::Policy, std::io::Error::other(error)))?;
+        let policy = self
+            .policy
+            .as_ref()
+            .ok_or_else(|| context(Stage::Policy, guard_unavailable()))?
+            .clone();
+        let active = self
+            .active()
+            .ok_or_else(|| context(Stage::NativeIdentity, guard_unavailable()))?;
         self.members
             .check_live(scope, active)
             .map_err(|error| context(Stage::NativeIdentity, std::io::Error::other(error)))?;
         self.members
             .prepare_killswitch(scope)
             .map_err(|error| context(Stage::ForwardNat, std::io::Error::other(error)))?;
-        self.verify_endpoint_paths(&policy)?;
+        self.verify_endpoint_paths(&policy)
+            .map_err(|error| context(Stage::RouteRead, error))?;
         self.sync_guard(
             &policy.split_bypasses,
             &policy.lan_bypasses,
             GuardUpdate::Arm,
         )?;
         self.verify_committed_endpoints(&policy)
+            .map_err(|error| context(Stage::RouteRead, error))
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -689,7 +698,10 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
                 .as_mut()
                 .map_or(Ok(()), |guard| guard.retain_blocked());
             self.pf_retirement_pending = retired.is_err() && self.members.holds_utun_custody();
-            retired.map_err(guard_error)?;
+            retired.map_err(|error| {
+                PairFailure::from_io(Stage::KillSwitchRetain, &error).log_to_system();
+                guard_error(error)
+            })?;
         }
         // Cut native traffic before potentially slow DNS/route cleanup. Still
         // attempt both paths on failure and retain their independent journals.

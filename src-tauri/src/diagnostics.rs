@@ -1465,6 +1465,12 @@ fn safe_connection_intent_log(value: &str) -> String {
             continue;
         };
         if !SAFE_EVENTS.contains(&kind) {
+            if kind.starts_with("kill_switch.") {
+                if let Some(event) = crate::support_diagnostics::safe_event(payload) {
+                    result.push_str(&serde_json::Value::Object(event).to_string());
+                    result.push('\n');
+                }
+            }
             continue;
         }
         let mut safe = serde_json::Map::new();
@@ -2081,6 +2087,18 @@ mod tests {
             reason_class: ConnectionIntentReasonClass::Network,
             delay_seconds: 300,
         });
+        diagnostics.record_named(
+            "kill_switch.arm",
+            None,
+            None,
+            Some("desktop_killswitch_unconfirmed"),
+        );
+        diagnostics.record_named(
+            "kill_switch.release",
+            None,
+            None,
+            Some("full_error_message https://private.example"),
+        );
         diagnostics
             .queue_connection_intent_report(ConnectionIntentReportTrigger::SlowRecovery, 1_000)
             .unwrap();
@@ -2097,6 +2115,14 @@ mod tests {
             .report
             .application_log
             .contains("\"delay_seconds\":300"));
+        assert!(candidate
+            .report
+            .application_log
+            .contains("\"kind\":\"kill_switch.arm\""));
+        assert!(candidate
+            .report
+            .application_log
+            .contains("desktop_killswitch_unconfirmed"));
         for forbidden in [
             "private_key",
             "session_token",

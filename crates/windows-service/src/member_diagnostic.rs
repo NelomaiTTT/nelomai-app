@@ -14,6 +14,11 @@ pub struct PairFailure {
 }
 
 impl PairFailure {
+    #[cfg(windows)]
+    pub(crate) fn native_status(&self) -> Option<u32> {
+        self.status.map(|code| code as u32)
+    }
+
     pub(crate) fn io(stage: &'static str, error: io::Error) -> Self {
         if let Some(previous) = error.get_ref().and_then(|e| e.downcast_ref::<Self>()) {
             return Self {

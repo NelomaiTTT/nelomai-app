@@ -163,6 +163,25 @@ impl DiagnosticJournal {
         }
         output
     }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn kill_switch_log(&self) -> Vec<String> {
+        let mut events = self
+            .entries
+            .iter()
+            .rev()
+            .filter_map(|line| {
+                let (_, event) = line.split_once(" event=")?;
+                let detail = event.strip_prefix("kill_switch_failure ")?;
+                detail
+                    .starts_with("nelomai_pair_failure: stage=kill_switch_")
+                    .then(|| detail.to_owned())
+            })
+            .take(48)
+            .collect::<Vec<_>>();
+        events.reverse();
+        events
+    }
 }
 
 pub(crate) fn transport_name(transport: Option<TunnelTransport>) -> &'static str {

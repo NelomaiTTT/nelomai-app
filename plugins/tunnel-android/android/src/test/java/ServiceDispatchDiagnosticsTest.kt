@@ -19,6 +19,36 @@ import org.robolectric.shadows.ShadowLog
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], manifest = Config.NONE)
 class ServiceDispatchDiagnosticsTest {
+    @Test fun connectionIntentReportKeepsOnlyKnownKillSwitchFields() {
+        val event = JSONObject()
+            .put("event", "kill_switch.operation")
+            .put("stage", "arm")
+            .put("outcome", "failed")
+            .put("state", "unknown")
+            .put("reason", "descriptor_duplicate_failed")
+            .put("timestamp", "2030-01-02T03:04:05Z")
+            .put("raw_error", "private-configuration")
+        val malformed = JSONObject(event.toString()).put("stage", "private-stage")
+        val unknownReason = JSONObject(event.toString())
+            .put("reason", "private-reason")
+            .put("timestamp", "private-timestamp")
+        val safe = automaticDiagnosticsSafeConnectionIntentLog("$event\n$malformed\n$unknownReason")
+        val rows = safe.lineSequence().filter(String::isNotBlank).map(::JSONObject).toList()
+        assertEquals(2, rows.size)
+        assertEquals("descriptor_duplicate_failed", rows.first().getString("reason"))
+        assertEquals("2030-01-02T03:04:05Z", rows.first().getString("timestamp"))
+        assertEquals("arm", rows.last().getString("stage"))
+        assertFalse(rows.last().has("reason"))
+        assertFalse(rows.last().has("timestamp"))
+        assertFalse(safe.contains("private-"))
+
+        KillSwitchDiagnostic("private-stage", "failed", "unknown").record()
+        KillSwitchDiagnostic("arm", "failed", "unknown", "private-reason").record()
+        val emitted = ShadowLog.getLogsForTag("NelomaiTunnel").single { it.msg.startsWith("kill_switch.operation ") }
+        assertTrue(emitted.msg.contains("stage=arm"))
+        assertFalse(emitted.msg.contains("private-"))
+    }
+
     private class RejectingHost : ContextWrapper(RuntimeEnvironment.getApplication()) {
         var starts = 0
         override fun getApplicationContext(): Context = this
@@ -40,6 +70,17 @@ class ServiceDispatchDiagnosticsTest {
         assertEquals(listOf("android_service_dispatch_unavailable"), errors)
         assertEquals(1, host.starts)
         assertSafeEvent("client_service.dispatch_failed", "SecurityException")
+    }
+
+    @Test fun unavailableServiceRecordsTheRequestedKillSwitchOperation() {
+        val host = RejectingHost()
+        val errors = mutableListOf<String>()
+        TunnelServiceClient.setKillSwitchPreference(host, true, true, { fail("unexpected success") }, errors::add)
+        assertEquals(listOf("android_service_dispatch_unavailable"), errors)
+        val emitted = ShadowLog.getLogsForTag("NelomaiTunnel").single { it.msg.startsWith("kill_switch.operation ") }
+        assertTrue(emitted.msg.contains("stage=enable outcome=failed state=unknown reason=service_dispatch_unavailable"))
+        assertNull(emitted.throwable)
+        assertFalse(emitted.msg.contains("private-token"))
     }
 
     @Test fun failedForegroundStartRecordsDistinctStageWithoutRetryOrSecret() {

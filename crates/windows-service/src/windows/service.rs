@@ -4,6 +4,7 @@ use super::ipc::{finish_frame, wake_server, PipeServer, DISPATCHER_PIPE_NAME};
 use super::lan_watch::LanWatch;
 use super::routes::WindowsRouteManager;
 use super::{platform_error, wide};
+use crate::kill_switch_diagnostics::{self as diagnostics, Operation, Outcome, Stage};
 use crate::{
     ServiceError, TunnelRequestHandler, AMNEZIAWG_TUNNEL_SERVICE_NAME, MANAGER_SERVICE_NAME,
     MAX_FRAME_SIZE,
@@ -423,7 +424,8 @@ fn serve_manager(
                 &mut |action, engine| super::install::engine_primitive(action, engine),
             );
             // Withdraw automatic permits while no route observer is running.
-            if refresh_owned_lan(&dispatcher, || Ok(Vec::new())).is_err() {
+            if let Err(error) = refresh_owned_lan(&dispatcher, || Ok(Vec::new())) {
+                diagnostics::record_io(Operation::Stop, Stage::LanRoutes, &error);
                 record_service_message("killswitch LAN path", "stop revalidation pending");
                 return Err(ServiceError::Backend(
                     "desktop_killswitch_unconfirmed".into(),
@@ -606,6 +608,31 @@ fn serve_owned_frame(
                 response.defender_status = Some(super::defender::exclusion_status(Some(&selected)));
                 return crate::encode_response(&response).map_err(|_| d::blocked());
             }
+            if matches!(request, crate::Request::Diagnostics { protocol_version }
+                if protocol_version == crate::PROTOCOL_VERSION)
+            {
+                let relay = dispatcher.relay(frame, &mut |action, engine| {
+                    super::install::engine_primitive(action, engine)
+                });
+                if relay.as_ref().is_ok_and(|bytes| {
+                    crate::decode_response(bytes)
+                        .is_ok_and(|response| response.ok && response.diagnostics.is_some())
+                }) {
+                    return relay;
+                }
+                // The private pipe has already authenticated the installed
+                // broker. A stopped or paired engine need not start for this
+                // read-only fallback. Return only fixed, device-wide facts.
+                if let Ok(log) = super::install::read_service_diagnostics() {
+                    let projection = crate::kill_switch_diagnostics::projected_log(&log);
+                    if !projection.is_empty() {
+                        let mut response = crate::Response::success(None);
+                        response.diagnostics = Some(projection);
+                        return crate::encode_response(&response).map_err(|_| d::blocked());
+                    }
+                }
+                return relay;
+            }
             dispatcher.relay(frame, &mut |action, engine| {
                 super::install::engine_primitive(action, engine)
             })
@@ -625,11 +652,13 @@ pub(super) fn release_stopped_killswitch(
 ) -> Result<nelomai_client_tunnel::KillSwitchState, ServiceError> {
     // Stop can close the transports before route cleanup fails.
     super::install::verify_all_tunnel_services_stopped().map_err(|error| {
+        diagnostics::record(Operation::Release, Stage::TunnelReadiness, Outcome::Failed);
         record_service_diagnostic("killswitch stopped readback", &error);
         ServiceError::Backend("desktop_killswitch_unconfirmed".into())
     })?;
     // The Wintun member worker is an engine child rather than an SCM service.
-    super::member_session::verify_stopped_worker_ownership().map_err(|_| {
+    super::member_session::verify_stopped_worker_ownership().map_err(|error| {
+        diagnostics::record_io(Operation::Release, Stage::WorkerIdentity, &error);
         record_service_message("killswitch stopped worker readback", "unconfirmed");
         ServiceError::Backend("desktop_killswitch_unconfirmed".into())
     })?;
