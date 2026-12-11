@@ -37,6 +37,10 @@ internal data class KillSwitchDiagnostic(
             "descriptor_close_failed", "local_stop_unconfirmed", "transport_closed", "path_unavailable",
             "protection_lost", "vpn_permission_revoked",
             "service_dispatch_unavailable", "service_timeout",
+            "recovery_record_corrupt", "recovery_record_read_failed", "recovery_record_write_failed",
+            "boot_identity_unavailable", "recovery_store_unavailable",
+            "connection_intent_not_active", "recovery_template_missing",
+            "connection_intent_invalid", "redundant_recovery_invalid",
         )
 
         fun sanitized(source: JSONObject): JSONObject? {

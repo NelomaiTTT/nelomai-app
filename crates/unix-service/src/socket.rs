@@ -655,7 +655,9 @@ fn serve_dispatcher_stream(
                     &mut |_, _| Err(d::blocked()),
                 );
                 if lifecycle.ok && !lifecycle.running {
-                    use crate::member_network::diagnostic::{KillSwitchTrace, PairFailure, Stage};
+                    use crate::member_network::diagnostic::{
+                        KillSwitchStatusFailure, KillSwitchTrace, PairFailure, Stage,
+                    };
                     let mut trace = match &request {
                         Request::KillSwitch { action, .. } => Some(KillSwitchTrace::new(*action)),
                         _ => None,
@@ -725,8 +727,9 @@ fn serve_dispatcher_stream(
                         }
                     })();
                     if let Some(trace) = trace {
-                        static LAST_COLD_KILLSWITCH_STATUS_FAILURE: Mutex<Option<PairFailure>> =
-                            Mutex::new(None);
+                        static LAST_COLD_KILLSWITCH_STATUS_FAILURE: Mutex<
+                            Option<KillSwitchStatusFailure>,
+                        > = Mutex::new(None);
                         let failure = LAST_COLD_KILLSWITCH_STATUS_FAILURE
                             .lock()
                             .ok()

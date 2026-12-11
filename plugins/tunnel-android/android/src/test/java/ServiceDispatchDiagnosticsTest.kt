@@ -19,6 +19,30 @@ import org.robolectric.shadows.ShadowLog
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], manifest = Config.NONE)
 class ServiceDispatchDiagnosticsTest {
+    @Test fun connectionIntentReportKeepsManualRecoveryFailureReasons() {
+        val reasons = listOf(
+            "recovery_record_corrupt", "recovery_record_read_failed", "recovery_record_write_failed",
+            "boot_identity_unavailable", "recovery_store_unavailable",
+            "connection_intent_not_active", "tun_unavailable", "recovery_template_missing",
+            "connection_intent_invalid", "redundant_recovery_invalid",
+        )
+        val log = reasons.joinToString("\n") { reason ->
+            JSONObject()
+                .put("event", "kill_switch.operation")
+                .put("stage", "recovery")
+                .put("outcome", "failed")
+                .put("state", "unknown")
+                .put("reason", reason)
+                .toString()
+        }
+        val exported = automaticDiagnosticsSafeConnectionIntentLog(log)
+            .lineSequence()
+            .filter(String::isNotBlank)
+            .map { JSONObject(it).getString("reason") }
+            .toList()
+        assertEquals(reasons, exported)
+    }
+
     @Test fun connectionIntentReportKeepsOnlyKnownKillSwitchFields() {
         val event = JSONObject()
             .put("event", "kill_switch.operation")

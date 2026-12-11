@@ -1172,9 +1172,20 @@ impl AppDiagnostics {
 }
 
 fn bounded_helper_log(value: Option<String>) -> Option<String> {
-    value
-        .filter(|value| !value.is_empty())
-        .map(|value| tail_string(&value, MAX_HELPER_REPORT_BYTES))
+    value.filter(|value| !value.is_empty()).map(|value| {
+        const RINGLOGGER_HEADER: &str = "[amneziawg.ringlogger]\n";
+        if value.len() > MAX_HELPER_REPORT_BYTES && value.starts_with("[windows.defender]\n") {
+            if let Some((service, ringlogger)) = value.split_once(RINGLOGGER_HEADER) {
+                let available = MAX_HELPER_REPORT_BYTES - RINGLOGGER_HEADER.len();
+                // The Windows service limits its own log; reserve the remaining
+                // space for the newest ringlogger entries after preserving it.
+                let service = tail_string(service, available);
+                let ringlogger = tail_string(ringlogger, available - service.len());
+                return format!("{service}{RINGLOGGER_HEADER}{ringlogger}");
+            }
+        }
+        tail_string(&value, MAX_HELPER_REPORT_BYTES)
+    })
 }
 
 fn counter_delta(previous: Option<u64>, current: u64) -> u64 {
@@ -1522,6 +1533,25 @@ fn safe_connection_intent_log(value: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn windows_helper_limit_keeps_service_and_defender_before_ringlogger_tail() {
+        let prefix = concat!(
+            "[windows.defender]\nstate=ok\n[windows.antivirus]\nstatus=ok\n",
+            "[nelomai.service]\n123 killswitch: engine-failure\n",
+        );
+        let manager = "124 killswitch: manager-event\n".repeat(128);
+        let marker = "[amneziawg.ringlogger]\n";
+        let input = format!(
+            "{prefix}{manager}{marker}{}LATEST\n",
+            "x".repeat(MAX_HELPER_REPORT_BYTES)
+        );
+        let report = bounded_helper_log(Some(input)).unwrap();
+        assert!(report.len() <= MAX_HELPER_REPORT_BYTES);
+        assert!(report.starts_with(prefix));
+        assert!(report.contains(&manager));
+        assert!(report.contains(marker));
+        assert!(report.ends_with("LATEST\n"));
+    }
     #[test]
     fn frontend_ready_marker_records_milliseconds_for_android_launch_comparison() {
         let directory = tempfile::tempdir().unwrap();

@@ -7,7 +7,9 @@ use super::{
     rebind_peers_from_host, rebind_userspace_udp, state_name, transport_name,
     userspace_log_streams, userspace_socket_path, DiagnosticJournal, RebindPeer,
 };
-use crate::member_network::diagnostic::{KillSwitchTrace, PairFailure, Stage};
+use crate::member_network::diagnostic::{
+    KillSwitchStatusFailure, KillSwitchTrace, PairFailure, Stage,
+};
 use crate::process::{status_with_timeout, COMMAND_TIMEOUT};
 use crate::routes::{
     LinuxOrdinaryRoutes, OrdinaryRouteDevice, OrdinaryRouteFilter, RouteManager, SystemRouteBackend,
@@ -39,7 +41,7 @@ pub struct LinuxBackend {
     mode: ResourceMode,
     killswitch: Option<Guard>,
     killswitch_policy: Option<PeerPolicy>,
-    last_killswitch_status_failure: Option<PairFailure>,
+    last_killswitch_status_failure: Option<KillSwitchStatusFailure>,
     #[cfg(test)]
     after_split_filter_apply: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]

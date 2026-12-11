@@ -5557,14 +5557,35 @@ class NelomaiVpnService(
     }
 
     private fun handleManualRecovery(intent: Intent) {
-        val envelope = (recoveryStore.read() as? RecoveryStoreResult.Success)?.value
-        if (envelope == null || !envelope.intent.desiredActive || !tunRetention.hasTun()) {
+        fun reportFailure(reason: String) {
+            recordKillSwitch("recovery", "failed", reason)
             intent.resultReceiver().sendError("connection_intent_not_active")
+        }
+        val envelope = when (val recovery = recoveryStore.read()) {
+            is RecoveryStoreResult.Success -> recovery.value
+            is RecoveryStoreResult.Failure -> {
+                val reason = when (recovery.code) {
+                    "recovery_record_corrupt", "recovery_record_read_failed", "recovery_record_write_failed",
+                    "boot_identity_unavailable", "connection_intent_invalid", "redundant_recovery_invalid" ->
+                        recovery.code
+                    else -> "recovery_store_unavailable"
+                }
+                reportFailure(reason)
+                return
+            }
+        }
+        if (!envelope.intent.desiredActive) {
+            reportFailure("connection_intent_not_active")
+            return
+        }
+        if (!tunRetention.hasTun()) {
+            reportFailure("tun_unavailable")
             return
         }
         if (envelope.isTerminalConnectionIntent()) {
             val template = envelope.intent.template ?: run {
-                intent.resultReceiver().sendError("connection_intent_not_active"); return
+                reportFailure("recovery_template_missing")
+                return
             }
             // Reuse explicit Start validation and serialization; never clear auth errors
             // or fabricate a successful prerequisite check merely because Retry was tapped.

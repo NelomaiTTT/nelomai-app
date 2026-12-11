@@ -44,7 +44,7 @@ mod launch_listener;
 mod ordinary_routes;
 mod utun;
 use crate::member_network::{
-    diagnostic::{KillSwitchTrace, PairFailure, Stage},
+    diagnostic::{KillSwitchStatusFailure, KillSwitchTrace, PairFailure, Stage},
     macos::{MacNetworkCommands, NativeMacCommands},
 };
 use launch_listener::ListenerOwner;
@@ -54,7 +54,7 @@ pub struct MacosBackend {
     mode: ResourceMode,
     killswitch: Option<Guard>,
     killswitch_policy: Option<PeerPolicy>,
-    last_killswitch_status_failure: Option<PairFailure>,
+    last_killswitch_status_failure: Option<KillSwitchStatusFailure>,
     pf_retirement_pending: bool,
     forward_nat: crate::forward_nat::Owner<
         crate::forward_nat::macos::Adapter<crate::forward_nat::NativeCommands>,

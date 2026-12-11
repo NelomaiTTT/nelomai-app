@@ -7,7 +7,12 @@ use nelomai_client_tunnel::{
 };
 use serde::Serialize;
 use std::{
-    cell::RefCell, fmt, io, net::IpAddr, os::unix::process::ExitStatusExt, process::ExitStatus,
+    cell::RefCell,
+    fmt, io,
+    net::IpAddr,
+    os::unix::process::ExitStatusExt,
+    process::ExitStatus,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -301,6 +306,13 @@ pub(crate) struct KillSwitchTrace {
     failure: Option<PairFailure>,
 }
 
+pub(crate) struct KillSwitchStatusFailure {
+    failure: PairFailure,
+    recorded_at: Instant,
+}
+
+const KILL_SWITCH_STATUS_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
 impl KillSwitchTrace {
     pub(crate) fn new(action: KillSwitchAction) -> Self {
         let stage = match action {
@@ -333,7 +345,16 @@ impl KillSwitchTrace {
     pub(crate) fn failure_to_report<T>(
         self,
         result: &Result<T, ServiceError>,
-        last_status_failure: &mut Option<PairFailure>,
+        last_status_failure: &mut Option<KillSwitchStatusFailure>,
+    ) -> Option<PairFailure> {
+        self.failure_to_report_at(result, last_status_failure, Instant::now())
+    }
+
+    fn failure_to_report_at<T>(
+        self,
+        result: &Result<T, ServiceError>,
+        last_status_failure: &mut Option<KillSwitchStatusFailure>,
+        now: Instant,
     ) -> Option<PairFailure> {
         let failure = result.as_ref().err().map(|error| {
             let mut failure = self
@@ -343,10 +364,16 @@ impl KillSwitchTrace {
             failure
         });
         if self.action == Stage::KillSwitchStatus {
-            if &failure == last_status_failure {
+            if last_status_failure.as_ref().is_some_and(|last| {
+                failure.as_ref() == Some(&last.failure)
+                    && now.duration_since(last.recorded_at) < KILL_SWITCH_STATUS_LOG_INTERVAL
+            }) {
                 return None;
             }
-            *last_status_failure = failure.clone();
+            *last_status_failure = failure.clone().map(|failure| KillSwitchStatusFailure {
+                failure,
+                recorded_at: now,
+            });
         } else if result.is_ok() {
             *last_status_failure = None;
         }
@@ -357,7 +384,7 @@ impl KillSwitchTrace {
     pub(crate) fn report<T>(
         self,
         result: &Result<T, ServiceError>,
-        last_status_failure: &mut Option<PairFailure>,
+        last_status_failure: &mut Option<KillSwitchStatusFailure>,
     ) {
         if let Some(failure) = self.failure_to_report(result, last_status_failure) {
             failure.log_to_system();
@@ -664,16 +691,17 @@ mod tests {
                 "desktop_killswitch_unconfirmed".into(),
             ))
         };
-        let status_failure = |last: &mut Option<PairFailure>| {
+        let status_failure = |last: &mut Option<KillSwitchStatusFailure>, now| {
             let mut trace = KillSwitchTrace::new(KillSwitchAction::Status);
             let original = trace
                 .io::<()>(Stage::Firewall, Err(io::Error::from_raw_os_error(13)))
                 .unwrap_err();
             assert_eq!(original.raw_os_error(), Some(13));
-            trace.failure_to_report(&service_error(), last)
+            trace.failure_to_report_at(&service_error(), last, now)
         };
         let mut last = None;
-        let diagnostic = status_failure(&mut last).unwrap();
+        let now = Instant::now();
+        let diagnostic = status_failure(&mut last, now).unwrap();
         let line = diagnostic.log_line();
         let (diagnostic, timestamp) = line.rsplit_once("; timestamp_unix=").unwrap();
         assert_eq!(
@@ -681,11 +709,13 @@ mod tests {
             "nelomai_pair_failure: stage=kill_switch_status; origin=firewall; cause=permission_denied; native_status=Some(13)"
         );
         assert!(timestamp.parse::<u64>().unwrap() > 0);
-        assert!(status_failure(&mut last).is_none());
+        assert!(status_failure(&mut last, now + Duration::from_secs(29)).is_none());
+        assert!(status_failure(&mut last, now + Duration::from_secs(30)).is_some());
+        assert!(status_failure(&mut last, now + Duration::from_secs(31)).is_none());
         assert!(KillSwitchTrace::new(KillSwitchAction::Status)
             .failure_to_report(&Ok(()), &mut last)
             .is_none());
-        assert!(status_failure(&mut last).is_some());
+        assert!(status_failure(&mut last, now + Duration::from_secs(31)).is_some());
         assert!(KillSwitchTrace::new(KillSwitchAction::Release)
             .failure_to_report(&service_error(), &mut last)
             .is_some());
