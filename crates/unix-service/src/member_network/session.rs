@@ -292,9 +292,15 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
             bypass.to_vec(),
         )
         .with_lan_bypasses(lan.to_vec());
-        guard
-            .apply(&policy, &links)
-            .map_err(|error| context(Stage::Firewall, error))?;
+        #[cfg(target_os = "linux")]
+        let result = guard.apply(&policy, &links);
+        #[cfg(target_os = "macos")]
+        let result = if arm {
+            guard.arm(&policy, &links)
+        } else {
+            guard.apply(&policy, &links)
+        };
+        result.map_err(|error| context(Stage::Firewall, error))?;
         verify_peers()
     }
 

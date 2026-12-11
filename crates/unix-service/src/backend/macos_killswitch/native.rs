@@ -1,9 +1,10 @@
 use super::{
-    conflict, invalid, numbered, safe_foreign_filter, safe_states, valid_proc_name, Link, RefClaim,
+    conflict, invalid, numbered, safe_foreign_filter, valid_proc_name, Link, RefClaim,
     RefOwnership, UnconfirmedPfStates, ANCHOR,
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     ffi::{CStr, CString},
     fs::{File, OpenOptions},
     io::{self, Write},
@@ -164,6 +165,11 @@ impl Native {
     }
 
     pub(super) fn verify_environment(&self) -> io::Result<()> {
+        self.verify_compatible_environment()?;
+        self.verify_states()
+    }
+
+    pub(super) fn verify_compatible_environment(&self) -> io::Result<()> {
         let root = self.run(&["-sr"], None)?;
         let mut hooks = 0;
         for rule in lines(&root) {
@@ -194,19 +200,34 @@ impl Native {
             return Err(unsupported());
         }
         self.verify_children()?;
-        // PF checks existing state before walking the rules. Even an
-        // interface-bound state can survive reuse of a utun name in Darwin.
-        // Our permits are stateless, so only loopback-bound states are safe.
-        if !safe_states(&self.run(&["-ss"], None)?) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                UnconfirmedPfStates,
-            ));
-        }
         // Validate that native reference ownership can be observed before any
-        // anchor mutation. Unknown ABI/kernel readback is a failed admission.
+        // anchor or state mutation. Unknown ABI/kernel readback fails admission.
         self.references()?;
         Ok(())
+    }
+
+    fn verify_states(&self) -> io::Result<()> {
+        // PF checks existing state before walking the rules. Even an
+        // interface-bound state can survive reuse of a utun name in Darwin.
+        if non_loopback_state_interfaces(&self.run(&["-ss"], None)?)?.is_empty() {
+            Ok(())
+        } else {
+            Err(unconfirmed_states())
+        }
+    }
+
+    pub(super) fn retire_non_loopback_states(&self) -> io::Result<()> {
+        let output = self.run(&["-ss"], None)?;
+        let interfaces = non_loopback_state_interfaces(&output)?;
+        if interfaces.is_empty() {
+            return Ok(());
+        }
+        // Darwin uses the exact state interface name, including uppercase
+        // ALL for floating states. Never omit the interface selector.
+        for interface in interfaces {
+            self.run(&["-i", interface, "-F", "states"], None)?;
+        }
+        self.verify_states()
     }
 
     fn verify_children(&self) -> io::Result<()> {
@@ -478,8 +499,17 @@ impl Native {
     }
 
     #[cfg(test)]
-    pub(super) fn test_state_visible(&self, ip: IpAddr) -> io::Result<bool> {
-        Ok(self.run(&["-ss"], None)?.contains(&ip.to_string()))
+    pub(super) fn test_state_visible(
+        &self,
+        interface: &str,
+        endpoint: std::net::SocketAddr,
+    ) -> io::Result<bool> {
+        let output = self.run(&["-ss"], None)?;
+        let endpoint = endpoint.to_string();
+        let visible = lines(&output).any(|line| {
+            line.split_whitespace().next() == Some(interface) && line.contains(&endpoint)
+        });
+        Ok(visible)
     }
 
     #[cfg(test)]
@@ -544,6 +574,29 @@ pub(super) fn verify_enforcement_with(
 
 fn lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines().map(str::trim).filter(|line| !line.is_empty())
+}
+
+pub(super) fn non_loopback_state_interfaces(output: &str) -> io::Result<BTreeSet<&str>> {
+    let mut interfaces = BTreeSet::new();
+    for line in lines(output) {
+        let mut fields = line.split_whitespace();
+        let interface = fields.next().ok_or_else(unconfirmed_states)?;
+        if !crate::forward_nat::valid_name(interface)
+            || !interface.as_bytes()[0].is_ascii_alphabetic()
+            || fields.next().is_none()
+            || !fields.any(|field| matches!(field, "->" | "<-"))
+        {
+            return Err(unconfirmed_states());
+        }
+        if interface != "lo0" {
+            interfaces.insert(interface);
+        }
+    }
+    Ok(interfaces)
+}
+
+fn unconfirmed_states() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, UnconfirmedPfStates)
 }
 
 fn valid_anchor_name(name: &str) -> bool {

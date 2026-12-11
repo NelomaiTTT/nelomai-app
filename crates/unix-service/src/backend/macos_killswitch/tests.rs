@@ -541,21 +541,25 @@ fn native_guard_targeted_retirement_requires_enforcement() {
 }
 
 #[test]
-fn physical_and_floating_pf_states_prevent_arming() {
-    for unsafe_state in [
-        "en0 tcp 192.0.2.3:1234 -> 203.0.113.3:443 ESTABLISHED:ESTABLISHED",
-        "all udp 192.0.2.3:1234 -> 203.0.113.3:53 MULTIPLE:MULTIPLE",
-        "utun tcp 192.0.2.3:1234 -> 203.0.113.3:443 ESTABLISHED:ESTABLISHED",
-    ] {
-        assert!(!safe_states(unsafe_state));
+fn pf_state_interfaces_preserve_loopback_and_require_a_valid_selector() {
+    let loopback = "lo0 tcp 127.0.0.1:1234 -> 127.0.0.1:443 ESTABLISHED:ESTABLISHED";
+    let floating = "ALL udp 192.0.2.3:1234 -> 203.0.113.3:53 MULTIPLE:MULTIPLE";
+    let physical = "en0 tcp 192.0.2.3:1234 -> 203.0.113.3:443 ESTABLISHED:ESTABLISHED";
+    let tunnel = "utun19 tcp 192.0.2.3:1234 <- 203.0.113.3:443 ESTABLISHED:ESTABLISHED";
+    let output = [floating, physical, loopback, physical, tunnel].join("\n");
+    assert_eq!(
+        native::non_loopback_state_interfaces(&output).unwrap(),
+        BTreeSet::from(["ALL", "en0", "utun19"])
+    );
+    assert!(native::non_loopback_state_interfaces("")
+        .unwrap()
+        .is_empty());
+    assert!(native::non_loopback_state_interfaces(loopback)
+        .unwrap()
+        .is_empty());
+    for unknown in ["-a tcp source -> destination", "lo0 tcp malformed", "en0"] {
+        assert!(native::non_loopback_state_interfaces(unknown).is_err());
     }
-    assert!(safe_states(""));
-    assert!(!safe_states(
-        "utun19 tcp 192.0.2.3:1234 -> 203.0.113.3:443 ESTABLISHED:ESTABLISHED"
-    ));
-    assert!(safe_states(
-        "lo0 tcp 127.0.0.1:1234 -> 127.0.0.1:443 ESTABLISHED:ESTABLISHED"
-    ));
 }
 
 #[test]
@@ -715,11 +719,20 @@ fn native_guard_blocks_established_flows_and_releases_only_its_reference() {
 
 #[test]
 #[ignore = "requires a disposable macOS VM, root, and a host-only TCP echo fixture"]
-fn native_guard_rejects_an_existing_foreign_pf_state_without_deleting_it() {
-    use std::{io::Write, net::TcpStream, time::Duration};
+fn native_guard_arm_retires_non_loopback_states_only() {
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        time::Duration,
+    };
 
     assert_eq!(std::env::var("NELOMAI_PF_QA").as_deref(), Ok("1"));
     assert_eq!(unsafe { libc::geteuid() }, 0);
+    let guest = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "hw.model"])
+        .output()
+        .unwrap();
+    assert!(guest.status.success() && guest.stdout.starts_with(b"VirtualMac"));
     let tcp_peer: SocketAddr = std::env::var("NELOMAI_PF_QA_TCP").unwrap().parse().unwrap();
     let transport: SocketAddr = std::env::var("NELOMAI_PF_QA_TRANSPORT")
         .unwrap()
@@ -746,29 +759,85 @@ fn native_guard_rejects_an_existing_foreign_pf_state_without_deleting_it() {
         .acquire_reference(&native.prepare_reference().unwrap())
         .unwrap();
     let _fixture = FixtureState(reference);
+    let timeout = Duration::from_secs(2);
+    let local = TcpListener::bind("127.0.0.1:0").unwrap();
+    let local_endpoint = local.local_addr().unwrap();
+    let loopback_rule = format!(
+        "pass out quick on lo0 inet proto tcp from any to {} port {} keep state (if-bound)\n",
+        local_endpoint.ip(),
+        local_endpoint.port()
+    );
     native
         .set_test_state_rule(&format!(
-            "pass out quick {} proto tcp from any to {} port {} keep state\n",
+            "{loopback_rule}pass out quick {} proto tcp from any to {} port {} keep state\n",
             family(tcp_peer.ip()),
             tcp_peer.ip(),
             tcp_peer.port()
         ))
         .unwrap();
-    let mut existing = TcpStream::connect_timeout(&tcp_peer, Duration::from_secs(2)).unwrap();
+    let loopback = TcpStream::connect_timeout(&local_endpoint, timeout).unwrap();
+    let _local_server = local.accept().unwrap();
+    let mut existing = TcpStream::connect_timeout(&tcp_peer, timeout).unwrap();
     existing.write_all(b"echo").unwrap();
-    // Withdraw only the disposable fixture's rule, leaving its kernel state.
-    // The guard's refusal now has to come from observed state, not the rule.
-    native.set_test_state_rule("").unwrap();
-    assert!(!native.test_state_rule_present().unwrap());
-    assert!(native.test_state_visible(tcp_peer.ip()).unwrap());
+    let mut reply = [0; 4];
+    existing.set_read_timeout(Some(timeout)).unwrap();
+    existing.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"echo");
+    assert!(native.test_state_visible("ALL", tcp_peer).unwrap());
+    assert!(native.test_state_visible("lo0", local_endpoint).unwrap());
+    native
+        .set_test_state_rule(&format!(
+            "pass out quick on en0 {} proto tcp from any to {} port {} keep state (if-bound)\n",
+            family(tcp_peer.ip()),
+            tcp_peer.ip(),
+            tcp_peer.port()
+        ))
+        .unwrap();
+    let mut interface_bound = TcpStream::connect_timeout(&tcp_peer, timeout).unwrap();
+    interface_bound.set_read_timeout(Some(timeout)).unwrap();
+    interface_bound.write_all(b"echo").unwrap();
+    interface_bound.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"echo");
+    assert!(native.test_state_visible("en0", tcp_peer).unwrap());
 
     let policy = PeerPolicy::from_endpoints(vec![transport], Vec::new());
+    // Explicit Arm must still refuse active incompatible rules before clearing anything.
+    assert!(guard.arm(&policy, &[]).is_err());
+    assert!(native.test_state_visible("ALL", tcp_peer).unwrap());
+    // Remove the fixture rules while the connections remain open.
+    native.set_test_state_rule("").unwrap();
+    assert!(!native.test_state_rule_present().unwrap());
+
     let error = guard.apply(&policy, &[]).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
     assert_eq!(error.to_string(), "macos_pf_states_unconfirmed");
     assert_eq!(guard.status().unwrap(), KillSwitchState::Off);
     assert!(native.inspect_anchor().unwrap().is_empty());
-    assert!(native.test_state_visible(tcp_peer.ip()).unwrap());
+    assert!(native.test_state_visible("ALL", tcp_peer).unwrap());
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        guard.arm(&policy, &[]).unwrap();
+        assert_eq!(guard.status().unwrap(), KillSwitchState::Enforced);
+        assert!(!native.test_state_visible("ALL", tcp_peer).unwrap());
+        assert!(!native.test_state_visible("en0", tcp_peer).unwrap());
+        assert!(native.test_state_visible("lo0", local_endpoint).unwrap());
+        let references = native.reference_count_for_test().unwrap();
+        guard.arm(&policy, &[]).unwrap();
+        assert_eq!(native.reference_count_for_test().unwrap(), references);
+        for connection in [&mut existing, &mut interface_bound] {
+            let echo = connection
+                .write_all(b"echo")
+                .and_then(|_| connection.read_exact(&mut reply));
+            assert!(echo.is_err(), "preexisting TCP flow bypassed Kill Switch");
+        }
+    }));
     guard.release().unwrap();
-    assert!(native.test_state_visible(tcp_peer.ip()).unwrap());
+    if let Err(failure) = result {
+        std::panic::resume_unwind(failure);
+    }
+    assert_eq!(guard.status().unwrap(), KillSwitchState::Off);
+    assert!(Native::new()
+        .test_state_visible("lo0", local_endpoint)
+        .unwrap());
+    drop(loopback);
 }

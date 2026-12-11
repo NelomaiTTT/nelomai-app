@@ -41,6 +41,7 @@ pub(crate) struct Guard {
 
 #[derive(Clone, Copy)]
 enum ProjectionChange<'a> {
+    Arm,
     Apply,
     Replace(&'a Projection),
     RetireLinks {
@@ -162,6 +163,10 @@ impl Guard {
 
     pub(crate) fn apply(&mut self, policy: &PeerPolicy, links: &[(&str, u32)]) -> io::Result<()> {
         self.apply_projection(policy, links, ProjectionChange::Apply)
+    }
+
+    pub(crate) fn arm(&mut self, policy: &PeerPolicy, links: &[(&str, u32)]) -> io::Result<()> {
+        self.apply_projection(policy, links, ProjectionChange::Arm)
     }
 
     pub(crate) fn replace_live_split(
@@ -333,7 +338,9 @@ impl Guard {
         let actual = native.inspect_anchor()?;
         let mut record = match self.read()? {
             Some(record) => record,
-            None if actual.is_empty() && matches!(change, ProjectionChange::Apply) => {
+            None if actual.is_empty()
+                && matches!(change, ProjectionChange::Arm | ProjectionChange::Apply) =>
+            {
                 Record::new(&self.boot)?
             }
             None => return Err(conflict()),
@@ -352,6 +359,7 @@ impl Guard {
             }
         }
         match change {
+            ProjectionChange::Arm => native.verify_compatible_environment()?,
             ProjectionChange::Apply => native.verify_environment()?,
             ProjectionChange::Replace(_) => {
                 native.verify_enforcement(&record.reference, &previous.rules)?;
@@ -389,6 +397,16 @@ impl Guard {
             links,
             policy: Some(policy),
         };
+        if matches!(change, ProjectionChange::Arm) {
+            // Admitted PF rules cannot create new bypass states. Clear old
+            // ones before journaling the projection so an interrupted clear
+            // can be retried without an incomplete protection claim.
+            if native.inspect_anchor()? != actual {
+                return Err(conflict());
+            }
+            native.check_links(&next.links)?;
+            native.retire_non_loopback_states()?;
+        }
         if actual != next.rules {
             record.current = previous.clone();
             record.pending = Some(next.clone());
@@ -421,7 +439,7 @@ impl Guard {
                     unreachable!("retirement preserves the reference")
                 }
                 ProjectionChange::Replace(_) => return Err(conflict()),
-                ProjectionChange::Apply => {
+                ProjectionChange::Arm | ProjectionChange::Apply => {
                     let pending = native.prepare_reference()?;
                     record.reference = RefOwnership::Acquiring(pending.clone());
                     self.file.save_state(&record)?;
@@ -978,18 +996,6 @@ fn rule_subset(narrowed: &[String], current: &[String]) -> bool {
     narrowed
         .iter()
         .all(|rule| existing.any(|entry| entry == rule))
-}
-
-fn safe_states(output: &str) -> bool {
-    output
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .all(|line| {
-            let mut fields = line.split_whitespace();
-            fields.next() == Some("lo0")
-                && fields.next().is_some()
-                && fields.any(|f| f == "->" || f == "<-")
-        })
 }
 
 fn safe_foreign_filter(rule: &str, before_guard: bool) -> bool {

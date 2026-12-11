@@ -935,7 +935,7 @@ impl ServiceTunnelBackend for MacosBackend {
             self.killswitch
                 .as_mut()
                 .ok_or_else(killswitch_unavailable)?
-                .apply(
+                .arm(
                     self.killswitch_policy.as_ref().expect("checked policy"),
                     &[(name.as_str(), index)],
                 )
