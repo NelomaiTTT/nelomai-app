@@ -4862,6 +4862,12 @@ class NelomaiVpnService(
     }
 
     private fun handleClearQuickPlan(intent: Intent) {
+        // A delayed Logout command must not wipe a plan saved after recovery.
+        if (SystemClock.elapsedRealtime() >= intent.getLongExtra(EXTRA_QUICK_CLEAR_DEADLINE, Long.MAX_VALUE)) {
+            intent.resultReceiver().sendError("tunnel_service_timeout")
+            stopIfIdle()
+            return
+        }
         val planCleared = TunnelRuntime.clearQuickPlan(applicationContext)
         val stateCleared = QuickTunnelController.clearStateChange(applicationContext)
         if (planCleared && stateCleared) {

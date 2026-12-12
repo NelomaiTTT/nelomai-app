@@ -103,6 +103,12 @@ impl<R: Runtime> TunnelAndroid<R> {
         .await
     }
 
+    pub async fn probe_async(&self) -> crate::Result<ProbeResponse> {
+        self.run_mobile_plugin_async("probe", ProbeRequest::default())
+            .await
+            .map_err(Into::into)
+    }
+
     pub fn probe(&self) -> crate::Result<ProbeResponse> {
         self.0
             .run_mobile_plugin("probe", ProbeRequest::default())
@@ -133,6 +139,23 @@ impl<R: Runtime> TunnelAndroid<R> {
     pub fn clear_quick_plan(&self) -> crate::Result<()> {
         self.0
             .run_mobile_plugin::<()>("clearQuickPlan", EmptyRequest {})
+            .map_err(Into::into)
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn clear_logout_quick_plan(&self, deadline_elapsed_ms: u64) -> crate::Result<()> {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Clear {
+            deadline_elapsed_ms: u64,
+        }
+        self.0
+            .run_mobile_plugin::<()>(
+                "clearQuickPlan",
+                Clear {
+                    deadline_elapsed_ms,
+                },
+            )
             .map_err(Into::into)
     }
 
@@ -253,6 +276,14 @@ impl<R: Runtime> TunnelAndroid<R> {
     pub fn connection_intent_status(&self) -> crate::Result<ConnectionIntentStatusResponse> {
         self.0
             .run_mobile_plugin("connectionIntentStatus", EmptyRequest {})
+            .map_err(Into::into)
+    }
+
+    pub async fn connection_intent_status_async(
+        &self,
+    ) -> crate::Result<ConnectionIntentStatusResponse> {
+        self.run_mobile_plugin_async("connectionIntentStatus", EmptyRequest {})
+            .await
             .map_err(Into::into)
     }
 

@@ -129,6 +129,11 @@ mod split_tunnel;
 /// owner or an authenticated private-channel client, never in a runtime store.
 #[async_trait]
 pub trait RuntimeAuthProvider: Send + Sync {
+    /// A durable Logout can still own cleanup after its local Stop ACK.
+    fn logout_recovery_pending(&self) -> bool {
+        false
+    }
+
     /// Confirmed local channel closure, not a network timeout or revoked login.
     fn is_channel_closed(&self) -> bool {
         false
@@ -1727,9 +1732,25 @@ impl CoreApi for ClientApi {
     }
 }
 
+enum ReconcileScope<'a> {
+    Unscoped,
+    PendingStart(&'a StoredPendingStart, StartCancellationEpoch),
+    Stop(StartCancellationEpoch),
+}
+
+#[derive(Clone, Copy)]
+enum StopIdentity<'a> {
+    Direct,
+    Passive,
+    Journaled(&'a str),
+}
+
 #[derive(Clone, Copy)]
 enum ConnectionOperation<'a> {
-    Stop(&'a (dyn Fn() -> bool + Sync)),
+    Stop(
+        &'a (dyn Fn() -> bool + Sync),
+        Option<StartCancellationEpoch>,
+    ),
     PinStray,
     UnpinStray,
 }
@@ -1878,7 +1899,6 @@ struct StartNetworkTransport {
 }
 
 struct StartBootstrapTransport {
-    epoch: StartCancellationEpoch,
     handoff_grace_until: Option<tokio::time::Instant>,
     replayed_handoff: bool,
     replayed_availability: bool,
@@ -1973,6 +1993,7 @@ pub struct ClientCore<A, S, T, L> {
     local_user_stop_pending: Arc<AtomicBool>,
     active_recovery_episode: Mutex<Option<ActiveRecoveryEpisode>>,
     connection_gate: Arc<Mutex<()>>,
+    stray_pin_gate: Mutex<()>,
     split_tunnel_store: Arc<dyn SplitTunnelStore>,
     split_tunnel_gate: Arc<Mutex<()>>,
     split_tunnel_packages: RwLock<Vec<SplitTunnelSelectedPackage>>,
@@ -2057,6 +2078,7 @@ where
             local_user_stop_pending: local.user_stop_pending.clone(),
             active_recovery_episode: Mutex::new(None),
             connection_gate: local.writers.connection.clone(),
+            stray_pin_gate: Mutex::new(()),
             split_tunnel_store,
             split_tunnel_gate: local.writers.split.clone(),
             split_tunnel_packages: RwLock::new(Vec::new()),
@@ -2405,6 +2427,10 @@ where
         self.auth.is_channel_closed()
     }
 
+    pub fn logout_recovery_pending(&self) -> bool {
+        self.auth.logout_recovery_pending()
+    }
+
     async fn disconnected_presentation(&self) -> CoreState {
         let mut state = self.state.lock().await.clone();
         if matches!(
@@ -2426,6 +2452,19 @@ where
     /// The boolean confirms Running in this observation only. A cached
     /// Connected still owns Stop, even when a writer prevents a status read.
     pub async fn state_with_confirmation(&self) -> (CoreState, bool) {
+        self.observe_state(None).await
+    }
+
+    /// Only the cleanup worker holds lifecycle during this observation.
+    /// A foreground reader can still wait for the final post-Logout phase.
+    pub async fn state_for_pending_stop(&self, epoch: StartCancellationEpoch) -> CoreState {
+        self.observe_state(Some(epoch)).await.0
+    }
+
+    async fn observe_state(
+        &self,
+        pending_stop: Option<StartCancellationEpoch>,
+    ) -> (CoreState, bool) {
         if self.runtime_channel_closed() {
             return (self.disconnected_presentation().await, false);
         }
@@ -2454,7 +2493,9 @@ where
             {
                 return (latest, false);
             }
-            let (next, owner) = self.reconcile_tunnel_state(Some(&latest)).await;
+            let (next, owner) = self
+                .reconcile_tunnel_state(Some(&latest), pending_stop)
+                .await;
             if let Some((_, epoch)) = recovered {
                 let restore = {
                     let state = self.state.lock().await;
@@ -2483,6 +2524,7 @@ where
                                 epoch,
                                 &|| true,
                                 owner,
+                                pending_stop,
                             )
                             .await;
                     }
@@ -2499,7 +2541,14 @@ where
         if self.connection_gate.try_lock().is_err() {
             return (self.state.lock().await.clone(), false);
         }
-        let status = self.tunnel.status().await;
+        // The passive worker can hold lifecycle while observing Connected.
+        // Retiring the service must not leave Logout waiting on its callback.
+        let Ok(status) = self
+            .await_with_start_cancellation(pending_stop, self.tunnel.status())
+            .await
+        else {
+            return (self.state.lock().await.clone(), false);
+        };
         if self.runtime_channel_closed() {
             return (self.disconnected_presentation().await, false);
         }
@@ -2636,7 +2685,7 @@ where
         if recovered {
             return self.state().await;
         }
-        self.reconcile_tunnel_state(None).await.0
+        self.reconcile_tunnel_state(None, None).await.0
     }
 
     pub async fn begin_foreground_observation(&self) -> ForegroundObservation {
@@ -2788,6 +2837,7 @@ where
     async fn reconcile_tunnel_state(
         &self,
         expected: Option<&CoreState>,
+        pending_stop: Option<StartCancellationEpoch>,
     ) -> (CoreState, RestoredSplitOwner) {
         if self.runtime_channel_closed() {
             return (
@@ -2805,9 +2855,12 @@ where
                 RestoredSplitOwner::Unknown,
             );
         }
-        let status = match self.tunnel.status().await {
-            Ok(status) => status,
-            Err(_) => return (self.state.lock().await.clone(), RestoredSplitOwner::Unknown),
+        let status = match self
+            .await_with_start_cancellation(pending_stop, self.tunnel.status())
+            .await
+        {
+            Ok(Ok(status)) => status,
+            _ => return (self.state.lock().await.clone(), RestoredSplitOwner::Unknown),
         };
         if self.runtime_channel_closed() {
             return (
@@ -2927,8 +2980,7 @@ where
             return Err(CoreError::RecoveryDeferred);
         }
         let cancel_epoch = start_epoch.unwrap_or_else(|| self.start_cancellation_epoch());
-        let mut start = start_epoch.map(|epoch| StartBootstrapTransport {
-            epoch,
+        let mut start = start_epoch.map(|_| StartBootstrapTransport {
             handoff_grace_until: None,
             replayed_handoff: false,
             replayed_availability: false,
@@ -2938,7 +2990,7 @@ where
             return Err(CoreError::RecoveryDeferred);
         }
         let response = self
-            .bootstrap_request_for_access(&access_token, start.as_mut())
+            .bootstrap_request_for_access(&access_token, cancel_epoch, start.as_mut())
             .await?;
         self.ensure_start_not_cancelled(cancel_epoch)?;
         if !allowed() {
@@ -2953,7 +3005,7 @@ where
                     return Err(CoreError::RecoveryDeferred);
                 }
                 let response = self
-                    .bootstrap_request_for_access(&access_token, start.as_mut())
+                    .bootstrap_request_for_access(&access_token, cancel_epoch, start.as_mut())
                     .await?;
                 self.ensure_start_not_cancelled(cancel_epoch)?;
                 if !allowed() {
@@ -2981,12 +3033,16 @@ where
     async fn bootstrap_request_for_access(
         &self,
         access: &AccessSnapshot,
+        epoch: StartCancellationEpoch,
         start: Option<&mut StartBootstrapTransport>,
     ) -> Result<Result<Bootstrap, CoreApiError>, CoreError> {
         let Some(start) = start else {
-            return Ok(self.api.bootstrap(access).await);
+            // Quick Tile enrichment holds lifecycle until bootstrap finishes.
+            // Cancel only the GET. Owner access and refresh must finish IPC.
+            return self
+                .await_with_start_cancellation(Some(epoch), self.api.bootstrap(access))
+                .await;
         };
-        let epoch = start.epoch;
         self.ensure_start_not_cancelled(epoch)?;
         let mut available = self.android_start_network_available.clone();
         if let Some(available) = &mut available {
@@ -3161,8 +3217,9 @@ where
     pub async fn bootstrap_without_refresh(&self, now_unix: i64) -> Result<Bootstrap, CoreError> {
         let cancel_epoch = StartCancellationEpoch(self.start_cancel_epoch.load(Ordering::SeqCst));
         let access_token = self.access_snapshot().await?;
-        let response = self.api.bootstrap(&access_token).await;
-        self.ensure_start_not_cancelled(cancel_epoch)?;
+        let response = self
+            .bootstrap_request_for_access(&access_token, cancel_epoch, None)
+            .await?;
         let response = match response {
             Ok(response) => response,
             Err(CoreApiError::Unauthorized) => {
@@ -3233,7 +3290,9 @@ where
             .map_err(|_| CoreError::Storage)?;
         self.pending_start_active
             .store(current_stored.pending_start.is_some(), Ordering::SeqCst);
-        let native_status = self.tunnel.status().await;
+        let native_status = self
+            .await_with_start_cancellation(Some(cancel_epoch), self.tunnel.status())
+            .await?;
         #[cfg(not(target_os = "android"))]
         let native_stopped = matches!(&native_status, Ok(TunnelStatus::Stopped));
         let tunnel_status = match native_status {
@@ -3334,8 +3393,15 @@ where
         if phase == Phase::Connected {
             if let Some(connection) = &response.connection {
                 let owner = RestoredSplitOwner::from_runtime(&current_stored, connection);
-                self.restore_running_connection(connection, now_unix, cancel_epoch, allowed, owner)
-                    .await?;
+                self.restore_running_connection(
+                    connection,
+                    now_unix,
+                    cancel_epoch,
+                    allowed,
+                    owner,
+                    Some(cancel_epoch),
+                )
+                .await?;
             }
         }
         self.logger.record(CoreLogEvent {
@@ -3344,7 +3410,8 @@ where
             request_id: Some(response.request_id.clone()),
             code: None,
         });
-        self.retry_pending_split_tunnel_results(allowed).await;
+        self.retry_pending_split_tunnel_results(allowed, cancel_epoch)
+            .await;
         self.ensure_start_not_cancelled(cancel_epoch)?;
         Ok(response)
     }
@@ -3356,6 +3423,7 @@ where
         cancel_epoch: StartCancellationEpoch,
         allowed: &(impl Fn() -> bool + Sync),
         mut owner: RestoredSplitOwner,
+        pending_stop: Option<StartCancellationEpoch>,
     ) -> Result<(), CoreError> {
         // Preserve the owner observed when this connection recovered if the
         // following configuration and split-recipe reads are both unavailable.
@@ -3367,6 +3435,7 @@ where
                 cancel_epoch,
                 allowed,
                 &stored,
+                pending_stop,
             )
             .await;
         }
@@ -3374,8 +3443,13 @@ where
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
         }
-        self.restore_running_split_tunnel_options(connection, cancel_epoch, owner)
-            .await;
+        // Rebuilding the cached recipe may wait on native capability reads.
+        // It never issues an owner request or dispatches a native mutation.
+        self.await_with_start_cancellation(
+            pending_stop,
+            self.restore_running_split_tunnel_options(connection, cancel_epoch, owner),
+        )
+        .await?;
         self.ensure_start_not_cancelled(cancel_epoch)
     }
 
@@ -3386,6 +3460,7 @@ where
         cancel_epoch: StartCancellationEpoch,
         allowed: &(impl Fn() -> bool + Sync),
         stored: &nelomai_client_storage::RuntimeStateV1,
+        pending_stop: Option<StartCancellationEpoch>,
     ) {
         if stored.desktop_redundancy.is_some() {
             // The protected desktop pair already owns both configurations;
@@ -3404,13 +3479,17 @@ where
         // The native v2 owner already has both slot configurations. A legacy
         // fetch uses the active lease as a new start operation and conflicts
         // with that session. On an unreadable owner, do not guess single-lease.
-        if !matches!(self.tunnel.owns_redundant_session().await, Ok(false)) {
+        if !matches!(
+            self.await_with_start_cancellation(pending_stop, self.tunnel.owns_redundant_session())
+                .await,
+            Ok(Ok(false))
+        ) {
             return;
         }
         if !allowed() || self.ensure_start_not_cancelled(cancel_epoch).is_err() {
             return;
         }
-        let Ok(mut access_token) = self.access_snapshot().await else {
+        let Ok(access_token) = self.access_snapshot().await else {
             return;
         };
         if !allowed() {
@@ -3430,18 +3509,35 @@ where
             reserve_enabled: None,
             request_fingerprint: None,
         };
-        let mut recovered = self.api.start_connection(&access_token, &request).await;
+        let Ok(mut recovered) = self
+            .await_with_start_cancellation(
+                pending_stop,
+                self.api.start_connection(&access_token, &request),
+            )
+            .await
+        else {
+            return;
+        };
         if !allowed() || self.ensure_start_not_cancelled(cancel_epoch).is_err() {
             return;
         }
         if matches!(recovered, Err(CoreApiError::Unauthorized)) {
-            recovered = match self.refresh_access_token(&access_token).await {
-                Ok(refreshed) if allowed() => {
-                    access_token = refreshed;
-                    self.api.start_connection(&access_token, &request).await
-                }
-                _ => return,
+            let Ok(refreshed) = self.refresh_access_token(&access_token).await else {
+                return;
             };
+            if !allowed() {
+                return;
+            }
+            let Ok(retried) = self
+                .await_with_start_cancellation(
+                    pending_stop,
+                    self.api.start_connection(&refreshed, &request),
+                )
+                .await
+            else {
+                return;
+            };
+            recovered = retried;
         }
         let Ok(recovered) = recovered else {
             self.logger.record(CoreLogEvent {
@@ -3839,7 +3935,7 @@ where
         }
         if let Some(pending) = self.load_runtime()?.pending_compensation_stop {
             self.set_phase(Phase::Stopping).await;
-            self.resume_pending_compensation_stop(pending, allowed)
+            self.resume_pending_compensation_stop(pending, allowed, cancel_epoch, false)
                 .await?;
             self.ensure_start_not_cancelled(cancel_epoch)?;
         }
@@ -4690,7 +4786,7 @@ where
                 .pending_compensation_stop
                 .filter(|stop| stop.inferred_release)
             {
-                self.resume_pending_compensation_stop(pending, allowed)
+                self.resume_pending_compensation_stop(pending, allowed, epoch, false)
                     .await?;
             }
         }
@@ -4785,7 +4881,8 @@ where
         if let (Ok(stored), Some(current)) = (&mut stored, current.as_ref()) {
             if let Some(pending) = stored.pending_compensation_stop.as_ref() {
                 if self.is_newer_panel_connection(pending, current).await? {
-                    self.close_previous_session_locally(stored, pending).await?;
+                    self.close_previous_session_locally(stored, pending, None)
+                        .await?;
                     self.adopt_inferred_release_for_stop(stored, None)?;
                     if matches!(self.tunnel.status().await, Ok(TunnelStatus::Stopped)) {
                         self.release_requested_killswitch().await?;
@@ -4902,6 +4999,7 @@ where
     }
 
     pub async fn local_stop_pending_cleanup(&self) -> bool {
+        let epoch = self.start_cancellation_epoch();
         let auth = self.auth.state().await;
         // The desktop broker reports a durable token refresh as recovery.
         // Positive native status can still prove local closure during that wait.
@@ -4923,21 +5021,38 @@ where
             .filter(|pending| pending.cancel_operation_id.is_some())
         {
             return self
-                .ensure_pending_cleanup_scope(Some((pending, self.start_cancellation_epoch())))
+                .ensure_pending_cleanup_scope(Some((pending, epoch)))
                 .await
                 .is_ok()
-                && self.state.lock().await.phase == Phase::Stopping;
+                && self.state.lock().await.phase == Phase::Stopping
+                && self.ensure_start_not_cancelled(epoch).is_ok();
         }
         let Some(pending) = stored.pending_compensation_stop else {
             return false;
         };
-        let state = self.state.lock().await;
-        matches!(state.phase, Phase::Stopping | Phase::Ready)
-            && state
+        let state = self.state.lock().await.clone();
+        if !matches!(state.phase, Phase::Stopping | Phase::Ready)
+            || state
                 .connection
                 .as_ref()
-                .is_none_or(|current| current.lease_id == pending.lease_id)
-            && matches!(self.tunnel.status().await, Ok(TunnelStatus::Stopped))
+                .is_some_and(|current| current.lease_id != pending.lease_id)
+        {
+            return false;
+        }
+        // Logout needs the state lock before it can dispatch local Stop.
+        // A status reply from the retiring service may never arrive.
+        if !matches!(
+            self.await_with_start_cancellation(Some(epoch), self.tunnel.status())
+                .await,
+            Ok(Ok(TunnelStatus::Stopped))
+        ) {
+            return false;
+        }
+        self.load_runtime().is_ok_and(|latest| {
+            latest.auth_scope == stored.auth_scope
+                && latest.pending_compensation_stop == Some(pending)
+        }) && *self.state.lock().await == state
+            && self.ensure_start_not_cancelled(epoch).is_ok()
     }
 
     /// Protected identity of the pair being cleaned, independent of the UI's
@@ -4972,7 +5087,6 @@ where
         }
     }
 
-    #[cfg(not(target_os = "android"))]
     pub fn has_pending_start(&self) -> Result<bool, CoreError> {
         match self.load_runtime() {
             Ok(stored) => Ok(stored.pending_start.is_some()),
@@ -5002,8 +5116,17 @@ where
         })
     }
 
-    async fn require_core_stop_ownership(&self) -> Result<(), CoreError> {
-        if self.tunnel.owns_redundant_session().await? {
+    async fn require_core_stop_ownership(
+        &self,
+        epoch: Option<StartCancellationEpoch>,
+    ) -> Result<(), CoreError> {
+        // A local Stop can retire the service while this read is in flight.
+        // Release the writer gates on cancellation without treating a missing
+        // reply as permission to stop a service-owned session.
+        let owned = self
+            .await_with_start_cancellation(epoch, self.tunnel.owns_redundant_session())
+            .await??;
+        if owned {
             return Err(TunnelError::Backend("redundant_session_service_owned".into()).into());
         }
         Ok(())
@@ -5119,7 +5242,7 @@ where
                 (stored.pending_compensation_stop.as_ref(), projected)
             {
                 if self.is_newer_panel_connection(pending, current).await? {
-                    self.close_previous_session_locally(&stored, pending)
+                    self.close_previous_session_locally(&stored, pending, None)
                         .await?;
                     projected = None;
                 }
@@ -5159,8 +5282,23 @@ where
         wake_stamp: Option<i64>,
         inferred_stop_allowed: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Option<Connection>, CoreError> {
-        let epoch = self.start_cancellation_epoch();
-        let _intent_recovery_guard = self.intent_recovery_gate.lock().await;
+        self.retry_pending_stop_cleanup_at_epoch(
+            self.start_cancellation_epoch(),
+            wake_stamp,
+            inferred_stop_allowed,
+        )
+        .await
+    }
+
+    pub async fn retry_pending_stop_cleanup_at_epoch(
+        &self,
+        epoch: StartCancellationEpoch,
+        wake_stamp: Option<i64>,
+        inferred_stop_allowed: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Option<Connection>, CoreError> {
+        let _intent_recovery_guard = self
+            .await_with_start_cancellation(Some(epoch), self.intent_recovery_gate.lock())
+            .await?;
         let stored = self.load_runtime()?;
         #[cfg(target_os = "macos")]
         if stored.pending_compensation_stop.is_none()
@@ -5241,7 +5379,8 @@ where
             || inference.is_some() && self.stop_scope_is_current((cancel_epoch, admission));
         // Android's service owns its whole-session Stop (including cleanup).
         // A Stopping projection in Rust is not a second cleanup intent.
-        self.require_core_stop_ownership().await?;
+        self.require_core_stop_ownership(inference.is_some().then_some(cancel_epoch))
+            .await?;
         #[cfg(not(target_os = "android"))]
         if let Some(_observed) = self.load_runtime().ok().filter(|stored| {
             stored.desktop_redundancy.is_some() && stored.pending_compensation_stop.is_none()
@@ -5286,7 +5425,12 @@ where
             .and_then(|stored| stored.pending_compensation_stop)
         {
             return self
-                .resume_pending_compensation_stop(pending, &inferred_release_allowed)
+                .resume_pending_compensation_stop(
+                    pending,
+                    &inferred_release_allowed,
+                    cancel_epoch,
+                    true,
+                )
                 .await;
         }
         #[cfg(not(target_os = "android"))]
@@ -5359,12 +5503,20 @@ where
                 let accept_warm = stored_connection_accepts_warm(&current);
                 let pending = self.pending_projected_stop_identity(&current, accept_warm, false)?;
                 return self
-                    .resume_pending_compensation_stop(pending, &inferred_release_allowed)
+                    .resume_pending_compensation_stop(
+                        pending,
+                        &inferred_release_allowed,
+                        cancel_epoch,
+                        true,
+                    )
                     .await;
             }
         }
         if self.state.lock().await.connection.is_none() {
-            if let Some(connection) = self.cancel_unknown_pending_start().await? {
+            if let Some(connection) = self
+                .cancel_unknown_pending_start(inference.is_some().then_some(cancel_epoch))
+                .await?
+            {
                 return Ok(connection);
             }
         }
@@ -5383,7 +5535,12 @@ where
                 .await?
                 .ok_or(CoreError::SavedConnectionUnavailable);
         }
-        self.stop_internal(None, true, None, true, (cancel_epoch, admission))
+        let identity = if inference.is_some() {
+            StopIdentity::Passive
+        } else {
+            StopIdentity::Direct
+        };
+        self.stop_internal(None, true, identity, true, (cancel_epoch, admission))
             .await
     }
 
@@ -5405,7 +5562,12 @@ where
         let stored = self.load_runtime()?;
         if let Some(pending) = stored.pending_compensation_stop.clone() {
             return self
-                .resume_pending_compensation_stop(pending, allowed)
+                .resume_pending_compensation_stop(
+                    pending,
+                    allowed,
+                    self.start_cancellation_epoch(),
+                    false,
+                )
                 .await
                 .map(|_| ());
         }
@@ -5413,7 +5575,12 @@ where
             let _split = self.split_tunnel_gate.lock().await;
             let _writer = self.connection_gate.lock().await;
             return self
-                .reconcile_pending_stalled_stop_for_retry(&stored, pending, allowed)
+                .reconcile_pending_stalled_stop_for_retry(
+                    &stored,
+                    pending,
+                    allowed,
+                    self.start_cancellation_epoch(),
+                )
                 .await;
         }
         let Some(mut pending) = stored.pending_start.clone() else {
@@ -5441,7 +5608,7 @@ where
         let mut auth_refresh_used = false;
         let (access_token, reconciliation) = self
             .reconcile_operation(
-                None,
+                ReconcileScope::Unscoped,
                 OperationReconcileRequest {
                     operation_id: pending.operation_id.clone(),
                     kind: match contract_version {
@@ -5538,8 +5705,9 @@ where
         stored: &nelomai_client_storage::RuntimeStateV1,
         pending: &StoredPendingStalledStop,
         allowed: &(dyn Fn() -> bool + Sync),
+        epoch: StartCancellationEpoch,
     ) -> Result<(), CoreError> {
-        let epoch = self.start_cancellation_epoch();
+        self.ensure_start_not_cancelled(epoch)?;
         let current = self.load_runtime()?;
         if current.auth_scope != stored.auth_scope
             || current.pending_stalled_stop.as_ref() != Some(pending)
@@ -5559,7 +5727,12 @@ where
         };
         let mut auth_refresh_used = false;
         let (access, mut reconciliation) = self
-            .reconcile_operation(None, request.clone(), &mut auth_refresh_used, allowed)
+            .reconcile_operation(
+                ReconcileScope::Stop(epoch),
+                request.clone(),
+                &mut auth_refresh_used,
+                allowed,
+            )
             .await?;
         self.ensure_start_not_cancelled(epoch)?;
         if reconciliation.state == OperationState::NotFound {
@@ -5602,7 +5775,12 @@ where
                             .await?,
                     );
                     (_, reconciliation) = self
-                        .reconcile_operation(None, request, &mut auth_refresh_used, allowed)
+                        .reconcile_operation(
+                            ReconcileScope::Stop(epoch),
+                            request,
+                            &mut auth_refresh_used,
+                            allowed,
+                        )
                         .await?;
                 }
                 Err(error) => return Err(error),
@@ -5646,13 +5824,15 @@ where
         &self,
         pending: StoredPendingCompensationStop,
         inferred_allowed: &(dyn Fn() -> bool + Sync),
+        cancel_epoch: StartCancellationEpoch,
+        preserve_unbound: bool,
     ) -> Result<Connection, CoreError> {
         let inferred = pending.inferred_release;
         let allowed = || !inferred || inferred_allowed();
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
         }
-        self.require_core_stop_ownership().await?;
+        self.require_core_stop_ownership(Some(cancel_epoch)).await?;
         let current = self.state.lock().await.connection.clone();
         let session_id = pending_compensation_redundant_session(&pending)?;
         #[cfg(not(target_os = "android"))]
@@ -5660,7 +5840,11 @@ where
             if self.is_newer_panel_connection(&pending, successor).await? {
                 return self
                     .replay_pending_stop_for_previous_session(
-                        &pending, session_id, successor, &allowed,
+                        &pending,
+                        session_id,
+                        successor,
+                        &allowed,
+                        cancel_epoch,
                     )
                     .await;
             }
@@ -5687,7 +5871,11 @@ where
                         && (terminal_lease_status(current.status)
                             || current.status == LeaseStatus::Warm)
                 })
-                && matches!(self.tunnel.status().await, Ok(TunnelStatus::Stopped));
+                && matches!(
+                    self.await_with_start_cancellation(Some(cancel_epoch), self.tunnel.status())
+                        .await?,
+                    Ok(TunnelStatus::Stopped)
+                );
             if !inactive_projection {
                 return Err(CoreError::Storage);
             }
@@ -5698,16 +5886,21 @@ where
             || current.is_none()
         {
             return self
-                .replay_pending_compensation_stop_without_connection(pending, &allowed)
+                .replay_pending_compensation_stop_without_connection(
+                    pending,
+                    &allowed,
+                    cancel_epoch,
+                    preserve_unbound,
+                )
                 .await;
         }
         let stopped = self
             .stop_internal(
                 pending.failure_code.as_deref(),
                 true,
-                Some(&pending.operation_id),
+                StopIdentity::Journaled(&pending.operation_id),
                 pending.accept_warm,
-                (self.start_cancellation_epoch(), &|| true),
+                (cancel_epoch, &|| true),
             )
             .await?;
         require_compensation_stop_finished(
@@ -5814,6 +6007,7 @@ where
         &self,
         stored: &nelomai_client_storage::RuntimeStateV1,
         pending: &StoredPendingCompensationStop,
+        replay_epoch: Option<StartCancellationEpoch>,
     ) -> Result<(), CoreError> {
         if let Some(pair) = stored
             .desktop_redundancy
@@ -5840,10 +6034,14 @@ where
                 self.close_desktop_pair(scope).await?;
             }
         }
-        if self.tunnel.status().await? != TunnelStatus::Stopped {
+        if self
+            .await_with_start_cancellation(replay_epoch, self.tunnel.status())
+            .await??
+            != TunnelStatus::Stopped
+        {
             return Err(CoreError::RecoveryDeferred);
         }
-        self.require_core_stop_ownership().await
+        self.require_core_stop_ownership(replay_epoch).await
     }
 
     #[cfg(not(target_os = "android"))]
@@ -5853,6 +6051,7 @@ where
         original_session: &str,
         successor: &Connection,
         allowed: &(dyn Fn() -> bool + Sync),
+        cancel_epoch: StartCancellationEpoch,
     ) -> Result<Connection, CoreError> {
         let _split = self.split_tunnel_gate.lock().await;
         let _writer = self.connection_gate.lock().await;
@@ -5865,7 +6064,7 @@ where
         {
             return Err(CoreError::Storage);
         }
-        self.close_previous_session_locally(&before, pending)
+        self.close_previous_session_locally(&before, pending, Some(cancel_epoch))
             .await?;
         let access = self.access_snapshot().await?;
         if !allowed() || self.state.lock().await.connection.as_ref() != Some(successor) {
@@ -5880,14 +6079,22 @@ where
             return Err(CoreError::Storage);
         }
         if !pending.inferred_release {
-            self.desktop_stop_retention(&access, pending).await?;
+            self.desktop_stop_retention(&access, pending, Some(cancel_epoch))
+                .await?;
         }
         let before = self.load_runtime()?;
         // The panel can project a successor under the old lease ID. Confirm
         // the exact blocking operation separately if it has no Stop receipt.
         let reused_lease = successor.lease_id == pending.lease_id;
         let response = self
-            .retry_compensation_stop(&access, pending, false, reused_lease, allowed)
+            .retry_compensation_stop(
+                &access,
+                pending,
+                false,
+                reused_lease,
+                allowed,
+                Some(cancel_epoch),
+            )
             .await?;
         if response.stop_acceptance.is_none() && !reused_lease {
             require_compensation_stop_finished(
@@ -5957,6 +6164,8 @@ where
         &self,
         pending: StoredPendingCompensationStop,
         allowed: &(dyn Fn() -> bool + Sync),
+        cancel_epoch: StartCancellationEpoch,
+        preserve_unbound: bool,
     ) -> Result<Connection, CoreError> {
         let _split_guard = self.split_tunnel_gate.lock().await;
         let _guard = self.connection_gate.lock().await;
@@ -5977,7 +6186,8 @@ where
                 self.tunnel.desktop_redundancy_absent().await?
             } else {
                 matches!(
-                    self.tunnel.status().await?,
+                    self.await_with_start_cancellation(Some(cancel_epoch), self.tunnel.status())
+                        .await??,
                     TunnelStatus::Stopped | TunnelStatus::Failed
                 )
             };
@@ -5985,7 +6195,19 @@ where
                 return Err(CoreError::RecoveryDeferred);
             }
         }
-        self.set_phase(Phase::Stopping).await;
+        // Stop cleanup must respect an unbound Bootstrap even after restart.
+        // Foreground Start reconciliation still needs its terminal lease.
+        let unbound = {
+            let mut state = self.stop_state(Some(cancel_epoch)).await?;
+            let unbound = cfg!(not(target_os = "android"))
+                && preserve_unbound
+                && state.phase == Phase::NeedsPeerBinding
+                && state.connection.is_none();
+            if !unbound {
+                state.phase = Phase::Stopping;
+            }
+            unbound
+        };
         #[cfg(not(target_os = "android"))]
         // Detection must not prevent legacy local cleanup on unreadable storage.
         // stop_if_unowned below still fences a live native pair.
@@ -6007,7 +6229,11 @@ where
         }
         if !pending.inferred_release
             && !desktop_stop
-            && !matches!(self.tunnel.status().await, Ok(TunnelStatus::Stopped))
+            && !matches!(
+                self.await_with_start_cancellation(Some(cancel_epoch), self.tunnel.status())
+                    .await?,
+                Ok(TunnelStatus::Stopped)
+            )
         {
             self.tunnel.stop_if_unowned().await?;
         }
@@ -6038,7 +6264,8 @@ where
         let access_token = self.access_snapshot().await?;
         #[cfg(not(target_os = "android"))]
         if desktop_stop && !pending.inferred_release {
-            self.desktop_stop_retention(&access_token, &pending).await?;
+            self.desktop_stop_retention(&access_token, &pending, Some(cancel_epoch))
+                .await?;
         }
         let stored = self.load_runtime()?;
         if stored.pending_compensation_stop.as_ref() != Some(&pending) {
@@ -6054,10 +6281,18 @@ where
             }
         }
         let response = match self
-            .retry_compensation_stop(&access_token, &pending, true, false, allowed)
+            .retry_compensation_stop(
+                &access_token,
+                &pending,
+                !unbound,
+                false,
+                allowed,
+                Some(cancel_epoch),
+            )
             .await
         {
             Ok(response) => response,
+            Err(CoreError::StartCancelled) => return Err(CoreError::StartCancelled),
             Err(error) => {
                 // A transient panel outage does not undo the confirmed local stop.
                 let desktop_cleanup_pending = (desktop_stop || pending.background_cleanup)
@@ -6065,10 +6300,9 @@ where
                         current.auth_scope == stored.auth_scope
                             && current.pending_compensation_stop.as_ref() == Some(&pending)
                     });
-                if self.state.lock().await.phase == Phase::ServerUnavailable
-                    || desktop_cleanup_pending
-                {
-                    self.set_phase(Phase::Stopping).await;
+                let phase = self.stop_state(Some(cancel_epoch)).await?.phase;
+                if !unbound && (phase == Phase::ServerUnavailable || desktop_cleanup_pending) {
+                    self.set_start_phase(Phase::Stopping, cancel_epoch).await?;
                 }
                 let panel_pending = matches!(
                     &error,
@@ -6089,10 +6323,13 @@ where
         };
         if response.stop_acceptance.is_some() {
             let recorded = self.record_accepted_stop(&stored, &pending, &response)?;
-            *self.state.lock().await = CoreState {
-                phase: Phase::Ready,
-                connection: None,
-            };
+            let mut state = self.stop_state(Some(cancel_epoch)).await?;
+            if !unbound {
+                *state = CoreState {
+                    phase: Phase::Ready,
+                    connection: None,
+                };
+            }
             return recorded
                 .then_some(response.connection)
                 .ok_or(CoreError::Storage);
@@ -6109,13 +6346,15 @@ where
         }
         self.clear_pending_compensation_stop(&pending.operation_id, &pending.lease_id)?;
         {
-            let mut state = self.state.lock().await;
+            let mut state = self.stop_state(Some(cancel_epoch)).await?;
             #[cfg(not(target_os = "android"))]
             self.connection_owner.lock().await.replace(None);
-            *state = CoreState {
-                phase: Phase::Ready,
-                connection: Some(response.connection.clone()),
-            };
+            if !unbound {
+                *state = CoreState {
+                    phase: Phase::Ready,
+                    connection: Some(response.connection.clone()),
+                };
+            }
         }
         self.logger.record(CoreLogEvent {
             kind: "connection.stopped",
@@ -6128,11 +6367,18 @@ where
 
     async fn reconcile_operation(
         &self,
-        cleanup_scope: Option<(&StoredPendingStart, StartCancellationEpoch)>,
+        scope: ReconcileScope<'_>,
         request: OperationReconcileRequest,
         auth_refresh_used: &mut bool,
         allowed: &(dyn Fn() -> bool + Sync),
     ) -> Result<(AccessSnapshot, OperationReconcileResponse), CoreError> {
+        // A Stop receipt can outlive the Start journal. Fence both HTTP
+        // attempts by its epoch without requiring a matching pending Start.
+        let (cleanup_scope, cancel_epoch) = match scope {
+            ReconcileScope::Unscoped => (None, None),
+            ReconcileScope::PendingStart(start, epoch) => (Some((start, epoch)), Some(epoch)),
+            ReconcileScope::Stop(epoch) => (None, Some(epoch)),
+        };
         self.ensure_pending_cleanup_scope(cleanup_scope).await?;
         // Owner IPC requests must finish; dropping one can close the complete
         // authenticated channel. Only the subsequent HTTP wait is cancellable.
@@ -6144,7 +6390,6 @@ where
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
         }
-        let cancel_epoch = cleanup_scope.map(|(_, epoch)| epoch);
         let result = self
             .await_with_start_cancellation(
                 cancel_epoch,
@@ -6221,8 +6466,12 @@ where
         }
         // The service can activate a tunnel without changing this journal.
         // Recheck the owner and exact cancellation scope after status IPC.
-        let status = self.tunnel.status().await?;
-        let owned = self.tunnel.owns_redundant_session().await?;
+        let status = self
+            .await_with_start_cancellation(Some(epoch), self.tunnel.status())
+            .await??;
+        let owned = self
+            .await_with_start_cancellation(Some(epoch), self.tunnel.owns_redundant_session())
+            .await??;
         let connected = self.connected_connection().await.is_some();
         self.ensure_start_not_cancelled(epoch)?;
         let stored = self.load_runtime()?;
@@ -6287,7 +6536,13 @@ where
             if !allowed() {
                 return Err(CoreError::RecoveryDeferred);
             }
-            match self.api.stop_connection(&access, &request).await {
+            match self
+                .await_with_start_cancellation(
+                    Some(epoch),
+                    self.api.stop_connection(&access, &request),
+                )
+                .await?
+            {
                 Ok(response) => {
                     if !singleton_stop_response_matches(&pending.lease_id, &response)
                         || !terminal_lease_status(response.connection.status)
@@ -6317,10 +6572,14 @@ where
         pending: &StoredPendingStalledStop,
         epoch: StartCancellationEpoch,
     ) -> Result<tokio::sync::MutexGuard<'_, CoreState>, CoreError> {
-        if self.tunnel.status().await? != TunnelStatus::Stopped {
+        if self
+            .await_with_start_cancellation(Some(epoch), self.tunnel.status())
+            .await??
+            != TunnelStatus::Stopped
+        {
             return Err(stalled_stop_not_recyclable_error());
         }
-        self.require_core_stop_ownership().await?;
+        self.require_core_stop_ownership(Some(epoch)).await?;
         let state = self.state.lock().await;
         self.ensure_start_not_cancelled(epoch)?;
         let stored = self.load_runtime()?;
@@ -6448,13 +6707,16 @@ where
             .await
     }
 
-    async fn cancel_unknown_pending_start(&self) -> Result<Option<Connection>, CoreError> {
+    async fn cancel_unknown_pending_start(
+        &self,
+        replay_epoch: Option<StartCancellationEpoch>,
+    ) -> Result<Option<Connection>, CoreError> {
         let stored = self.load_runtime()?;
         let Some(mut pending) = stored.pending_start.clone() else {
             return Ok(None);
         };
         let mut auth_refresh_used = false;
-        self.cancel_pending_start(&mut pending, None, &mut auth_refresh_used, None)
+        self.cancel_pending_start(&mut pending, replay_epoch, &mut auth_refresh_used, None)
             .await
     }
 
@@ -6504,7 +6766,9 @@ where
         };
         let (access_token, reconciliation) = self
             .reconcile_operation(
-                scope,
+                scope.map_or(ReconcileScope::Unscoped, |(start, epoch)| {
+                    ReconcileScope::PendingStart(start, epoch)
+                }),
                 OperationReconcileRequest {
                     operation_id: pending.operation_id.clone(),
                     kind: match contract_version {
@@ -6720,7 +6984,7 @@ where
                     lease_id: lease_id.to_string(),
                     failure_code: None,
                 },
-                ConnectionOperation::Stop(&|| true),
+                ConnectionOperation::Stop(&|| true, None),
                 scope,
                 auth_refresh_used,
                 true,
@@ -6768,7 +7032,7 @@ where
         let Some(owner) = owner else {
             // The panel may already have retired the lease before we lost its
             // Stop reply. Bootstrap then has no connection to stop locally.
-            self.reconcile_pending_stalled_stop_for_retry(&stored, pending, allowed)
+            self.reconcile_pending_stalled_stop_for_retry(&stored, pending, allowed, scope.0)
                 .await?;
             if self.load_runtime()?.pending_stalled_stop.is_some() {
                 return Err(stalled_stop_not_recyclable_error());
@@ -6782,7 +7046,7 @@ where
             .stop_internal_with_writer(
                 Some("tunnel_data_plane_stalled"),
                 true,
-                Some(&pending.operation_id),
+                StopIdentity::Journaled(&pending.operation_id),
                 false,
                 writer,
                 scope,
@@ -6801,7 +7065,7 @@ where
         &self,
         failure_code: Option<&str>,
         clear_recovery_episode: bool,
-        operation_id: Option<&str>,
+        identity: StopIdentity<'_>,
         accept_warm_as_finished: bool,
         scope: (StartCancellationEpoch, &dyn StartAdmission),
     ) -> Result<Connection, CoreError> {
@@ -6810,7 +7074,7 @@ where
         self.stop_internal_with_writer(
             failure_code,
             clear_recovery_episode,
-            operation_id,
+            identity,
             accept_warm_as_finished,
             &writer,
             scope,
@@ -6833,7 +7097,7 @@ where
         &self,
         failure_code: Option<&str>,
         clear_recovery_episode: bool,
-        operation_id: Option<&str>,
+        identity: StopIdentity<'_>,
         accept_warm_as_finished: bool,
         _writer: &tokio::sync::MutexGuard<'_, ()>,
         scope: (StartCancellationEpoch, &dyn StartAdmission),
@@ -6844,8 +7108,15 @@ where
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
         }
-        self.require_core_stop_ownership().await?;
-        let current_state = self.state.lock().await.clone();
+        // A second direct Stop joins the first one. A passive replay can
+        // yield to Logout even before a legacy lease has a Stop journal.
+        let (operation_id, replay_epoch) = match identity {
+            StopIdentity::Direct => (None, None),
+            StopIdentity::Passive => (None, Some(scope.0)),
+            StopIdentity::Journaled(id) => (Some(id), Some(scope.0)),
+        };
+        self.require_core_stop_ownership(replay_epoch).await?;
+        let current_state = self.stop_state(replay_epoch).await?.clone();
         let current = current_state
             .connection
             .ok_or(CoreError::SavedConnectionUnavailable)?;
@@ -6863,8 +7134,11 @@ where
                 accept_warm_as_finished,
                 current.status,
             );
-        self.set_phase(Phase::Stopping).await;
-        let tunnel_status = self.tunnel.status().await.unwrap_or(TunnelStatus::Running);
+        self.stop_state(replay_epoch).await?.phase = Phase::Stopping;
+        let tunnel_status = self
+            .await_with_start_cancellation(replay_epoch, self.tunnel.status())
+            .await?
+            .unwrap_or(TunnelStatus::Running);
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
         }
@@ -6889,7 +7163,9 @@ where
             #[cfg(not(target_os = "macos"))]
             let result = self.tunnel.stop_if_unowned().await;
             if let Err(error) = result {
-                self.set_phase(Phase::Stopping).await;
+                // A foreground poll may have observed Running during Stop.
+                // Restore the retry only for this epoch, never after Logout.
+                let _ = self.set_start_phase(Phase::Stopping, scope.0).await;
                 return Err(error.into());
             }
         }
@@ -6922,11 +7198,11 @@ where
             #[cfg(not(target_os = "macos"))]
             let inferred = false;
             return self
-                .release_restored_session(&current, allowed, inferred)
+                .release_restored_session(&current, allowed, inferred, replay_epoch)
                 .await;
         }
         if panel_connection_finished {
-            let mut state = self.state.lock().await;
+            let mut state = self.stop_state(replay_epoch).await?;
             #[cfg(not(target_os = "android"))]
             self.connection_owner.lock().await.replace(None);
             *state = CoreState {
@@ -6937,27 +7213,39 @@ where
         }
         let stored = self.load_runtime()?;
         let access_token = self.access_snapshot().await?;
+        // A legacy user Stop may only have published Stopping. Persist its
+        // identity before the first cancellable HTTP attempt so a retry can
+        // join the same panel operation even after a process restart.
+        let passive_stop = matches!(identity, StopIdentity::Passive)
+            .then(|| self.pending_projected_stop_identity(&current, accept_warm_as_finished, false))
+            .transpose()?;
         let request = ConnectionOperationRequest {
             operation_id: operation_id
                 .map(str::to_string)
+                .or_else(|| passive_stop.as_ref().map(|stop| stop.operation_id.clone()))
                 .unwrap_or_else(|| Uuid::new_v4().to_string()),
             lease_id: current.lease_id.clone(),
             failure_code: failure_code.map(str::to_string),
         };
         let response = match self
-            .retry_operation(&access_token, &request, ConnectionOperation::Stop(allowed))
+            .retry_operation(
+                &access_token,
+                &request,
+                ConnectionOperation::Stop(allowed, replay_epoch),
+            )
             .await
         {
+            Err(CoreError::StartCancelled) => return Err(CoreError::StartCancelled),
             Ok(response) => response,
             Err(error) => {
                 let phase = match &error {
                     CoreError::SignedOut => Phase::SignedOut,
                     CoreError::AccessExpired => Phase::AccessExpired,
                     CoreError::UpdateRequired => Phase::UpdateRequired,
-                    _ if self.state.lock().await.phase == Phase::Error => Phase::Error,
+                    _ if self.stop_state(replay_epoch).await?.phase == Phase::Error => Phase::Error,
                     _ => Phase::Stopping,
                 };
-                *self.state.lock().await = CoreState {
+                *self.stop_state(replay_epoch).await? = CoreState {
                     phase,
                     connection: Some(current),
                 };
@@ -6975,7 +7263,7 @@ where
             accept_warm_as_finished,
             response.connection.status,
         ) {
-            *self.state.lock().await = CoreState {
+            *self.stop_state(replay_epoch).await? = CoreState {
                 phase: Phase::Stopping,
                 connection: Some(response.connection.clone()),
             };
@@ -6984,8 +7272,11 @@ where
         if let Some(pending) = &stored.pending_start {
             self.clear_pending_start(&pending.operation_id)?;
         }
+        if let Some(stop) = passive_stop {
+            self.clear_pending_compensation_stop(&stop.operation_id, &stop.lease_id)?;
+        }
         {
-            let mut state = self.state.lock().await;
+            let mut state = self.stop_state(replay_epoch).await?;
             #[cfg(not(target_os = "android"))]
             self.connection_owner.lock().await.replace(None);
             *state = CoreState {
@@ -7115,9 +7406,14 @@ where
             }
         };
         *self.active_recovery_episode.lock().await = None;
-        self.resume_pending_compensation_stop(pending, &|| true)
-            .await
-            .map(|_| ())
+        self.resume_pending_compensation_stop(
+            pending,
+            &|| true,
+            self.start_cancellation_epoch(),
+            false,
+        )
+        .await
+        .map(|_| ())
     }
 
     // The caller holds the connection writer and has validated the Start's
@@ -7284,7 +7580,7 @@ where
                 .stop_internal_with_writer(
                     failure_code,
                     false,
-                    Some(&stop_operation_id),
+                    StopIdentity::Journaled(&stop_operation_id),
                     true,
                     &writer,
                     (cancel_epoch, admission),
@@ -7346,55 +7642,7 @@ where
     }
 
     pub async fn pin_stray(&self) -> Result<Connection, CoreError> {
-        let cancel_epoch = StartCancellationEpoch(self.start_cancel_epoch.load(Ordering::SeqCst));
-        let _guard = self.connection_gate.lock().await;
-        let current_state = self.state.lock().await.clone();
-        let current = current_state
-            .connection
-            .filter(|connection| {
-                current_state.phase == Phase::Connected
-                    && connection.layer == Layer::Stray
-                    && !connection.pinned
-            })
-            .ok_or(CoreError::SavedConnectionUnavailable)?;
-        let mut stored = self.load_runtime()?;
-        let saved = stored
-            .saved_connection
-            .take()
-            .filter(|saved| saved.lease_id == current.lease_id)
-            .ok_or(CoreError::SavedConnectionUnavailable)?;
-        let access_token = self.access_snapshot().await?;
-        let request = ConnectionOperationRequest {
-            operation_id: Uuid::new_v4().to_string(),
-            lease_id: current.lease_id,
-            failure_code: None,
-        };
-        let response = self
-            .retry_operation(&access_token, &request, ConnectionOperation::PinStray)
-            .await?;
-        // Logout keeps the original lease/configuration as cleanup authority.
-        // A late pin acknowledgement must not replace that operational snapshot.
-        let mut state = self.state.lock().await;
-        self.ensure_start_not_cancelled(cancel_epoch)?;
-        stored.pinned_connection = Some(StoredConnection {
-            kind: StoredConnectionKind::Pinned,
-            valid_until_unix: None,
-            ..saved
-        });
-        self.store.save(&stored).map_err(|_| CoreError::Storage)?;
-        self.clear_offline_connection_quarantine(&response.connection.lease_id);
-        self.ensure_start_not_cancelled(cancel_epoch)?;
-        *state = CoreState {
-            phase: Phase::Connected,
-            connection: Some(response.connection.clone()),
-        };
-        self.logger.record(CoreLogEvent {
-            kind: "connection.pinned",
-            operation_id: Some(request.operation_id),
-            request_id: Some(response.request_id),
-            code: None,
-        });
-        Ok(response.connection)
+        self.change_stray_pin(None).await
     }
 
     pub async fn unpin_stray(
@@ -7402,40 +7650,115 @@ where
         lease_id: &str,
         now_unix: i64,
     ) -> Result<Connection, CoreError> {
-        let _guard = self.connection_gate.lock().await;
-        let mut stored = self.load_runtime()?;
-        let saved = stored
-            .pinned_connection
-            .take()
-            .filter(|saved| saved.lease_id == lease_id)
-            .ok_or(CoreError::SavedConnectionUnavailable)?;
+        self.change_stray_pin(Some((lease_id, now_unix))).await
+    }
+
+    async fn change_stray_pin(&self, unpin: Option<(&str, i64)>) -> Result<Connection, CoreError> {
+        // Serialize pin changes with one another, but never block local Stop
+        // or its journal on a panel reply. Take the normal writers only to
+        // capture the source and to merge an ACK into the current record.
+        let runtime = self.runtime_stop_epoch.load(Ordering::SeqCst);
+        let _pin = self.stray_pin_gate.lock().await;
+        let lifecycle = self.runtime_writers.lifecycle();
+        let (source, scope, operation) = {
+            let _lifecycle = lifecycle.lock().await;
+            let _writer = self.connection_gate.lock().await;
+            let stored = self.load_runtime()?;
+            let (saved, operation) = if let Some((lease_id, _)) = unpin {
+                (
+                    stored.pinned_connection.filter(|s| s.lease_id == lease_id),
+                    ConnectionOperation::UnpinStray,
+                )
+            } else {
+                let state = self.state.lock().await;
+                let current = state
+                    .connection
+                    .as_ref()
+                    .filter(|c| {
+                        state.phase == Phase::Connected && c.layer == Layer::Stray && !c.pinned
+                    })
+                    .ok_or(CoreError::SavedConnectionUnavailable)?;
+                (
+                    stored
+                        .saved_connection
+                        .filter(|s| s.lease_id == current.lease_id),
+                    ConnectionOperation::PinStray,
+                )
+            };
+            (
+                saved.ok_or(CoreError::SavedConnectionUnavailable)?,
+                stored.auth_scope,
+                operation,
+            )
+        };
         let access_token = self.access_snapshot().await?;
+        if self.runtime_stop_epoch.load(Ordering::SeqCst) != runtime {
+            return Err(CoreError::StartCancelled);
+        }
         let request = ConnectionOperationRequest {
             operation_id: Uuid::new_v4().to_string(),
-            lease_id: lease_id.to_string(),
+            lease_id: source.lease_id.clone(),
             failure_code: None,
         };
         let response = self
-            .retry_operation(&access_token, &request, ConnectionOperation::UnpinStray)
+            .retry_operation(&access_token, &request, operation)
             .await?;
-        if stored.saved_connection.is_none() {
-            stored.saved_connection = Some(StoredConnection {
-                kind: StoredConnectionKind::DynamicWarm,
-                valid_until_unix: Some(now_unix.saturating_add(3_600)),
-                ..saved
+        if response.connection.lease_id != request.lease_id
+            || response.connection.pinned != unpin.is_none()
+        {
+            return Err(invalid_operation_reconcile_response());
+        }
+        let _lifecycle = lifecycle.lock().await;
+        let _writer = self.connection_gate.lock().await;
+        let mut state = self.state.lock().await;
+        if self.runtime_stop_epoch.load(Ordering::SeqCst) != runtime {
+            return Err(CoreError::StartCancelled);
+        }
+        let mut stored = self.load_runtime()?;
+        let current = if unpin.is_some() {
+            &stored.pinned_connection
+        } else {
+            &stored.saved_connection
+        };
+        if stored.auth_scope != scope || current.as_ref() != Some(&source) {
+            return Err(CoreError::StartCancelled);
+        }
+        if let Some((_, now_unix)) = unpin {
+            stored.pinned_connection = None;
+            if stored.saved_connection.is_none() {
+                stored.saved_connection = Some(StoredConnection {
+                    kind: StoredConnectionKind::DynamicWarm,
+                    valid_until_unix: Some(now_unix.saturating_add(3_600)),
+                    ..source
+                });
+            }
+        } else {
+            stored.saved_connection = None;
+            stored.pinned_connection = Some(StoredConnection {
+                kind: StoredConnectionKind::Pinned,
+                valid_until_unix: None,
+                ..source
             });
         }
         self.store.save(&stored).map_err(|_| CoreError::Storage)?;
-        let mut state = self.state.lock().await;
-        if state
+        if unpin.is_none() {
+            self.clear_offline_connection_quarantine(&request.lease_id);
+        }
+        // A Stop or a reconnect may have advanced the lease status while
+        // the request was in flight. Its phase and session stay authoritative.
+        if let Some(connection) = state
             .connection
-            .as_ref()
-            .is_some_and(|connection| connection.lease_id == lease_id)
+            .as_mut()
+            .filter(|c| c.lease_id == request.lease_id)
         {
-            state.connection = Some(response.connection.clone());
+            connection.pinned = response.connection.pinned;
         }
         self.logger.record(CoreLogEvent {
-            kind: "connection.unpinned",
+            kind: if unpin.is_some() {
+                "connection.unpinned"
+            } else {
+                "connection.pinned"
+            },
             operation_id: Some(request.operation_id),
             request_id: Some(response.request_id),
             code: None,
@@ -7935,7 +8258,7 @@ where
             return Err(CoreError::RecoveryDeferred);
         }
         if connection.session_id.is_some() {
-            self.release_restored_session(&connection, allowed, cfg!(target_os = "macos"))
+            self.release_restored_session(&connection, allowed, cfg!(target_os = "macos"), None)
                 .await?;
             return Ok(());
         }
@@ -7967,7 +8290,11 @@ where
             failure_code: None,
         };
         let response = match self
-            .retry_operation(&access_token, &request, ConnectionOperation::Stop(allowed))
+            .retry_operation(
+                &access_token,
+                &request,
+                ConnectionOperation::Stop(allowed, None),
+            )
             .await
         {
             Ok(response) => response,
@@ -8008,24 +8335,25 @@ where
         connection: &Connection,
         allowed: &(dyn Fn() -> bool + Sync),
         inferred_release: bool,
+        replay_epoch: Option<StartCancellationEpoch>,
     ) -> Result<Connection, CoreError> {
         let pending = self.pending_projected_stop_identity(
             connection,
             stored_connection_accepts_warm(connection),
             inferred_release,
         )?;
-        self.set_phase(Phase::Stopping).await;
+        self.stop_state(replay_epoch).await?.phase = Phase::Stopping;
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
         }
         let access = self.access_snapshot().await?;
         let before_stop = self.load_runtime()?;
         let response = self
-            .retry_compensation_stop(&access, &pending, true, false, allowed)
+            .retry_compensation_stop(&access, &pending, true, false, allowed, replay_epoch)
             .await?;
         if response.stop_acceptance.is_some() {
             let recorded = self.record_accepted_stop(&before_stop, &pending, &response)?;
-            *self.state.lock().await = CoreState {
+            *self.stop_state(replay_epoch).await? = CoreState {
                 phase: Phase::Ready,
                 connection: None,
             };
@@ -8035,11 +8363,24 @@ where
         }
         require_compensation_stop_finished(None, pending.accept_warm, response.connection.status)?;
         self.clear_pending_compensation_stop(&pending.operation_id, &pending.lease_id)?;
-        *self.state.lock().await = CoreState {
+        *self.stop_state(replay_epoch).await? = CoreState {
             phase: Phase::Ready,
             connection: Some(response.connection.clone()),
         };
         Ok(response.connection)
+    }
+
+    // A native Logout can finish while a replay is committing its journal.
+    // Check under the presentation lock, including after the final storage write.
+    async fn stop_state(
+        &self,
+        replay_epoch: Option<StartCancellationEpoch>,
+    ) -> Result<tokio::sync::MutexGuard<'_, CoreState>, CoreError> {
+        let state = self.state.lock().await;
+        if let Some(epoch) = replay_epoch {
+            self.ensure_start_not_cancelled(epoch)?;
+        }
+        Ok(state)
     }
 
     async fn set_phase(&self, phase: Phase) {
@@ -9007,20 +9348,27 @@ where
         let Some(cancel_epoch) = cancel_epoch else {
             return Ok(future.await);
         };
+        self.await_while_current(future, || self.ensure_start_not_cancelled(cancel_epoch))
+            .await
+    }
+
+    async fn await_while_current<Output>(
+        &self,
+        future: impl Future<Output = Output>,
+        check: impl Fn() -> Result<(), CoreError>,
+    ) -> Result<Output, CoreError> {
         tokio::pin!(future);
         loop {
             let notified = self.start_retry_wake.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            self.ensure_start_not_cancelled(cancel_epoch)?;
+            check()?;
             tokio::select! {
                 output = &mut future => {
-                    self.ensure_start_not_cancelled(cancel_epoch)?;
+                    check()?;
                     return Ok(output);
                 }
-                _ = &mut notified => {
-                    self.ensure_start_not_cancelled(cancel_epoch)?;
-                }
+                _ = &mut notified => {}
             }
         }
     }
@@ -9219,7 +9567,14 @@ where
         }
         let before_stop = self.load_runtime()?;
         let (connection, mut phase) = match self
-            .retry_compensation_stop(access_token, &durable_compensation, false, false, &|| true)
+            .retry_compensation_stop(
+                access_token,
+                &durable_compensation,
+                false,
+                false,
+                &|| true,
+                None,
+            )
             .await
         {
             Ok(compensation) if compensation.stop_acceptance.is_some() => {
@@ -9485,7 +9840,7 @@ where
         };
         let (mut access, mut reply) = self
             .reconcile_operation(
-                Some((&pending, epoch)),
+                ReconcileScope::PendingStart(&pending, epoch),
                 reconciliation.clone(),
                 &mut auth_refresh_used,
                 allowed,
@@ -9503,7 +9858,7 @@ where
             reconciliation.cancel_if_absent = true;
             (access, reply) = self
                 .reconcile_operation(
-                    Some((&pending, epoch)),
+                    ReconcileScope::PendingStart(&pending, epoch),
                     reconciliation,
                     &mut auth_refresh_used,
                     allowed,
@@ -10381,13 +10736,16 @@ where
         let mut access_token = access_token.clone();
         loop {
             self.ensure_pending_cleanup_scope(cleanup_scope).await?;
-            let cancel_epoch = cleanup_scope.map(|(_, epoch)| epoch);
-            if matches!(operation, ConnectionOperation::Stop(allowed) if !allowed()) {
+            let cancel_epoch = cleanup_scope.map(|(_, epoch)| epoch).or(match operation {
+                ConnectionOperation::Stop(_, epoch) => epoch,
+                _ => None,
+            });
+            if matches!(operation, ConnectionOperation::Stop(allowed, _) if !allowed()) {
                 return Err(CoreError::RecoveryDeferred);
             }
             let request_future = async {
                 match operation {
-                    ConnectionOperation::Stop(_) => {
+                    ConnectionOperation::Stop(..) => {
                         self.api.stop_connection(&access_token, request).await
                     }
                     ConnectionOperation::PinStray => {
@@ -10404,14 +10762,14 @@ where
             self.ensure_pending_cleanup_scope(cleanup_scope).await?;
             match result {
                 Ok(response)
-                    if matches!(operation, ConnectionOperation::Stop(_))
+                    if matches!(operation, ConnectionOperation::Stop(..))
                         && !singleton_stop_response_matches(&request.lease_id, &response) =>
                 {
                     return Err(invalid_operation_reconcile_response());
                 }
                 Ok(response) => return Ok(response),
                 Err(CoreApiError::Unauthorized) if !*auth_refresh_used => {
-                    if matches!(operation, ConnectionOperation::Stop(allowed) if !allowed()) {
+                    if matches!(operation, ConnectionOperation::Stop(allowed, _) if !allowed()) {
                         return Err(CoreError::RecoveryDeferred);
                     }
                     access_token = self
@@ -10430,8 +10788,8 @@ where
                     }
                 }
                 Err(error) => {
-                    if present_error && matches!(operation, ConnectionOperation::Stop(_)) {
-                        self.set_phase(phase_for_api_error(&error)).await;
+                    if present_error && matches!(operation, ConnectionOperation::Stop(..)) {
+                        self.stop_state(cancel_epoch).await?.phase = phase_for_api_error(&error);
                     }
                     return Err(error.into());
                 }
@@ -10446,6 +10804,7 @@ where
         present_error: bool,
         reconcile_reused_lease: bool,
         allowed: &(dyn Fn() -> bool + Sync),
+        replay_epoch: Option<StartCancellationEpoch>,
     ) -> Result<ConnectionOperationResponse, CoreError> {
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
@@ -10460,7 +10819,7 @@ where
                         lease_id: pending.lease_id.clone(),
                         failure_code: pending.failure_code.clone(),
                     },
-                    ConnectionOperation::Stop(allowed),
+                    ConnectionOperation::Stop(allowed, replay_epoch),
                     None,
                     &mut auth_refresh_used,
                     present_error,
@@ -10471,7 +10830,8 @@ where
         let retain_active_peer = if pending.inferred_release {
             false
         } else {
-            self.desktop_stop_retention(access_token, pending).await?
+            self.desktop_stop_retention(access_token, pending, replay_epoch)
+                .await?
         };
         #[cfg(target_os = "android")]
         let retain_active_peer = false;
@@ -10526,11 +10886,33 @@ where
             if !allowed() {
                 return Err(CoreError::RecoveryDeferred);
             }
-            match self
-                .api
-                .stop_redundant_connection(&access_token, &request)
-                .await
-            {
+            // Only the HTTP exchange is disposable. The durable identity
+            // survives cancellation; owner IPC and native Stop still finish.
+            let send = self.api.stop_redundant_connection(&access_token, &request);
+            let result = if let Some(epoch) = replay_epoch.filter(|_| reconcile_reused_lease) {
+                // Shutdown may queue just as the old session's receipt arrives.
+                // Prefer that ready receipt over another Stop of a reused lease.
+                // Logout still fences the old runtime, even on a simultaneous reply.
+                let runtime = self.runtime_stop_epoch.load(Ordering::SeqCst);
+                self.ensure_start_not_cancelled(epoch)?;
+                let reply = tokio::select! {
+                    biased;
+                    reply = send => reply,
+                    _ = self.await_with_start_cancellation(Some(epoch), std::future::pending::<()>()) => {
+                        return Err(CoreError::StartCancelled);
+                    }
+                };
+                if self.runtime_stop_epoch.load(Ordering::SeqCst) != runtime
+                    || !matches!(&reply, Ok(response) if response.stop_acceptance.is_some())
+                {
+                    self.ensure_start_not_cancelled(epoch)?;
+                }
+                reply
+            } else {
+                self.await_with_start_cancellation(replay_epoch, send)
+                    .await?
+            };
+            match result {
                 Ok(mut response) => {
                     if response.connection.lease_id != pending.lease_id {
                         return Err(invalid_operation_reconcile_response());
@@ -10562,7 +10944,7 @@ where
                             return Err(compensation_stop_not_terminal_error());
                         }
                         let (_, proof) = self.reconcile_operation(
-                            None,
+                            replay_epoch.map_or(ReconcileScope::Unscoped, ReconcileScope::Stop),
                             OperationReconcileRequest {
                                 operation_id: request.operation_id.clone(),
                                 kind: OperationKind::RedundantStop,
@@ -10604,14 +10986,18 @@ where
                     let delay = delays[retry_index];
                     retry_index += 1;
                     if delay > 0 {
-                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        self.await_with_start_cancellation(
+                            replay_epoch,
+                            tokio::time::sleep(Duration::from_millis(delay)),
+                        )
+                        .await?;
                     }
                 }
                 Err(error) => {
                     // Failed-Start compensation owns presentation only through
                     // its captured epoch. Normal Stop retains its old behavior.
                     if present_error {
-                        self.set_phase(phase_for_api_error(&error)).await;
+                        self.stop_state(replay_epoch).await?.phase = phase_for_api_error(&error);
                     }
                     return Err(error.into());
                 }

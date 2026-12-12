@@ -15,6 +15,8 @@ import android.widget.Toast
 
 class RuntimeAuthBrokerService : Service() {
     private var host: Long = 0
+    @Volatile private var provisionNetwork: StartNetworkMonitor? = null
+    fun currentProvisionRoute(): Long = provisionNetwork?.currentRouteIdentity() ?: 0L
     private data class UpdateUiAdmission(val pid: Int, val incarnation: String, val probe: IBinder? = null)
     private val updateUiLock = Any()
     private var updateUiAdmission: UpdateUiAdmission? = null
@@ -117,6 +119,9 @@ class RuntimeAuthBrokerService : Service() {
                 Log.i("NelomaiStartup", "owner.open duration_ms=${SystemClock.elapsedRealtime() - started} ready=${it != 0L}")
             }
         }.getOrDefault(0L)
+        if (host != 0L) {
+            provisionNetwork = StartNetworkMonitor(this, trackRoute = true) {}.also { it.start() }
+        }
         RuntimeOwnerReloadGate.ownerReady(host != 0L)
     }
 
@@ -126,6 +131,8 @@ class RuntimeAuthBrokerService : Service() {
         if (intent != null && intent.component?.packageName == packageName && intent.component?.className == javaClass.name && intent.action == null) binder else null
 
     override fun onDestroy() {
+        provisionNetwork?.stop()
+        provisionNetwork = null
         synchronized(updateUiLock) { updateUiAdmission = null }
         RuntimeSwitchConfirmation.cancelPending()
         val ownerClosed = host != 0L && RuntimeNativeHost.nativeClose(host)

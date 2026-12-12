@@ -21,6 +21,7 @@ import org.json.JSONObject
 
 /** Called on the native owner's worker, never on Android's main thread. */
 class RuntimeNativeCallbacks(private val context: RuntimeAuthBrokerService) {
+    fun currentProvisionRoute(): Long = context.currentProvisionRoute()
     fun cleanupPush(): Boolean = ru.nelomai.push.CommonPushCleanup.cleanup(context)
     private var migrationStorage: ru.nelomai.runtime.v1.RuntimeNativeStorageV1? = null
     fun prepareNativeStorage(slot: String, version: String, legacyMigration: Boolean, migrationComplete: Boolean): Boolean {

@@ -1,4 +1,4 @@
-use crate::owner_bootstrap::classify_owner_bootstrap_error;
+use crate::owner_bootstrap::OwnerBootstrap;
 use crate::owner_lifecycle::{OwnerEntry, OwnerLease};
 use base64::Engine;
 use jni::{
@@ -16,6 +16,7 @@ use nelomai_client_container::{
 use nelomai_client_storage::SystemRecordFactory;
 use std::{
     collections::HashMap,
+    num::NonZeroU64,
     os::fd::{FromRawFd, OwnedFd},
     path::PathBuf,
     sync::{
@@ -68,6 +69,7 @@ struct Callbacks {
     object: GlobalRef,
     stop_gate: Arc<tokio::sync::Mutex<()>>,
     revoke_gate: Arc<tokio::sync::Mutex<()>>,
+    bootstrap: OwnerBootstrap,
 }
 enum Call {
     Revoke(u64),
@@ -83,6 +85,17 @@ enum Call {
     DelayedRuntimeSwitchFailed(u32),
 }
 impl Callbacks {
+    fn provision_route(&self) -> Option<NonZeroU64> {
+        let mut env = self.vm.attach_current_thread().ok()?;
+        let result = env
+            .call_method(self.object.as_obj(), "currentProvisionRoute", "()J", &[])
+            .and_then(|value| value.j());
+        if result.is_err() {
+            let _ = env.exception_clear();
+        }
+        NonZeroU64::new(result.ok()? as u64)
+    }
+
     fn apk(&self, method: &str, path: &str, version: &str, signer: &str) -> Result<bool, ()> {
         let mut env = self.vm.attach_current_thread().map_err(|_| ())?;
         let path = env.new_string(path).map_err(|_| ())?;
@@ -446,20 +459,22 @@ impl PrivateBackgroundDispatcher for Native {
                     .min(Duration::from_secs(10));
             let deadline = tokio::time::Instant::now()
                 + remaining.saturating_sub(OWNER_BOOTSTRAP_REPLY_MARGIN);
-            let bootstrap = crate::owner_bootstrap::owner_bootstrap_until(
-                deadline,
-                OWNER_BOOTSTRAP_HEDGE_DELAY,
-                || async {
-                    // Cloning a ClientApi would reuse its connection pool.
-                    let api = ClientApi::new("https://nelomai.ru")
-                        .and_then(|api| api.with_access_snapshot(&request.access))
-                        .map_err(|_| NativeAuthFailure::NotIssued)?;
-                    api.bootstrap(request.access.access_token())
-                        .await
-                        .map_err(classify_owner_bootstrap_error)
-                },
-            )
-            .await?;
+            let bootstrap = self
+                .0
+                .bootstrap
+                .fetch(
+                    &request.access,
+                    deadline,
+                    OWNER_BOOTSTRAP_HEDGE_DELAY,
+                    || async {
+                        let callbacks = self.0.clone();
+                        tokio::task::spawn_blocking(move || callbacks.provision_route())
+                            .await
+                            .ok()
+                            .flatten()
+                    },
+                )
+                .await?;
             if Some(bootstrap.device.id.as_str()) != request.ticket.device_id.as_deref() {
                 return Err(NativeAuthFailure::NotIssued);
             }
@@ -522,6 +537,7 @@ pub extern "system" fn Java_ru_nelomai_client_RuntimeNativeHost_nativeOpen(
             object: env.new_global_ref(callbacks).map_err(|_| ())?,
             stop_gate: Arc::new(tokio::sync::Mutex::new(())),
             revoke_gate: Arc::new(tokio::sync::Mutex::new(())),
+            bootstrap: OwnerBootstrap::new("https://nelomai.ru".into()),
         })));
         let cache = env
             .call_method(context.as_obj(), "getCacheDir", "()Ljava/io/File;", &[])

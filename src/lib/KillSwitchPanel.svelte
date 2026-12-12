@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { KillSwitchStatus } from "./kill-switch";
+  import { protectionCheckText } from "./connection-action";
   let { status, busy, checking = false, actionError = null, onenabled, onstop, onretry }: {
     status: KillSwitchStatus; busy: boolean; checking?: boolean; actionError?: string | null;
     onenabled: (enabled: boolean) => void; onstop: () => void; onretry: () => void;
@@ -16,7 +17,7 @@
     {:else if status.state === "unknown"}Статус защиты неизвестен. Блокировка не подтверждена.
     {:else if status.error === "protection_lost"}Защита прервалась. Она возобновится после успешного VPN-подключения.
     {:else if status.error === "vpn_permission_revoked"}Разрешение VPN отозвано. Защита выключена.
-    {:else if checking}Проверяем состояние защиты.
+    {:else if checking}{protectionCheckText(status.state)}.
     {:else if status.state === "blocked"}Интернет заблокирован для защиты IP.
     {:else if status.state === "armed"}Защита активна. Выбранный трафик идёт через VPN.
     {:else if status.enabled}Защита включится после успешного VPN-подключения.

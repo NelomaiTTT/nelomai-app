@@ -17,6 +17,43 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], manifest = Config.NONE)
 class RedundantStartProtocolTest {
+    @Test fun expiredLogoutClearIsRejectedBeforeDispatch() {
+        val context = RuntimeEnvironment.getApplication()
+        val replies = mutableListOf<String>()
+        TunnelServiceClient.clearQuickPlan(context, { replies += "done" }, replies::add, android.os.SystemClock.elapsedRealtime())
+        assertEquals(listOf("tunnel_service_timeout"), replies)
+        assertEquals(null, shadowOf(context).nextStartedService)
+    }
+
+    @Test fun logoutClearUsesOnlyRemainingTimeAndDiscardsALateReply() {
+        val context = RuntimeEnvironment.getApplication()
+        val replies = mutableListOf<String>()
+        val deadline = android.os.SystemClock.elapsedRealtime() + 375L
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100))
+        TunnelServiceClient.clearQuickPlan(context, { replies += "done" }, replies::add, deadline)
+        val intent = shadowOf(context).nextStartedService
+        assertEquals(NelomaiVpnService.ACTION_CLEAR_QUICK_PLAN, intent.action)
+        assertEquals(deadline, intent.getLongExtra(EXTRA_QUICK_CLEAR_DEADLINE, 0L))
+        @Suppress("DEPRECATION")
+        val receiver = requireNotNull(intent.getParcelableExtra<ResultReceiver>(EXTRA_RESULT_RECEIVER))
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(274))
+        assertEquals(emptyList<String>(), replies)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(1))
+        assertEquals(listOf("tunnel_service_timeout"), replies)
+        receiver.send(SERVICE_RESULT_OK, Bundle())
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("tunnel_service_timeout"), replies)
+        TunnelServiceClient.clearQuickPlan(context, { replies += "retry" }, replies::add)
+        val retry = shadowOf(context).nextStartedService
+        assertEquals(false, retry.hasExtra(EXTRA_QUICK_CLEAR_DEADLINE))
+        @Suppress("DEPRECATION")
+        val ack = requireNotNull(retry.getParcelableExtra<ResultReceiver>(EXTRA_RESULT_RECEIVER))
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+        ack.send(SERVICE_RESULT_OK, Bundle())
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("tunnel_service_timeout", "retry"), replies)
+    }
+
     @Test fun deadIpcOwnerFencesPolicyAndReleasesDeathRecipient() {
         val binder = DyingPolicyBinder()
         val fence = OwnedPolicyReplyFence(binder)

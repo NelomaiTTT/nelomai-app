@@ -18,7 +18,7 @@ import { KillSwitchControls, confirmAndroidUpdate, unknownProtection } from "./k
 // native boundary replaced by controlled responses.
 const script = page.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1];
 const ast = ts.createSourceFile("page.ts", script, ts.ScriptTarget.Latest, true);
-const names = ["applyConnectionActionSnapshot", "readActionState", "retireConnectionObservation", "refreshAfterRuntimeSelection", "isAndroidRuntime", "restore", "retryPendingStartup", "applyBootstrap", "applyRuntimeChannelClosure",
+const names = ["applyConnectionActionSnapshot", "readConnectionSnapshot", "readActionState", "retireConnectionObservation", "refreshAfterRuntimeSelection", "isAndroidRuntime", "restore", "retryPendingStartup", "applyBootstrap", "applyRuntimeChannelClosure",
   "selectRuntime", "restartRuntime", "logout", "finishLogout", "observeUpdateStatus", "synchronizeRuntimeState",
   "updateViewFromRuntimeState", "refreshUpdateStatus", "restartForUpdate", "readDesktopTunnelBackend", "submitLogin",
   "confirmProtectionUpdate", "refreshProtection", "resetProtection", "installUpdate"];
@@ -69,12 +69,12 @@ const installedUpdate: UpdateStatus = { protocol: 2, supported: true, automatic:
 
 function fixture(bootstrap: () => Promise<unknown>) {
   const context: Record<string, any> = {
-    pageBusy: false,
+    pageBusy: false, savingPeer: false, peerActionError: null,
     get busy() { return this.pageBusy || this.connectionActionState.startBusy || this.connectionActionState.cancelBusy; },
     set busy(value: boolean) { this.pageBusy = value; },
     navigator: {userAgent: "Android"}, bootstrap: null, runtimeChannelClosed: false, runtimeSelectionBusy: false,
     shouldObserveConnection, supportAvailable: false, transitionText: null, snapshotStale: false,
-    loggingOut: false, connectionObservationRevision: 0, lifecycleRevision: 0,
+    loggingOut: false, connectionPollMs: 1_000, connectionObservationRevision: 0, lifecycleRevision: 0,
     protectionBusy: false, protectionActionEpoch: 0, protectionActionError: null,
     protectionStopPending: false, mayHaveLocalProtection: false, transitionConfirming: false, confirmAndroidUpdate, unknownProtection,
     protection: new KillSwitchControls({
@@ -176,6 +176,15 @@ describe("bounded bootstrap recovery", () => {
     expect(f.context.view).toBe("unavailable");
     expect(f.context.error).toBe("Preparation pending");
     expect(f.context.busy).toBe(false);
+  });
+
+  it("clears the previous peer refusal on confirmed logout", async () => {
+    const f = fixture(async () => androidResponse);
+    await f.page.restore();
+    f.context.peerActionError = "Previous peer refusal";
+    await f.page.logout();
+    expect(f.context.view).toBe("sign_in");
+    expect(f.context.peerActionError).toBeNull();
   });
 
   it("does not restore update presentation from a recovery read overtaken by logout", async () => {

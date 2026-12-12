@@ -133,6 +133,42 @@ describe("authoritative connection display", () => {
       expect(connectionTransition({ ...steady, [transition]: true })).toBeTruthy();
     }
   });
+  it("does not claim Connected when desktop protection reports a lost or uncertain path", () => {
+    for (const state of ["blocked", "unknown", "unavailable", "off"] as const) {
+      const current = { ...steady, desktopProtection: { state, enabled: true, supported: true } };
+      expect(connectionTransition(current)).toBeTruthy();
+      expect(connectionTransition({ ...current, loggingOut: true })).toBe("Выходим из аккаунта");
+    }
+    for (const state of ["armed", "off"] as const) {
+      expect(connectionTransition({ ...steady, desktopProtection: { state, enabled: state === "armed", supported: true } })).toBeNull();
+    }
+    // The preference may be off while native enforcement is still active.
+    const unknown = { state: "unknown" as const, enabled: false, supported: true };
+    expect(connectionTransition({ ...steady, desktopProtection: unknown })).toBeTruthy();
+    // A failed service read sets supported=false, distinct from unsupported.
+    const unreadable = { ...unknown, supported: false };
+    expect(connectionTransition({ ...steady, desktopProtection: unreadable })).toBeTruthy();
+    expect(connectionTransition({ ...steady, desktopProtection: { ...unreadable, state: "unavailable" } })).toBeNull();
+  });
+  it("shows a confirmed desktop block even when the tunnel poll is late", () => {
+    const blocked = {
+      ...steady, stale: true, desktopProtection: { state: "blocked" as const, enabled: true, supported: true },
+    };
+    expect(connectionTransition(blocked)).toBe("Интернет заблокирован");
+    expect(connectionTransition({ ...blocked, desktopProtectionChecking: true })).toBe("Проверяем блокировку интернета");
+    expect(connectionTransition({ ...blocked, loggingOut: true })).toBe("Выходим из аккаунта");
+    expect(connectionTransition({ ...blocked, switching: true })).toBe("Переключение версии");
+    expect(connectionTransition({ ...blocked, stopping: true })).toBe("Завершаем подключение");
+    expect(connectionTransition({ ...blocked, desktopProtection: null })).toBe("Проверяем состояние");
+  });
+  it("shows a fresh Android block while the independent connection poll is pending", () => {
+    const pending = { ...steady, stale: true, androidProtection: { vpnActive: true } };
+    expect(connectionTransition(pending)).toBe("Проверяем состояние");
+    const current = { ...pending, confirmedAndroidBlock: true };
+    expect(connectionTransition(current)).toBe("Интернет заблокирован");
+    expect(connectionTransition({ ...current, loggingOut: true })).toBe("Выходим из аккаунта");
+    expect(connectionTransition({ ...current, stopping: true })).toBe("Завершаем подключение");
+  });
   it("keeps stale VPN and Kill Switch claims hidden while a local Stop awaits cleanup", () => {
     for (const androidProtection of [null, { vpnActive: true }, { vpnActive: false }]) {
       const cleanup = { ...steady, localStopPendingCleanup: true, androidProtection };

@@ -2758,6 +2758,204 @@ async fn late_policy_fetch_does_not_restart_the_desktop_tunnel_after_stop() {
     );
 }
 
+async fn interrupt_background_split_sync(
+    fixture: &Arc<CoordinatorFixture>,
+    entered: &Notify,
+    stop: impl std::future::Future<Output = Result<(), CoreError>>,
+) {
+    let sync = tokio::spawn({
+        let fixture = fixture.clone();
+        async move { fixture.core.synchronize_split_tunnel(1_300, false).await }
+    });
+    interrupt_background_split_worker(fixture, entered, sync, stop).await;
+}
+
+async fn interrupt_background_split_worker<T: std::fmt::Debug>(
+    fixture: &CoordinatorFixture,
+    entered: &Notify,
+    worker: tokio::task::JoinHandle<Result<T, CoreError>>,
+    stop: impl std::future::Future<Output = Result<(), CoreError>>,
+) {
+    let deadline = std::time::Duration::from_secs(1);
+    tokio::time::timeout(deadline, entered.notified())
+        .await
+        .expect("background poll did not reach the blocked request");
+    let before = fixture.split_store.load().unwrap();
+    let gates = fixture.core.runtime_writer_gates();
+    let mut admission = Box::pin(gates.quiesce());
+    assert!(futures::poll!(&mut admission).is_pending());
+    tokio::time::timeout(deadline, async {
+        stop.await.unwrap();
+        let _writers = admission.await;
+        let result = worker.await.unwrap();
+        assert!(
+            matches!(result, Err(CoreError::StartCancelled)),
+            "{result:?}"
+        );
+    })
+    .await
+    .expect("retired runtime held the split writer waiting for a reply");
+    assert_eq!(fixture.split_store.load().unwrap(), before);
+    assert_eq!(fixture.core.state().await.phase, Phase::SignedOut);
+}
+
+fn assert_no_background_split_mutation(tunnel: &CoordinatorTunnel) {
+    assert_eq!(
+        tunnel.starts.load(Ordering::SeqCst),
+        1,
+        "initial Start only"
+    );
+    assert_eq!(tunnel.stops.load(Ordering::SeqCst), 1, "owner Stop only");
+    assert_eq!(tunnel.restart_starts.load(Ordering::SeqCst), 0);
+    assert!(tunnel.owned_policy_requests.lock().unwrap().is_empty());
+    assert_eq!(*tunnel.status.lock().unwrap(), TunnelStatus::Stopped);
+}
+
+async fn interrupt_android_policy_read(pause: fn(&CoordinatorTunnel) -> &AtomicBool) {
+    let fixture = Arc::new(restart_metadata_fixture(EgressMode::PreferIpv6).await);
+    let mut changed = policy(SplitTunnelMode::ExcludeSelected);
+    changed.revision = 8;
+    changed.policy_hash = format!("sha256:{}", "b".repeat(64));
+    changed.selected_packages = vec!["com.example.chat".into()];
+    fixture
+        .api
+        .set_revision(changed.revision, changed.force_revision);
+    fixture.api.set_policy(changed.clone());
+    // Arm after the revision check, which can read capabilities before the
+    // policy arrives. Only the subsequent options preparation should block.
+    fixture.api.block_policy.store(true, Ordering::SeqCst);
+    let arm = async {
+        fixture.api.policy_entered.notified().await;
+        pause(&fixture.tunnel).store(true, Ordering::SeqCst);
+        fixture.api.policy_release.notify_one();
+    };
+    let interrupt = interrupt_background_split_sync(
+        &fixture,
+        &fixture.tunnel.policy_read_entered,
+        fixture.core.sign_out(),
+    );
+    tokio::join!(arm, interrupt);
+    assert_eq!(
+        fixture.split_store.load().unwrap().cached_policy,
+        Some(changed)
+    );
+    assert_no_background_split_mutation(&fixture.tunnel);
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_split_logout_interrupts_retained_protection_read() {
+    interrupt_android_policy_read(|tunnel| &tunnel.pause_retains_protection).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_split_logout_interrupts_options_capabilities_read() {
+    interrupt_android_policy_read(|tunnel| &tunnel.block_capabilities).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_split_logout_interrupts_policy_owner_read() {
+    interrupt_android_policy_read(|tunnel| &tunnel.pause_owns_session).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_split_local_stop_interrupts_physical_network_owner_read() {
+    let fixture = Arc::new(restart_metadata_fixture(EgressMode::PreferIpv6).await);
+    let probes = fixture.tunnel.fingerprint_calls.load(Ordering::SeqCst);
+    fixture
+        .tunnel
+        .pause_owns_session
+        .store(true, Ordering::SeqCst);
+    let poll = tokio::spawn({
+        let fixture = fixture.clone();
+        async move { fixture.core.poll_physical_network(1_100).await }
+    });
+    interrupt_background_split_worker(
+        &fixture,
+        &fixture.tunnel.policy_read_entered,
+        poll,
+        fixture.local.stop_local(),
+    )
+    .await;
+    assert_eq!(
+        fixture.tunnel.fingerprint_calls.load(Ordering::SeqCst),
+        probes
+    );
+    assert_no_background_split_mutation(&fixture.tunnel);
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_split_logout_interrupts_revision_fetch() {
+    let fixture = Arc::new(coordinator_fixture(android_35_capabilities()));
+    fixture.api.pause_revision.store(true, Ordering::SeqCst);
+    interrupt_background_split_sync(
+        &fixture,
+        &fixture.api.revision_entered,
+        fixture.core.sign_out(),
+    )
+    .await;
+    assert_eq!(fixture.api.policy_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_split_local_stop_interrupts_policy_fetch() {
+    let fixture = Arc::new(coordinator_fixture(capabilities(
+        TunnelPlatform::Linux,
+        None,
+        true,
+        false,
+    )));
+    fixture.api.block_policy.store(true, Ordering::SeqCst);
+    interrupt_background_split_sync(
+        &fixture,
+        &fixture.api.policy_entered,
+        fixture.local.stop_local(),
+    )
+    .await;
+    assert!(fixture.split_store.load().unwrap().cached_policy.is_none());
+    assert_eq!(fixture.tunnel.starts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_split_local_stop_preserves_interrupted_receipt_for_retry() {
+    let fixture = Arc::new(coordinator_fixture(android_35_capabilities()));
+    fixture
+        .core
+        .synchronize_split_tunnel(1_000, false)
+        .await
+        .unwrap();
+    fixture
+        .core
+        .start(ConnectOptions::android_default(), 1_010)
+        .await
+        .unwrap();
+    let pending = fixture.split_store.load().unwrap().pending_apply_results;
+    assert_eq!(pending.len(), 1);
+    fixture.api.pause_apply_report.store(true, Ordering::SeqCst);
+    interrupt_background_split_sync(
+        &fixture,
+        &fixture.api.apply_report_entered,
+        fixture.local.stop_local(),
+    )
+    .await;
+    assert!(fixture.api.apply_results.lock().unwrap().is_empty());
+    assert_eq!(
+        fixture.split_store.load().unwrap().pending_apply_results,
+        pending
+    );
+    fixture
+        .core
+        .synchronize_split_tunnel(1_301, false)
+        .await
+        .unwrap();
+    assert_eq!(*fixture.api.apply_results.lock().unwrap(), pending);
+    assert!(fixture
+        .split_store
+        .load()
+        .unwrap()
+        .pending_apply_results
+        .is_empty());
+}
+
 #[tokio::test]
 async fn failed_reapply_and_failed_rollback_leave_the_tunnel_stopped() {
     let fixture = coordinator_fixture(android_35_capabilities());
@@ -3445,6 +3643,57 @@ async fn settings_save_updates_cache_and_unknown_format_keeps_the_working_policy
             .revision,
         8
     );
+}
+
+#[tokio::test]
+async fn foreground_bootstrap_interrupted_during_split_report_preserves_the_receipt() {
+    let fixture = coordinator_fixture(android_35_capabilities());
+    fixture
+        .core
+        .synchronize_split_tunnel(1_000, false)
+        .await
+        .unwrap();
+    fixture.api.apply_failures.store(1, Ordering::SeqCst);
+    fixture
+        .core
+        .start(ConnectOptions::android_default(), 1_010)
+        .await
+        .unwrap();
+    let pending = fixture.split_store.load().unwrap().pending_apply_results;
+    assert_eq!(pending.len(), 1);
+    fixture.api.pause_apply_report.store(true, Ordering::SeqCst);
+    let read = fixture.core.bootstrap_for_foreground(1_020);
+    tokio::pin!(read);
+    tokio::select! {
+        result = &mut read => panic!("missing pending report: {result:?}"),
+        _ = fixture.api.apply_report_entered.notified() => {}
+    }
+    fixture.core.signal_start_cancellation();
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), read).await,
+        Ok(Err(CoreError::StartCancelled))
+    ));
+    assert_eq!(
+        fixture.split_store.load().unwrap().pending_apply_results,
+        pending
+    );
+    // Start queued the receipt. The interrupted POST did not consume the
+    // simulated failure, so an ordinary refusal must also leave it queued.
+    assert_eq!(fixture.api.apply_failures.load(Ordering::SeqCst), 1);
+    fixture.core.bootstrap_for_foreground(1_030).await.unwrap();
+    assert_eq!(fixture.api.apply_failures.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        fixture.split_store.load().unwrap().pending_apply_results,
+        pending
+    );
+    fixture.core.bootstrap_for_foreground(1_040).await.unwrap();
+    assert!(fixture
+        .split_store
+        .load()
+        .unwrap()
+        .pending_apply_results
+        .is_empty());
+    assert_eq!(*fixture.api.apply_results.lock().unwrap(), pending);
 }
 
 #[tokio::test]
@@ -7426,6 +7675,9 @@ struct CoordinatorTunnel {
     preserve_restart_intent: AtomicBool,
     independent_native_owner: AtomicBool,
     retained_protection: AtomicBool,
+    pause_retains_protection: AtomicBool,
+    pause_owns_session: AtomicBool,
+    policy_read_entered: Notify,
     owned_session_scope: Mutex<Option<String>>,
     owned_policy_requests: Mutex<Vec<OwnedRedundantPolicyRequest>>,
     owned_policy_outcomes: Mutex<VecDeque<Result<OwnedRedundantPolicyOutcome, &'static str>>>,
@@ -7525,6 +7777,10 @@ impl TunnelController for CoordinatorTunnel {
     }
 
     async fn retains_protection(&self) -> Result<bool, TunnelError> {
+        if self.pause_retains_protection.swap(false, Ordering::SeqCst) {
+            self.policy_read_entered.notify_one();
+            std::future::pending::<()>().await;
+        }
         Ok(self.retained_protection.load(Ordering::SeqCst))
     }
 
@@ -7536,6 +7792,10 @@ impl TunnelController for CoordinatorTunnel {
     }
 
     async fn owns_redundant_session(&self) -> Result<bool, TunnelError> {
+        if self.pause_owns_session.swap(false, Ordering::SeqCst) {
+            self.policy_read_entered.notify_one();
+            std::future::pending::<()>().await;
+        }
         Ok(self.independent_native_owner.load(Ordering::SeqCst))
     }
 
@@ -7695,6 +7955,7 @@ impl TunnelController for CoordinatorTunnel {
     async fn capabilities(&self) -> Result<TunnelCapabilities, TunnelError> {
         self.capability_calls.fetch_add(1, Ordering::SeqCst);
         if self.block_capabilities.load(Ordering::SeqCst) {
+            self.policy_read_entered.notify_one();
             self.capabilities_release.notified().await;
         }
         Ok(self.capabilities)
@@ -7707,6 +7968,8 @@ struct CoordinatorApi {
     address_edit_release: Notify,
     online: AtomicBool,
     policy_online: AtomicBool,
+    pause_revision: AtomicBool,
+    revision_entered: Notify,
     block_policy: AtomicBool,
     policy_entered: Notify,
     policy_release: Notify,
@@ -7735,6 +7998,8 @@ impl CoordinatorApi {
             address_edit_release: Notify::new(),
             online: AtomicBool::new(true),
             policy_online: AtomicBool::new(true),
+            pause_revision: AtomicBool::new(false),
+            revision_entered: Notify::new(),
             block_policy: AtomicBool::new(false),
             policy_entered: Notify::new(),
             policy_release: Notify::new(),
@@ -7927,6 +8192,10 @@ impl CoreApi for CoordinatorApi {
     ) -> Result<SplitTunnelRevision, CoreApiError> {
         self.available()?;
         self.revision_calls.fetch_add(1, Ordering::SeqCst);
+        if self.pause_revision.swap(false, Ordering::SeqCst) {
+            self.revision_entered.notify_one();
+            std::future::pending::<()>().await;
+        }
         Ok(self.revision.lock().unwrap().clone())
     }
 

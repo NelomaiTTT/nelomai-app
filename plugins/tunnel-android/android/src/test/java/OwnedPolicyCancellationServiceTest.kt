@@ -24,6 +24,16 @@ import ru.nelomai.runtime.v1.RuntimeVpnHostV1
 @Config(sdk = [34], manifest = Config.NONE)
 @LooperMode(LooperMode.Mode.PAUSED)
 class OwnedPolicyCancellationServiceTest {
+    @Test fun expiredLogoutCannotClearTheNextQuickPlan() = withService { f ->
+        ReflectionHelpers.setField(f.service, "backgroundLogoutLifecycle",
+            BackgroundLogoutServiceLifecycle(logoutState = { BackgroundLogoutReadState.UNREADABLE },
+                recovery = f.native.store::read, beginRedundantStop = { error("unexpected logout") },
+                runLogout = {}, scheduleRetry = {}, stopIfIdle = {}))
+        f.dispatch(f.request("expired-clear").setAction(NelomaiVpnService.ACTION_CLEAR_QUICK_PLAN)
+            .putExtra(EXTRA_QUICK_CLEAR_DEADLINE, SystemClock.elapsedRealtime()))
+        assertEquals(listOf(SERVICE_RESULT_ERROR to "tunnel_service_timeout"), f.replies)
+    }
+
     @Test fun unknownCancelBurstHasBoundedRetentionAndFailsClosedForOverflowedId() = withService { f ->
         val delayed = listOf(f.request("unknown-0"), f.request("unknown-1999"), f.request("fresh-during-overflow"))
         repeat(2000) { f.cancel("unknown-$it") }

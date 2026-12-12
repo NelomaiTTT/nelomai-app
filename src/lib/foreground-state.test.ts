@@ -1,11 +1,11 @@
 import page from "../routes/+page.svelte?raw";
 import ts from "typescript";
 import { parse } from "svelte/compiler";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { shouldObserveConnection, beginConnectionStart, beginConnectionStop, initialConnectionActionState, isCurrentConnectionAction,
-  beginRuntimeStateSync, initialRuntimeStateSync, canBeginConnectionAction, finishConnectionStart,
-  finishConnectionStop, prepareConnectionStartForPlatform } from "./connection-action";
-import { clearOwnedConnectionIntentNotice } from "./connection-intent-notice";
+  beginRuntimeStateSync, initialRuntimeStateSync, canBeginConnectionAction, finishConnectionStart, needsProtectionReadback,
+  finishConnectionStop, prepareConnectionStartForPlatform, connectionTransition } from "./connection-action";
+import { clearOwnedConnectionIntentNotice, connectionIntentNoticeForPhase } from "./connection-intent-notice";
 import { KillSwitchControls, unknownProtection } from "./kill-switch";
 import { commandCode, commandMessage, waitForSettlement,
   START_FAILURE_DIAGNOSTICS_UI_TIMEOUT_MILLIS } from "./native-client";
@@ -20,8 +20,8 @@ const ast = ts.createSourceFile("page.ts", script, ts.ScriptTarget.Latest, true)
 const callback = ast.statements.find((node) => ts.isFunctionDeclaration(node)
   && node.name?.text === "synchronizeRuntimeState")!;
 const sharedFunctions = ast.statements.filter((node) => ts.isFunctionDeclaration(node)
-  && ["readActionState", "retireConnectionObservation", "observeCurrentConnection", "retireDesktopProtection", "applyRuntimeChannelClosure", "requireRuntimeChannelOpen", "observeUpdateStatus", "finishLogout", "readDesktopTunnelBackend", "defenderRepairStatusMessage", "changeSplitTunnelAddressRule", "isAndroidRuntime", "applyConnectionActionSnapshot",
-    "updateViewFromRuntimeState", "refreshProtection", "resetProtection"].includes(node.name?.text ?? ""))
+  && ["readConnectionSnapshot", "readActionState", "retireConnectionObservation", "observeCurrentConnection", "retireDesktopProtection", "applyRuntimeChannelClosure", "requireRuntimeChannelOpen", "observeUpdateStatus", "finishLogout", "readDesktopTunnelBackend", "defenderRepairStatusMessage", "changeSplitTunnelAddressRule", "isAndroidRuntime", "applyConnectionActionSnapshot",
+    "updateViewFromRuntimeState", "refreshProtection", "resetProtection", "reportPeerRefusal"].includes(node.name?.text ?? ""))
   .map((node) => node.getText(ast)).join("\n");
 const executable = ts.transpile(sharedFunctions + callback.getText(ast), { target: ts.ScriptTarget.ES2022 });
 const stopCondition = ast.statements.flatMap((statement) => ts.isVariableStatement(statement)
@@ -42,6 +42,27 @@ function executePageFunction(name: string, context: unknown, ...args: unknown[])
     return ${name}(...args); }`)(context, args);
 }
 
+it("keeps a fresh Android block visible through a stalled app_state read but retires it at Logout", () => {
+  const declarations = ast.statements.filter(node => ts.isVariableStatement(node)
+    && node.declarationList.declarations.some(decl =>
+      ["confirmedAndroidBlock", "transitionText"].includes(decl.name.getText(ast))));
+  const checking = page.match(/<KillSwitchPanel \{status\} checking=\{([^}]+)\}/)![1];
+  const read = new Function("context", `with(context) {
+    const $derived = (value) => value;
+    ${declarations.map(declaration => declaration.getText(ast)).join("\n")}
+    return [transitionText, ${checking}];
+  }`);
+  const current = {
+    connectionTransition, phase: "connected", view: "connection", loggingOut: false, stopInProgress: false,
+    switchingRuntime: false, localStopPendingCleanup: false, runtimeChannelClosed: false, snapshotStale: true,
+    protectionStatus: { state: "blocked", vpnActive: true }, protectionChecking: false,
+    visibleConnectionIntent: "none", killSwitch: null, desktopProtectionChecking: false,
+  };
+  expect(read(current)).toEqual(["Интернет заблокирован", false]);
+  expect(read({ ...current, protectionChecking: true })).toEqual(["Проверяем состояние", true]);
+  expect(read({ ...current, loggingOut: true })).toEqual(["Выходим из аккаунта", true]);
+});
+
 it("offers background update preferences on Android regardless of protection status", () => {
   expect(page).toMatch(/\{#if updateStatus\?\.supported\}\s*<label class="update-preference">[\s\S]*?checked=\{updateStatus\.automatic\}\s*onchange=\{setAutomaticUpdates\}/);
 });
@@ -58,14 +79,14 @@ const modalVisible = new Function("context",
 
 // Find and evaluate the actual button expression, including asynchronous phase
 // changes. This catches presentation regressions that a callback-only test misses.
-function findConnectButton(node: any): any {
+function findConnectButton(node: any, classes = "connect-button"): any {
   if (!node || typeof node !== "object") return null;
   if (node.type === "RegularElement" && node.name === "button" &&
       node.attributes.some((attribute: any) => attribute.name === "class" &&
-        attribute.value?.some((value: any) => value.data === "connect-button"))) return node;
+        attribute.value?.some((value: any) => value.data === classes))) return node;
   for (const child of Object.values(node)) {
     for (const value of Array.isArray(child) ? child : [child]) {
-      const found = findConnectButton(value);
+      const found = findConnectButton(value, classes);
       if (found) return found;
     }
   }
@@ -83,11 +104,12 @@ function fixture() {
   let reject!: (reason: unknown) => void;
   const response = new Promise((resolve, fail) => { reply = resolve; reject = fail; });
   const context = {
-    pageBusy: false,
-    get busy() { return this.pageBusy || this.connectionActionState.startBusy || this.connectionActionState.cancelBusy; },
+    pageBusy: false, savingPeer: false, retirePeerStopRead: null,
+    get busy() { return this.pageBusy || this.savingPeer || this.connectionActionState.startBusy || this.connectionActionState.cancelBusy; },
     set busy(value: boolean) { this.pageBusy = value; },
     shouldObserveConnection, snapshotStale: false, loggingOut: false, transitionText: null,
     supportAvailable: false, desktopProtectionChecking: false, killSwitchMutation: null, connectionObservationRevision: 0, lifecycleRevision: 0,
+    connectionPollMs: 1_000,
     protectionBusy: false, protectionActionEpoch: 0, protectionActionError: null, protectionStopPending: false,
     mayHaveLocalProtection: false,
     protection: new KillSwitchControls({
@@ -105,7 +127,7 @@ function fixture() {
     connectionActionState: initialConnectionActionState(),
     localStopPendingCleanup: false, connectionMetrics: null, reserveState: null,
     desktopActiveSlot: null, connectionIntentStatus: "none", nextRetryAtUnix: null,
-    ownedConnectionIntentNotice: null, error: null, view: "connection",
+    ownedConnectionIntentNotice: null, error: null, peerActionError: null, view: "connection",
     nativeClient: { state: () => response, recordStartupStage: () => {} },
     readDesktopActiveSlot: () => null, viewForAppState: () => "connection",
     loadSplitTunnel: async () => {}, isCurrentConnectionAction, clearOwnedConnectionIntentNotice,
@@ -194,6 +216,175 @@ it("rejects older VPN and protection results on a native physical network wake",
   expect(context.snapshotStale).toBe(false);
   expect(protection.status).toEqual(stopped);
   expect(protection.checking).toBe(false);
+});
+
+it("waits for the previous periodic Kill Switch read before polling the same desktop writer", async () => {
+  const body = script.match(/stateTimer = window\.setInterval\(([\s\S]*?)\n    }, (?:1_000|connectionPollMs)\);/)![1];
+  const tick = new Function("context", `with (context) { return (${body}\n})(); }`);
+  const { context } = fixture();
+  let release!: () => void;
+  const reads: string[] = [];
+  Object.assign(context, {
+    phase: "connected", document: { visibilityState: "visible" }, disposed: false,
+    supportAvailable: true, preferencesLoaded: true, protectionStatus: null,
+    killSwitch: { enabled: true, state: "armed" }, killSwitchRead: null, nextProtectionRead: 0,
+    periodicProtection: null, killSwitchRevision: 1, refreshProtection: () => {}, refreshUpdateStatus: () => {}, needsProtectionReadback,
+    synchronizeRuntimeState: async () => { reads.push("state"); },
+    refreshKillSwitch: () => {
+      reads.push("protection");
+      Object.assign(context, { killSwitchRead: 1 });
+      return new Promise<void>(resolve => { release = () => {
+        Object.assign(context, { killSwitchRead: null, nextProtectionRead: Infinity });
+        resolve();
+      }; });
+    },
+  });
+  await tick(context);
+  const next = tick(context);
+  expect(reads).toEqual(["state", "protection"]);
+  release();
+  await next;
+  expect(reads).toEqual(["state", "protection", "state"]);
+});
+
+it("polls desktop protection only after the current state read and discards a retired tick", async () => {
+  const body = script.match(/stateTimer = window\.setInterval\(([\s\S]*?)\n    }, (?:1_000|connectionPollMs)\);/)![1];
+  const tick = new Function("context", `with (context) { return (${body}\n})(); }`);
+  for (const retire of [false, true]) {
+    const { context, reply, state } = fixture();
+    const reads: string[] = [];
+    Object.assign(context, {
+      phase: "connected", document: { visibilityState: "visible" }, disposed: false,
+      supportAvailable: true, preferencesLoaded: true, protectionStatus: null,
+      killSwitch: { enabled: true, state: "armed" }, killSwitchRead: null, nextProtectionRead: 0,
+      periodicProtection: null, refreshProtection: () => {}, refreshUpdateStatus: () => {}, needsProtectionReadback,
+      synchronizeRuntimeState: (foreground: boolean) => synchronize(context, foreground),
+      refreshKillSwitch: () => reads.push("protection"),
+    });
+    const pending = tick(context);
+    expect(context.runtimeStateSync.pending).toBe(true);
+    expect(reads).toEqual([]);
+    if (retire) executePageFunction("retireConnectionObservation", context);
+    reply(state);
+    await pending;
+    expect(reads).toEqual(retire ? [] : ["protection"]);
+  }
+});
+
+it.each(["ready", "measuring"])("rechecks the desktop block when a %s state poll stalls", async phase => {
+  const body = script.match(/stateTimer = window\.setInterval\(([\s\S]*?)\n    }, (?:1_000|connectionPollMs)\);/)![1];
+  const tick = new Function("context", `with (context) { return (${body}\n})(); }`);
+  const { context, reply, state } = fixture();
+  const refresh = vi.fn();
+  Object.assign(context, {
+    phase, probeBusy: phase === "measuring", document: { visibilityState: "visible" }, disposed: false,
+    supportAvailable: true, preferencesLoaded: true, protectionStatus: null,
+    killSwitch: { enabled: true, state: "blocked" }, killSwitchRead: null, nextProtectionRead: 0,
+    periodicProtection: null, refreshProtection: () => {}, refreshUpdateStatus: () => {}, needsProtectionReadback,
+    synchronizeRuntimeState: (foreground: boolean) => synchronize(context, foreground),
+    refreshKillSwitch: refresh,
+  });
+  const pending = tick(context);
+  expect(context.runtimeStateSync.pending).toBe(true);
+  expect(refresh).not.toHaveBeenCalled();
+  await tick(context);
+  expect(refresh).toHaveBeenCalledOnce();
+  reply({ ...state, phase });
+  await pending;
+});
+
+it.each(["signed_out", "needs_peer_binding"])("rechecks an uncertain global block in %s without a focus event", async phase => {
+  vi.useFakeTimers();
+  try {
+    const body = script.match(/stateTimer = window\.setInterval\(([\s\S]*?)\n    }, (?:1_000|connectionPollMs)\);/)![1];
+    const tick = new Function("context", "with (context) { return (" + body + "\n})(); }");
+    const { context } = fixture();
+    const read = vi.fn().mockResolvedValueOnce({ enabled: true, state: "unknown" })
+      .mockRejectedValueOnce(new Error("unavailable"))
+      .mockResolvedValue({ enabled: true, state: "off" });
+    Object.assign(context.nativeClient, { killSwitch: read });
+    Object.assign(context, {
+      phase, bootstrap: null, document: { visibilityState: "visible" }, disposed: false,
+      supportAvailable: true, preferencesLoaded: true, protectionStatus: null,
+      killSwitch: { enabled: true, state: "blocked" }, killSwitchRead: null, nextProtectionRead: 0,
+      killSwitchBusy: false, killSwitchRevision: 0, periodicProtection: null, needsProtectionReadback,
+      synchronizeRuntimeState: (foreground: boolean) => synchronize(context, foreground),
+      refreshKillSwitch: () => executePageFunction("refreshKillSwitch", context),
+    });
+    for (const [ms, count, state] of [[0, 1, "unknown"], [2999, 1, "unknown"], [1, 2, "unknown"],
+      [3000, 3, "off"], [3000, 3, "off"]] as const) {
+      vi.advanceTimersByTime(ms);
+      await tick(context);
+      expect(read).toHaveBeenCalledTimes(count);
+      expect(context).toMatchObject({ killSwitch: { state }, killSwitchRead: null });
+    }
+  } finally { vi.useRealTimers(); }
+});
+
+it("keeps the first rejected desktop status pending until a successful read", async () => {
+  const { context } = fixture();
+  Object.assign(context, { supportAvailable: true, phase: "connected", killSwitch: null,
+    killSwitchRevision: 0, killSwitchRead: null, nextProtectionRead: 0, killSwitchBusy: false });
+  Object.assign(context.nativeClient, { killSwitch: async () => { throw new Error("unavailable"); } });
+  await executePageFunction("refreshKillSwitch", context, "confirm");
+  expect(context).toMatchObject({ desktopProtectionChecking: true, killSwitchRead: null, nextProtectionRead: 0 });
+  const off = { state: "off", enabled: false, disclosed: false, supported: true };
+  Object.assign(context.nativeClient, { killSwitch: async () => off });
+  await executePageFunction("refreshKillSwitch", context);
+  expect(context).toMatchObject({ desktopProtectionChecking: false, killSwitch: off });
+});
+
+it.each([
+  ["connected", "armed"], ["connected", "blocked"], ["ready", "blocked"], ["ready", "armed"],
+])("expires %s protection during %s readback and rejects late confirmation", async (phase, state) => {
+  vi.useFakeTimers();
+  try {
+    const { context } = fixture();
+    const observation = { state, enabled: true, disclosed: true, supported: true };
+    let reply!: (result: typeof observation) => void;
+    Object.assign(context, { supportAvailable: true, phase, killSwitch: observation,
+      killSwitchRevision: 0, killSwitchRead: null, nextProtectionRead: 0, killSwitchBusy: false });
+    Object.assign(context.nativeClient, { killSwitch: () => new Promise(resolve => { reply = resolve; }) });
+    const pending = executePageFunction("refreshKillSwitch", context);
+    vi.advanceTimersByTime(999);
+    expect(context.desktopProtectionChecking).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(context).toMatchObject({ desktopProtectionChecking: true, killSwitch: observation });
+    reply(observation);
+    await pending;
+    expect(context).toMatchObject({ desktopProtectionChecking: true, killSwitch: observation });
+    Object.assign(context.nativeClient, { killSwitch: async () => observation });
+    await executePageFunction("refreshKillSwitch", context);
+    expect(context).toMatchObject({ desktopProtectionChecking: false, killSwitch: observation });
+  } finally { vi.useRealTimers(); }
+});
+
+it("applies a late blocked read immediately and never lets a retired timer obscure fresh data", async () => {
+  vi.useFakeTimers();
+  try {
+    const { context } = fixture();
+    const armed = { state: "armed", enabled: true, disclosed: true, supported: true };
+    const blocked = { ...armed, state: "blocked" };
+    const replies: ((value: unknown) => void)[] = [];
+    Object.assign(context, { supportAvailable: true, phase: "connected", killSwitch: armed,
+      killSwitchRevision: 0, killSwitchRead: null, nextProtectionRead: 0, killSwitchBusy: false });
+    Object.assign(context.nativeClient, { killSwitch: () => new Promise(resolve => replies.push(resolve)) });
+    const old = executePageFunction("refreshKillSwitch", context);
+    vi.advanceTimersByTime(250);
+    const current = executePageFunction("refreshKillSwitch", context);
+    vi.advanceTimersByTime(750);
+    expect(context.desktopProtectionChecking).toBe(false);
+    vi.advanceTimersByTime(250);
+    replies[1](blocked);
+    await current;
+    replies[0](armed);
+    await old;
+    expect(context).toMatchObject({ desktopProtectionChecking: true, nextProtectionRead: 0, killSwitch: blocked });
+    const confirmed = executePageFunction("refreshKillSwitch", context);
+    replies[2](blocked);
+    await confirmed;
+    expect(context).toMatchObject({ desktopProtectionChecking: false, killSwitch: blocked });
+  } finally { vi.useRealTimers(); }
 });
 
 it("keeps the foreground protection check pending after a fast Connected and an older Armed", async () => {
@@ -310,6 +501,30 @@ describe("confirmed Kill Switch disable", () => {
     });
     return { ...result, activeConnection, observations };
   }
+
+  it.each(["blocked", "armed"])("retires the %s status through disable and its readback", async (status) => {
+    const { context, observations, reply, state } = disableFixture();
+    const previous = { state: status, enabled: true, disclosed: true, supported: true };
+    const off = { ...previous, enabled: false, state: "off" };
+    let apply!: (result: typeof off) => void;
+    let read!: (result: typeof off) => void;
+    Object.assign(context, { killSwitch: previous, killSwitchRead: null, nextProtectionRead: 0,
+      refreshKillSwitch: () => observations.push(executePageFunction("refreshKillSwitch", context)) });
+    Object.assign(context.nativeClient, {
+      setKillSwitch: () => new Promise(resolve => { apply = resolve; }),
+      killSwitch: () => new Promise(resolve => { read = resolve; }),
+    });
+    const pending = executePageFunction("applyKillSwitch", context, false, true);
+    expect(context).toMatchObject({ desktopProtectionChecking: true, killSwitch: previous });
+    if (status === "blocked") expect(showKillSwitchStop(previous, "ready")).toBe(true);
+    apply(off);
+    await pending;
+    expect(context).toMatchObject({ desktopProtectionChecking: true, killSwitchMutation: null });
+    reply({ ...state, phase: "ready" });
+    read(off);
+    await Promise.all(observations);
+    expect(context).toMatchObject({ desktopProtectionChecking: false, killSwitch: off, phase: "ready" });
+  });
 
   it.each([null, durabilityWarning])("reads the stopped connection with result %j", async (warning) => {
     const { context, observations, reply, state } = disableFixture();
@@ -649,6 +864,31 @@ describe("retired Start cancellation", () => {
     expect(context.error).toBeNull();
   });
 
+  it("expires a desktop Start readback even while the periodic state poll is suppressed", async () => {
+    vi.useFakeTimers();
+    try {
+      const { context, current } = startFixture();
+      Object.assign(context, { supportAvailable: true,
+        bootstrap: { device: { id: "own-device", platform: "windows" }, binding: {} } });
+      let finish!: (value: unknown) => void;
+      Object.assign(context.nativeClient, {
+        start: async () => ({ status: "connected", connection: current.connection }),
+        state: () => new Promise(resolve => { finish = resolve; }),
+      });
+      const pending = toggle(context);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(context.phase).toBe("connected");
+      expect(context.snapshotStale).toBe(true);
+      expect(canBeginConnectionAction(context.connectionActionState, context.busy, true, true)).toBe(true);
+      finish(current);
+      await pending;
+      expect(context.snapshotStale).toBe(true);
+      context.nativeClient.state = async () => current;
+      await synchronize(context, false);
+      expect(context.snapshotStale).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("still presents a genuine failure of the current Start", async () => {
     const { context, current } = startFixture();
     current.phase = "error";
@@ -686,6 +926,11 @@ describe("retired Start cancellation", () => {
 });
 
 describe("async Stop presentation", () => {
+  // Evaluate the connection panel's error lines in display order.
+  const errorLines = Array.from(page.matchAll(/\{#if (!startupConnection && [^}]+)\}\s*<p class="error-message">\{(\w+)\}<\/p>/g),
+    ([, visible, message]) => new Function("context", `with(context) { return (${visible}) ? ${message} : null; }`));
+  const visibleErrors = (context: unknown) => errorLines.map(read => read(context)).filter(Boolean);
+
   it("keeps a late Stray pin from replacing the stopped connection", async () => {
     const { context } = fixture();
     let finishPin!: (value: unknown) => void;
@@ -718,6 +963,227 @@ describe("async Stop presentation", () => {
     return result;
   }
 
+  it("keeps secondary Stop available while removing a saved Stray in terminal recovery", async () => {
+    const { context, state } = stopFixture();
+    Object.assign(context, {
+      pinnedStray: { layer: "stray", lease_id: "old", pinned: true },
+      phase: "error", connectionIntentStatus: "blocked_terminal", killSwitchNeedsStop: false,
+    });
+    let finish!: () => void;
+    const stop = vi.fn(async () => null);
+    Object.assign(context.nativeClient, {
+      unpinStray: () => new Promise<void>(resolve => { finish = resolve; }), stop,
+      state: async () => ({ ...state, phase: "ready" }),
+    });
+    const pending = executePageFunction("toggleSavedStray", context);
+    const button = findConnectButton(template.fragment, "secondary-button blocked-stop-button");
+    const disabled = button.attributes.find((a: any) => a.name === "disabled").value.expression;
+    const isDisabled = new Function("context", `with(context) { return ${page.slice(disabled.start, disabled.end)}; }`);
+    expect(context.busy).toBe(true);
+    expect(isDisabled(context)).toBe(false);
+    await executePageFunction("toggleConnection", context, true);
+    expect(stop).toHaveBeenCalledOnce();
+    finish();
+    await pending;
+    expect(context).toMatchObject({ pinnedStray: null, busy: false, phase: "ready" });
+  });
+
+  it.each([false, true])("expires the snapshot and allows Stop during a slow Stray update (pinned=%s)", async pinned => {
+    vi.useFakeTimers();
+    try {
+      const { context, state } = stopFixture();
+      const current = { layer: "stray", lease_id: "old", pinned };
+      Object.assign(context, { connection: current, pinnedStray: pinned ? current : null });
+      let finish!: (value: unknown) => void;
+      const update = () => new Promise(resolve => { finish = resolve; });
+      const stop = vi.fn(async () => null);
+      Object.assign(context.nativeClient, {
+        pinStray: update, unpinStray: update, stop,
+        state: async () => ({ ...state, phase: "ready" }),
+      });
+      const pending = executePageFunction("toggleSavedStray", context);
+      expect(context.busy).toBe(true);
+      vi.advanceTimersByTime(999);
+      expect(context.snapshotStale).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(context.snapshotStale).toBe(true);
+      await toggle(context);
+      expect(stop).toHaveBeenCalledOnce();
+      expect(context.phase).toBe("ready");
+      expect(context.busy).toBe(true);
+      finish({ ...current, pinned: !pinned });
+      await pending;
+      expect(context).toMatchObject({ connection: null, busy: false, phase: "ready" });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("does not revive a lasting Connected sample when a failed Stop overlaps a slow Pin", async () => {
+    vi.useFakeTimers();
+    try {
+      const { context, state } = stopFixture();
+      let finish!: (value: unknown) => void;
+      Object.assign(context.nativeClient, {
+        pinStray: () => new Promise(resolve => { finish = resolve; }),
+        stop: async () => { throw { code: "temporarily_unavailable" }; },
+        state: async () => ({ ...state, metrics: { ping: 8 } }),
+      });
+      const pin = executePageFunction("toggleSavedStray", context);
+      vi.advanceTimersByTime(1_000);
+      await toggle(context);
+      expect(context.error).not.toBeNull();
+      vi.advanceTimersByTime(1_000);
+      expect(context.snapshotStale).toBe(true);
+      expect(buttonLabel(context)).toBe("Стоп");
+      finish({ layer: "stray", lease_id: "old", pinned: true });
+      await pin;
+      await synchronize(context, false);
+      expect(context.snapshotStale).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([true, false])("allows Stop during peer change and ignores the retired binding (unbind first=%s)", async first => {
+    const { context, state } = stopFixture();
+    let finish!: () => void;
+    let stopped!: (value: unknown) => void;
+    const stop = vi.fn(() => new Promise(resolve => { stopped = resolve; }));
+    Object.assign(context.nativeClient, {
+      unbindPeer: () => new Promise<void>(resolve => { finish = resolve; }),
+      stop, state: async () => ({ ...state, phase: "ready" }),
+    });
+    const change = executePageFunction("unbindPeer", context);
+    expect(context.snapshotStale).toBe(true);
+    const stopping = toggle(context);
+    expect(stop).toHaveBeenCalledOnce();
+    if (first) { finish(); await change; expect(context.busy).toBe(true); }
+    stopped({ lease_id: "old" });
+    await stopping;
+    if (!first) { finish(); await change; }
+    expect(context).toMatchObject({
+      busy: false, phase: "needs_peer_binding", view: "peer_selection",
+      connection: null, bootstrap: { binding: null },
+    });
+  });
+
+  it.each([false, true])("releases the old Stop readback after confirmed unbind (stop failed=%s)", async failed => {
+    const { context, reply, state } = stopFixture();
+    let finish!: () => void;
+    const read = vi.fn(context.nativeClient.state);
+    Object.assign(context.nativeClient, {
+      unbindPeer: () => new Promise<void>(resolve => { finish = resolve; }),
+      stop: async () => { if (failed) throw { code: "connection_stop_failed" }; return null; },
+      state: read,
+    });
+    const change = executePageFunction("unbindPeer", context);
+    const stopping = toggle(context);
+    await Promise.resolve();
+    expect(read).toHaveBeenCalledOnce();
+    finish();
+    await change;
+    await Promise.resolve();
+    expect(context).toMatchObject({ busy: false, view: "peer_selection", phase: "needs_peer_binding" });
+    await stopping;
+    const next = beginConnectionStop(context.connectionActionState);
+    context.connectionActionState = next.state;
+    reply({ ...state, connection: { lease_id: "old" } });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(context).toMatchObject({ busy: true, connection: null, error: null, view: "peer_selection" });
+  });
+
+  for (const method of ["pinStray", "unpinStray", "unbindPeer"] as const) {
+    it.each([false, true])(`shows Stop failure before the ${method} refusal (Stop replies first=%s)`, async stopFirst => {
+      const { context, state } = stopFixture();
+      const current = { layer: "stray", lease_id: "old", pinned: method === "unpinStray" };
+      Object.assign(context, { connection: current, pinnedStray: current.pinned ? current : null });
+      let rejectPeer!: (reason: unknown) => void;
+      let rejectStop!: (reason: unknown) => void;
+      const refusal = { code: "temporarily_unavailable" };
+      const failure = { code: "connection_stop_failed" };
+      Object.assign(context.nativeClient, {
+        [method]: () => new Promise((_, reject) => { rejectPeer = reject; }),
+        stop: () => new Promise((_, reject) => { rejectStop = reject; }),
+        state: async () => ({ ...state, connection: current }),
+      });
+      const peer = executePageFunction(method === "unbindPeer" ? "unbindPeer" : "toggleSavedStray", context);
+      const stopping = toggle(context);
+      if (!stopFirst) { rejectPeer(refusal); await peer; }
+      rejectStop(failure);
+      await stopping;
+      if (stopFirst) { rejectPeer(refusal); await peer; }
+      expect(context).toMatchObject({ busy: false, phase: "connected", connection: current, view: "connection" });
+      expect(visibleErrors(context)).toEqual([
+        commandMessage(failure, "stop"),
+        commandMessage(refusal, method === "unbindPeer" ? "unbind_peer" : "saved_stray"),
+      ]);
+      Object.assign(context.nativeClient, { stop: async () => null, state: async () => ({ ...state, phase: "ready" }) });
+      await toggle(context);
+      expect(visibleErrors(context)).toEqual([]);
+    });
+  }
+
+  it.each([false, true])("keeps an unpin refusal when the recovery notice arrives first=%s", async first => {
+    const { context } = stopFixture();
+    Object.assign(context, {
+      pinnedStray: { lease_id: "old", pinned: true }, phase: "error", connectionIntentStatus: "recovering",
+      connectionIntentNoticeForPhase,
+    });
+    const callback = page.match(/"native-connection-intent-notification",\s*(\(event\) => \{[\s\S]*?\n      \}),/)![1];
+    const notify = new Function("context", `with(context) { return (${callback})({
+      payload: { title: "Проверяем подключение", body: "Идёт восстановление" }
+    }); }`);
+    let reject!: (reason: unknown) => void;
+    const reason = { code: "connection_not_pinnable" };
+    Object.assign(context.nativeClient, {
+      unpinStray: () => new Promise((_, fail) => { reject = fail; }),
+    });
+    const pending = executePageFunction("toggleSavedStray", context);
+    if (first) {
+      notify(context);
+      expect(context.error).toContain("Проверяем подключение");
+    }
+    reject(reason);
+    await pending;
+    if (!first) notify(context);
+    expect(visibleErrors(context)).toEqual([commandMessage(reason, "saved_stray")]);
+    const cleared = clearOwnedConnectionIntentNotice(context.error, context.ownedConnectionIntentNotice);
+    Object.assign(context, { error: cleared.error, ownedConnectionIntentNotice: cleared.ownedNotice });
+    expect(visibleErrors(context)).toEqual([commandMessage(reason, "saved_stray")]);
+  });
+
+  it.each([false, true])("reports a refused save after Stop only for the same account (replaced=%s)", async replaced => {
+    const { context, state } = stopFixture();
+    let reject!: (reason: unknown) => void;
+    const reason = { code: "connection_not_pinnable" };
+    Object.assign(context.nativeClient, {
+      pinStray: () => new Promise((_, fail) => { reject = fail; }),
+      stop: async () => null,
+      state: async () => ({ ...state, phase: "ready" }),
+    });
+    const pending = executePageFunction("toggleSavedStray", context);
+    await toggle(context);
+    if (replaced) context.bootstrap = { binding: {} };
+    reject(reason);
+    await pending;
+    expect(visibleErrors(context)).toEqual(replaced ? [] : [commandMessage(reason, "saved_stray")]);
+  });
+
+  it.each([false, true])("ignores an old account's Unbind reply (refused=%s)", async refused => {
+    const { context } = stopFixture();
+    let finish!: () => void;
+    Object.assign(context.nativeClient, {
+      unbindPeer: () => new Promise<void>((resolve, reject) => {
+        finish = refused ? () => reject({ code: "temporarily_unavailable" }) : resolve;
+      }),
+    });
+    const pending = executePageFunction("unbindPeer", context);
+    const replacement = { binding: {} };
+    context.bootstrap = replacement;
+    finish();
+    await pending;
+    expect(context.bootstrap).toBe(replacement);
+    expect(context.view).toBe("connection");
+    expect(visibleErrors(context)).toEqual([]);
+  });
+
   it("shows confirmed local closure while Stop is still waiting for panel cleanup", async () => {
     const { context, state } = stopFixture();
     let finishStop!: () => void;
@@ -732,6 +1198,32 @@ describe("async Stop presentation", () => {
     expect(canBeginConnectionAction(context.connectionActionState, context.busy, false)).toBe(false);
     finishStop();
     await stopping;
+  });
+
+  it("does not expire a fresh desktop readback from a failed Stop when its progress poll hangs", async () => {
+    vi.useFakeTimers();
+    try {
+      const { context, state } = stopFixture();
+      Object.assign(context, { supportAvailable: true, killSwitch: null, killSwitchDialog: null,
+        killSwitchRevision: 0, killSwitchRead: null, killSwitchStopError: null,
+        refreshKillSwitch: async () => {}, bootstrap: { device: { platform: "windows" }, binding: {} } });
+      let rejectStop!: (reason: unknown) => void;
+      let finishProgress!: (value: unknown) => void;
+      let reads = 0;
+      Object.assign(context.nativeClient, {
+        stop: () => new Promise((_, reject) => { rejectStop = reject; }),
+        state: () => ++reads === 1 ? new Promise(resolve => { finishProgress = resolve; }) : Promise.resolve(state),
+      });
+      const stopping = toggle(context);
+      const poll = synchronize(context, false);
+      rejectStop({ code: "stop_failed" });
+      await stopping;
+      expect(context).toMatchObject({ phase: "connected", snapshotStale: false });
+      vi.advanceTimersByTime(1_000);
+      finishProgress({ ...state, phase: "stopping" });
+      await poll;
+      expect(context).toMatchObject({ phase: "connected", snapshotStale: false });
+    } finally { vi.useRealTimers(); }
   });
 
   it("ignores a Stop progress poll that arrives after Stop has completed", async () => {
@@ -1685,6 +2177,44 @@ describe("foreground native state callback", () => {
     expect(context.phase).toBe(phase);
     expect(context.view).toBe("connection");
     expect(context.runtimeStateUnavailable).toBe(false);
+  });
+
+  it("keeps Stop without generating an error when another reader held the connection gate", async () => {
+    const { context, state } = fixture();
+    context.phase = "connected";
+    context.nativeClient.state = async () => ({ ...state, connectionCheckPending: true,
+      metrics: { latencyMs: 24 }, reserveState: "ready" });
+    await synchronize(context, false);
+    expect(context).toMatchObject({ snapshotStale: true, runtimeWarning: null,
+      connectionMetrics: null, reserveState: null, phase: "connected" });
+    expect(primaryAction({ phase: context.phase as Phase, connectionIntentStatus: "none" })).toBe("stop");
+    context.nativeClient.state = async () => state;
+    await synchronize(context, false);
+    expect(context.snapshotStale).toBe(false);
+  });
+
+  it.each(["windows", "android"])("expires a pending %s observation, admits a late stop but requires fresh Running", async (platform) => {
+    vi.useFakeTimers();
+    try {
+      for (const phase of ["connected", "stopping"]) {
+        const { context, state, reply } = fixture();
+        Object.assign(context, { supportAvailable: platform !== "android", bootstrap: { device: { platform }, binding: {} } });
+        context.phase = "connected";
+        const pending = synchronize(context, false);
+        vi.advanceTimersByTime(999);
+        expect(context.snapshotStale).toBe(false);
+        vi.advanceTimersByTime(1);
+        expect(context.snapshotStale).toBe(true);
+        reply({ ...state, phase, metrics: { latencyMs: 12 } });
+        await pending;
+        expect(context.phase).toBe(phase);
+        expect(context.snapshotStale).toBe(phase === "connected");
+        if (phase === "connected") expect(context.connectionMetrics).toBeNull();
+        context.nativeClient.state = async () => state;
+        await synchronize(context, false);
+        expect(context.snapshotStale).toBe(false);
+      }
+    } finally { vi.useRealTimers(); }
   });
 
   it("keeps Stop but hides unverified protection and metrics until native Status recovers", async () => {

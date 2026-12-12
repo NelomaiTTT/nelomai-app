@@ -1406,11 +1406,16 @@ impl PrivateRuntimeAuthClient {
         &self,
         request: crate::host::HostRequestV1,
     ) -> Result<crate::host::HostResponseV1, PrivateError> {
+        self.owner_request_until(request, Instant::now() + REQUEST_BUDGET)
+            .await
+    }
+    pub(super) async fn owner_request_until(
+        &self,
+        request: crate::host::HostRequestV1,
+        deadline: Instant,
+    ) -> Result<crate::host::HostResponseV1, PrivateError> {
         match self
-            .request(
-                AuthRequestV1::Owner { request },
-                Instant::now() + REQUEST_BUDGET,
-            )
+            .request(AuthRequestV1::Owner { request }, deadline)
             .await?
         {
             AuthResponseV1::Owner { response } => Ok(response),
@@ -1929,6 +1934,13 @@ impl nelomai_client_core::RuntimeStartPreflight for PrivateRuntimeAuthClient {
 
 #[async_trait]
 impl RuntimeAuthProvider for PrivateRuntimeAuthClient {
+    #[cfg(any(target_os = "android", test))]
+    fn logout_recovery_pending(&self) -> bool {
+        self.android_logout
+            .as_ref()
+            .is_some_and(|logout| logout.pending())
+    }
+
     fn is_channel_closed(&self) -> bool {
         self.outbox.is_closed()
     }

@@ -1890,6 +1890,31 @@ mod live_split_refresh {
     }
 
     #[tokio::test]
+    async fn retained_pair_refresh_releases_split_writer_during_dns_on_stop() {
+        let (core, split) = retained_pair_fixture(TunnelPlatform::Windows, &RefreshCase::Live);
+        Box::pin(start_and_attach_pair(&core, &split)).await;
+        let before = split.load().unwrap();
+        let called = std::sync::atomic::AtomicBool::new(false);
+        let mut refresh = Box::pin(
+            core.synchronize_split_tunnel_with_resolver(161, false, |_| {
+                called.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending()
+            }),
+        );
+        assert!(futures::poll!(&mut refresh).is_pending());
+        assert!(called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(core.split_tunnel_gate.try_lock().is_err());
+        core.signal_start_cancellation();
+        assert!(matches!(
+            futures::poll!(&mut refresh),
+            std::task::Poll::Ready(Ok(crate::SplitTunnelSyncOutcome::Skipped))
+        ));
+        assert!(core.split_tunnel_gate.try_lock().is_ok());
+        assert_eq!(split.load().unwrap(), before);
+        assert!(core.tunnel.applied.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn windows_refresh_does_not_reuse_routes_after_overlapping_bootstrap_retires_recipe() {
         let (core, split) = retained_pair_fixture(TunnelPlatform::Windows, &RefreshCase::Live);
         Box::pin(start_and_attach_pair(&core, &split)).await;

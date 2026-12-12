@@ -475,6 +475,8 @@ struct MemoryTunnel {
     redundant_session_id: Mutex<Option<String>>,
     native_session_owned: AtomicBool,
     redundant_ownership_unavailable: AtomicBool,
+    hold_next_ownership: AtomicBool,
+    ownership_entered: Notify,
     standby_configuration: Mutex<Option<String>>,
     quick_connection: Mutex<Option<QuickConnection>>,
     quick_reconnect: Mutex<QuickReconnect>,
@@ -659,6 +661,10 @@ impl TunnelController for MemoryTunnel {
     }
 
     async fn owns_redundant_session(&self) -> Result<bool, TunnelError> {
+        if self.hold_next_ownership.swap(false, Ordering::SeqCst) {
+            self.ownership_entered.notify_one();
+            std::future::pending::<()>().await;
+        }
         if self.redundant_ownership_unavailable.load(Ordering::SeqCst) {
             return Err(TunnelError::Backend("owner_unreadable".into()));
         }
@@ -1516,6 +1522,10 @@ impl CoreApi for MockApi {
         request: &ConnectionOperationRequest,
     ) -> Result<ConnectionOperationResponse, CoreApiError> {
         self.unpin_calls.fetch_add(1, Ordering::SeqCst);
+        if self.hold_pin.load(Ordering::SeqCst) {
+            self.pin_entered.notify_one();
+            self.pin_release.notified().await;
+        }
         Ok(ConnectionOperationResponse {
             stop_acceptance: None,
             api_version: ApiVersion::V1,
@@ -13452,6 +13462,34 @@ async fn reconstructed_stop_closes_the_original_pair_after_bootstrap() {
         if manual_stop {
             reopened.stop_locally().await.unwrap();
         }
+        let interrupt_role = retain && !manual_stop;
+        if interrupt_role {
+            api.desktop_role_block.store(true, Ordering::SeqCst);
+            let tick = reopened.retry_pending_stop_cleanup();
+            tokio::pin!(tick);
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while api.desktop_role_calls.load(Ordering::SeqCst) == 0 {
+                    tokio::select! {
+                        result = &mut tick => panic!("cleanup ended before role confirmation: {result:?}"),
+                        _ = tokio::task::yield_now() => {}
+                    }
+                }
+            }).await.unwrap();
+            reopened.signal_start_cancellation();
+            let cancelled = tokio::time::timeout(Duration::from_secs(1), tick).await;
+            api.desktop_role_block.store(false, Ordering::SeqCst);
+            assert!(matches!(cancelled, Ok(Err(CoreError::StartCancelled))));
+            assert!(api.redundant_stop_requests.lock().unwrap().is_empty());
+            assert_eq!(
+                store
+                    .value
+                    .lock()
+                    .unwrap()
+                    .pending_compensation_stop
+                    .as_ref(),
+                Some(&pending)
+            );
+        }
         reopened.retry_pending_stop_cleanup().await.unwrap();
         assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
         assert!(tunnel
@@ -13468,7 +13506,7 @@ async fn reconstructed_stop_closes_the_original_pair_after_bootstrap() {
         );
         assert_eq!(
             api.desktop_role_calls.load(Ordering::SeqCst),
-            usize::from(retain)
+            usize::from(retain) + usize::from(interrupt_role)
         );
         assert_eq!(
             api.redundant_stop_requests.lock().unwrap()[0].operation_id,
@@ -13481,6 +13519,90 @@ async fn reconstructed_stop_closes_the_original_pair_after_bootstrap() {
             .pending_compensation_stop
             .is_none());
     }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn passive_stop_of_previous_session_yields_during_http_and_replays_its_original_id() {
+    let mut state = auth();
+    let pending = StoredPendingCompensationStop {
+        background_cleanup: false,
+        start_operation_id: None,
+        inferred_release: false,
+        operation_id: "original-stop".into(),
+        lease_id: "reused-lease".into(),
+        recovery_contract_version: Some(2),
+        redundant_session_id: Some("original-session".into()),
+        accept_warm: false,
+        failure_code: None,
+    };
+    state.pending_compensation_stop = Some(pending.clone());
+    let store = Arc::new(MemoryStore::new(state));
+    let api = Arc::new(MockApi::new(0));
+    let mut successor = connection(&pending.lease_id);
+    successor.session_id = Some("new-session".into());
+    *api.bootstrap_connection.lock().unwrap() = Some(successor.clone());
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let core = Arc::new(support::core(
+        api.clone(),
+        store.clone(),
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    ));
+    core.bootstrap_without_refresh(1_700_000_000).await.unwrap();
+    for (hold, seen, release) in [
+        (&api.hold_stop, &api.stop_seen, &api.release_stop),
+        (
+            &api.hold_reconcile,
+            &api.reconcile_seen,
+            &api.release_reconcile,
+        ),
+    ] {
+        hold.store(true, Ordering::SeqCst);
+        let worker = {
+            let core = core.clone();
+            tokio::spawn(async move { core.retry_pending_stop_cleanup().await })
+        };
+        tokio::time::timeout(Duration::from_secs(1), seen.notified())
+            .await
+            .unwrap();
+        core.signal_start_cancellation();
+        let cancelled = tokio::time::timeout(Duration::from_secs(1), worker).await;
+        hold.store(false, Ordering::SeqCst);
+        release.notify_one();
+        assert!(matches!(cancelled, Ok(Ok(Err(CoreError::StartCancelled)))));
+        assert_eq!(
+            store
+                .load()
+                .unwrap()
+                .unwrap()
+                .pending_compensation_stop
+                .as_ref(),
+            Some(&pending)
+        );
+        assert_eq!(core.state().await.connection.as_ref(), Some(&successor));
+    }
+    api.reconcile_responses
+        .lock()
+        .unwrap()
+        .push_back(OperationReconcileResponse {
+            cancel_requested: false,
+            ..cleanup_reconciliation(OperationState::Applied)
+        });
+    core.retry_pending_stop_cleanup().await.unwrap();
+    assert!(store
+        .load()
+        .unwrap()
+        .unwrap()
+        .pending_compensation_stop
+        .is_none());
+    assert_eq!(core.state().await.connection, Some(successor));
+    assert_eq!(tunnel.stops.load(Ordering::SeqCst), 0);
+    let requests = api.redundant_stop_requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests
+        .iter()
+        .all(|r| r.operation_id == pending.operation_id && r.session_id == "original-session"));
 }
 
 #[cfg(not(target_os = "android"))]
@@ -14909,6 +15031,291 @@ async fn foreground_ready_without_connection_adopts_native_running_without_netwo
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn logout_cancels_passive_reconciliation_before_a_stop_id_exists() {
+    let api = Arc::new(MockApi::new(0));
+    let pending = pending_cleanup_live_lease();
+    let mut stored = auth();
+    stored.pending_start = Some(pending.clone());
+    let store = Arc::new(MemoryStore::new(stored));
+    let local = nelomai_client_core::CoreLocalStop::new(Arc::new(MemoryTunnel::default()));
+    let owner = Arc::new(support::TestOwner::new(
+        api.clone(),
+        store.clone(),
+        local.clone(),
+    ));
+    let core = Arc::new(nelomai_client_core::ClientCore::new(
+        api.clone(),
+        Arc::new(support::LegacyRuntime::new(store.clone())),
+        owner,
+        local.clone(),
+        Arc::new(MemoryLogger::default()),
+    ));
+    api.reconcile_responses
+        .lock()
+        .unwrap()
+        .push_back(cleanup_reconciliation(OperationState::Compensating));
+    assert!(core.stop().await.is_err());
+    assert_eq!(core.state().await.phase, Phase::Stopping);
+    assert_eq!(
+        store.load().unwrap().unwrap().pending_start,
+        Some(pending.clone())
+    );
+    assert_eq!(api.reconcile_requests.lock().unwrap().len(), 1);
+    api.reconcile_seen.notified().await;
+    api.hold_reconcile.store(true, Ordering::SeqCst);
+    let worker = {
+        let core = core.clone();
+        tokio::spawn(async move { core.retry_pending_stop_cleanup().await })
+    };
+    tokio::time::timeout(Duration::from_secs(1), api.reconcile_seen.notified())
+        .await
+        .unwrap();
+    local.stop_local().await.unwrap();
+    let cancelled = tokio::time::timeout(Duration::from_secs(1), worker).await;
+    api.release_reconcile.notify_one();
+    assert!(matches!(cancelled, Ok(Ok(Err(CoreError::StartCancelled)))));
+    assert_eq!(core.state().await.phase, Phase::SignedOut);
+    assert_eq!(store.load().unwrap().unwrap().pending_start, Some(pending));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn logout_cancels_passive_legacy_stop_started_without_a_journal() {
+    exercise_legacy_stop(LegacyStopRace::Logout).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn foreground_poll_during_failed_legacy_stop_cannot_discard_the_retry() {
+    let api = Arc::new(MockApi::new(0));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let core = support::core(
+        api.clone(),
+        Arc::new(MemoryStore::new(auth())),
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    );
+    core.start(options(), 1_700_000_000).await.unwrap();
+    tunnel.hold_next_stop.store(true, Ordering::SeqCst);
+    tunnel.fail_next_stops.store(1, Ordering::SeqCst);
+    let (result, _) = tokio::join!(core.stop(), async {
+        tunnel.stop_entered.notified().await;
+        let observed = core.begin_foreground_observation().await;
+        core.foreground_state_with_confirmation(observed, None, || true)
+            .await;
+        tunnel.stop_release.notify_one();
+    });
+    assert!(matches!(result, Err(CoreError::Tunnel(_))));
+    assert_eq!(core.state().await.phase, Phase::Stopping);
+    core.retry_pending_stop_cleanup().await.unwrap().unwrap();
+    assert_eq!(core.state().await.phase, Phase::Ready);
+    assert_eq!(api.stop_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn late_legacy_stop_error_cannot_overwrite_confirmed_logout() {
+    exercise_legacy_stop(LegacyStopRace::NativeError { direct: false }).await;
+    exercise_legacy_stop(LegacyStopRace::NativeError { direct: true }).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn interrupted_legacy_stop_replays_the_same_id_even_after_restart() {
+    for restart in [false, true] {
+        exercise_legacy_stop(LegacyStopRace::Repeat { restart }).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn logout_during_durable_stop_ack_cannot_republish_ready() {
+    struct LogoutAtAck {
+        store: MemoryStore,
+        local: Arc<nelomai_client_core::CoreLocalStop<MemoryTunnel>>,
+    }
+    impl SecretStore for LogoutAtAck {
+        fn load(&self) -> Result<Option<StoredAuth>, StorageError> {
+            self.store.load()
+        }
+        fn save(&self, auth: &StoredAuth) -> Result<(), StorageError> {
+            let retiring = auth.pending_compensation_stop.is_none()
+                && self
+                    .load()?
+                    .is_some_and(|old| old.pending_compensation_stop.is_some());
+            self.store.save(auth)?;
+            if retiring {
+                let local = self.local.clone();
+                std::thread::spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build()
+                        .unwrap()
+                        .block_on(async {
+                            tokio::time::timeout(Duration::from_secs(1), local.stop_local())
+                                .await
+                                .unwrap()
+                                .unwrap();
+                        })
+                })
+                .join()
+                .unwrap();
+            }
+            Ok(())
+        }
+        fn delete(&self) -> Result<(), StorageError> {
+            self.store.delete()
+        }
+    }
+    let api = Arc::new(MockApi::new(0));
+    let local = nelomai_client_core::CoreLocalStop::new(Arc::new(MemoryTunnel::default()));
+    let store = Arc::new(LogoutAtAck {
+        store: MemoryStore::new(auth()),
+        local: local.clone(),
+    });
+    let core = nelomai_client_core::ClientCore::new(
+        api.clone(),
+        Arc::new(support::LegacyRuntime::new(store.clone())),
+        Arc::new(support::TestOwner::new(
+            api.clone(),
+            store.clone(),
+            local.clone(),
+        )),
+        local.clone(),
+        Arc::new(MemoryLogger::default()),
+    );
+    core.start(options(), 1_700_000_000).await.unwrap();
+    local.stop_local_for_user().await.unwrap();
+    let result = core.retry_pending_stop_cleanup().await;
+    assert_eq!(api.stop_calls.load(Ordering::SeqCst), 1);
+    assert!(store
+        .load()
+        .unwrap()
+        .unwrap()
+        .pending_compensation_stop
+        .is_none());
+    assert_eq!(core.state().await.phase, Phase::SignedOut);
+    assert!(core.state().await.connection.is_none());
+    assert!(matches!(result, Err(CoreError::StartCancelled)));
+}
+
+enum LegacyStopRace {
+    Logout,
+    Repeat { restart: bool },
+    NativeError { direct: bool },
+}
+
+async fn exercise_legacy_stop(race: LegacyStopRace) {
+    let api = Arc::new(MockApi::new(0));
+    let store = Arc::new(MemoryStore::new(auth()));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let local = nelomai_client_core::CoreLocalStop::new(tunnel.clone());
+    let owner = Arc::new(support::TestOwner::new(
+        api.clone(),
+        store.clone(),
+        local.clone(),
+    ));
+    let core = Arc::new(nelomai_client_core::ClientCore::new(
+        api.clone(),
+        Arc::new(support::LegacyRuntime::new(store.clone())),
+        owner,
+        local.clone(),
+        Arc::new(MemoryLogger::default()),
+    ));
+    let running = core.start(options(), 1_700_000_000).await.unwrap();
+    assert!(running.session_id.is_none());
+    local.stop_local_for_user().await.unwrap();
+    assert_eq!(core.state().await.phase, Phase::Stopping);
+    assert!(store
+        .load()
+        .unwrap()
+        .unwrap()
+        .pending_compensation_stop
+        .is_none());
+    if let LegacyStopRace::NativeError { direct } = race {
+        use futures::FutureExt;
+        // A failed status read requires the real legacy Stop path.
+        tunnel.status_failures.store(1, Ordering::SeqCst);
+        tunnel.hold_next_stop.store(true, Ordering::SeqCst);
+        let mut tick = Box::pin(async {
+            if direct {
+                core.complete_pending_stop().await.map(Some)
+            } else {
+                core.retry_pending_stop_cleanup().await
+            }
+        });
+        assert!(tick.as_mut().now_or_never().is_none());
+        assert!(tunnel.stop_entered.notified().now_or_never().is_some());
+        local.stop_local().await.unwrap();
+        assert_eq!(core.state().await.phase, Phase::SignedOut);
+        // The outstanding native mutation still owns its writer.
+        assert!(local
+            .runtime_writer_gates()
+            .quiesce()
+            .now_or_never()
+            .is_none());
+        tunnel.fail_next_stops.store(1, Ordering::SeqCst);
+        tunnel.stop_release.notify_one();
+        assert!(tick.await.is_err());
+        assert!(local
+            .runtime_writer_gates()
+            .quiesce()
+            .now_or_never()
+            .is_some());
+        assert_eq!(core.state().await.phase, Phase::SignedOut);
+        return;
+    }
+    api.hold_stop.store(true, Ordering::SeqCst);
+    let worker = {
+        let core = core.clone();
+        tokio::spawn(async move { core.retry_pending_stop_cleanup().await })
+    };
+    tokio::time::timeout(Duration::from_secs(1), api.stop_seen.notified())
+        .await
+        .unwrap();
+    if matches!(race, LegacyStopRace::Logout) {
+        local.stop_local().await.unwrap();
+    } else {
+        local.stop_local_for_user().await.unwrap();
+    }
+    let cancelled = tokio::time::timeout(Duration::from_secs(1), worker).await;
+    api.release_stop.notify_one();
+    assert!(matches!(cancelled, Ok(Ok(Err(CoreError::StartCancelled)))));
+    let LegacyStopRace::Repeat { restart } = race else {
+        assert_eq!(core.state().await.phase, Phase::SignedOut);
+        return;
+    };
+    api.hold_stop.store(false, Ordering::SeqCst);
+    if restart {
+        drop(core);
+        drop(local);
+        let replacement = nelomai_client_core::CoreLocalStop::new(tunnel);
+        let restarted = nelomai_client_core::ClientCore::new(
+            api.clone(),
+            Arc::new(support::LegacyRuntime::new(store.clone())),
+            Arc::new(support::TestOwner::new(
+                api.clone(),
+                store.clone(),
+                replacement.clone(),
+            )),
+            replacement,
+            Arc::new(MemoryLogger::default()),
+        );
+        assert!(restarted
+            .retry_pending_stop_cleanup()
+            .await
+            .unwrap()
+            .is_some());
+    } else {
+        core.stop().await.unwrap();
+    }
+    let ids = api.stop_operation_ids.lock().unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1]);
+    assert!(store
+        .load()
+        .unwrap()
+        .unwrap()
+        .pending_compensation_stop
+        .is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn foreground_connected_poll_cannot_publish_running_after_logout() {
     let api = Arc::new(MockApi::new(0));
     let tunnel = Arc::new(MemoryTunnel::default());
@@ -15481,6 +15888,67 @@ async fn bootstrap_does_not_fetch_a_legacy_configuration_for_native_redundancy()
         assert_eq!(api.start_calls.load(Ordering::SeqCst), 0);
         assert_eq!(tunnel.starts.load(Ordering::SeqCst), 0);
         assert!(store.load().unwrap().unwrap().saved_connection.is_none());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn logout_releases_recovered_pending_stop_observation_during_configuration_restore() {
+    for hold_ownership in [false, true] {
+        let api = Arc::new(MockApi::new(0));
+        *api.bootstrap_connection.lock().unwrap() =
+            Some(connection("22222222-2222-4222-8222-222222222222"));
+        let tunnel = Arc::new(MemoryTunnel::default());
+        *tunnel.status.lock().unwrap() = TunnelStatus::Starting;
+        let store = Arc::new(MemoryStore::new(auth()));
+        let local = nelomai_client_core::CoreLocalStop::new(tunnel.clone());
+        let owner = Arc::new(support::TestOwner::new(
+            api.clone(),
+            store.clone(),
+            local.clone(),
+        ));
+        let core = Arc::new(nelomai_client_core::ClientCore::new(
+            api.clone(),
+            Arc::new(support::LegacyRuntime::new(store.clone())),
+            owner,
+            local.clone(),
+            Arc::new(MemoryLogger::default()),
+        ));
+        core.bootstrap(1_700_000_000).await.unwrap();
+        *tunnel.status.lock().unwrap() = TunnelStatus::Running;
+        tunnel
+            .hold_next_ownership
+            .store(hold_ownership, Ordering::SeqCst);
+        api.hold_start.store(!hold_ownership, Ordering::SeqCst);
+        let worker = {
+            let core = core.clone();
+            tokio::spawn(async move {
+                core.state_for_pending_stop(core.start_cancellation_epoch())
+                    .await
+            })
+        };
+        let seen = if hold_ownership {
+            &tunnel.ownership_entered
+        } else {
+            &api.start_seen
+        };
+        tokio::time::timeout(Duration::from_secs(1), seen.notified())
+            .await
+            .unwrap();
+        local.stop_local().await.unwrap();
+        let observed = tokio::time::timeout(Duration::from_secs(1), worker).await;
+        api.release_start.notify_one();
+        // A passive observation may yield as soon as Logout signals the
+        // cancellation, before native Stop acknowledges SignedOut.
+        assert!(matches!(
+            observed.unwrap().unwrap().phase,
+            Phase::Stopping | Phase::SignedOut
+        ));
+        assert_eq!(core.state().await.phase, Phase::SignedOut);
+        assert!(store.load().unwrap().unwrap().saved_connection.is_none());
+        assert_eq!(
+            api.start_calls.load(Ordering::SeqCst),
+            usize::from(!hold_ownership)
+        );
     }
 }
 
@@ -17648,6 +18116,12 @@ async fn fixed_connection_uses_a_new_operation_after_stop() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn logout_fences_delayed_pin_success_without_replacing_cleanup_snapshot() {
+    for unpin in [false, true] {
+        exercise_logout_during_pin_change(unpin).await;
+    }
+}
+
+async fn exercise_logout_during_pin_change(unpin: bool) {
     let api = Arc::new(MockApi::new(0));
     let store = Arc::new(MemoryStore::new(auth()));
     let core = Arc::new(support::core(
@@ -17656,10 +18130,19 @@ async fn logout_fences_delayed_pin_success_without_replacing_cleanup_snapshot() 
         Arc::new(MemoryTunnel::default()),
         Arc::new(MemoryLogger::default()),
     ));
-    core.start(options(), 1_700_000_000).await.unwrap();
+    let current = core.start(options(), 1_700_000_000).await.unwrap();
+    if unpin {
+        core.pin_stray().await.unwrap();
+    }
     api.hold_pin.store(true, Ordering::SeqCst);
     let worker = core.clone();
-    let pending = tokio::spawn(async move { worker.pin_stray().await });
+    let pending = tokio::spawn(async move {
+        if unpin {
+            worker.unpin_stray(&current.lease_id, 1_700_000_100).await
+        } else {
+            worker.pin_stray().await
+        }
+    });
     api.pin_entered.notified().await;
     core.sign_out().await.unwrap();
     let cleanup = store.load().unwrap().unwrap();
@@ -17878,6 +18361,44 @@ async fn exercise_offline_failure_after_logout(handshake: bool) {
             assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
         }
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn user_stop_during_stray_pin_retains_the_confirmed_pin_without_reconnecting() {
+    let api = Arc::new(MockApi::new(0));
+    let store = Arc::new(MemoryStore::new(auth()));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let core = support::core(
+        api.clone(),
+        store.clone(),
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    );
+    let current = core.start(options(), 1_700_000_000).await.unwrap();
+    api.hold_pin.store(true, Ordering::SeqCst);
+    let (pin, stop, _) = tokio::join!(
+        biased;
+        core.pin_stray(),
+        async {
+            api.pin_entered.notified().await;
+            core.stop().await
+        },
+        async { api.pin_release.notify_one(); }
+    );
+    stop.unwrap();
+    assert_eq!(core.state().await.phase, Phase::Ready);
+    assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+    assert!(pin.unwrap().pinned);
+    assert_eq!(
+        store
+            .load()
+            .unwrap()
+            .unwrap()
+            .pinned_connection
+            .unwrap()
+            .lease_id,
+        current.lease_id
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -22586,6 +23107,66 @@ async fn lost_stalled_stop_reply_reconciles_an_absent_lease_before_the_next_star
         assert!(stored.pending_stalled_stop.is_none());
         assert_eq!(stored.pinned_connection, Some(pinned));
     }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn passive_replay_of_an_absent_stalled_lease_yields_without_retiring_the_journal() {
+    let api = Arc::new(MockApi::new(0));
+    let mut stored = auth();
+    let journal = StoredPendingStalledStop {
+        lease_id: "11111111-1111-4111-8111-111111111111".into(),
+        operation_id: "original-operation".into(),
+        request_fingerprint: "9808141ba59407c91cb5e3b96c4b2051387fe876297dcbacde665c5b656d179f"
+            .into(),
+        contract_version: 1,
+    };
+    stored.pending_stalled_stop = Some(journal.clone());
+    let store = Arc::new(MemoryStore::new(stored));
+    let core = support::core(
+        api.clone(),
+        store.clone(),
+        Arc::new(MemoryTunnel::default()),
+        Arc::new(MemoryLogger::default()),
+    );
+    core.bootstrap(1_700_000_000).await.unwrap();
+    for _ in 0..2 {
+        api.reconcile_responses
+            .lock()
+            .unwrap()
+            .push_back(OperationReconcileResponse {
+                cancel_requested: false,
+                ..cleanup_reconciliation(OperationState::NotFound)
+            });
+    }
+    api.hold_stop.store(true, Ordering::SeqCst);
+    {
+        let tick = core.retry_pending_stop_cleanup();
+        tokio::pin!(tick);
+        tokio::select! {
+            result = &mut tick => panic!("missing replay: {result:?}"),
+            _ = api.stop_seen.notified() => {}
+        }
+        core.signal_start_cancellation();
+        let cancelled = tokio::time::timeout(Duration::from_secs(1), tick).await;
+        assert!(matches!(cancelled, Ok(Err(CoreError::StartCancelled))));
+    }
+    assert_eq!(
+        store.load().unwrap().unwrap().pending_stalled_stop.as_ref(),
+        Some(&journal)
+    );
+    api.hold_stop.store(false, Ordering::SeqCst);
+    core.retry_pending_stop_cleanup().await.unwrap();
+    assert!(store
+        .load()
+        .unwrap()
+        .unwrap()
+        .pending_stalled_stop
+        .is_none());
+    assert_eq!(
+        api.stop_operation_ids.lock().unwrap().as_slice(),
+        [journal.operation_id.as_str(); 2]
+    );
 }
 
 #[cfg(not(target_os = "android"))]

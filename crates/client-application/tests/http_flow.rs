@@ -42,6 +42,9 @@ struct MockPanelState {
     start_operations: Mutex<Vec<String>>,
     reconcile_requests: Mutex<Vec<Value>>,
     pinned: AtomicBool,
+    hold_pin_change: AtomicBool,
+    pin_change_seen: tokio::sync::Notify,
+    release_pin_change: tokio::sync::Notify,
     split_settings_requests: AtomicUsize,
     split_apply_requests: AtomicUsize,
     split_address_add_requests: AtomicUsize,
@@ -1668,6 +1671,15 @@ async fn assert_foreground_v2_start_respects_retry_after(handoff: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_http_client_completes_dynamic_stray_warm_reconnect_flow() {
+    Box::pin(exercise_dynamic_stray(false)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_stop_precedes_delayed_stray_pin_and_unpin_replies() {
+    Box::pin(exercise_dynamic_stray(true)).await;
+}
+
+async fn exercise_dynamic_stray(overlap: bool) {
     let panel_state = Arc::new(MockPanelState::default());
     let router = Router::new()
         .route("/api/client/v1/auth/login", post(login))
@@ -1739,7 +1751,9 @@ async fn real_http_client_completes_dynamic_stray_warm_reconnect_flow() {
         probes: Vec::new(),
         allow_alternate: true,
     };
-    let first = application.start(options.clone(), NOW).await.unwrap();
+    let first = Box::pin(application.start(options.clone(), NOW))
+        .await
+        .unwrap();
     assert_eq!(first.lease_id, LEASE_ID);
     assert_eq!(application.state().await.phase, Phase::Connected);
     // Desktop still cleans up an unexpected native stop without a prior journal.
@@ -1757,7 +1771,63 @@ async fn real_http_client_completes_dynamic_stray_warm_reconnect_flow() {
     assert!(application.retry_pending_stop().await.unwrap().is_some());
     assert!(!application.has_pending_stop_cleanup().unwrap());
     assert_eq!(application.state().await.phase, Phase::Ready);
-    application.start(options.clone(), NOW).await.unwrap();
+    Box::pin(application.start(options.clone(), NOW))
+        .await
+        .unwrap();
+
+    if overlap {
+        panel_state.hold_pin_change.store(true, Ordering::SeqCst);
+        for pin in [true, false] {
+            let change = async {
+                if pin {
+                    application.pin_stray().await
+                } else {
+                    application.unpin_stray(LEASE_ID, NOW + 30).await
+                }
+            };
+            let (changed, journal) = tokio::join!(Box::pin(change), async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    panel_state.pin_change_seen.notified(),
+                )
+                .await
+                .unwrap();
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(1),
+                    Box::pin(application.stop()),
+                )
+                .await
+                .expect("Stop waited on the panel")
+                .unwrap();
+                assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+                let journal = store
+                    .load()
+                    .unwrap()
+                    .unwrap()
+                    .pending_compensation_stop
+                    .unwrap();
+                panel_state.release_pin_change.notify_one();
+                journal
+            });
+            assert_eq!(changed.unwrap().pinned, pin);
+            assert_eq!(application.state().await.phase, Phase::Stopping);
+            let saved = store.load().unwrap().unwrap();
+            assert_eq!(saved.pending_compensation_stop, Some(journal));
+            assert_eq!(saved.pinned_connection.is_some(), pin);
+            application.retry_pending_stop().await.unwrap().unwrap();
+            assert_eq!(application.state().await.phase, Phase::Ready);
+            if pin {
+                assert!(
+                    Box::pin(application.start(options.clone(), NOW + 30))
+                        .await
+                        .unwrap()
+                        .pinned
+                );
+            }
+        }
+        server.abort();
+        return;
+    }
 
     let pinned = application.pin_stray().await.unwrap();
     assert!(pinned.pinned);
@@ -1768,7 +1838,9 @@ async fn real_http_client_completes_dynamic_stray_warm_reconnect_flow() {
     assert_eq!(application.state().await.phase, Phase::Ready);
     assert!(application.stop_for_shutdown().await.unwrap().is_none());
 
-    application.start(options.clone(), NOW + 1).await.unwrap();
+    Box::pin(application.start(options.clone(), NOW + 1))
+        .await
+        .unwrap();
     application.stop().await.unwrap();
     assert!(application.local_stop_pending_cleanup().await);
     assert_eq!(application.state().await.phase, Phase::Stopping);
@@ -1794,7 +1866,9 @@ async fn real_http_client_completes_dynamic_stray_warm_reconnect_flow() {
         "cleanup must not wake itself in a busy retry loop"
     );
 
-    let second = application.start(options, NOW + 30).await.unwrap();
+    let second = Box::pin(application.start(options, NOW + 30))
+        .await
+        .unwrap();
     assert_eq!(second.lease_id, LEASE_ID);
     assert!(second.pinned);
     let unpinned = application.unpin_stray(LEASE_ID, NOW + 30).await.unwrap();
@@ -2503,6 +2577,10 @@ async fn pin_stray(
     assert_authenticated(&headers);
     assert_eq!(body["lease_id"], LEASE_ID);
     state.pinned.store(true, Ordering::SeqCst);
+    if state.hold_pin_change.load(Ordering::SeqCst) {
+        state.pin_change_seen.notify_one();
+        state.release_pin_change.notified().await;
+    }
     Json(json!({
         "api_version": "1",
         "request_id": "pin-request",
@@ -2518,6 +2596,10 @@ async fn unpin_stray(
     assert_authenticated(&headers);
     assert_eq!(body["lease_id"], LEASE_ID);
     state.pinned.store(false, Ordering::SeqCst);
+    if state.hold_pin_change.load(Ordering::SeqCst) {
+        state.pin_change_seen.notify_one();
+        state.release_pin_change.notified().await;
+    }
     Json(json!({
         "api_version": "1",
         "request_id": "unpin-request",

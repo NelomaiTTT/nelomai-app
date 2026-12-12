@@ -72,9 +72,9 @@ export interface SplitTunnelSaveResult {
 export function splitTunnelWarningMessage(code: string): string {
   switch (code) {
     case "split_tunnel_local_only":
-      return "VPN работает, локальная сеть доступна напрямую. Настройки split-tunnel пока недоступны: пользовательские исключения временно не применяются.";
+      return "Настройки split-tunnel пока недоступны. По стандартным правилам локальная сеть доступна напрямую, пользовательские исключения временно не применяются.";
     case "split_tunnel_policy_deferred":
-      return "Настройки split-tunnel загружены и применятся при следующем подключении. Сейчас VPN работает с прямым доступом к локальной сети, без пользовательских исключений.";
+      return "Настройки split-tunnel загружены и применятся при следующем подключении. До этого действуют стандартные правила с прямым доступом к локальной сети, без пользовательских исключений.";
     case "split_tunnel_apply_busy":
       return "Подключение занято восстановлением. Новые настройки сохранены, но пока не применены; предыдущие настройки не изменены. После восстановления нажмите «Принудительная синхронизация».";
     case "split_tunnel_apply_failed":
@@ -82,13 +82,13 @@ export function splitTunnelWarningMessage(code: string): string {
     case "split_tunnel_refresh_unconfirmed":
       return "Настройки сохранены. Не удалось подтвердить применение правил split-tunnel. Повторите сохранение.";
     case "split_tunnel_default_routes_restored":
-      return "Новые правила не применились. VPN снова подключён без пользовательских исключений.";
+      return "Новые правила не применились. Восстановлены стандартные маршруты без пользовательских исключений.";
     case "split_tunnel_stop_failed":
       return "Не удалось остановить VPN для применения настроек. Закройте split-tunnel и повторите отключение.";
     case "split_tunnel_rollback_failed":
       return "Подключение не удалось восстановить. Закройте split-tunnel, нажмите «Повторить», затем подключитесь снова.";
     case "split_tunnel_state_save_failed":
-      return "VPN продолжает работать, но новые настройки могут не сохраниться после перезапуска. Попробуйте сохранить их ещё раз.";
+      return "Новые настройки могут не сохраниться после перезапуска. Попробуйте сохранить их ещё раз.";
     case "split_tunnel_network_reconnect_failed":
       return "Не удалось обновить подключение после смены сети. Повторите отключение и подключитесь снова.";
     case "split_tunnel_saved_connection_unavailable":

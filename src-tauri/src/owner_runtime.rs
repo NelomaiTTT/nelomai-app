@@ -53,8 +53,12 @@ pub fn setup_android(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Err
                 .with_login_failure_observer(move |stage, error| {
                     commands::record_private_login_failure(&login_diagnostics, stage, error);
                 });
-            port.enable_android_logout_recovery(logout_intent, move || {
-                commands::clear_android_logout_quick_plan(&logout_app, &logout_diagnostics)
+            port.enable_android_logout_recovery(logout_intent, move |deadline| {
+                commands::clear_android_logout_quick_plan(
+                    &logout_app,
+                    &logout_diagnostics,
+                    deadline,
+                )
             });
             Arc::new(port)
         })

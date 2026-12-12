@@ -102,6 +102,9 @@ class TunnelOptionsArgs {
 }
 
 @InvokeArg
+class ClearQuickPlanArgs { var deadlineElapsedMs: Long? = null }
+
+@InvokeArg
 class DnsServersArgs {
     var dnsServers: ArrayList<String> = arrayListOf()
 }
@@ -3200,6 +3203,8 @@ class TunnelPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun clearQuickPlan(invoke: Invoke) {
+        val args = try { invoke.parseArgs(ClearQuickPlanArgs::class.java) }
+        catch (_: Throwable) { invoke.reject("invalid_quick_plan"); return }
         TunnelServiceClient.clearQuickPlan(
             activity.applicationContext,
             {
@@ -3207,6 +3212,7 @@ class TunnelPlugin(private val activity: Activity) : Plugin(activity) {
                 activity.runOnUiThread { invoke.resolve() }
             },
             { code -> activity.runOnUiThread { invoke.reject(code) } },
+            deadlineElapsedMs = args.deadlineElapsedMs,
         )
     }
 

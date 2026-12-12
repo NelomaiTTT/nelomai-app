@@ -1,6 +1,14 @@
 import { ownerDisagreesWithIdlePhase, type AppView, type ConnectionIntentStatus, type KillSwitchStatus, type Phase } from "./app-model";
 import type { KillSwitchStatus as AndroidProtection } from "./kill-switch";
 
+export const connectionPollMs = 1_000;
+
+export function protectionCheckText(last: KillSwitchStatus["state"]): string {
+  return last === "blocked"
+    ? "При последней проверке интернет был заблокирован. Уточняем состояние"
+    : "Проверяем состояние защиты";
+}
+
 // The account/upgrade gates still own admission. A failed action on an
 // already admitted connection screen must not turn off state polling.
 export function shouldObserveConnection(view: AppView, phase: Phase, intent: ConnectionIntentStatus): boolean {
@@ -24,14 +32,29 @@ export function connectionTransition(input: {
   localStopPendingCleanup: boolean;
   stale: boolean;
   androidProtection: Pick<AndroidProtection, "vpnActive"> | null;
+  confirmedAndroidBlock?: boolean;
+  desktopProtection?: Pick<KillSwitchStatus, "enabled" | "state" | "supported"> | null;
+  desktopProtectionChecking?: boolean;
 }): string | null {
   if (input.loggingOut) return "Выходим из аккаунта";
   if (input.stopping && !input.localStopPendingCleanup) return "Завершаем подключение";
   if (input.switching) return "Переключение версии";
+  if (input.phase === "connected" && !input.localStopPendingCleanup && input.confirmedAndroidBlock) {
+    return "Интернет заблокирован";
+  }
+  const protection = input.desktopProtection;
+  if (input.phase === "connected" && !input.localStopPendingCleanup && protection?.state === "blocked") {
+    return input.desktopProtectionChecking ? "Проверяем блокировку интернета" : "Интернет заблокирован";
+  }
   if (input.stale) return "Проверяем состояние";
   // Native Stop can confirm closure before the independent protection
   // readback. Keep that stale status and metrics behind the same transition.
   if (input.localStopPendingCleanup) return "Туннель выключен";
+  if (input.phase === "connected" && protection) {
+    if (protection.state === "unknown" || (protection.enabled && protection.state !== "armed")) {
+      return "Состояние защиты не подтверждено";
+    }
+  }
   const owner = input.androidProtection;
   if (owner && input.phase === "connected" && owner.vpnActive !== true) return "Статус VPN не подтверждён";
   if (ownerDisagreesWithIdlePhase(input.phase, owner?.vpnActive)) return "Уточняем состояние VPN";

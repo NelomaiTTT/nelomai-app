@@ -29,6 +29,8 @@
     beginConnectionStart,
     beginConnectionStop,
     canBeginConnectionAction,
+    connectionPollMs,
+    protectionCheckText,
     connectionTransition,
     needsProtectionReadback,
     shouldObserveConnection,
@@ -179,7 +181,10 @@
   let routeMode = $state<RouteMode>("standalone");
   let pageBusy = $state(false);
   let connectionActionState = $state(initialConnectionActionState());
-  let busy = $derived(pageBusy || connectionActionState.startBusy || connectionActionState.cancelBusy);
+  let savingPeer = $state(false);
+  let retirePeerStopRead: (() => void) | null = null;
+  let peerActionError = $state<string | null>(null);
+  let busy = $derived(pageBusy || savingPeer || connectionActionState.startBusy || connectionActionState.cancelBusy);
   let connectionObservationRevision = 0;
   let lifecycleRevision = 0;
   let snapshotStale = $state(false);
@@ -321,14 +326,18 @@
   let killSwitchStopError = $state<string | null>(null);
   let killSwitchDialog = $state<HTMLDialogElement>();
   let killSwitchConfirmation = $state<"enable" | "disable">("enable");
+  const switchingRuntime = $derived(runtimeSelectionBusy || runtimeStartBlocked(runtimeStatus));
+  // The Android protection read is independent of the connection poll.
+  const confirmedAndroidBlock = $derived(protectionStatus?.state === "blocked" &&
+    !protectionChecking && !runtimeChannelClosed && !loggingOut && !stopInProgress && !switchingRuntime);
   const transitionText = $derived(connectionTransition({
-    phase, loggingOut, switching: runtimeSelectionBusy || runtimeStartBlocked(runtimeStatus),
+    phase, loggingOut, switching: switchingRuntime, confirmedAndroidBlock,
     stopping: stopInProgress, localStopPendingCleanup,
     stale: (snapshotStale || ((protectionChecking || desktopProtectionChecking) && phase === "connected")) && view === "connection",
     androidProtection: visibleConnectionIntent === "none" ? protectionStatus : null,
+    desktopProtection: killSwitch, desktopProtectionChecking,
   }));
   let connectedHeading = $derived(
-    killSwitch?.state === "blocked" || (killSwitch?.enabled && killSwitch.state !== "armed") ||
     protectionStatus?.state === "blocked" || (protectionStatus?.enabled && protectionStatus.state !== "armed")
       ? "VPN подключён"
       : "Интернет защищён",
@@ -471,7 +480,7 @@
           event.payload.title,
           event.payload.body,
         );
-        if (notice === null) return;
+        if (notice === null || peerActionError || (error && error !== ownedConnectionIntentNotice)) return;
         error = notice;
         ownedConnectionIntentNotice = notice;
       },
@@ -479,20 +488,42 @@
       if (disposed) unlisten();
       else connectionIntentNotificationUnlisten = unlisten;
     });
-    stateTimer = window.setInterval(() => {
+    let periodicProtection: { revision: number; done: Promise<void> } | null = null;
+    stateTimer = window.setInterval(async () => {
       if (document.visibilityState === "visible") {
         if (bootstrap || protectionStatus !== null) {
           void refreshProtection();
         }
-        void synchronizeRuntimeState(false);
-        if (supportAvailable && preferencesLoaded &&
-            (phase === "connected" || (phase === "ready" &&
-              killSwitch?.state !== "off" && killSwitch?.state !== "unavailable")) &&
-            needsProtectionReadback(killSwitch) && killSwitchRead === null &&
-            performance.now() >= nextProtectionRead) void refreshKillSwitch();
         if (bootstrap) void refreshUpdateStatus();
+        // The enforced-path read holds the same gate the state poll tries to
+        // acquire. Let the poll finish before starting a periodic readback.
+        const lifecycle = lifecycleRevision;
+        // A read started near the end of the last tick may still own the
+        // writer. Only one tick may wait on it, so a hung read cannot
+        // suspend later state polls or Stop.
+        const previous = periodicProtection;
+        periodicProtection = null;
+        if (previous && previous.revision === killSwitchRead && !desktopProtectionChecking) {
+          await previous.done;
+          if (disposed || lifecycle !== lifecycleRevision || document.visibilityState !== "visible" ||
+              previous.revision !== killSwitchRevision) return;
+        }
+        await synchronizeRuntimeState(false);
+        // Only Connected has a snapshot-expiry timer. A stalled idle poll
+        // must not suppress independent checks of the global block banner.
+        if (disposed || lifecycle !== lifecycleRevision ||
+            (phase === "connected" && runtimeStateSync.pending && !snapshotStale)) return;
+        if (supportAvailable && preferencesLoaded &&
+            (phase === "connected" || killSwitch?.state === "blocked" ||
+              (killSwitch?.enabled && killSwitch.state === "unknown") || (phase === "ready" &&
+              killSwitch?.state !== "off" && killSwitch?.state !== "unavailable")) &&
+            (desktopProtectionChecking || needsProtectionReadback(killSwitch)) && killSwitchRead === null &&
+            performance.now() >= nextProtectionRead) {
+          const done = refreshKillSwitch();
+          if (killSwitchRead !== null) periodicProtection = { revision: killSwitchRead, done };
+        }
       }
-    }, 1_000);
+    }, connectionPollMs);
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") void refreshProbes();
     }, 300_000);
@@ -621,18 +652,33 @@
     if (killSwitchBusy) return;
     const revision = ++killSwitchRevision;
     killSwitchRead = revision;
+    const started = performance.now();
+    let retry = false;
+    const expiry = setTimeout(() => {
+      // The global block warning can outlive a Connected phase.
+      if (revision === killSwitchRevision) desktopProtectionChecking = true;
+    }, connectionPollMs);
     try {
       const observed = await nativeClient.killSwitch();
-      if (revision === killSwitchRevision) killSwitch = observed;
+      if (revision !== killSwitchRevision) return;
+      if (performance.now() - started >= connectionPollMs) {
+        // A late block still needs an immediate warning and a Stop action.
+        // Show it as the last observation until a fresh read confirms it.
+        retry = observed.state === "armed" || observed.state === "blocked";
+        if (observed.state === "armed") return;
+      }
+      killSwitch = observed;
     } catch {
-      if (revision === killSwitchRevision && killSwitch) {
-        killSwitch = { ...killSwitch, state: "unknown" };
+      if (revision === killSwitchRevision) {
+        if (killSwitch) killSwitch = { ...killSwitch, state: "unknown" };
+        else retry = true;
       }
     } finally {
+      clearTimeout(expiry);
       if (killSwitchRead === revision) {
         killSwitchRead = null;
-        if (revision === killSwitchRevision) desktopProtectionChecking = false;
-        nextProtectionRead = performance.now() + 3_000;
+        if (revision === killSwitchRevision) desktopProtectionChecking = retry;
+        nextProtectionRead = retry ? 0 : performance.now() + 3_000;
       }
     }
   }
@@ -664,6 +710,9 @@
     const confirmedDisable = !enabled && confirmed;
     let refreshConnection = confirmedDisable;
     killSwitchMutation = confirmedDisable ? "confirmed-disable" : "setting";
+    // Enforcement may change before the command replies. Keep Stop available
+    // and treat the previous state as historical until the next readback.
+    desktopProtectionChecking = true;
     try {
       const observed = await nativeClient.setKillSwitch(enabled, confirmed);
       if (revision !== killSwitchRevision) return;
@@ -917,6 +966,28 @@
     if (!keepView) view = nextView;
   }
 
+  async function readConnectionSnapshot(): Promise<AppState> {
+    const revision = connectionObservationRevision;
+    const started = performance.now();
+    // Stop progress is advisory. Its timer must not retire a newer readback
+    // when the Stop itself has finished or failed.
+    const expiry = phase === "connected" && !connectionActionState.cancelBusy ? setTimeout(() => {
+      if (revision === connectionObservationRevision &&
+          view === "connection" && phase === "connected") snapshotStale = true;
+    }, connectionPollMs) : undefined;
+    try {
+      const current = await nativeClient.state();
+      // The service may have observed Running before waiting for secondary
+      // details. Keep Stop available but require fresh proof for positive UI.
+      if (current.phase === "connected" && performance.now() - started >= connectionPollMs) {
+        return { ...current, connectionCheckPending: true };
+      }
+      return current;
+    } finally {
+      clearTimeout(expiry);
+    }
+  }
+
   // Action reads run while normal foreground polling can be suppressed by
   // busy. A resume invalidates the observation, not Start/Stop itself. Read
   // again only for the same action and binding, never replay the mutation.
@@ -927,7 +998,7 @@
       const needsFreshRead = () => revision !== lifecycleRevision && bootstrap === owner && admitted() &&
         !runtimeChannelClosed && isCurrentConnectionAction(connectionActionState, epoch);
       try {
-        const state = await nativeClient.state();
+        const state = await readConnectionSnapshot();
         if (!needsFreshRead()) return state;
       } catch (reason) {
         if (commandCode(reason) === "runtime_channel_closed" || !needsFreshRead()) throw reason;
@@ -958,7 +1029,7 @@
       const observedBootstrap = bootstrap;
       const actionEpoch = connectionActionState.epoch;
       let stateError: unknown;
-      const current = await nativeClient.state().catch((reason) => {
+      const current = await readConnectionSnapshot().catch((reason) => {
         stateError = reason;
         return null;
       });
@@ -1136,6 +1207,7 @@
     startupPending = false;
     localStopPendingCleanup = false;
     bootstrap = response;
+    peerActionError = null;
     const observedBootstrap = bootstrap;
     pinnedStray = response.pinned_stray;
     selectedLayer = response.defaults.layer;
@@ -1252,7 +1324,8 @@
   function applyConnectionActionSnapshot(current: AppState) {
     // Core preserves Connected on a failed native status read to allow Stop.
     // Only a subsequent confirmed observation can restore positive claims.
-    snapshotStale = current.phase === "connected" && current.warning === "tunnel_status_unavailable";
+    snapshotStale = current.phase === "connected" &&
+      (savingPeer || current.connectionCheckPending === true || current.warning === "tunnel_status_unavailable");
     localStopPendingCleanup = current.localStopPendingCleanup === true;
     connection = current.connection;
     connectionIntentStatus = current.connectionIntentStatus;
@@ -1273,7 +1346,7 @@
     const isCurrent = () => !runtimeChannelClosed && view === "connection" &&
       bootstrap === observedBootstrap && isCurrentConnectionAction(connectionActionState, actionEpoch);
     try {
-      const current = await nativeClient.state();
+      const current = await readConnectionSnapshot();
       if (!isCurrent() || observationRevision !== connectionObservationRevision) return;
       applyConnectionActionSnapshot(current);
       updateViewFromRuntimeState(current);
@@ -1301,7 +1374,7 @@
       forceStop || connectionAction === "stop" || connectionActionState.startBusy;
     if (!stopping && (snapshotStale || runtimeSelectionBusy || protectionBusy || killSwitchMutation === "confirmed-disable")) return;
     const priorityStop = forceStop && killSwitchNeedsStop;
-    if (!canBeginConnectionAction(connectionActionState, busy && !priorityStop, stopping, runtimeStateSync.blocking)) return;
+    if (!canBeginConnectionAction(connectionActionState, (stopping ? pageBusy : busy) && !priorityStop, stopping, runtimeStateSync.blocking)) return;
     const keepAdmissionView = priorityStop && view !== "connection";
     const restartBootstrap = keepAdmissionView && (bootstrapPending || startupPending || view === "loading");
     const startDeviceId = bootstrap?.device.id;
@@ -1317,14 +1390,28 @@
     let shouldReportStartFailure = !stopping;
     let startDispatched = false;
     const refreshProtectionAfterStop = stopping && supportAvailable;
+    const readAfterAction = () => {
+      const read = readActionState(action.token);
+      if (!stopping || !savingPeer) return read;
+      // Only a secondary read can be superseded by a confirmed Unbind.
+      // Keep the native Stop itself serialized with the next binding.
+      return Promise.race([read, new Promise<null>(resolve => {
+        retirePeerStopRead = () => resolve(null);
+      })]);
+    };
     if (refreshProtectionAfterStop) retireDesktopProtection();
     if (priorityStop) killSwitchStopError = null;
-    else error = null;
+    else {
+      error = null;
+      peerActionError = null;
+    }
     try {
       if (stopping) {
         if (!keepAdmissionView) phase = "stopping";
         try {
-          connection = await nativeClient.stop();
+          const stopped = await nativeClient.stop();
+          if (!isCurrentConnectionAction(connectionActionState, action.token)) return;
+          connection = stopped;
         } finally {
           if (refreshProtectionAfterStop) {
             // Read native enforcement even if the full connection state is still pending.
@@ -1387,7 +1474,7 @@
       let current: AppState | null = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          current = await readActionState(action.token);
+          current = await readAfterAction();
           break;
         } catch (reason) {
           if (runtimeChannelClosed || !isCurrentConnectionAction(connectionActionState, action.token)) return;
@@ -1426,7 +1513,7 @@
         );
       }
       let stateError: unknown;
-      const current = await readActionState(action.token).catch((reason) => {
+      const current = await readAfterAction().catch((reason) => {
         stateError = reason;
         return null;
       });
@@ -1469,6 +1556,7 @@
         await refreshWindowsDefender();
       }
     } finally {
+      if (stopping) retirePeerStopRead = null;
       connectionActionState = stopping
         ? finishConnectionStop(connectionActionState)
         : finishConnectionStart(connectionActionState);
@@ -1517,44 +1605,74 @@
     );
   }
 
+  function reportPeerRefusal(reason: unknown, action: "saved_stray" | "unbind_peer") {
+    // Stop and a peer change can fail independently, in either reply order.
+    // Only a transient recovery notice should yield to the panel refusal.
+    if (error === ownedConnectionIntentNotice) error = null;
+    peerActionError = commandMessage(reason, action);
+  }
+
   async function toggleSavedStray() {
     if (busy) return;
     const actionEpoch = connectionActionState.epoch;
+    const owner = bootstrap;
     const leaseId =
       pinnedStray?.lease_id ??
       (connection?.layer === "stray" && connection.pinned
         ? connection.lease_id
         : null);
-    pageBusy = true;
+    savingPeer = true;
+    // Pin and Unpin suppress periodic state reads until the panel replies.
+    // Expire the last sample without blocking a user Stop during that wait.
+    const expiry = setTimeout(() => {
+      if (phase === "connected" && isCurrentConnectionAction(connectionActionState, actionEpoch)) {
+        snapshotStale = true;
+      }
+    }, connectionPollMs);
     error = null;
+    peerActionError = null;
     try {
       if (leaseId) {
         const updated = await nativeClient.unpinStray(leaseId);
+        if (runtimeChannelClosed || bootstrap !== owner) return;
         if (isCurrentConnectionAction(connectionActionState, actionEpoch) && connection?.lease_id === leaseId) {
           connection = updated;
         }
         pinnedStray = null;
       } else {
         const pinned = await nativeClient.pinStray();
+        if (runtimeChannelClosed || bootstrap !== owner) return;
         if (isCurrentConnectionAction(connectionActionState, actionEpoch)) connection = pinned;
         pinnedStray = pinned;
       }
     } catch (reason) {
-      if (isCurrentConnectionAction(connectionActionState, actionEpoch)) {
-        error = commandMessage(reason, "saved_stray");
-      }
+      if (!runtimeChannelClosed && bootstrap === owner) reportPeerRefusal(reason, "saved_stray");
     } finally {
-      pageBusy = false;
+      clearTimeout(expiry);
+      savingPeer = false;
     }
   }
 
   async function unbindPeer() {
     if (runtimeChannelClosed || busy) return;
-    pageBusy = true;
+    const owner = bootstrap;
+    savingPeer = true;
+    retireConnectionObservation();
     error = null;
+    peerActionError = null;
     try {
       await nativeClient.unbindPeer();
-      if (runtimeChannelClosed) return;
+      if (runtimeChannelClosed || bootstrap !== owner) return;
+      // The panel released this binding and Core confirmed local Stop.
+      // A late Stop for that peer must not reopen the connection screen.
+      connectionActionState = { ...connectionActionState, epoch: connectionActionState.epoch + 1 };
+      retirePeerStopRead?.();
+      retireConnectionObservation();
+      snapshotStale = false;
+      localStopPendingCleanup = false;
+      connectionIntentStatus = "none";
+      nextRetryAtUnix = null;
+      connectionMetrics = null;
       connection = null;
       reserveState = null;
       desktopActiveSlot = null;
@@ -1568,9 +1686,9 @@
       await loadPeers();
     } catch (reason) {
       if (applyRuntimeChannelClosure(reason) || runtimeChannelClosed) return;
-      error = commandMessage(reason, "unbind_peer");
+      if (bootstrap === owner) reportPeerRefusal(reason, "unbind_peer");
     } finally {
-      pageBusy = false;
+      savingPeer = false;
     }
   }
 
@@ -1634,6 +1752,7 @@
     startupPending = false;
     localStopPendingCleanup = false;
     bootstrap = null;
+    peerActionError = null;
     resetProtection();
     connection = null;
     pinnedStray = null;
@@ -2122,7 +2241,7 @@
 </svelte:head>
 
 {#snippet protectionPanel(status: AndroidKillSwitchStatus)}
-  <KillSwitchPanel {status} checking={protectionChecking || transitionText !== null || runtimeChannelClosed} busy={protectionBusy} actionError={protectionActionError}
+  <KillSwitchPanel {status} checking={protectionChecking || (transitionText !== null && !confirmedAndroidBlock) || runtimeChannelClosed} busy={protectionBusy} actionError={protectionActionError}
     onenabled={(enabled) => void protectionAction(() => protection.setEnabled(enabled, (message) => window.confirm(message)))}
     onstop={() => void protectionAction(() => protection.stop(), true)}
     onretry={() => void protectionAction(() => protection.retry())} />
@@ -2190,7 +2309,7 @@
     <section class="killswitch-banner" aria-live="polite">
       <div>
         <strong>Kill Switch</strong>
-        <span>{desktopProtectionChecking ? "Проверяем состояние защиты"
+        <span>{desktopProtectionChecking ? protectionCheckText(killSwitch.state)
           : killSwitch.state === "off"
           ? "Защита не действует. Нажмите «Отключить VPN»."
           : killSwitchMessages[killSwitch.state]}</span>
@@ -2395,7 +2514,7 @@
             onclick={() => toggleConnection()}
             disabled={startupConnection || localStopPendingCleanup || !canBeginConnectionAction(
               connectionActionState,
-              busy,
+              connectionAction === "stop" ? pageBusy : busy,
               connectionAction === "stop" || connectionActionState.startBusy,
               runtimeStateSync.blocking || snapshotStale || runtimeSelectionBusy,
             ) ||
@@ -2455,7 +2574,7 @@
               class="secondary-button blocked-stop-button"
               type="button"
               onclick={() => toggleConnection(true)}
-              disabled={!canBeginConnectionAction(connectionActionState, busy, true)}
+              disabled={!canBeginConnectionAction(connectionActionState, pageBusy, true)}
             >
               Стоп
             </button>
@@ -2508,6 +2627,7 @@
           {/if}
 
           {#if !startupConnection && error}<p class="error-message">{error}</p>{/if}
+          {#if !startupConnection && peerActionError && peerActionError !== error}<p class="error-message">{peerActionError}</p>{/if}
           {#if !startupConnection && runtimeWarning}
             <p class="warning-message">
               {splitTunnelWarningMessage(runtimeWarning)}
@@ -2671,7 +2791,7 @@
               <span>
                 <strong>Kill Switch</strong>
                 <small id="kill-switch-status" aria-live="polite">
-                  {desktopProtectionChecking || (transitionText && killSwitch.state === "armed") ? "Проверяем состояние защиты"
+                  {desktopProtectionChecking || (transitionText && killSwitch.state === "armed") ? protectionCheckText(killSwitch.state)
                     : killSwitch.enabled || killSwitch.state !== "off"
                     ? killSwitch.state === "off" && (phase === "connected" || phase === "stopping")
                       ? "Защита не действует"

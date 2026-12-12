@@ -2278,11 +2278,16 @@ impl AuthBroker {
     pub(crate) async fn observe_access_stamped(
         &self,
     ) -> Result<(ScopeStamp, BrokerObservation), BrokerError> {
+        let cancelled = self.logout_started.notified();
         let observed = self.observe_stamped().await?;
         if observed.1.state != BrokerAuthState::RecoveryRequired {
             return Ok(observed);
         }
-        let _issuance = self.issuance.lock().await;
+        let _issuance = tokio::select! {
+            biased;
+            _ = cancelled => return Err(BrokerError::Cancelled),
+            guard = self.issuance.lock() => guard,
+        };
         self.observe_stamped().await
     }
 
@@ -2737,8 +2742,14 @@ impl AuthBroker {
         stale: Option<&AccessSnapshot>,
         check_request: impl FnOnce() -> Result<(), BrokerError>,
     ) -> Result<AccessSnapshot, BrokerError> {
-        self.access_token_inner(Some(stamp), stale, check_request)
-            .await
+        // Logout notifies after persisting the new epoch and retiring the
+        // refresh ticket. Reply through IPC so the child can release its
+        // writer before Logout Prepare, without dropping the channel.
+        tokio::select! {
+            biased;
+            _ = self.logout_started.notified() => Err(BrokerError::Cancelled),
+            result = self.access_token_inner(Some(stamp), stale, check_request) => result,
+        }
     }
 
     async fn access_token_inner(

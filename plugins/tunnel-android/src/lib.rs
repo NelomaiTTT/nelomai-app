@@ -355,7 +355,8 @@ impl<R: Runtime> TunnelController for AndroidTunnelController<R> {
     async fn owns_redundant_session(&self) -> std::result::Result<bool, TunnelError> {
         self.app
             .tunnel_android()
-            .connection_intent_status()
+            .connection_intent_status_async()
+            .await
             .map(|status| status.redundant_session_owned)
             .map_err(to_tunnel_error)
     }
@@ -390,7 +391,12 @@ impl<R: Runtime> TunnelController for AndroidTunnelController<R> {
     }
 
     async fn capabilities(&self) -> std::result::Result<TunnelCapabilities, TunnelError> {
-        let probe = self.app.tunnel_android().probe().map_err(to_tunnel_error)?;
+        let probe = self
+            .app
+            .tunnel_android()
+            .probe_async()
+            .await
+            .map_err(to_tunnel_error)?;
         Ok(TunnelCapabilities {
             platform: TunnelPlatform::Android,
             android_api_level: probe.android_api_level,

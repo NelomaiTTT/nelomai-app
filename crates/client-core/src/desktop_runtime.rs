@@ -1286,6 +1286,7 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
         &self,
         access: &AccessSnapshot,
         pending: &StoredPendingCompensationStop,
+        replay_epoch: Option<StartCancellationEpoch>,
     ) -> Result<bool, CoreError> {
         let stored = self.load_runtime()?;
         let Some(pair) = stored.desktop_redundancy else {
@@ -1308,7 +1309,12 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
         }
         if !stop.role_confirmed {
             let request = desktop_redundancy::stopped_role_request(&pair, stop)?;
-            let response = self.api.report_redundant_role(access, &request).await?;
+            let response = self
+                .await_with_start_cancellation(
+                    replay_epoch,
+                    self.api.report_redundant_role(access, &request),
+                )
+                .await??;
             let rebase = response.action == nelomai_contracts::RedundantRoleAction::Rebase;
             let generation = if rebase {
                 desktop_redundancy::stopped_role_rebase(&pair, stop, &response)?

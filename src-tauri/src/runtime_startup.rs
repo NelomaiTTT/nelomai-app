@@ -3,38 +3,45 @@ use nelomai_client_container::ipc::PrivateError;
 use std::future::Future;
 use tokio::sync::Mutex;
 
-pub(crate) async fn request_ready(
-    port: &nelomai_client_container::ipc::PrivateRuntimeAuthClient,
-    diagnostics: &crate::diagnostics::AppDiagnostics,
-) -> Result<(), PrivateError> {
+pub(crate) fn request_ready<'a>(
+    port: &'a nelomai_client_container::ipc::PrivateRuntimeAuthClient,
+    diagnostics: &'a crate::diagnostics::AppDiagnostics,
+) -> impl Future<Output = Result<(), PrivateError>> + 'a {
     use nelomai_client_container::host::{HostRequestV1, HostResponseV1};
+    // Prepare the recovery observation before ensure_ready waits for
+    // scheduler admission. No IPC is sent until the future is polled.
     #[cfg(target_os = "android")]
-    let result = match Box::pin(port.recover_pending_android_logout()).await {
-        Ok(true) => Ok(HostResponseV1::Done),
-        Ok(false) => Box::pin(port.owner_request(HostRequestV1::RuntimeReady)).await,
-        Err(error) => Err(error),
-    };
-    #[cfg(not(target_os = "android"))]
-    let result = Box::pin(port.owner_request(HostRequestV1::RuntimeReady)).await;
-    match result {
-        Ok(HostResponseV1::Done) => Ok(()),
-        Ok(_) => Err(PrivateError::Protocol),
-        Err(error) => {
-            diagnostics.record_named(
-                "startup.runtime_recovery_required",
-                None,
-                None,
-                Some(match error {
-                    PrivateError::RecoveryRequired => "runtime_admission_pending",
-                    PrivateError::Timeout => "runtime_admission_timeout",
-                    PrivateError::Service => "runtime_admission_service_unavailable",
-                    PrivateError::RefreshPending => "auth_refresh_pending",
-                    PrivateError::RefreshRejected => "auth_refresh_rejected",
-                    PrivateError::OutcomeUnknown => "auth_recovery_required",
-                    _ => "runtime_admission_rejected",
-                }),
-            );
-            Err(error)
+    let recovery = Box::pin(port.recover_pending_android_logout());
+    let ready = Box::pin(port.owner_request(HostRequestV1::RuntimeReady));
+    async move {
+        #[cfg(target_os = "android")]
+        let result = match recovery.await {
+            Ok(true) => Ok(HostResponseV1::Done),
+            Ok(false) => ready.await,
+            Err(error) => Err(error),
+        };
+        #[cfg(not(target_os = "android"))]
+        let result = ready.await;
+        match result {
+            Ok(HostResponseV1::Done) => Ok(()),
+            Ok(_) => Err(PrivateError::Protocol),
+            Err(error) => {
+                diagnostics.record_named(
+                    "startup.runtime_recovery_required",
+                    None,
+                    None,
+                    Some(match error {
+                        PrivateError::RecoveryRequired => "runtime_admission_pending",
+                        PrivateError::Timeout => "runtime_admission_timeout",
+                        PrivateError::Service => "runtime_admission_service_unavailable",
+                        PrivateError::RefreshPending => "auth_refresh_pending",
+                        PrivateError::RefreshRejected => "auth_refresh_rejected",
+                        PrivateError::OutcomeUnknown => "auth_recovery_required",
+                        _ => "runtime_admission_rejected",
+                    }),
+                );
+                Err(error)
+            }
         }
     }
 }
@@ -204,6 +211,80 @@ mod tests {
             assert_eq!(starts.load(Ordering::SeqCst), 0);
         }
     }
+    #[tokio::test]
+    async fn a_plain_runtime_ready_timeout_cannot_suppress_a_queued_owner_check() {
+        let (startup, starts) = fixture();
+        let (worker, ui) = tokio::join!(
+            biased;
+            startup.ensure_ready(async {
+                tokio::task::yield_now().await;
+                Err(PrivateError::Timeout)
+            }),
+            startup.ensure_ready(async { Ok(()) }),
+        );
+        assert_eq!(worker, Err(PrivateError::Timeout));
+        assert_eq!(ui, Ok(()));
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn login_requires_fresh_admission_behind_a_timed_out_logout() {
+        let (startup, starts) = fixture();
+        startup.request_recovery();
+        let (logout, login, bootstrap) = tokio::join!(
+            biased;
+            startup.ensure_ready(async {
+                tokio::task::yield_now().await;
+                Err(PrivateError::Timeout)
+            }),
+            startup.ensure_ready(async { Ok(()) }),
+            startup.ensure_ready(async { Err(PrivateError::Closed) }),
+        );
+        assert_eq!(logout, Err(PrivateError::Timeout));
+        assert_eq!(login, Ok(()));
+        assert_eq!(bootstrap, Err(PrivateError::Closed));
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_new_logout_must_not_inherit_the_previous_timeout() {
+        let (startup, starts) = fixture();
+        startup.request_recovery();
+        let (before, after) = tokio::join!(
+            biased;
+            startup.ensure_ready(async {
+                tokio::task::yield_now().await;
+                Err(PrivateError::Timeout)
+            }),
+            async {
+                startup.request_recovery();
+                startup.ensure_ready(async { Ok(()) }).await
+            },
+        );
+        assert_eq!(before, Err(PrivateError::Timeout));
+        assert_eq!(after, Ok(()));
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn admission_before_logout_cannot_confirm_a_later_recovery() {
+        let (startup, starts) = fixture();
+        let (before, after) = tokio::join!(
+            biased;
+            startup.ensure_ready(async {
+                tokio::task::yield_now().await;
+                Ok(())
+            }),
+            async {
+                startup.request_recovery();
+                startup.ensure_ready(async { Err(PrivateError::Timeout) }).await
+            },
+        );
+        assert_eq!(before, Ok(()));
+        assert_eq!(after, Err(PrivateError::Timeout));
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn simultaneous_background_and_button_retry_launch_once() {
         let (startup, starts) = fixture();

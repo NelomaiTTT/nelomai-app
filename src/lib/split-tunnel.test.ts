@@ -59,6 +59,12 @@ describe("split-tunnel application model", () => {
     expect(message).not.toContain("при следующем подключении");
   });
 
+  it("does not present a stored routing warning as live evidence of VPN connectivity", () => {
+    for (const reason of ["local_only", "policy_deferred", "default_routes_restored", "state_save_failed"]) {
+      expect(splitTunnelWarningMessage("split_tunnel_" + reason)).not.toMatch(/VPN .*?(работает|работать|подключён)/);
+    }
+  });
+
   it("warns that fallback VPN has LAN access but no custom exclusions", () => {
     const message = splitTunnelWarningMessage("split_tunnel_local_only");
     expect(message).toContain("локальная сеть доступна напрямую");

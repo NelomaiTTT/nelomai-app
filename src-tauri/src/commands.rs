@@ -321,6 +321,51 @@ impl AndroidUiStartStopCoordinator {
         (projection_ticket, dispatch())
     }
 
+    fn clear_for_logout(
+        &self,
+        projection: &AndroidDesiredActiveProjection,
+        deadline: tokio::time::Instant,
+        clear: impl FnOnce() -> Result<(), nelomai_client_container::ipc::PrivateError> + Send + 'static,
+    ) -> Result<(), nelomai_client_container::ipc::PrivateError> {
+        use nelomai_client_container::ipc::PrivateError;
+        // The confirmed Logout is already journaled. Retry a busy projection
+        // instead of blocking the owner or dispatching a clear after expiry.
+        let _guard = match self.side_effect_gate.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Err(PrivateError::Timeout),
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        if deadline <= tokio::time::Instant::now() {
+            return Err(PrivateError::Timeout);
+        }
+        let ticket = self.begin_projected_clear_locked();
+        // A stalled Android looper also stalls the Kotlin timeout callback.
+        // Leave the actual JNI receiver alive to drain a late reply, but stop
+        // holding the projection gate and the logout journal at our deadline.
+        let (send, reply) = std::sync::mpsc::sync_channel(1);
+        tauri::async_runtime::spawn_blocking(move || {
+            let result = if deadline <= tokio::time::Instant::now() {
+                Err(PrivateError::Timeout)
+            } else {
+                clear()
+            };
+            let _ = send.send(result);
+        });
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let result = match reply.recv_timeout(remaining) {
+            Ok(result) if tokio::time::Instant::now() < deadline => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(PrivateError::RecoveryRequired)
+            }
+            _ => Err(PrivateError::Timeout),
+        };
+        if result.is_ok() {
+            projection.observe_confirmed(false);
+        }
+        self.finish_projected_action_locked(ticket);
+        result
+    }
+
     fn dispatch_projected_toggle<F, T>(
         &self,
         projection: &AndroidDesiredActiveProjection,
@@ -1789,6 +1834,7 @@ async fn prepare_desktop_logout(
 #[serde(rename_all = "camelCase")]
 pub struct AppStateResponse {
     phase: &'static str,
+    connection_check_pending: bool,
     local_stop_pending_cleanup: bool,
     connection: Option<Connection>,
     connection_intent_status: &'static str,
@@ -1984,6 +2030,7 @@ impl AppStateResponse {
         };
         Self {
             phase,
+            connection_check_pending: false,
             local_stop_pending_cleanup: false,
             connection: state.connection,
             connection_intent_status: connection_intent_status_name(connection_intent_status),
@@ -2007,10 +2054,10 @@ impl AppStateResponse {
     }
 
     fn with_running_confirmation(mut self, confirmed: bool) -> Self {
-        // Never publish another read's proof, or write this transient warning
-        // back into the owner's shared state.
+        // Core records a real status error in the runtime warning. A busy writer
+        // or a superseded read also lacks proof, but is not a service error.
         if self.phase == "connected" && !confirmed {
-            self.warning = Some("tunnel_status_unavailable".into());
+            self.connection_check_pending = true;
             self.metrics = None;
             self.reserve_state = None;
         }
@@ -3249,7 +3296,10 @@ pub async fn app_login(
                     app.state::<Arc<nelomai_client_container::ipc::PrivateRuntimeAuthClient>>();
                 let ready = app
                     .state::<Arc<crate::runtime_startup::RuntimeStartup>>()
-                    .ensure_ready(crate::runtime_startup::request_ready(&owner, &diagnostics))
+                    .ensure_ready(Box::pin(crate::runtime_startup::request_ready(
+                        &owner,
+                        &diagnostics,
+                    )))
                     .await;
                 #[cfg(target_os = "android")]
                 observe_private_auth_result(
@@ -5468,20 +5518,39 @@ pub async fn app_register_push_token(
 pub(crate) fn clear_android_logout_quick_plan(
     app: &AppHandle,
     diagnostics: &AppDiagnostics,
+    deadline: tokio::time::Instant,
 ) -> Result<(), nelomai_client_container::ipc::PrivateError> {
-    let (ticket, result) = ANDROID_UI_START_STOP_COORDINATOR
-        .dispatch_projected_clear(|| app.tunnel_android().clear_quick_plan());
-    if result.is_err() {
-        ANDROID_UI_START_STOP_COORDINATOR.finish_projected_action(ticket);
-        diagnostics.record_named("native.logout.quick_plan_clear_failed", None, None, None);
-        return Err(nelomai_client_container::ipc::PrivateError::RecoveryRequired);
+    use nelomai_client_container::ipc::PrivateError;
+    // Rust Instant and SystemClock.elapsedRealtime have different origins.
+    // Pass the service an absolute CLOCK_BOOTTIME deadline, including all
+    // time spent waiting for dispatch to the Android looper.
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } != 0 {
+        return Err(PrivateError::RecoveryRequired);
     }
-    ANDROID_UI_START_STOP_COORDINATOR.commit_projected_action(
-        ticket,
-        &ANDROID_DESIRED_ACTIVE_PROJECTION,
-        false,
-    );
-    Ok(())
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let deadline_elapsed_ms =
+        now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000 + remaining.as_millis() as u64;
+    let app = app.clone();
+    ANDROID_UI_START_STOP_COORDINATOR
+        .clear_for_logout(&ANDROID_DESIRED_ACTIVE_PROJECTION, deadline, move || {
+            // At most one JNI request can be outstanding, even after timeout.
+            static IN_FLIGHT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _active = IN_FLIGHT.try_lock().map_err(|_| PrivateError::Timeout)?;
+            app.tunnel_android()
+                .clear_logout_quick_plan(deadline_elapsed_ms)
+                .map_err(|error| match error.rejection_code() {
+                    Some("tunnel_service_timeout") => PrivateError::Timeout,
+                    _ => PrivateError::RecoveryRequired,
+                })
+        })
+        .inspect_err(|error| {
+            let code = (*error == PrivateError::Timeout).then_some("quick_plan_clear_timeout");
+            diagnostics.record_named("native.logout.quick_plan_clear_failed", None, None, code);
+        })
 }
 
 #[tauri::command]
@@ -7195,13 +7264,13 @@ mod tests {
 
     #[test]
     fn cached_connected_keeps_stop_without_claiming_a_verified_path() {
-        let response = |phase, confirmed| {
+        let response = |phase, confirmed, warning: Option<&str>| {
             AppStateResponse::new(
                 CoreState {
                     phase,
                     connection: None,
                 },
-                None,
+                warning.map(str::to_owned),
                 None,
                 nelomai_client_core::ConnectionIntentStatus::None,
                 None,
@@ -7209,14 +7278,33 @@ mod tests {
             )
             .with_running_confirmation(confirmed)
         };
-        let cached = response(Phase::Connected, false);
+        let cached = response(Phase::Connected, false, None);
         assert_eq!(cached.phase, "connected");
-        assert_eq!(cached.warning.as_deref(), Some("tunnel_status_unavailable"));
+        assert!(
+            cached.warning.is_none(),
+            "skipping a poll is not an IPC failure"
+        );
         assert!(cached.reserve_state.is_none());
-        let running = response(Phase::Connected, true);
+        assert_eq!(
+            serde_json::to_value(cached).unwrap()["connectionCheckPending"],
+            true
+        );
+        let failed = response(Phase::Connected, false, Some("tunnel_status_unavailable"));
+        assert_eq!(failed.warning.as_deref(), Some("tunnel_status_unavailable"));
+        assert!(failed.reserve_state.is_none());
+        let running = response(Phase::Connected, true, None);
         assert!(running.warning.is_none());
         assert_eq!(running.reserve_state.as_deref(), Some("ready"));
-        assert!(response(Phase::Ready, false).warning.is_none());
+        assert_eq!(
+            serde_json::to_value(running).unwrap()["connectionCheckPending"],
+            false
+        );
+        let idle = response(Phase::Ready, false, None);
+        assert!(idle.warning.is_none());
+        assert_eq!(
+            serde_json::to_value(idle).unwrap()["connectionCheckPending"],
+            false
+        );
     }
 
     #[test]
@@ -8774,6 +8862,74 @@ mod tests {
                 None,
                 None,
             ),
+        );
+    }
+
+    #[test]
+    fn android_logout_clear_returns_before_late_native_reply() {
+        use nelomai_client_container::ipc::PrivateError;
+        use std::{sync::mpsc, time::Duration};
+        let coordinator = AndroidUiStartStopCoordinator::new();
+        let projection = AndroidDesiredActiveProjection::new();
+        projection.observe_confirmed(true);
+        let (release, stalled) = mpsc::channel();
+        let (done, drained) = mpsc::channel();
+        let started = tokio::time::Instant::now();
+        let result = coordinator.clear_for_logout(
+            &projection,
+            started + Duration::from_millis(150),
+            move || {
+                let _ = stalled.recv_timeout(Duration::from_secs(2));
+                done.send(()).unwrap();
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err(PrivateError::Timeout));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(coordinator.side_effect_gate.try_lock().is_ok());
+        release.send(()).unwrap();
+        drained.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            projection.status_unavailable_fallback(),
+            nelomai_client_core::ConnectionIntentStatus::Recovering
+        );
+    }
+
+    #[test]
+    fn android_logout_clear_preserves_projection_until_a_timely_ack() {
+        use nelomai_client_container::ipc::PrivateError;
+        let coordinator = AndroidUiStartStopCoordinator::new();
+        let projection = AndroidDesiredActiveProjection::new();
+        projection.observe_confirmed(true);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let busy = coordinator.side_effect_gate.lock().unwrap();
+        assert_eq!(
+            coordinator.clear_for_logout(&projection, deadline, || unreachable!()),
+            Err(PrivateError::Timeout)
+        );
+        drop(busy);
+        assert_eq!(
+            coordinator.clear_for_logout(
+                &projection,
+                tokio::time::Instant::now(),
+                || unreachable!()
+            ),
+            Err(PrivateError::Timeout)
+        );
+        assert_eq!(
+            coordinator.clear_for_logout(&projection, deadline, || Err(PrivateError::Timeout)),
+            Err(PrivateError::Timeout)
+        );
+        assert_eq!(
+            projection.status_unavailable_fallback(),
+            nelomai_client_core::ConnectionIntentStatus::Recovering
+        );
+        coordinator
+            .clear_for_logout(&projection, deadline, || Ok(()))
+            .unwrap();
+        assert_eq!(
+            projection.status_unavailable_fallback(),
+            nelomai_client_core::ConnectionIntentStatus::None
         );
     }
 

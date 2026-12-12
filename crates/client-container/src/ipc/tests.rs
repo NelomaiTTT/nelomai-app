@@ -4652,6 +4652,87 @@ async fn check_android_split_policy_read(logout_during_provision: bool) {
     server.abort();
 }
 
+#[tokio::test]
+async fn logout_releases_runtime_writer_during_owner_refresh_and_preflight() {
+    use nelomai_client_core::CoreError;
+    for preflight in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = ClientApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let incoming = entered.clone();
+        let refresh = axum::routing::post(move || {
+            incoming.notify_one();
+            std::future::pending::<()>()
+        });
+        let router = axum::Router::new()
+            .route("/api/client/v1/auth/refresh-recoverable", refresh.clone())
+            .route("/api/client/v1/auth/refresh", refresh)
+            .route("/api/client/v1/auth/logout-runtime", axum::routing::post(|| async {
+                axum::Json(serde_json::json!({"api_version":"1","request_id":"synthetic","code":"session_revoked_cleanup_accepted"}))
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let fixture = Fixture::new(api, true);
+        let mut initial = fixture.auth.load().unwrap().unwrap();
+        initial.broker.as_mut().unwrap().confirmed_device_id = Some("device".into());
+        fixture.auth.save(&initial).unwrap();
+        fixture
+            .parent
+            .admit_empty_current(&fixture.broker)
+            .await
+            .unwrap();
+        let old = fixture.client.access(None).await.unwrap();
+        // The second case waits for issuance held outside the child IPC.
+        let outside = if preflight {
+            let broker = fixture.broker.clone();
+            let stale = old.clone();
+            let task = tokio::spawn(async move { broker.access_token(Some(&stale)).await });
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .unwrap();
+            Some(task)
+        } else {
+            None
+        };
+        let writers = fixture.local.runtime_writer_gates();
+        let gate = writers.lifecycle();
+        let client = fixture.client.clone();
+        let mut pending = tokio::spawn(async move {
+            let _guard = gate.lock().await;
+            client.access((!preflight).then_some(&old)).await
+        });
+        if preflight {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut pending)
+                    .await
+                    .is_err()
+            );
+        } else {
+            tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                .await
+                .unwrap();
+        }
+        assert!(writers.lifecycle().try_lock().is_err());
+        fixture.client.logout().await.unwrap();
+        drop(
+            tokio::time::timeout(Duration::from_secs(1), writers.quiesce())
+                .await
+                .expect("Logout Prepare blocked by owner refresh"),
+        );
+        assert!(matches!(
+            pending.await.unwrap(),
+            Err(CoreError::StartCancelled | CoreError::SignedOut)
+        ));
+        assert_eq!(
+            fixture.client.state().await.unwrap(),
+            RuntimeAuthState::LoggedOut
+        );
+        if let Some(task) = outside {
+            task.abort();
+        }
+        server.abort();
+    }
+}
+
 async fn logout_panel() -> (ClientApi, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let incoming = calls.clone();
@@ -4675,7 +4756,7 @@ impl Fixture {
     ) {
         Arc::get_mut(&mut self.client)
             .unwrap()
-            .enable_android_logout_recovery(path.into(), clear);
+            .enable_android_logout_recovery(path.into(), move |_| clear());
     }
 }
 
@@ -4756,6 +4837,7 @@ struct LogoutReady {
     entered: tokio::sync::Notify,
     hold: bool,
     cancel_once: AtomicBool,
+    timeout_once: AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -4773,6 +4855,9 @@ impl crate::host::PrivateOwnerCommands for LogoutReady {
         }
         if self.cancel_once.swap(false, Ordering::SeqCst) {
             return Err(PrivateError::Cancelled);
+        }
+        if self.timeout_once.swap(false, Ordering::SeqCst) {
+            return Err(PrivateError::Timeout);
         }
         Ok(crate::host::HostResponseV1::Done)
     }
@@ -4886,6 +4971,97 @@ async fn android_logout_lost_reply_retries_quick_clear_without_reissuing_logout(
 }
 
 #[tokio::test]
+async fn android_logout_passive_admission_and_login_cannot_wait_past_the_gate_budget() {
+    let (api, calls, server) = logout_panel().await;
+    let mut runtime = Fixture::new(api, true);
+    let marker = runtime._root.path().join("logout-intent-v1.json");
+    runtime.enable_android_logout(&marker, || Ok(()));
+    let recovery = runtime.client.android_logout.as_ref().unwrap();
+    let guard = recovery.hold_admission().await;
+    tokio::time::pause();
+    let mut background = Box::pin(runtime.client.recover_pending_android_logout());
+    let mut login = Box::pin(runtime.client.prepare_android_login(recovery));
+    poll_pending(background.as_mut()).await;
+    poll_pending(login.as_mut()).await;
+    tokio::time::advance(REQUEST_BUDGET - Duration::from_millis(1)).await;
+    poll_pending(background.as_mut()).await;
+    poll_pending(login.as_mut()).await;
+    tokio::time::advance(Duration::from_millis(2)).await;
+    let bound = Duration::from_millis(5);
+    assert_eq!(
+        tokio::time::timeout(bound, background).await,
+        Ok(Err(PrivateError::Timeout))
+    );
+    assert!(matches!(
+        tokio::time::timeout(bound, login).await,
+        Ok(Err(PrivateError::Timeout))
+    ));
+    drop(guard);
+    tokio::time::resume();
+    assert_eq!(
+        runtime.client.recover_pending_android_logout().await,
+        Ok(false)
+    );
+    assert!(!marker.exists());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn android_login_queued_behind_a_timed_out_logout_rechecks_admission_before_password() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = ClientApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let router = axum::Router::new()
+        .route("/api/client/v1/auth/logout-runtime", axum::routing::post(|| async {
+            axum::Json(serde_json::json!({"api_version":"1","request_id":"synthetic","code":"session_revoked_cleanup_accepted"}))
+        }))
+        .route("/api/client/v1/auth/login", axum::routing::post(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async { axum::http::StatusCode::BAD_REQUEST }
+        }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let original = Fixture::new(api.clone(), true);
+    let marker = original._root.path().join("logout-intent-v1.json");
+    let mut runtime = Fixture::from_records_with_commands(
+        tempfile::tempdir().unwrap(),
+        api,
+        original.auth_backend.clone(),
+        original.runtime_backend.clone(),
+        None,
+        None,
+        Some(Arc::new(LogoutReady {
+            timeout_once: AtomicBool::new(true),
+            ..LogoutReady::default()
+        })),
+    );
+    let (scope, _) = runtime.broker.observe_stamped().await.unwrap();
+    crate::selection::atomic_nonsecret_write(
+        &marker,
+        &serde_json::to_vec(&serde_json::json!({"scope": scope, "confirmed": false})).unwrap(),
+    )
+    .unwrap();
+    let observed = calls.clone();
+    runtime.enable_android_logout(&marker, move || {
+        assert_eq!(observed.load(Ordering::SeqCst), 0);
+        Ok(())
+    });
+    let (scheduled, login) = tokio::join!(
+        biased;
+        runtime.client.recover_pending_android_logout(),
+        runtime.client.login(RuntimeLogin {
+            login: "synthetic".into(), password: "synthetic".into(), device_name: "fixture".into(),
+        }),
+    );
+    assert_eq!(scheduled, Err(PrivateError::Timeout));
+    assert!(login.is_err(), "the test panel rejects the password");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!marker.exists());
+    server.abort();
+}
+
+#[tokio::test]
 async fn android_logout_retries_a_slow_panel_on_the_same_replacement_channel() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = ClientApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
@@ -4934,26 +5110,75 @@ async fn android_logout_retries_a_slow_panel_on_the_same_replacement_channel() {
         Ok(())
     });
 
-    assert_eq!(
-        replacement.client.recover_pending_android_logout().await,
-        Err(PrivateError::Timeout)
+    // A user retry can join a scheduler pass while it is waiting on the
+    // panel. The next independent attempt must still be free to retry.
+    assert!(replacement.client.logout_recovery_pending());
+    // RuntimeStartup prepares this check before the scheduler lock. A new
+    // wake from the failed click must not start another replay for this waiter.
+    let queued_bootstrap = replacement.client.recover_pending_android_logout();
+    let after_recovery = replacement.client.recover_pending_android_logout();
+    let (scheduled, clicked, login) = tokio::join!(
+        biased;
+        replacement.client.recover_pending_android_logout(),
+        replacement.client.logout(),
+        replacement.client.login(RuntimeLogin {
+            login: "synthetic".into(), password: "synthetic".into(), device_name: "fixture".into(),
+        }),
     );
+    // Login may recheck after an immediate rejection. Waiting through the
+    // full panel timeout leaves no time for another protected Stop and ACK.
+    assert!(matches!(
+        login,
+        Err(nelomai_client_core::CoreError::Api(
+            nelomai_client_core::CoreApiError::Retryable
+        ))
+    ));
+    assert_eq!(scheduled, Err(PrivateError::Timeout));
+    assert!(matches!(
+        clicked,
+        Err(nelomai_client_core::CoreError::Api(
+            nelomai_client_core::CoreApiError::Retryable
+        ))
+    ));
+    assert_eq!(operations.lock().unwrap().len(), 1);
+    assert_eq!(queued_bootstrap.await, Err(PrivateError::Timeout));
+    // Both the worker wake and UI bootstrap can be created *after* the
+    // failed command returns. They must not pay another full HTTP budget.
+    for _ in 0..2 {
+        assert_eq!(
+            replacement.client.recover_pending_android_logout().await,
+            Err(PrivateError::Timeout)
+        );
+    }
+    assert_eq!(operations.lock().unwrap().len(), 1);
+    assert!(replacement.client.logout_recovery_pending());
     assert_eq!(clears.load(Ordering::SeqCst), 0);
     assert!(marker.is_file());
     assert_eq!(
         replacement.client.state().await.unwrap(),
         RuntimeAuthState::LogoutPending
     );
-    assert!(replacement
-        .client
-        .recover_pending_android_logout()
-        .await
-        .unwrap());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    // A click queued behind a successful retry joins the same operation.
+    let (scheduled, clicked) = tokio::join!(
+        biased;
+        replacement.client.recover_pending_android_logout(),
+        replacement.client.logout(),
+    );
+    assert_eq!(scheduled, Ok(true));
+    clicked.unwrap();
     assert_eq!(
         replacement.client.state().await.unwrap(),
         RuntimeAuthState::LoggedOut
     );
     assert_eq!(clears.load(Ordering::SeqCst), 1);
+    assert!(!replacement.client.logout_recovery_pending());
+    assert_eq!(after_recovery.await, Ok(false));
+    // A subsequent independent click must still fence queued logins.
+    replacement.client.logout().await.unwrap();
+    assert_eq!(clears.load(Ordering::SeqCst), 2);
     let ids = operations.lock().unwrap();
     assert_eq!(ids.len(), 2);
     assert_eq!(ids[0], ids[1], "repeat the protected operation");
@@ -4983,10 +5208,21 @@ async fn android_logout_retries_a_slow_stop_after_confirmed_panel_logout() {
         Ok(())
     });
     runtime.tunnel.5.store(true, Ordering::SeqCst);
+    assert!(!runtime.client.logout_recovery_pending());
+    let (clicked, scheduled) = tokio::join!(
+        biased;
+        runtime.client.logout(),
+        async {
+            assert!(runtime.client.logout_recovery_pending());
+            runtime.client.recover_pending_android_logout().await
+        },
+    );
     assert!(matches!(
-        runtime.client.logout().await,
+        clicked,
         Err(CoreError::Api(CoreApiError::Retryable))
     ));
+    assert_eq!(scheduled, Err(PrivateError::Timeout));
+    assert!(runtime.client.logout_recovery_pending());
     assert_eq!(
         runtime.client.state().await.unwrap(),
         RuntimeAuthState::LoggedOut
@@ -4997,12 +5233,26 @@ async fn android_logout_retries_a_slow_stop_after_confirmed_panel_logout() {
     // The native stop already in flight must settle before a retry may pass
     // the local stop gate. Releasing this fake models that bounded response.
     runtime.tunnel.6.notify_one();
-    assert!(runtime
-        .client
-        .recover_pending_android_logout()
-        .await
-        .unwrap());
-    assert_eq!(clears.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        runtime.client.recover_pending_android_logout().await,
+        Err(PrivateError::Timeout)
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    // Login admission between replay and the click invalidates the shared
+    // success. The second Logout must fence that newly admitted Login.
+    let recovery = runtime.client.android_logout.as_ref().unwrap();
+    let (scheduled, login, clicked) = tokio::join!(
+        biased;
+        runtime.client.recover_pending_android_logout(),
+        runtime.client.prepare_android_login(recovery),
+        runtime.client.logout(),
+    );
+    assert_eq!(scheduled, Ok(true));
+    assert!(login.unwrap().is_none());
+    clicked.unwrap();
+    assert_eq!(clears.load(Ordering::SeqCst), 2);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(!marker.exists());
     server.abort();
@@ -5152,6 +5402,57 @@ async fn android_logout_recovers_after_two_epoch_steps_in_the_same_family() {
         .await
         .unwrap());
     assert_eq!(clears.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!marker.exists());
+    server.abort();
+}
+
+#[tokio::test]
+async fn android_logout_quick_clear_timeout_keeps_confirmation_and_retries_only_cleanup() {
+    let (api, calls, server) = logout_panel().await;
+    let original = Fixture::new(api.clone(), true);
+    let marker = original._root.path().join("logout-intent-v1.json");
+    let mut runtime = Fixture::from_records_with_commands(
+        tempfile::tempdir().unwrap(),
+        api,
+        original.auth_backend.clone(),
+        original.runtime_backend.clone(),
+        None,
+        None,
+        Some(Arc::new(LogoutReady::default())),
+    );
+    let clears = Arc::new(AtomicUsize::new(0));
+    let count = clears.clone();
+    tokio::time::pause();
+    let before = Instant::now();
+    Arc::get_mut(&mut runtime.client)
+        .unwrap()
+        .enable_android_logout_recovery(marker.clone(), move |deadline| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                assert_eq!(deadline, before + REQUEST_BUDGET);
+                return Err(PrivateError::Timeout);
+            }
+            Ok(())
+        });
+    let mut logout = Box::pin(runtime.client.logout());
+    poll_pending(logout.as_mut()).await;
+    tokio::time::advance(Duration::from_millis(250)).await;
+    tokio::time::resume();
+    assert!(logout.await.is_err());
+    assert!(marker.is_file());
+    assert_eq!(
+        runtime.client.recover_pending_android_logout().await,
+        Err(PrivateError::Timeout)
+    );
+    assert_eq!(clears.load(Ordering::SeqCst), 1);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    assert_eq!(
+        runtime.client.recover_pending_android_logout().await,
+        Ok(true)
+    );
+    assert_eq!(clears.load(Ordering::SeqCst), 2);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(!marker.exists());
     server.abort();

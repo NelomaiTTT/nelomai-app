@@ -37,6 +37,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock,
     },
+    time::Instant,
 };
 use tauri::Manager;
 
@@ -704,7 +705,7 @@ impl ShutdownConsent for DesktopShutdownPrompt {
         let (title, message) = match action {
             ShutdownAction::RuntimeSwitch => (
                 "Смена версии runtime",
-                "При смене runtime VPN и Kill Switch будут отключены, и трафик сможет идти напрямую. В выбранной версии защита может быть недоступна. Продолжить?",
+                "При смене версии VPN и Kill Switch отключатся. Трафик сможет идти напрямую, даже если на экране ещё видно «Интернет защищён». В выбранной версии защита может быть недоступна. Продолжить?",
             ),
             // An update can still be downloading when the user confirms.
             // The tunnel may start before the installation takes its stop gate.
@@ -758,7 +759,7 @@ pub(crate) struct CommonState {
     #[cfg(target_os = "macos")]
     records: nelomai_client_storage::MacosRecordFactory,
     stop: Arc<NativeStop>,
-    presentation: Mutex<TraySnapshot>,
+    presentation: Mutex<(TraySnapshot, Option<Instant>)>,
     actions: Mutex<VecDeque<RuntimeAction>>,
     finishing: AtomicBool,
     // Set after unexpected EOF cleanup is attempted. The native pump has gone,
@@ -824,8 +825,10 @@ impl CommonState {
             };
         if !stopped {
             if let Ok(mut presentation) = self.presentation.lock() {
-                presentation.disconnect = true;
-                presentation.traffic = "Остановка VPN требует повторной попытки".into();
+                let (snapshot, received_at) = &mut *presentation;
+                snapshot.disconnect = true;
+                snapshot.traffic = "Остановка VPN требует повторной попытки".into();
+                *received_at = None;
             }
         }
         if matches!(reason, CommonFinish::RuntimeFailure) && !stopped_for_replacement {
@@ -956,7 +959,13 @@ fn confirm_common_quit(app: tauri::AppHandle, state: Arc<CommonState>) {
 
 pub(crate) fn tray_snapshot(app: &tauri::AppHandle) -> Option<TraySnapshot> {
     let state = app.try_state::<Arc<CommonState>>()?;
-    let mut snapshot = state.presentation.lock().ok()?.clone();
+    let (snapshot, received_at) = state.presentation.lock().ok()?.clone();
+    let mut snapshot = desktop::tray_snapshot_for_display(
+        snapshot,
+        state.host.native_target().runtime_slot,
+        received_at,
+        Instant::now(),
+    );
     if matches!(
         killswitch_preference_enabled(state.stop.killswitch_preference.as_deref()),
         Ok(true)
@@ -1234,7 +1243,7 @@ pub fn run() {
                     #[cfg(target_os = "macos")]
                     records,
                     stop,
-                    presentation: Mutex::new(TraySnapshot::default()),
+                    presentation: Mutex::default(),
                     actions: Mutex::new(VecDeque::new()),
                     finishing: AtomicBool::new(false),
                     runtime_failure_cleanup: OnceLock::new(),
@@ -1491,7 +1500,8 @@ fn serve_native(app: tauri::AppHandle, state: Arc<CommonState>, mut stream: Nati
                             *state
                                 .presentation
                                 .lock()
-                                .map_err(|_| io::Error::other("tray unavailable"))? = presentation;
+                                .map_err(|_| io::Error::other("tray unavailable"))? =
+                                (presentation, Some(Instant::now()));
                             let mut actions: Vec<_> = state
                                 .actions
                                 .lock()

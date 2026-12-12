@@ -501,7 +501,7 @@ fn main() {
         eof = container.split("    // Intentional termination leaves the active transition", 1)[1]
         eof = eof.split("    if state.stop.exit_owner.finish_on_native_eof()", 1)[1]
         eof = eof.split("\n}\n", 1)[0]
-        driver = """use std::{cell::Cell, collections::VecDeque, io, sync::Mutex, sync::Arc};
+        driver = """use std::{cell::Cell, collections::VecDeque, io, sync::Mutex, sync::Arc, time::Instant};
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum CommonFinish { Quit, Restart, RuntimeFailure }
 #[derive(Clone, Default)]
@@ -566,7 +566,7 @@ impl Stop {
 struct Presentation { traffic: String }
 struct CommonState {
     stop: Stop, host: Host, finished: Cell<Option<CommonFinish>>,
-    presentation: Mutex<Presentation>, actions: Mutex<VecDeque<RuntimeAction>>,
+    presentation: Mutex<(Presentation, Option<Instant>)>, actions: Mutex<VecDeque<RuntimeAction>>,
 }
 impl CommonState {
     async fn finish(&self, _: App, reason: CommonFinish) { self.finished.set(Some(reason)); }
@@ -606,7 +606,10 @@ fn main() {
             state.actions.lock().unwrap().push_back(RuntimeAction::Show);
             let reply = poll(&app, &state, Presentation { traffic: "old child".into() }).unwrap();
             assert_eq!(actions(reply), [RuntimeAction::Show]);
-            assert_eq!(state.presentation.lock().unwrap().traffic, "old child");
+            let presentation = state.presentation.lock().unwrap();
+            assert_eq!(presentation.0.traffic, "old child");
+            assert!(presentation.1.is_some());
+            drop(presentation);
             assert!(state.actions.lock().unwrap().is_empty());
             assert_eq!(state.finished.get(), None);
         }
@@ -774,7 +777,7 @@ async fn stop_helper_for_exit(tunnel: &AtomicBool) -> io::Result<()> {
 struct Presentation { disconnect: bool, traffic: String }
 enum CommonFinish { Quit, RuntimeFailure }
 struct CommonState {
-    host: (), stop: Stop, presentation: Mutex<Presentation>,
+    host: (), stop: Stop, presentation: Mutex<(Presentation, Option<std::time::Instant>)>,
     finishing: AtomicBool, runtime_failure_cleanup: OnceLock<bool>,
 }
 fn present_runtime_failure(_: &tauri::AppHandle) { event("show_window"); }
@@ -811,7 +814,7 @@ fn main() {
                     stable_probe: StableProbe,
                 })),
             },
-            presentation: Mutex::new(Presentation::default()),
+            presentation: Mutex::new((Presentation::default(), Some(std::time::Instant::now()))),
             finishing: AtomicBool::new(false),
             runtime_failure_cleanup: OnceLock::new(),
         });
@@ -824,7 +827,10 @@ fn main() {
         }
         append_finish_events(&mut expected, &["reap", "stop_helper", "show_window"]);
         assert_eq!(*EVENTS.lock().unwrap(), expected);
-        assert_eq!(state.presentation.lock().unwrap().disconnect, !initially_stopped);
+        let presentation = state.presentation.lock().unwrap();
+        assert_eq!(presentation.0.disconnect, !initially_stopped);
+        assert_eq!(presentation.1.is_some(), initially_stopped);
+        drop(presentation);
         state.stop.tunnel.store(true, Ordering::Release);
         if protected {
             complete(state.clone().finish(tauri::AppHandle, CommonFinish::Quit));
@@ -897,8 +903,12 @@ fn main() {
     def test_desktop_and_android_login_admission_platform_wiring(self):
         commands = (ROOT / "src-tauri/src/commands.rs").read_text()
         login = commands.split("pub async fn app_login(", 1)[1].split("#[tauri::command]", 1)[0]
-        gate = re.search(r'#\[cfg\(([^]]+)\)\]\s*\{\s*let owner =.*?PrivateRuntimeAuthClient.*?RuntimeStartup.*?\.ensure_ready',
-                         login, re.DOTALL).group(1)
+        admission = re.search(
+            r'#\[cfg\(([^]]+)\)\]\s*\{\s*let owner =.*?PrivateRuntimeAuthClient.*?RuntimeStartup.*?\.ensure_ready\(Box::pin\(crate::runtime_startup::request_ready\(',
+            login, re.DOTALL,
+        )
+        self.assertIsNotNone(admission, "Login must request a fresh runtime admission even after a Logout timeout")
+        gate = admission.group(1)
         # Isolate the extracted platform predicate from the test host's builtin
         # target cfg values. Tauri supplies desktop for all three desktop targets.
         gate = re.sub(r'\btarget_os\s*=', 'test_target_os =', gate)

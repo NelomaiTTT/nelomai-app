@@ -1,9 +1,12 @@
 package ru.nelomai.client
 
 import android.net.ConnectivityManager
+import android.net.LinkAddress
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.RouteInfo
 import android.os.Looper
 import org.junit.Assert.*
 import org.junit.Test
@@ -16,6 +19,8 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowConnectivityManager
 import org.robolectric.shadows.ShadowNetwork
+import org.robolectric.util.ReflectionHelpers
+import org.robolectric.util.ReflectionHelpers.ClassParameter.from
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], manifest = Config.NONE, shadows = [BootstrapConnectivityShadow::class])
@@ -378,6 +383,79 @@ class BootstrapNetworkMonitorTest {
         assertTrue(unblockedRoute != 0L && unblockedRoute != secondRoute)
         assertEquals("revalidation must wake a preflight started while blocked", 2, wakes)
         assertEquals("revalidation must not count as a new default network", 1, changes)
+    }
+
+    @Test fun ownerPoolCannotReuseAnAddressOrNetworkThatWasRetired() {
+        val context = RuntimeEnvironment.getApplication()
+        val connectivity = shadowOf(context.getSystemService(ConnectivityManager::class.java)) as BootstrapConnectivityShadow
+        val wifi = ShadowNetwork.newInstance(69)
+        val caps = validatedCaps(NetworkCapabilities.TRANSPORT_WIFI)
+        connectivity.legacyDefaultNetwork = wifi
+        connectivity.setNetworkCapabilities(wifi, caps)
+        fun assign(address: String, gateway: String? = null) = LinkProperties().apply {
+            val link = ReflectionHelpers.callConstructor(LinkAddress::class.java, from(String::class.java, "$address/24"))
+            ReflectionHelpers.callInstanceMethod<Boolean>(this, "addLinkAddress", from(LinkAddress::class.java, link))
+            gateway?.let {
+                val route = ReflectionHelpers.callConstructor(RouteInfo::class.java,
+                    from(java.net.InetAddress::class.java, java.net.InetAddress.getByName(it)))
+                ReflectionHelpers.callInstanceMethod<Boolean>(this, "addRoute", from(RouteInfo::class.java, route))
+            }
+            connectivity.setLinkProperties(wifi, this)
+        }
+        assign("192.0.2.1")
+        val monitor = StartNetworkMonitor(context, trackRoute = true) {}
+        monitor.start()
+        val callback = checkNotNull(connectivity.defaultCallback)
+        fun publish() {
+            callback.onAvailable(wifi)
+            callback.onCapabilitiesChanged(wifi, caps)
+            callback.onBlockedStatusChanged(wifi, false)
+            shadowOf(Looper.getMainLooper()).idle()
+        }
+        publish()
+        val first = monitor.currentRouteIdentity()
+        assertTrue(first != 0L)
+        val next = assign("192.0.2.2")
+        assertEquals("a queued address update cannot keep the old pool", 0L, monitor.currentRouteIdentity())
+        callback.onLinkPropertiesChanged(wifi, next)
+        shadowOf(Looper.getMainLooper()).idle()
+        val changed = monitor.currentRouteIdentity()
+        assertTrue(changed != 0L && changed != first)
+        callback.onLinkPropertiesChanged(wifi, assign("192.0.2.3"))
+        callback.onLinkPropertiesChanged(wifi, assign("192.0.2.2"))
+        assertEquals("a worker cannot check out the old socket before the main queue runs", 0L,
+            monitor.currentRouteIdentity())
+        shadowOf(Looper.getMainLooper()).idle()
+        val restored = monitor.currentRouteIdentity()
+        assertTrue("a queued address round trip retires the old transport", restored != 0L && restored != changed)
+        callback.onLinkPropertiesChanged(wifi, assign("192.0.2.2", "192.0.2.1"))
+        shadowOf(Looper.getMainLooper()).idle()
+        val routed = monitor.currentRouteIdentity()
+        assertTrue(routed != 0L)
+        val rerouted = assign("192.0.2.2", "192.0.2.254")
+        assertEquals("a different gateway invalidates the socket before its callback", 0L, monitor.currentRouteIdentity())
+        callback.onLinkPropertiesChanged(wifi, rerouted)
+        shadowOf(Looper.getMainLooper()).idle()
+        val nextRoute = monitor.currentRouteIdentity()
+        assertTrue(nextRoute != 0L && nextRoute != routed)
+        callback.onLinkPropertiesChanged(wifi, assign("192.0.2.2", "192.0.2.254"))
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("an unchanged route keeps the pool", nextRoute, monitor.currentRouteIdentity())
+        callback.onLost(wifi)
+        assertEquals("loss invalidates a live Android snapshot immediately", 0L, monitor.currentRouteIdentity())
+        publish()
+        assertTrue(monitor.currentRouteIdentity() != 0L && monitor.currentRouteIdentity() != restored)
+        val beforeBlock = monitor.currentRouteIdentity()
+        callback.onBlockedStatusChanged(wifi, true)
+        callback.onBlockedStatusChanged(wifi, false)
+        assertEquals(0L, monitor.currentRouteIdentity())
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(monitor.currentRouteIdentity() != 0L && monitor.currentRouteIdentity() != beforeBlock)
+        callback.onLinkPropertiesChanged(wifi, assign("192.0.2.3"))
+        monitor.stop()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertNull(connectivity.defaultCallback)
+        assertEquals(0L, monitor.currentRouteIdentity())
     }
 
     @Test fun firstValidatedDefaultCanWakeAPreflightStartedWithoutRouteIdentity() {

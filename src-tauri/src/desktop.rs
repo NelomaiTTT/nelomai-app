@@ -3,6 +3,7 @@ use crate::{
     NativeApplication,
 };
 use nelomai_client_core::Phase;
+use nelomai_contracts::RuntimeSlot;
 use serde::Serialize;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicU64;
@@ -10,6 +11,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
+use std::time::Instant;
 #[cfg(windows)]
 use tauri::Runtime;
 use tauri::{
@@ -22,6 +24,7 @@ use tauri::{
 const SHOW_ID: &str = "tray-show";
 const TOGGLE_ID: &str = "tray-toggle";
 const DISCONNECT_TEXT: &str = "Отключить VPN";
+const CHECKING_TEXT: &str = "Уточняем состояние VPN";
 const DIAGNOSTICS_ID: &str = "tray-diagnostics";
 const QUIT_ID: &str = "tray-quit";
 #[cfg(target_os = "macos")]
@@ -175,6 +178,22 @@ fn tray_disconnect_action(
     ) || intent != nelomai_client_core::ConnectionIntentStatus::None
 }
 
+pub(crate) fn tray_snapshot_for_display(
+    mut snapshot: crate::runtime::TraySnapshot,
+    slot: RuntimeSlot,
+    received_at: Option<Instant>,
+    now: Instant,
+) -> crate::runtime::TraySnapshot {
+    // Status and Poll share a channel. Age the last Poll locally while it is busy.
+    if slot == RuntimeSlot::Latest
+        && snapshot.disconnect
+        && received_at.is_some_and(|at| now.duration_since(at) >= TRAY_REFRESH_INTERVAL * 2)
+    {
+        snapshot.traffic = CHECKING_TEXT.into();
+    }
+    snapshot
+}
+
 pub(crate) async fn runtime_presentation(app: &AppHandle) -> crate::runtime::TraySnapshot {
     // Report native visibility through the admitted V2 channel.
     let visible = app
@@ -194,47 +213,63 @@ pub(crate) async fn runtime_presentation(app: &AppHandle) -> crate::runtime::Tra
     let _ = updater.report_desktop_visibility(visible).await;
     let application = app.state::<Arc<NativeApplication>>().inner().clone();
     let metrics = app.state::<Arc<ConnectionMetricsTracker>>().inner().clone();
-    let state = application.state().await;
+    let started = Instant::now();
+    let (state, confirmed) = application.state_with_confirmation().await;
     let intent = app
         .state::<Arc<crate::connection_intent::DesktopConnectionIntent>>()
         .snapshot()
         .await;
-    let disconnect_action = tray_disconnect_action(state.phase, intent.status);
-    let presentation = if state.phase == Phase::Connected {
+    let lease_id = state.connection.as_ref().map(|c| c.lease_id.as_str());
+    tray_presentation(
+        state.phase,
+        confirmed,
+        intent.status,
+        lease_id,
+        &metrics,
+        started,
+    )
+    .await
+}
+
+async fn tray_presentation(
+    phase: Phase,
+    confirmed: bool,
+    intent: nelomai_client_core::ConnectionIntentStatus,
+    lease_id: Option<&str>,
+    metrics: &ConnectionMetricsTracker,
+    started: Instant,
+) -> crate::runtime::TraySnapshot {
+    let disconnect = tray_disconnect_action(phase, intent);
+    let counters = if phase == Phase::Connected && confirmed {
         metrics.mark_observed().await;
-        let traffic_text = match state.connection.as_ref() {
-            Some(connection) => metrics
-                .snapshot(&connection.lease_id)
-                .await
-                .map(|metrics| {
-                    format!(
-                        "Трафик сессии: ↓ {}  ↑ {}",
-                        format_bytes(metrics.received_bytes),
-                        format_bytes(metrics.sent_bytes)
-                    )
-                })
-                .unwrap_or_else(|| "Трафик сессии: подсчитывается...".to_string()),
-            None => "Трафик сессии: подсчитывается...".to_string(),
-        };
-        TrayPresentation {
-            toggle_text: DISCONNECT_TEXT,
-            traffic_text,
-        }
-    } else if disconnect_action {
-        TrayPresentation {
-            toggle_text: DISCONNECT_TEXT,
-            traffic_text: "Трафик сессии: подключение восстанавливается".to_string(),
+        match lease_id {
+            Some(lease_id) => metrics.snapshot(lease_id).await,
+            None => None,
         }
     } else {
-        TrayPresentation {
-            toggle_text: "Включить VPN",
-            traffic_text: "Трафик сессии: нет подключения".to_string(),
-        }
+        None
+    };
+    let traffic = if phase == Phase::Connected
+        && (!confirmed || started.elapsed() >= TRAY_REFRESH_INTERVAL)
+    {
+        CHECKING_TEXT.into()
+    } else if let Some(metrics) = counters {
+        format!(
+            "Трафик сессии: ↓ {}  ↑ {}",
+            format_bytes(metrics.received_bytes),
+            format_bytes(metrics.sent_bytes)
+        )
+    } else if phase == Phase::Connected {
+        "Трафик сессии: подсчитывается...".to_string()
+    } else if disconnect {
+        "Трафик сессии: подключение восстанавливается".to_string()
+    } else {
+        "Трафик сессии: нет подключения".to_string()
     };
 
     crate::runtime::TraySnapshot {
-        disconnect: presentation.toggle_text == DISCONNECT_TEXT,
-        traffic: presentation.traffic_text,
+        disconnect,
+        traffic,
     }
 }
 
@@ -612,6 +647,90 @@ pub(crate) fn show_shutdown_confirmation(
 #[cfg(test)]
 mod tests {
     use super::format_bytes;
+
+    #[tokio::test]
+    async fn unconfirmed_connection_keeps_stop_and_hides_traffic_until_confirmed() {
+        use nelomai_client_core::{ConnectionIntentStatus as Intent, Phase};
+        let metrics = super::ConnectionMetricsTracker::new();
+        metrics
+            .record(
+                "lease",
+                nelomai_client_tunnel::TunnelMetrics {
+                    received_bytes: 1536,
+                    sent_bytes: 42,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        let present = |confirmed, started| {
+            super::tray_presentation(
+                Phase::Connected,
+                confirmed,
+                Intent::None,
+                Some("lease"),
+                &metrics,
+                started,
+            )
+        };
+        let pending = present(false, super::Instant::now()).await;
+        assert!(pending.disconnect);
+        assert_eq!(pending.traffic, "Уточняем состояние VPN");
+        let late = present(
+            true,
+            super::Instant::now() - std::time::Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(late, pending);
+        let running = present(true, super::Instant::now()).await;
+        assert!(running.disconnect);
+        assert_eq!(running.traffic, "Трафик сессии: ↓ 1,5 КБ  ↑ 42 Б");
+    }
+
+    #[test]
+    fn late_latest_poll_hides_traffic_but_keeps_stop_until_fresh_poll() {
+        use super::{tray_snapshot_for_display, Instant, RuntimeSlot};
+        use std::time::Duration;
+        let snapshot = crate::runtime::TraySnapshot {
+            disconnect: true,
+            traffic: "Трафик сессии: ↓ 1,5 КБ  ↑ 42 Б".into(),
+        };
+        let received = Instant::now();
+        let deadline = received + Duration::from_secs(2);
+        let display = |slot, at, now| tray_snapshot_for_display(snapshot.clone(), slot, at, now);
+        assert_eq!(
+            display(
+                RuntimeSlot::Latest,
+                Some(received),
+                deadline - Duration::from_millis(1)
+            ),
+            snapshot
+        );
+        let stale = display(RuntimeSlot::Latest, Some(received), deadline);
+        assert!(stale.disconnect);
+        assert_eq!(stale.traffic, "Уточняем состояние VPN");
+        assert_eq!(
+            display(RuntimeSlot::Latest, Some(deadline), deadline),
+            snapshot
+        );
+        assert_eq!(
+            display(RuntimeSlot::Stable, Some(received), deadline),
+            snapshot
+        );
+        let warning = crate::runtime::TraySnapshot {
+            disconnect: true,
+            traffic: "Остановка VPN требует повторной попытки".into(),
+        };
+        assert_eq!(
+            tray_snapshot_for_display(warning.clone(), RuntimeSlot::Latest, None, deadline),
+            warning
+        );
+        let idle = crate::runtime::TraySnapshot::default();
+        assert_eq!(
+            tray_snapshot_for_display(idle.clone(), RuntimeSlot::Latest, Some(received), deadline),
+            idle
+        );
+    }
 
     #[test]
     fn recovery_keeps_tray_disconnect_action() {

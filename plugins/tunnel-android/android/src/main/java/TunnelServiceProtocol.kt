@@ -32,6 +32,7 @@ internal const val EXTRA_REDUNDANCY = "redundancy"
 internal const val EXTRA_POLICY_SESSION_ID = "policy_session_id"
 internal const val EXTRA_POLICY_OUTCOME = "policy_outcome"
 internal const val EXTRA_POLICY_DEADLINE = "policy_deadline"
+internal const val EXTRA_QUICK_CLEAR_DEADLINE = "quick_clear_deadline"
 internal const val EXTRA_POLICY_REPLY_OWNER = "policy_reply_owner"
 internal const val EXTRA_RESERVE_PREFERENCE = "reserve_preference"
 internal const val EXTRA_PROBE = "probe"
@@ -591,13 +592,29 @@ internal object TunnelServiceClient {
         context: Context,
         onSuccess: () -> Unit,
         onError: (String) -> Unit,
-    ) = requestBundle(
-        context,
-        ru.nelomai.runtime.v1.RuntimeServiceIntents.vpn(context)
-            .setAction(NelomaiVpnService.ACTION_CLEAR_QUICK_PLAN),
-        { onSuccess() },
-        onError,
-    )
+        deadlineElapsedMs: Long? = null,
+    ) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (deadlineElapsedMs != null && deadlineElapsedMs <= now) {
+            onError(SERVICE_REQUEST_TIMEOUT_ERROR)
+            return
+        }
+        val intent = ru.nelomai.runtime.v1.RuntimeServiceIntents.vpn(context)
+            .setAction(NelomaiVpnService.ACTION_CLEAR_QUICK_PLAN)
+        val timeout = if (deadlineElapsedMs != null) {
+            intent.putExtra(EXTRA_QUICK_CLEAR_DEADLINE, deadlineElapsedMs)
+            minOf(deadlineElapsedMs - now, SERVICE_REQUEST_TIMEOUT_MILLIS)
+        } else {
+            SERVICE_REQUEST_TIMEOUT_MILLIS
+        }
+        requestBundle(context, intent, {
+            if (deadlineElapsedMs != null && android.os.SystemClock.elapsedRealtime() >= deadlineElapsedMs) {
+                onError(SERVICE_REQUEST_TIMEOUT_ERROR)
+            } else {
+                onSuccess()
+            }
+        }, onError, timeoutMillis = timeout)
+    }
 
     fun updateQuickDns(
         context: Context,

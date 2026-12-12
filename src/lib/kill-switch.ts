@@ -1,3 +1,5 @@
+import { connectionPollMs } from "./connection-action";
+
 export interface KillSwitchStatus {
   vpnActive: boolean | null;
   supported: boolean;
@@ -22,7 +24,9 @@ interface ProtectionApi {
 export class KillSwitchControls {
   status: KillSwitchStatus | null = null;
   busy = false;
-  checking = false;
+  private readChecking = false;
+  // A mutation may already have stopped the VPN while its reply is pending.
+  get checking(): boolean { return this.busy || this.readChecking; }
   private revision = 0;
   private polling = false;
   private readRevision = 0;
@@ -33,18 +37,34 @@ export class KillSwitchControls {
     const readRevision = ++this.readRevision;
     this.polling = true;
     if (force) {
-      this.checking = true;
+      this.readChecking = true;
       this.changed();
     }
+    const started = performance.now();
+    const current = () => revision === this.revision && readRevision === this.readRevision;
+    let stale = false;
+    const expiry = setTimeout(() => {
+      if (!current()) return;
+      this.readChecking = true;
+      this.changed();
+    }, connectionPollMs);
     try {
       const status = await this.api.killSwitchStatus(checkSession);
-      if (revision === this.revision && readRevision === this.readRevision) this.status = status;
+      if (!current()) return;
+      // Keep Stop and the last known block visible, but a delayed sample
+      // cannot prove that enforcement or the block is still in effect.
+      stale = performance.now() - started >= connectionPollMs &&
+        (status?.state === "armed" || status?.state === "blocked" ||
+          (status?.state === "off" && status.vpnActive === true));
+      if (stale && this.status?.state === "blocked" && status?.state !== "blocked" && !status?.error) return;
+      this.status = status;
     } catch {
-      if (revision === this.revision && readRevision === this.readRevision) this.status = unknownProtection();
+      if (current()) this.status = unknownProtection();
     } finally {
+      clearTimeout(expiry);
       if (readRevision === this.readRevision) {
         this.polling = false;
-        this.checking = false;
+        this.readChecking = stale;
       }
       this.changed();
     }
@@ -53,7 +73,7 @@ export class KillSwitchControls {
     ++this.revision;
     ++this.readRevision;
     this.polling = false;
-    this.checking = false;
+    this.readChecking = false;
     this.busy = false;
     this.status = null;
     this.changed();

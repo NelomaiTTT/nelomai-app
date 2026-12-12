@@ -25,6 +25,10 @@ impl<R: Runtime> TunnelAndroid<R> {
         .into())
     }
 
+    pub async fn probe_async(&self) -> crate::Result<ProbeResponse> {
+        self.probe()
+    }
+
     pub fn probe(&self) -> crate::Result<ProbeResponse> {
         Ok(ProbeResponse {
             platform: std::env::consts::OS.to_string(),
@@ -121,6 +125,12 @@ impl<R: Runtime> TunnelAndroid<R> {
 
     pub fn connection_intent_status(&self) -> crate::Result<ConnectionIntentStatusResponse> {
         Ok(ConnectionIntentStatusResponse::default())
+    }
+
+    pub async fn connection_intent_status_async(
+        &self,
+    ) -> crate::Result<ConnectionIntentStatusResponse> {
+        self.connection_intent_status()
     }
 
     pub async fn release_redundant_standby(&self) -> crate::Result<ConnectionIntentStatusResponse> {

@@ -232,6 +232,7 @@ export interface PeerOptions {
 
 export interface AppState {
   phase: Phase;
+  connectionCheckPending?: boolean;
   localStopPendingCleanup?: boolean;
   desktopTunnelBackend?: "worker" | "legacy" | null;
   connection: Connection | null;

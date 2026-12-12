@@ -42,9 +42,12 @@ impl RuntimeStateStore for Store {
         Ok(())
     }
 }
-struct Auth(AccessSnapshot);
+struct Auth(AccessSnapshot, Arc<AtomicBool>);
 #[async_trait]
 impl RuntimeAuthProvider for Auth {
+    fn logout_recovery_pending(&self) -> bool {
+        self.1.load(Ordering::SeqCst)
+    }
     async fn state(&self) -> Result<RuntimeAuthState, CoreError> {
         Ok(RuntimeAuthState::Active)
     }
@@ -65,6 +68,12 @@ struct Tunnel {
     unavailable: AtomicBool,
     commands: AtomicUsize,
     stops: AtomicUsize,
+    hold_stop: AtomicBool,
+    logout: AtomicBool,
+    stall_status: AtomicBool,
+    status_release: Notify,
+    stop_entered: Notify,
+    stop_release: Notify,
 }
 #[async_trait]
 impl TunnelController for Tunnel {
@@ -73,6 +82,17 @@ impl TunnelController for Tunnel {
     }
     async fn stop(&self) -> Result<(), TunnelError> {
         self.stops.fetch_add(1, Ordering::SeqCst);
+        if self.hold_stop.load(Ordering::SeqCst) {
+            self.stop_entered.notify_one();
+            self.stop_release.notified().await;
+            self.running.store(false, Ordering::SeqCst);
+            return Ok(());
+        }
+        if self.logout.load(Ordering::SeqCst) {
+            self.stop_entered.notify_one();
+            self.stop_release.notified().await;
+            return Ok(());
+        }
         panic!("passive replay must not Stop")
     }
     async fn stop_if_unowned(&self) -> Result<(), TunnelError> {
@@ -82,6 +102,9 @@ impl TunnelController for Tunnel {
         Ok(())
     }
     async fn status(&self) -> Result<TunnelStatus, TunnelError> {
+        if self.stall_status.load(Ordering::SeqCst) {
+            self.status_release.notified().await;
+        }
         if self.unavailable.load(Ordering::SeqCst) {
             return Err(TunnelError::Backend("service_unavailable".into()));
         }
@@ -93,7 +116,14 @@ impl TunnelController for Tunnel {
             TunnelStatus::Stopped
         })
     }
-    // Deliberately retain desktop's default owns_redundant_session=false.
+    async fn owns_redundant_session(&self) -> Result<bool, TunnelError> {
+        if self.logout.load(Ordering::SeqCst) {
+            // A status request dispatched to a retiring Android VPN service
+            // can lose its callback. The worker must not wait on it.
+            return std::future::pending().await;
+        }
+        Ok(false)
+    }
     async fn desktop_redundancy_command(
         &self,
         _: nelomai_client_tunnel::redundancy::protocol::Command,
@@ -104,7 +134,12 @@ impl TunnelController for Tunnel {
 }
 #[derive(Default)]
 struct Api {
+    logout_pending: Arc<AtomicBool>,
     bootstrap_reply: Mutex<Option<Bootstrap>>,
+    reject_bootstrap_once: AtomicBool,
+    reject_unbind: AtomicBool,
+    stop_reply: Mutex<Option<(String, Connection)>>,
+    reject_stop_once: AtomicBool,
     redundant_stop_reply: Mutex<Option<ConnectionOperationResponse>>,
     requests: Mutex<Vec<OperationReconcileRequest>>,
     reconcile_reply: Mutex<Option<OperationReconcileResponse>>,
@@ -116,6 +151,13 @@ struct Api {
 #[async_trait]
 impl CoreApi for Api {
     async fn bootstrap(&self, _: &AccessSnapshot) -> Result<Bootstrap, CoreApiError> {
+        if self.reject_bootstrap_once.swap(false, Ordering::SeqCst) {
+            return Err(CoreApiError::Unauthorized);
+        }
+        if self.hold.load(Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
         Ok(self
             .bootstrap_reply
             .lock()
@@ -133,9 +175,25 @@ impl CoreApi for Api {
     async fn stop_connection(
         &self,
         _: &AccessSnapshot,
-        _: &ConnectionOperationRequest,
+        request: &ConnectionOperationRequest,
     ) -> Result<ConnectionOperationResponse, CoreApiError> {
-        panic!("no Stop")
+        let mut reply = self.stop_reply.lock().unwrap();
+        let (operation, connection) = reply.as_ref().expect("unexpected Stop");
+        assert_eq!(&request.operation_id, operation);
+        assert_eq!(request.lease_id, connection.lease_id);
+        if self.reject_stop_once.swap(false, Ordering::SeqCst) {
+            return Err(CoreApiError::Rejected {
+                code: "stop_pending".into(),
+                message: String::new(),
+                retry_after_seconds: None,
+            });
+        }
+        Ok(ConnectionOperationResponse {
+            api_version: ApiVersion::V1,
+            request_id: "stopped".into(),
+            connection: reply.take().unwrap().1,
+            stop_acceptance: None,
+        })
     }
     async fn stop_redundant_connection(
         &self,
@@ -216,7 +274,17 @@ impl ApplicationApi for Api {
         panic!("no bind")
     }
     async fn unbind_peer(&self, _: &AccessSnapshot) -> Result<PeerBindingResponse, CoreApiError> {
-        panic!("no unbind")
+        self.entered.notify_one();
+        self.release.notified().await;
+        if self.reject_unbind.load(Ordering::SeqCst) {
+            return Err(CoreApiError::Retryable);
+        }
+        Ok(PeerBindingResponse {
+            api_version: ApiVersion::V1,
+            request_id: "unbound".into(),
+            binding: None,
+            configuration: None,
+        })
     }
     async fn server_candidates(
         &self,
@@ -268,6 +336,16 @@ fn fixture() -> (Arc<App>, Arc<Store>, Arc<Api>, Arc<Tunnel>) {
 }
 
 fn fixture_with_startup_fence(cleanup_only: bool) -> (Arc<App>, Arc<Store>, Arc<Api>, Arc<Tunnel>) {
+    let tunnel = Arc::new(Tunnel::default());
+    let local = CoreLocalStop::new(tunnel.clone());
+    let (app, store, api) = fixture_with_local(cleanup_only, local);
+    (app, store, api, tunnel)
+}
+
+fn fixture_with_local(
+    cleanup_only: bool,
+    local: Arc<CoreLocalStop<Tunnel>>,
+) -> (Arc<App>, Arc<Store>, Arc<Api>) {
     let identity = RuntimeIdentity {
         container_version: "0.4.0".into(),
         runtime_version: "0.4.0".into(),
@@ -312,15 +390,543 @@ fn fixture_with_startup_fence(cleanup_only: bool) -> (Arc<App>, Arc<Store>, Arc<
         lose_stop_readback: AtomicBool::new(false),
     });
     let api = Arc::new(Api::default());
-    let tunnel = Arc::new(Tunnel::default());
     let app = Arc::new(App::new(
         api.clone(),
         store.clone(),
-        Arc::new(Auth(access)),
-        CoreLocalStop::new(tunnel.clone()),
+        Arc::new(Auth(access, api.logout_pending.clone())),
+        local,
         Arc::new(NoopLogger),
     ));
-    (app, store, api, tunnel)
+    (app, store, api)
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn desktop_stop_during_unbind_preserves_ownership_and_replays_the_same_journal() {
+    use futures_util::FutureExt;
+    use nelomai_client_core::Phase;
+    #[derive(PartialEq)]
+    enum Unbind {
+        Rejected,
+        Dropped,
+        Accepted,
+    }
+    for outcome in [Unbind::Rejected, Unbind::Dropped, Unbind::Accepted] {
+        let tunnel = Arc::new(Tunnel::default());
+        let local = CoreLocalStop::new(tunnel.clone());
+        let gates = local.runtime_writer_gates();
+        let (app, store, api) = fixture_with_local(false, local);
+        let mut bootstrap: Bootstrap = serde_json::from_str(include_str!(
+            "../../../contracts/fixtures/valid/bootstrap.json"
+        ))
+        .unwrap();
+        let mut stopped = bootstrap.connection.clone().unwrap();
+        stopped.status = LeaseStatus::Released;
+        let active = bootstrap.connection.as_mut().unwrap();
+        active.status = LeaseStatus::Connected;
+        active.stopped_at = None;
+        store.value.lock().unwrap().pending_start = None;
+        *api.bootstrap_reply.lock().unwrap() = Some(bootstrap);
+        app.bootstrap_without_refresh(1_700_000_000).await.unwrap();
+        tunnel.running.store(true, Ordering::SeqCst);
+        assert_eq!(
+            app.reconcile_external_tunnel_state().await.phase,
+            Phase::Connected
+        );
+        store.value.lock().unwrap().saved_connection = Some(cache());
+        tunnel.hold_stop.store(true, Ordering::SeqCst);
+        api.reject_unbind
+            .store(outcome == Unbind::Rejected, Ordering::SeqCst);
+
+        let queued = outcome != Unbind::Rejected;
+        let prior = if queued {
+            Some(gates.lifecycle().lock_owned().await)
+        } else {
+            None
+        };
+        let mut unbind = Box::pin(app.unbind_peer());
+        assert!(unbind.as_mut().now_or_never().is_none());
+        let mut stop = Box::pin(app.stop());
+        if queued {
+            assert!(stop.as_mut().now_or_never().is_none());
+            assert_eq!(tunnel.stops.load(Ordering::SeqCst), 0);
+            drop(prior);
+            assert!(unbind.as_mut().now_or_never().is_none());
+        }
+        assert!(api.entered.notified().now_or_never().is_some());
+        assert!(stop.as_mut().now_or_never().is_none());
+        assert!(
+            tunnel.stop_entered.notified().now_or_never().is_some(),
+            "Stop waited for Unbind"
+        );
+        let journal = store
+            .load()
+            .unwrap()
+            .unwrap()
+            .pending_compensation_stop
+            .unwrap();
+        assert_eq!(journal.lease_id, stopped.lease_id);
+        if outcome == Unbind::Accepted {
+            let before = app.start_cancellation_epoch();
+            api.release.notify_one();
+            assert!(unbind.as_mut().now_or_never().is_none());
+            assert!(app.check_start_cancellation(before).is_err());
+            assert_eq!(tunnel.stops.load(Ordering::SeqCst), 1);
+        }
+        let unbind = (outcome != Unbind::Dropped).then_some(unbind);
+        assert!(gates.lifecycle().try_lock().is_err());
+        tunnel.stop_release.notify_one();
+        assert_eq!(
+            stop.now_or_never().unwrap().unwrap().lease_id,
+            journal.lease_id
+        );
+        assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+        assert!(app.wait_for_pending_stop().now_or_never().is_some());
+        if let Some(unbind) = unbind {
+            assert!(gates.lifecycle().try_lock().is_err());
+            api.release.notify_one();
+            tunnel.stop_release.notify_one();
+            assert_eq!(unbind.await.is_err(), outcome == Unbind::Rejected);
+        }
+        assert!(gates.lifecycle().try_lock().is_ok());
+        let saved = store.load().unwrap().unwrap();
+        assert_eq!(saved.pending_compensation_stop.as_ref(), Some(&journal));
+        assert_eq!(
+            saved.saved_connection.is_some(),
+            outcome != Unbind::Accepted
+        );
+        *api.stop_reply.lock().unwrap() = Some((journal.operation_id.clone(), stopped));
+        if outcome == Unbind::Accepted {
+            api.reject_stop_once.store(true, Ordering::SeqCst);
+            assert!(app.retry_pending_stop().await.is_err());
+            assert_eq!(
+                store.load().unwrap().unwrap().pending_compensation_stop,
+                Some(journal)
+            );
+            assert_eq!(app.state().await.phase, Phase::NeedsPeerBinding);
+        }
+        assert!(app.retry_pending_stop().await.unwrap().is_some());
+        assert!(!app.has_pending_stop_cleanup().unwrap());
+        if outcome == Unbind::Accepted {
+            assert_eq!(app.state().await.phase, Phase::NeedsPeerBinding);
+            assert!(app.state().await.connection.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn passive_tick_during_logout_cannot_hold_admission_for_a_missing_service_reply() {
+    verify_passive_tick_during_logout(false, false).await;
+    verify_passive_tick_during_logout(true, false).await;
+    verify_passive_tick_during_logout(true, true).await;
+}
+
+async fn verify_passive_tick_during_logout(journaled: bool, already_reading: bool) {
+    use futures_util::FutureExt;
+    use nelomai_client_application::ApplicationError;
+    use nelomai_client_core::Phase;
+    let tunnel = Arc::new(Tunnel::default());
+    let local = CoreLocalStop::new(tunnel.clone());
+    let (app, store, api) = fixture_with_local(false, local.clone());
+    store.value.lock().unwrap().pending_start = None;
+    tunnel.logout.store(true, Ordering::SeqCst);
+    assert!(app.retry_pending_stop().await.unwrap().is_none());
+    let pending = journaled.then(pending_stop);
+    store.value.lock().unwrap().pending_compensation_stop = pending.clone();
+    let mut tick = Box::pin(app.retry_pending_stop());
+    if already_reading {
+        assert!(tick.as_mut().now_or_never().is_none());
+    }
+    let stop = tokio::spawn({
+        let local = local.clone();
+        async move { local.stop_local().await }
+    });
+    tunnel.stop_entered.notified().await;
+    let state = app.state().await;
+    assert_eq!(state.phase, Phase::Stopping);
+    assert!(state.connection.is_none());
+    let result = tick.as_mut().now_or_never();
+    api.logout_pending.store(true, Ordering::SeqCst);
+    tunnel.stop_release.notify_one();
+    stop.await.unwrap().unwrap();
+    let gates = local.runtime_writer_gates();
+    let admission = gates.quiesce().now_or_never();
+    assert!(admission.is_some(), "passive tick blocked Logout Prepare");
+    drop(admission);
+    if already_reading {
+        assert!(matches!(
+            result,
+            Some(Err(ApplicationError::Core(CoreError::StartCancelled)))
+        ));
+    } else {
+        assert!(result.unwrap().unwrap().is_none());
+    }
+    assert_eq!(app.state().await.phase, Phase::SignedOut);
+    assert_eq!(
+        store.value.lock().unwrap().pending_compensation_stop,
+        pending
+    );
+    let after_stop = app.retry_pending_stop().now_or_never();
+    assert!(
+        matches!(after_stop, Some(Ok(None))),
+        "fresh tick queried retired VPN service"
+    );
+    assert!(gates.quiesce().now_or_never().is_some());
+    assert_eq!(
+        store.value.lock().unwrap().pending_compensation_stop,
+        pending
+    );
+    api.logout_pending.store(false, Ordering::SeqCst);
+    if journaled {
+        // After the owner releases the intent the same job must run again.
+        assert!(app.retry_pending_stop().now_or_never().is_none());
+    }
+    assert_eq!(tunnel.stops.load(Ordering::SeqCst), 1);
+    assert!(api.requests.lock().unwrap().is_empty());
+}
+
+fn pending_stop() -> StoredPendingCompensationStop {
+    StoredPendingCompensationStop {
+        operation_id: "30000000-0000-4000-8000-000000000007".into(),
+        lease_id: pair().connection.lease_id,
+        recovery_contract_version: Some(2),
+        redundant_session_id: Some(pair().session.session_id),
+        accept_warm: false,
+        failure_code: None,
+        background_cleanup: true,
+        start_operation_id: Some(pair().start_operation_id),
+        inferred_release: false,
+    }
+}
+
+fn accepted_stop(pending: StoredPendingCompensationStop) -> ConnectionOperationResponse {
+    ConnectionOperationResponse {
+        api_version: ApiVersion::V1,
+        request_id: "accepted-stop".into(),
+        connection: pair().connection,
+        stop_acceptance: Some(StopAcceptance {
+            operation_id: pending.operation_id,
+            lease_id: pending.lease_id,
+            session_id: pending.redundant_session_id.unwrap(),
+            accepted: true,
+            cleanup_pending: true,
+        }),
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn restarted_unbound_cleanup_never_projects_a_recovering_tunnel() {
+    use futures_util::FutureExt;
+    use nelomai_client_core::Phase;
+    let (old, persisted, old_api, tunnel) = fixture();
+    let pending = pending_stop();
+    persisted.value.lock().unwrap().pending_start = None;
+    persisted.value.lock().unwrap().pending_compensation_stop = Some(pending.clone());
+    tunnel.hold_stop.store(true, Ordering::SeqCst);
+    tunnel.stop_release.notify_one();
+    old_api.release.notify_one();
+    old.unbind_peer().await.unwrap();
+    drop(old);
+
+    let (app, store, api, _) = fixture();
+    *store.value.lock().unwrap() = persisted.load().unwrap().unwrap();
+    let mut bootstrap: Bootstrap = serde_json::from_str(include_str!(
+        "../../../contracts/fixtures/valid/bootstrap.json"
+    ))
+    .unwrap();
+    bootstrap.binding = None;
+    bootstrap.connection = None;
+    *api.bootstrap_reply.lock().unwrap() = Some(bootstrap);
+    app.bootstrap_without_refresh(1_700_000_000).await.unwrap();
+    assert_eq!(app.state().await.phase, Phase::NeedsPeerBinding);
+    api.hold.store(true, Ordering::SeqCst);
+    *api.redundant_stop_reply.lock().unwrap() = Some(accepted_stop(pending.clone()));
+    let mut cleanup = Box::pin(app.retry_pending_stop());
+    assert!(cleanup.as_mut().now_or_never().is_none());
+    assert!(api.entered.notified().now_or_never().is_some());
+    assert_eq!(app.state().await.phase, Phase::NeedsPeerBinding);
+    drop(cleanup);
+    assert_eq!(
+        store.load().unwrap().unwrap().pending_compensation_stop,
+        Some(pending)
+    );
+    api.hold.store(false, Ordering::SeqCst);
+    assert!(app.retry_pending_stop().await.unwrap().is_some());
+    assert!(!app.has_pending_stop_cleanup().unwrap());
+    let state = app.state().await;
+    assert_eq!(state.phase, Phase::NeedsPeerBinding);
+    assert!(state.connection.is_none());
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn desktop_unbind_keeps_peer_selection_after_a_recovered_pair_stop_receipt() {
+    let (app, store, api, tunnel) = fixture();
+    let pending = pending_stop();
+    store.value.lock().unwrap().pending_start = None;
+    store.value.lock().unwrap().pending_compensation_stop = Some(pending.clone());
+    tunnel.hold_stop.store(true, Ordering::SeqCst);
+    tunnel.stop_release.notify_one();
+    api.release.notify_one();
+    app.unbind_peer().await.unwrap();
+    *api.redundant_stop_reply.lock().unwrap() = Some(accepted_stop(pending));
+    assert!(app.retry_pending_stop().await.unwrap().is_some());
+    assert!(!app.has_pending_stop_cleanup().unwrap());
+    assert!(app.retry_pending_stop().await.unwrap().is_none());
+    let state = app.state().await;
+    assert_eq!(state.phase, nelomai_client_core::Phase::NeedsPeerBinding);
+    assert!(state.connection.is_none());
+}
+
+#[tokio::test]
+async fn logout_interrupts_passive_status_and_panel_waits_after_ownership_checks() {
+    use futures_util::FutureExt;
+    for wait_on_panel in [false, true] {
+        let tunnel = Arc::new(Tunnel::default());
+        let local = CoreLocalStop::new(tunnel.clone());
+        let (app, store, api) = fixture_with_local(false, local.clone());
+        let pending = pending_stop();
+        store.value.lock().unwrap().pending_start = None;
+        store.value.lock().unwrap().pending_compensation_stop = Some(pending.clone());
+        tunnel.stall_status.store(!wait_on_panel, Ordering::SeqCst);
+        api.hold.store(true, Ordering::SeqCst);
+        let mut tick = Box::pin(app.retry_pending_stop());
+        assert!(tick.as_mut().now_or_never().is_none());
+        assert_eq!(
+            api.entered.notified().now_or_never().is_some(),
+            wait_on_panel
+        );
+        tunnel.logout.store(true, Ordering::SeqCst);
+        tunnel.stop_release.notify_one();
+        local.stop_local().await.unwrap();
+        assert!(tick.as_mut().now_or_never().is_some());
+        let gates = local.runtime_writer_gates();
+        assert!(gates.quiesce().now_or_never().is_some());
+        assert_eq!(
+            store.value.lock().unwrap().pending_compensation_stop,
+            Some(pending.clone())
+        );
+        tunnel.logout.store(false, Ordering::SeqCst);
+        tunnel.stall_status.store(false, Ordering::SeqCst);
+        api.hold.store(false, Ordering::SeqCst);
+        *api.redundant_stop_reply.lock().unwrap() = Some(accepted_stop(pending));
+        assert!(app.retry_pending_stop().await.unwrap().is_some());
+        assert!(store
+            .value
+            .lock()
+            .unwrap()
+            .pending_compensation_stop
+            .is_none());
+        assert_eq!(tunnel.stops.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn passive_tick_queued_for_lifecycle_does_not_cross_logout() {
+    use futures_util::FutureExt;
+    let tunnel = Arc::new(Tunnel::default());
+    let local = CoreLocalStop::new(tunnel.clone());
+    let (app, store, _) = fixture_with_local(false, local.clone());
+    store.value.lock().unwrap().pending_start = None;
+    store.value.lock().unwrap().pending_compensation_stop = Some(pending_stop());
+    let guard = local.runtime_writer_gates().lifecycle().lock_owned().await;
+    let mut tick = Box::pin(app.retry_pending_stop());
+    assert!(tick.as_mut().now_or_never().is_none());
+    tunnel.logout.store(true, Ordering::SeqCst);
+    tunnel.stop_release.notify_one();
+    local.stop_local().await.unwrap();
+    drop(guard);
+    assert!(matches!(tick.as_mut().now_or_never(), Some(Ok(None))));
+    assert_eq!(
+        store.value.lock().unwrap().pending_compensation_stop,
+        Some(pending_stop())
+    );
+}
+
+#[tokio::test]
+async fn passive_replay_queued_before_logout_cannot_query_the_retired_service() {
+    use futures_util::FutureExt;
+    let tunnel = Arc::new(Tunnel::default());
+    let local = CoreLocalStop::new(tunnel.clone());
+    let (_, store, api) = fixture_with_local(false, local.clone());
+    let identity = store.load().unwrap().unwrap().auth_scope.unwrap().identity;
+    let access = AccessSnapshot::new("synthetic".into(), identity, 1, "family".into()).unwrap();
+    let core = nelomai_client_core::ClientCore::new(
+        api,
+        store.clone(),
+        Arc::new(Auth(access, Arc::default())),
+        local.clone(),
+        Arc::new(NoopLogger),
+    );
+    store.value.lock().unwrap().pending_start = None;
+    store.value.lock().unwrap().pending_compensation_stop = Some(pending_stop());
+    let guard = local.runtime_writer_gates().quiesce().await;
+    let mut tick = Box::pin(core.retry_pending_stop_cleanup());
+    assert!(tick.as_mut().now_or_never().is_none());
+    tunnel.logout.store(true, Ordering::SeqCst);
+    tunnel.stop_release.notify_one();
+    local.stop_local().await.unwrap();
+    drop(guard);
+    assert!(matches!(
+        tick.as_mut().now_or_never(),
+        Some(Err(CoreError::StartCancelled))
+    ));
+    assert_eq!(
+        store.value.lock().unwrap().pending_compensation_stop,
+        Some(pending_stop())
+    );
+}
+
+#[tokio::test]
+async fn logout_releases_quick_tile_enrichment_during_get_refresh_and_status() {
+    use futures_util::FutureExt;
+    for (retry, status) in [(false, false), (true, false), (false, true)] {
+        let tunnel = Arc::new(Tunnel::default());
+        let local = CoreLocalStop::new(tunnel.clone());
+        let (app, store, api) = fixture_with_local(false, local.clone());
+        store.value.lock().unwrap().pending_start = None;
+        *api.bootstrap_reply.lock().unwrap() = Some(
+            serde_json::from_str(include_str!(
+                "../../../contracts/fixtures/valid/bootstrap.json"
+            ))
+            .unwrap(),
+        );
+        api.hold.store(!status, Ordering::SeqCst);
+        api.reject_bootstrap_once.store(retry, Ordering::SeqCst);
+        tunnel.stall_status.store(status, Ordering::SeqCst);
+        let mut read = Box::pin(app.bootstrap_for_foreground(1_700_000_000));
+        assert!(read.as_mut().now_or_never().is_none());
+        assert_eq!(api.entered.notified().now_or_never().is_some(), !status);
+        let gates = local.runtime_writer_gates();
+        assert!(gates.quiesce().now_or_never().is_none());
+        let mut queued = Box::pin(app.bootstrap_for_foreground(1_700_000_001));
+        assert!(queued.as_mut().now_or_never().is_none());
+        tunnel.logout.store(true, Ordering::SeqCst);
+        tunnel.stop_release.notify_one();
+        local.stop_local().await.unwrap();
+        for task in [read, queued] {
+            assert!(
+                matches!(
+                    task.now_or_never(),
+                    Some(Err(nelomai_client_application::ApplicationError::Core(
+                        CoreError::StartCancelled
+                    )))
+                ),
+                "held admission, retry={retry} status={status}"
+            );
+        }
+        assert!(gates.quiesce().now_or_never().is_some());
+        assert_eq!(
+            app.state().await.phase,
+            nelomai_client_core::Phase::SignedOut
+        );
+    }
+}
+
+#[tokio::test]
+async fn foreground_cleanup_read_does_not_hold_logout_or_confirm_a_replaced_stop() {
+    use futures_util::FutureExt;
+    use nelomai_client_core::Phase;
+    let tunnel = Arc::new(Tunnel::default());
+    let local = CoreLocalStop::new(tunnel.clone());
+    let (app, store, api) = fixture_with_local(false, local.clone());
+    let mut pending = pending_stop();
+    store.value.lock().unwrap().pending_start = None;
+    store.value.lock().unwrap().pending_compensation_stop = Some(pending.clone());
+    tunnel.logout.store(true, Ordering::SeqCst);
+    tunnel.stop_release.notify_one();
+    local.stop_local_for_transition().await.unwrap();
+    assert!(app.local_stop_pending_cleanup().await);
+    tunnel.stall_status.store(true, Ordering::SeqCst);
+    let mut read = Box::pin(app.local_stop_pending_cleanup());
+    assert!(read.as_mut().now_or_never().is_none());
+    tunnel.stop_release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(1), local.stop_local())
+        .await
+        .expect("foreground read held the state lock during Logout")
+        .unwrap();
+    assert_eq!(read.as_mut().now_or_never(), Some(false));
+    assert_eq!(app.state().await.phase, Phase::SignedOut);
+    assert_eq!(
+        store.value.lock().unwrap().pending_compensation_stop,
+        Some(pending.clone())
+    );
+    tunnel.stop_release.notify_one();
+    local.stop_local_for_transition().await.unwrap();
+    let mut next = Box::pin(app.local_stop_pending_cleanup());
+    assert!(next.as_mut().now_or_never().is_none());
+    pending.operation_id = "30000000-0000-4000-8000-000000000099".into();
+    store.value.lock().unwrap().pending_compensation_stop = Some(pending);
+    tunnel.status_release.notify_one();
+    assert!(!next.await);
+    tunnel.stall_status.store(false, Ordering::SeqCst);
+    assert!(app.local_stop_pending_cleanup().await);
+    assert!(api.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn logout_releases_a_connected_poll_even_without_a_cleanup_record() {
+    use futures_util::FutureExt;
+    use nelomai_client_core::Phase;
+    let tunnel = Arc::new(Tunnel::default());
+    let local = CoreLocalStop::new(tunnel.clone());
+    let (app, store, api) = fixture_with_local(false, local.clone());
+    store.value.lock().unwrap().pending_start = None;
+    tunnel.logout.store(true, Ordering::SeqCst);
+    tunnel.stop_release.notify_one();
+    local.stop_local_for_transition().await.unwrap();
+    tunnel.running.store(true, Ordering::SeqCst);
+    assert_eq!(
+        app.reconcile_external_tunnel_state().await.phase,
+        Phase::Connected
+    );
+    tunnel.stall_status.store(true, Ordering::SeqCst);
+    let mut tick = Box::pin(app.retry_pending_stop());
+    assert!(tick.as_mut().now_or_never().is_none());
+    tunnel.stop_release.notify_one();
+    local.stop_local().await.unwrap();
+    assert!(matches!(tick.as_mut().now_or_never(), Some(Ok(None))));
+    assert!(local
+        .runtime_writer_gates()
+        .quiesce()
+        .now_or_never()
+        .is_some());
+    assert_eq!(app.state().await.phase, Phase::SignedOut);
+    assert!(api.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn logout_interrupts_both_reads_of_a_cancelled_start_without_losing_its_identity() {
+    use futures_util::FutureExt;
+    use nelomai_client_application::ApplicationError;
+    for stall_status in [false, true] {
+        let tunnel = Arc::new(Tunnel::default());
+        let local = CoreLocalStop::new(tunnel.clone());
+        let (app, store, api) = fixture_with_local(false, local.clone());
+        let pending = store.load().unwrap().unwrap().pending_start.unwrap();
+        tunnel.logout.store(true, Ordering::SeqCst);
+        tunnel.stall_status.store(stall_status, Ordering::SeqCst);
+        let mut tick = Box::pin(app.retry_pending_stop());
+        assert!(tick.as_mut().now_or_never().is_none());
+        tunnel.stop_release.notify_one();
+        local.stop_local().await.unwrap();
+        assert!(matches!(
+            tick.as_mut().now_or_never(),
+            Some(Err(ApplicationError::Core(CoreError::StartCancelled)))
+        ));
+        assert!(local
+            .runtime_writer_gates()
+            .quiesce()
+            .now_or_never()
+            .is_some());
+        assert_eq!(store.load().unwrap().unwrap().pending_start, Some(pending));
+        assert!(api.requests.lock().unwrap().is_empty());
+        tunnel.logout.store(false, Ordering::SeqCst);
+        tunnel.stall_status.store(false, Ordering::SeqCst);
+        assert!(app.retry_pending_stop().await.unwrap().is_none());
+        assert!(store.load().unwrap().unwrap().pending_start.is_none());
+    }
 }
 
 #[cfg(not(target_os = "android"))]
@@ -365,6 +971,83 @@ async fn shutdown_preserves_cleanup_only_records_with_pending_work() {
 }
 
 #[cfg(not(target_os = "android"))]
+async fn project_successor_with_pending_receipt(app: &App, store: &Store, api: &Api) -> Connection {
+    let mut bootstrap: Bootstrap = serde_json::from_str(include_str!(
+        "../../../contracts/fixtures/valid/bootstrap.json"
+    ))
+    .unwrap();
+    let successor = bootstrap.connection.as_mut().unwrap();
+    successor.status = LeaseStatus::Issued;
+    successor.stopped_at = None;
+    let successor = successor.clone();
+    let pending = {
+        let mut runtime = store.value.lock().unwrap();
+        let start = runtime.pending_start.as_mut().unwrap();
+        start.issued_lease_id = Some(successor.lease_id.clone());
+        start.native_start_attempted = Some(true);
+        let pending = StoredPendingCompensationStop {
+            operation_id: "30000000-0000-4000-8000-000000000007".into(),
+            lease_id: successor.lease_id.clone(),
+            recovery_contract_version: Some(2),
+            redundant_session_id: Some(pair().session.session_id),
+            accept_warm: false,
+            failure_code: None,
+            background_cleanup: true,
+            start_operation_id: Some(start.operation_id.clone()),
+            inferred_release: false,
+        };
+        runtime.pending_compensation_stop = Some(pending.clone());
+        pending
+    };
+    *api.bootstrap_reply.lock().unwrap() = Some(bootstrap);
+    *api.redundant_stop_reply.lock().unwrap() = Some(ConnectionOperationResponse {
+        api_version: ApiVersion::V1,
+        request_id: "accepted-old-stop".into(),
+        connection: successor.clone(),
+        stop_acceptance: Some(StopAcceptance {
+            operation_id: pending.operation_id,
+            lease_id: pending.lease_id,
+            session_id: pending.redundant_session_id.unwrap(),
+            accepted: true,
+            cleanup_pending: true,
+        }),
+    });
+    app.bootstrap_without_refresh(1_700_000_000).await.unwrap();
+    assert_eq!(app.state().await.connection, Some(successor.clone()));
+    successor
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn logout_fences_a_simultaneous_previous_session_receipt() {
+    use futures_util::FutureExt;
+    let tunnel = Arc::new(Tunnel::default());
+    let local = CoreLocalStop::new(tunnel.clone());
+    let (app, store, api) = fixture_with_local(false, local.clone());
+    project_successor_with_pending_receipt(&app, &store, &api).await;
+    let before = store.load().unwrap();
+    api.hold.store(true, Ordering::SeqCst);
+    let mut tick = Box::pin(app.retry_pending_stop());
+    assert!(tick.as_mut().now_or_never().is_none());
+    assert!(api.entered.notified().now_or_never().is_some());
+    tunnel.logout.store(true, Ordering::SeqCst);
+    tunnel.stop_release.notify_one();
+    local.stop_local().await.unwrap();
+    api.release.notify_one();
+    assert!(matches!(
+        tick.now_or_never(),
+        Some(Err(nelomai_client_application::ApplicationError::Core(
+            CoreError::StartCancelled
+        )))
+    ));
+    assert_eq!(store.load().unwrap(), before);
+    assert_eq!(
+        app.state().await.phase,
+        nelomai_client_core::Phase::SignedOut
+    );
+}
+
+#[cfg(not(target_os = "android"))]
 #[tokio::test]
 async fn shutdown_does_not_stop_a_successor_after_the_previous_stop_commits() {
     use futures_util::FutureExt;
@@ -372,48 +1055,7 @@ async fn shutdown_does_not_stop_a_successor_after_the_previous_stop_commits() {
 
     for queued in [false, true] {
         let (app, store, api, tunnel) = fixture();
-        let mut bootstrap: Bootstrap = serde_json::from_str(include_str!(
-            "../../../contracts/fixtures/valid/bootstrap.json"
-        ))
-        .unwrap();
-        let successor = bootstrap.connection.as_mut().unwrap();
-        successor.status = LeaseStatus::Issued;
-        successor.stopped_at = None;
-        let successor = successor.clone();
-        let pending = {
-            let mut runtime = store.value.lock().unwrap();
-            let start = runtime.pending_start.as_mut().unwrap();
-            start.issued_lease_id = Some(successor.lease_id.clone());
-            start.native_start_attempted = Some(true);
-            let pending = StoredPendingCompensationStop {
-                operation_id: "30000000-0000-4000-8000-000000000007".into(),
-                lease_id: successor.lease_id.clone(),
-                recovery_contract_version: Some(2),
-                redundant_session_id: Some(pair().session.session_id),
-                accept_warm: false,
-                failure_code: None,
-                background_cleanup: true,
-                start_operation_id: Some(start.operation_id.clone()),
-                inferred_release: false,
-            };
-            runtime.pending_compensation_stop = Some(pending.clone());
-            pending
-        };
-        *api.bootstrap_reply.lock().unwrap() = Some(bootstrap);
-        *api.redundant_stop_reply.lock().unwrap() = Some(ConnectionOperationResponse {
-            api_version: ApiVersion::V1,
-            request_id: "accepted-old-stop".into(),
-            connection: successor.clone(),
-            stop_acceptance: Some(StopAcceptance {
-                operation_id: pending.operation_id,
-                lease_id: pending.lease_id,
-                session_id: pending.redundant_session_id.unwrap(),
-                accepted: true,
-                cleanup_pending: true,
-            }),
-        });
-        app.bootstrap_without_refresh(1_700_000_000).await.unwrap();
-        assert_eq!(app.state().await.connection, Some(successor.clone()));
+        let successor = project_successor_with_pending_receipt(&app, &store, &api).await;
         store.lose_stop_ack.store(true, Ordering::SeqCst);
         api.hold.store(queued, Ordering::SeqCst);
         let worker = {

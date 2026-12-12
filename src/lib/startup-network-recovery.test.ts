@@ -12,7 +12,7 @@ import { viewForAppState } from "./app-model";
 // as controller errors; the test does not implement its own restore loop.
 const script = page.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1];
 const ast = ts.createSourceFile("page.ts", script, ts.ScriptTarget.Latest, true);
-const names = ["applyConnectionActionSnapshot", "readActionState", "retireConnectionObservation", "observeCurrentConnection", "restore", "applyBootstrap", "retryPendingStartup", "wakeStartup", "isAndroidRuntime", "logout",
+const names = ["applyConnectionActionSnapshot", "readConnectionSnapshot", "readActionState", "retireConnectionObservation", "observeCurrentConnection", "restore", "applyBootstrap", "retryPendingStartup", "wakeStartup", "isAndroidRuntime", "logout",
   "finishLogout", "observeUpdateStatus", "applyRuntimeChannelClosure", "updateViewFromRuntimeState",
   "refreshProtection", "resetProtection"];
 const functions = ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""))
@@ -46,8 +46,8 @@ const readyState = {phase: "ready", connection: null, warning: null, metrics: nu
 function fixture(call: () => Promise<unknown>) {
   const listeners = new Map<string, () => void>();
   const context: Record<string, any> = {
-    pageBusy: false, shouldObserveConnection, initialRuntimeStateSync, loggingOut: false, snapshotStale: false,
-    supportAvailable: false, connectionObservationRevision: 0, lifecycleRevision: 0, runtimeStateSync: initialRuntimeStateSync(),
+    pageBusy: false, savingPeer: false, peerActionError: null, shouldObserveConnection, initialRuntimeStateSync, loggingOut: false, snapshotStale: false,
+    supportAvailable: false, connectionPollMs: 1_000, connectionObservationRevision: 0, lifecycleRevision: 0, runtimeStateSync: initialRuntimeStateSync(),
     get busy() { return this.pageBusy || this.connectionActionState.startBusy || this.connectionActionState.cancelBusy; },
     protectionActionEpoch: 0, protectionActionError: null, protectionStopPending: false, mayHaveLocalProtection: false,
     protection: new KillSwitchControls({
@@ -89,6 +89,7 @@ describe("Android bootstrap recovery through lifecycle events", () => {
     let available = false;
     let attempts = 0;
     const f = fixture(async () => { attempts++; if (!available) throw {code: "temporarily_unavailable"}; return response; });
+    f.context.peerActionError = "Previous peer refusal";
     await f.page.restore();
     await vi.advanceTimersByTimeAsync(2000);
     expect(attempts).toBe(2);
@@ -96,6 +97,7 @@ describe("Android bootstrap recovery through lifecycle events", () => {
     await vi.advanceTimersByTimeAsync(2000);
     expect(attempts).toBe(3);
     expect(f.context.view).toBe("connection");
+    expect(f.context.peerActionError).toBeNull();
     expect(vi.getTimerCount()).toBe(0);
   });
 

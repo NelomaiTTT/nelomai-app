@@ -21,10 +21,14 @@ use nelomai_contracts::{
     SplitTunnelAddressRuleUpdate, SplitTunnelPolicy, SplitTunnelSelectedPackage,
     SplitTunnelSettingsUpdate, TicConnectionMode, UpdateState,
 };
+#[cfg(not(target_os = "android"))]
+use std::sync::Weak;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+#[cfg(not(target_os = "android"))]
+use tokio::sync::{watch, OwnedMutexGuard};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 const PROBE_REFRESH_SECONDS: i64 = 300;
@@ -559,6 +563,10 @@ pub struct ClientApplication<A, S, T, L> {
     logger: Arc<L>,
     start_preflight: Arc<dyn RuntimeStartPreflight>,
     lifecycle_gate: Arc<AsyncMutex<()>>,
+    #[cfg(not(target_os = "android"))]
+    unbind_lifecycle: watch::Sender<Weak<OwnedMutexGuard<()>>>,
+    #[cfg(not(target_os = "android"))]
+    unbind_stop_gate: AsyncMutex<()>,
     probe_gate: AsyncMutex<()>,
     pending_stop_wake: Notify,
     probe_cache: StdMutex<ProbeCache>,
@@ -639,6 +647,10 @@ where
             logger,
             start_preflight,
             lifecycle_gate,
+            #[cfg(not(target_os = "android"))]
+            unbind_lifecycle: watch::Sender::new(Weak::new()),
+            #[cfg(not(target_os = "android"))]
+            unbind_stop_gate: AsyncMutex::new(()),
             probe_gate: AsyncMutex::new(()),
             pending_stop_wake: Notify::new(),
             probe_cache: StdMutex::new(ProbeCache::default()),
@@ -1073,7 +1085,16 @@ where
     }
 
     pub async fn unbind_peer(&self) -> Result<PeerBindingResponse, ApplicationError> {
+        #[cfg(target_os = "android")]
         let _lifecycle_guard = self.lifecycle_gate.lock().await;
+        // Only desktop Stop can join this writer. Its strong reference keeps
+        // other writers out even if Unbind is dropped during native close.
+        #[cfg(not(target_os = "android"))]
+        let _lifecycle_guard = {
+            let guard = Arc::new(self.lifecycle_gate.clone().lock_owned().await);
+            self.unbind_lifecycle.send_replace(Arc::downgrade(&guard));
+            guard
+        };
         let _probe_guard = self.probe_gate.lock().await;
         let access_token = self.access_token().await?;
         let response = match self.api.unbind_peer(&access_token).await {
@@ -1087,7 +1108,12 @@ where
         // Invalidate the old peer before releasing lifecycle ownership, even
         // if the local half has to be retried after the panel accepts unbind.
         #[cfg(not(target_os = "android"))]
-        self.core.signal_start_cancellation();
+        {
+            self.unbind_lifecycle.send_replace(Weak::new());
+            self.core.signal_start_cancellation();
+            // Drain the Stop already admitted before completing Unbind.
+            drop(self.unbind_stop_gate.lock().await);
+        }
         self.core.complete_unbind().await?;
         self.clear_probe_cache()?;
         Ok(response)
@@ -1567,7 +1593,11 @@ where
         &self,
         now_unix: i64,
     ) -> Result<Bootstrap, ApplicationError> {
-        let _lifecycle_guard = self.lifecycle_gate.lock().await;
+        let epoch = self.core.start_cancellation_epoch();
+        let _lifecycle_guard = self
+            .core
+            .await_with_start_cancellation(Some(epoch), self.lifecycle_gate.lock())
+            .await?;
         self.observe_bootstrap_binding(
             Box::pin(self.core.bootstrap_for_foreground(now_unix)).await?,
         )
@@ -2379,9 +2409,26 @@ where
 
     pub async fn stop(&self) -> Result<Connection, ApplicationError> {
         self.core.signal_start_cancellation();
-        let _lifecycle_guard = self.lifecycle_gate.lock().await;
         #[cfg(not(target_os = "android"))]
         {
+            use futures_util::future::Either;
+            // Subscribe before checking the writer: Unbind may itself be
+            // queued ahead of Stop when we first wait for lifecycle.
+            let mut unbind = self.unbind_lifecycle.subscribe();
+            let join_unbind = async {
+                loop {
+                    let stop = self.unbind_stop_gate.lock().await;
+                    if let Some(writer) = unbind.borrow_and_update().upgrade() {
+                        return (writer, stop);
+                    }
+                    drop(stop);
+                    unbind.changed().await.expect("application owns sender");
+                }
+            };
+            let _lifecycle = tokio::select! {
+                writer = self.lifecycle_gate.lock() => Either::Left(writer),
+                joined = join_unbind => Either::Right(joined),
+            };
             let result = Box::pin(self.core.stop_locally()).await;
             if result.is_ok() || self.core.has_pending_stop_cleanup().unwrap_or(false) {
                 // Retain one permit if the scheduler is busy or has not started yet.
@@ -2390,7 +2437,10 @@ where
             result.map_err(Into::into)
         }
         #[cfg(target_os = "android")]
-        Box::pin(self.core.stop()).await.map_err(Into::into)
+        {
+            let _lifecycle_guard = self.lifecycle_gate.lock().await;
+            Box::pin(self.core.stop()).await.map_err(Into::into)
+        }
     }
 
     pub async fn local_stop_pending_cleanup(&self) -> bool {
@@ -2412,8 +2462,10 @@ where
     pub async fn retry_pending_stop(
         &self,
     ) -> Result<Option<PendingStopCompletion>, ApplicationError> {
+        let epoch = self.core.start_cancellation_epoch();
         let _lifecycle_guard = self.lifecycle_gate.lock().await;
-        self.retry_pending_stop_locked(true, None, || true).await
+        self.retry_pending_stop_locked(epoch, true, None, || true)
+            .await
     }
 
     /// Take the desktop intent snapshot under the same gate as native cleanup.
@@ -2434,21 +2486,29 @@ where
         wake_stamp: Option<i64>,
         inferred_stop_allowed: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Option<(Context, PendingStopCompletion)>, ApplicationError> {
+        let epoch = self.core.start_cancellation_epoch();
         let _lifecycle_guard = self.lifecycle_gate.lock().await;
         let context = observe.await;
         let completion = self
-            .retry_pending_stop_locked(context.is_some(), wake_stamp, inferred_stop_allowed)
+            .retry_pending_stop_locked(epoch, context.is_some(), wake_stamp, inferred_stop_allowed)
             .await?;
         Ok(context.zip(completion))
     }
 
     async fn retry_pending_stop_locked(
         &self,
+        cancel_epoch: StartCancellationEpoch,
         infer_stop: bool,
         wake_stamp: Option<i64>,
         inferred_stop_allowed: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Result<Option<PendingStopCompletion>, ApplicationError> {
-        let cancel_epoch = self.core.start_cancellation_epoch();
+        // A tick queued behind another writer must not claim the service
+        // again if Logout completed while it waited for lifecycle.
+        if self.core.check_start_cancellation(cancel_epoch).is_err()
+            || self.core.logout_recovery_pending()
+        {
+            return Ok(None);
+        }
         let pending_cleanup = self.core.has_pending_stop_cleanup()?;
         if !pending_cleanup && !infer_stop {
             return Ok(None);
@@ -2456,19 +2516,35 @@ where
         let previous = if pending_cleanup && cfg!(target_os = "android") {
             None
         } else {
-            Some(self.core.state().await)
+            Some(self.core.state_for_pending_stop(cancel_epoch).await)
         };
-        if !pending_cleanup
-            && previous.as_ref().is_none_or(|state| {
-                !pending_stop_requires_core_stop(false, state, cfg!(target_os = "android"))
-            })
-        {
+        if !pending_cleanup {
+            let Some(state) = previous
+                .as_ref()
+                .filter(|state| state.phase == Phase::Stopping)
+            else {
+                return Ok(None);
+            };
+            // Logout publishes Stopping without a connection before it takes its
+            // native Stop gate. Do not query that retiring service under lifecycle:
+            // a lost reply would also block the owner's cleanup admission. Preserve
+            // reconciliation of an unresolved Start even without a cancel marker.
+            let android = cfg!(target_os = "android");
+            let unknown_start =
+                android && state.connection.is_none() && self.core.has_pending_start()?;
+            if !pending_stop_requires_core_stop(unknown_start, state, android) {
+                return Ok(None);
+            }
+        }
+        // Defer even a journaled attempt while local Stop owns the native
+        // service. The pending record remains available on the next tick.
+        if self.core.check_start_cancellation(cancel_epoch).is_err() {
             return Ok(None);
         }
         let pair = self.core.desktop_cleanup_scope();
         let Some(connection) = self
             .core
-            .retry_pending_stop_cleanup_guarded(wake_stamp, inferred_stop_allowed)
+            .retry_pending_stop_cleanup_at_epoch(cancel_epoch, wake_stamp, inferred_stop_allowed)
             .await?
         else {
             return Ok(None);
@@ -2491,7 +2567,7 @@ where
                 .is_some_and(|active| {
                     active.session_id.is_none() && active.lease_id == connection.lease_id
                 })
-            && self.core.state().await.phase == Phase::Ready;
+            && self.core.state_for_pending_stop(cancel_epoch).await.phase == Phase::Ready;
         Ok(Some(PendingStopCompletion {
             cleaned_pair: pair.ok().flatten().filter(|_| cleanup_confirmed),
             #[cfg(not(target_os = "android"))]
@@ -2577,7 +2653,6 @@ where
     }
 
     pub async fn pin_stray(&self) -> Result<Connection, ApplicationError> {
-        let _lifecycle_guard = self.lifecycle_gate.lock().await;
         self.core.pin_stray().await.map_err(Into::into)
     }
 
@@ -2586,7 +2661,6 @@ where
         lease_id: &str,
         now_unix: i64,
     ) -> Result<Connection, ApplicationError> {
-        let _lifecycle_guard = self.lifecycle_gate.lock().await;
         self.core
             .unpin_stray(lease_id, now_unix)
             .await
@@ -2730,12 +2804,11 @@ fn timestamp(now_unix: i64) -> Result<String, ApplicationError> {
 }
 
 fn pending_stop_requires_core_stop(pending: bool, state: &CoreState, android: bool) -> bool {
-    let native_session = android
-        && state
-            .connection
-            .as_ref()
-            .is_some_and(|connection| connection.session_id.is_some());
-    pending || (state.phase == Phase::Stopping && !native_session)
+    let legacy = state
+        .connection
+        .as_ref()
+        .is_some_and(|connection| connection.session_id.is_none());
+    pending || (state.phase == Phase::Stopping && (!android || legacy))
 }
 
 fn shutdown_requires_core_stop(phase: Phase, cancelled_pending_start: bool) -> bool {
@@ -2787,6 +2860,17 @@ mod tests {
         let legacy = stopping_connection(None);
         assert!(pending_stop_requires_core_stop(false, &legacy, true));
         assert!(pending_stop_requires_core_stop(false, &legacy, false));
+    }
+
+    #[test]
+    fn stopping_without_a_lease_needs_a_recorded_operation_on_android() {
+        let state = nelomai_client_core::CoreState {
+            phase: Phase::Stopping,
+            connection: None,
+        };
+        assert!(!pending_stop_requires_core_stop(false, &state, true));
+        assert!(pending_stop_requires_core_stop(true, &state, true));
+        assert!(pending_stop_requires_core_stop(false, &state, false));
     }
 
     #[test]

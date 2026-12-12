@@ -1364,7 +1364,12 @@ where
         };
         if self.load_runtime()?.desktop_redundancy.is_some()
             || (cfg!(target_os = "android") && connection.session_id.is_some())
-            || self.tunnel.owns_redundant_session().await?
+            || self
+                .await_with_start_cancellation(
+                    Some(cancel_epoch),
+                    self.tunnel.owns_redundant_session(),
+                )
+                .await??
         {
             // Legacy stop/start must not replace a retained pair owner.
             self.physical_network_change.lock().await.reset();
@@ -1386,8 +1391,12 @@ where
             self.physical_network_change.lock().await.reset();
             return Ok(PhysicalNetworkPollOutcome::Skipped);
         }
-        let fingerprint_result = self.tunnel.physical_network_fingerprint().await;
-        self.ensure_start_not_cancelled(cancel_epoch)?;
+        let fingerprint_result = self
+            .await_with_start_cancellation(
+                Some(cancel_epoch),
+                self.tunnel.physical_network_fingerprint(),
+            )
+            .await?;
         if !allowed() {
             return Ok(PhysicalNetworkPollOutcome::RetryDeferred);
         }
@@ -1503,7 +1512,9 @@ where
         self.ensure_restarted_tunnel_current(cancel_epoch, &connection)
             .await?;
         if let Err(error) = stop_result {
-            let status = self.tunnel.status().await;
+            let status = self
+                .await_with_start_cancellation(Some(cancel_epoch), self.tunnel.status())
+                .await?;
             #[cfg(target_os = "macos")]
             if !allowed() {
                 self.park_route_restart(
@@ -3002,7 +3013,10 @@ where
         {
             return Ok(None);
         }
-        let capabilities = self.tunnel.capabilities().await?;
+        let check = || self.ensure_start_not_cancelled(cancel);
+        let capabilities = self
+            .await_while_current(self.tunnel.capabilities(), check)
+            .await??;
         if !matches!(
             capabilities.platform,
             TunnelPlatform::Windows | TunnelPlatform::Macos | TunnelPlatform::Linux
@@ -3029,12 +3043,16 @@ where
         let snapshot = match observation {
             Some(value) => value.clone(),
             None => {
-                let _writer = self.connection_gate.lock().await;
-                self.tunnel
-                    .desktop_redundancy_command(Command::Status {
+                let _writer = self
+                    .await_while_current(self.connection_gate.lock(), check)
+                    .await?;
+                self.await_while_current(
+                    self.tunnel.desktop_redundancy_command(Command::Status {
                         scope: desktop_redundancy::scope(pair, stored.slot)?,
-                    })
-                    .await?
+                    }),
+                    check,
+                )
+                .await??
             }
         };
         desktop_redundancy::validate_snapshot(pair, stored.slot, &snapshot)?;
@@ -3096,14 +3114,23 @@ where
             });
         let mut resolved_state = state.clone();
         let resolved = if active {
-            resolve_policy_domains_with(
-                &policy,
-                &mut resolved_state,
-                now_unix,
-                explicit_apply.unwrap_or(DomainResolutionMode::Refresh),
-                resolver,
-            )
-            .await
+            let Ok(resolved) = self
+                .await_while_current(
+                    resolve_policy_domains_with(
+                        &policy,
+                        &mut resolved_state,
+                        now_unix,
+                        explicit_apply.unwrap_or(DomainResolutionMode::Refresh),
+                        resolver,
+                    ),
+                    check,
+                )
+                .await
+            else {
+                // The caller still owns its offline/skip outcome on a normal Stop.
+                return Ok(None);
+            };
+            resolved
         } else {
             resolved_state.domain_resolutions.clear();
             DomainResolutionOutcome {
@@ -3112,7 +3139,12 @@ where
                 missing_cache: false,
             }
         };
-        let _writer = self.connection_gate.lock().await;
+        let Ok(_writer) = self
+            .await_while_current(self.connection_gate.lock(), check)
+            .await
+        else {
+            return Ok(None);
+        };
         let current = self.load_runtime()?;
         let current_policy = self
             .split_tunnel_store
@@ -3128,11 +3160,13 @@ where
             return Ok(None);
         }
         let fresh = self
-            .tunnel
-            .desktop_redundancy_command(Command::Status {
-                scope: snapshot.session.scope.clone(),
-            })
-            .await?;
+            .await_while_current(
+                self.tunnel.desktop_redundancy_command(Command::Status {
+                    scope: snapshot.session.scope.clone(),
+                }),
+                check,
+            )
+            .await??;
         if !allowed() || fresh != snapshot {
             return Ok(None);
         }
@@ -3414,6 +3448,11 @@ where
             return Ok(SplitTunnelSyncOutcome::Skipped);
         }
         self.ensure_address_edit_runtime_current(&epochs)?;
+        if self.logout_recovery_pending() {
+            return Err(CoreError::StartCancelled);
+        }
+        let still_current =
+            || allowed() && self.ensure_address_edit_runtime_current(&epochs).is_ok();
         let mut state = self
             .split_tunnel_store
             .load()
@@ -3446,7 +3485,7 @@ where
         }
         let mut access_token = access?;
         let revision = self
-            .request_split_tunnel_revision(&mut access_token, allowed)
+            .request_split_tunnel_revision(&mut access_token, allowed, &epochs)
             .await;
         if !allowed() {
             return Ok(SplitTunnelSyncOutcome::Skipped);
@@ -3454,8 +3493,13 @@ where
         let revision = match revision {
             Ok(revision) => revision,
             Err(CoreError::AuthRefreshPending | CoreError::Api(CoreApiError::Retryable)) => {
-                self.flush_pending_apply_results(&mut access_token, &mut state, allowed)
-                    .await;
+                self.flush_pending_apply_results(
+                    &mut access_token,
+                    &mut state,
+                    &still_current,
+                    None,
+                )
+                .await;
                 self.ensure_address_edit_runtime_current(&epochs)?;
                 if !allowed() {
                     self.split_tunnel_store
@@ -3479,7 +3523,11 @@ where
             Err(error) => return Err(error),
         };
 
-        let track_revision = self.tracks_split_tunnel_revisions(&state).await?;
+        let track_revision = self
+            .await_while_current(self.tracks_split_tunnel_revisions(&state), || {
+                self.ensure_address_edit_runtime_current(&epochs)
+            })
+            .await??;
         if !allowed() {
             return Ok(SplitTunnelSyncOutcome::Skipped);
         }
@@ -3535,7 +3583,7 @@ where
         if !allowed() {
             return Ok(SplitTunnelSyncOutcome::Skipped);
         }
-        self.flush_pending_apply_results(&mut access_token, &mut state, allowed)
+        self.flush_pending_apply_results(&mut access_token, &mut state, &still_current, None)
             .await;
         self.ensure_address_edit_runtime_current(&epochs)?;
         if !allowed() {
@@ -3567,7 +3615,7 @@ where
                         domain_resolution: DomainResolutionMode::Refresh,
                         cancel_epoch: epochs.start,
                     },
-                    allowed,
+                    &still_current,
                     #[cfg(target_os = "macos")]
                     wake_scope,
                 ))
@@ -3605,7 +3653,7 @@ where
             return Ok(SplitTunnelSyncOutcome::Skipped);
         }
         let policy = self
-            .request_split_tunnel_policy(&mut access_token, allowed)
+            .request_split_tunnel_policy(&mut access_token, allowed, &epochs)
             .await;
         if !allowed() {
             return Ok(SplitTunnelSyncOutcome::Skipped);
@@ -3686,7 +3734,7 @@ where
                     domain_resolution: DomainResolutionMode::Refresh,
                     cancel_epoch: epochs.start,
                 },
-                allowed,
+                &still_current,
                 #[cfg(target_os = "macos")]
                 wake_scope,
             ))
@@ -3813,7 +3861,7 @@ where
             .map_err(|_| CoreError::Storage)?;
         let track_revision = self.tracks_split_tunnel_revisions(&state).await?;
         let mut access_token = self.access_snapshot().await?;
-        self.flush_pending_apply_results(&mut access_token, &mut state, &|| true)
+        self.flush_pending_apply_results(&mut access_token, &mut state, &|| true, None)
             .await;
         let policy = self
             .request_split_tunnel_settings(&mut access_token, request)
@@ -3923,7 +3971,7 @@ where
             .load()
             .map_err(|_| CoreError::Storage)?;
         let mut access_token = self.access_snapshot().await?;
-        self.flush_pending_apply_results(&mut access_token, &mut state, &|| true)
+        self.flush_pending_apply_results(&mut access_token, &mut state, &|| true, None)
             .await;
         let track_revision = self.tracks_split_tunnel_revisions(&state).await?;
         self.ensure_address_edit_runtime_current(&epochs)?;
@@ -3962,7 +4010,7 @@ where
             .load()
             .map_err(|_| CoreError::Storage)?;
         let mut access_token = self.access_snapshot().await?;
-        self.flush_pending_apply_results(&mut access_token, &mut state, &|| true)
+        self.flush_pending_apply_results(&mut access_token, &mut state, &|| true, None)
             .await;
         let track_revision = self.tracks_split_tunnel_revisions(&state).await?;
         self.ensure_address_edit_runtime_current(&epochs)?;
@@ -4238,7 +4286,7 @@ where
             .save(&state)
             .map_err(|_| CoreError::Storage)?;
         if let Some(access_token) = access_token {
-            self.flush_pending_apply_results(access_token, &mut state, &|| true)
+            self.flush_pending_apply_results(access_token, &mut state, &|| true, None)
                 .await;
             self.split_tunnel_store
                 .save(&state)
@@ -4250,8 +4298,14 @@ where
     pub(crate) async fn retry_pending_split_tunnel_results(
         &self,
         allowed: &(impl Fn() -> bool + Sync),
+        epoch: StartCancellationEpoch,
     ) {
-        let _guard = self.split_tunnel_gate.lock().await;
+        let Ok(_guard) = self
+            .await_with_start_cancellation(Some(epoch), self.split_tunnel_gate.lock())
+            .await
+        else {
+            return;
+        };
         if !allowed() {
             return;
         }
@@ -4264,7 +4318,7 @@ where
         let Ok(mut access_token) = self.access_snapshot().await else {
             return;
         };
-        self.flush_pending_apply_results(&mut access_token, &mut state, allowed)
+        self.flush_pending_apply_results(&mut access_token, &mut state, allowed, Some(epoch))
             .await;
         let _ = self.split_tunnel_store.save(&state);
     }
@@ -4329,7 +4383,12 @@ where
         if !allowed() {
             return Ok(ConnectedPolicyApplyOutcome::Deferred);
         }
-        let retained_protection = self.tunnel.retains_protection().await?;
+        // These observations run under the split writer. Retire the reads
+        // on Stop or Logout, but always drain dispatched policy mutations.
+        let check = || self.ensure_start_not_cancelled(cancel_epoch);
+        let retained_protection = self
+            .await_while_current(self.tunnel.retains_protection(), check)
+            .await??;
         let current = {
             let current_state = self.state.lock().await;
             can_apply_local_split_policy(current_state.phase, retained_protection)
@@ -4337,10 +4396,15 @@ where
                 .flatten()
         };
         #[cfg(not(target_os = "android"))]
-        let protected = self.split_killswitch_may_be_enforced().await;
+        let protected = self
+            .await_while_current(self.split_killswitch_may_be_enforced(), check)
+            .await?;
         #[cfg(not(target_os = "android"))]
         if protected {
-            match self.tunnel.status().await {
+            match self
+                .await_while_current(self.tunnel.status(), check)
+                .await?
+            {
                 Ok(TunnelStatus::Stopped) => {
                     return self
                         .apply_blocked_killswitch_policy(
@@ -4368,7 +4432,11 @@ where
         let stored = self.load_runtime()?;
         #[cfg(not(target_os = "android"))]
         if let Some(resolution) = match stored.desktop_redundancy.as_ref() {
-            Some(_) => match self.tunnel.capabilities().await?.platform {
+            Some(_) => match self
+                .await_while_current(self.tunnel.capabilities(), check)
+                .await??
+                .platform
+            {
                 TunnelPlatform::Macos | TunnelPlatform::Linux => Some(domain_resolution),
                 TunnelPlatform::Windows => Some(DomainResolutionMode::Refresh),
                 _ => None,
@@ -4418,15 +4486,18 @@ where
         let mut proposed_state = state.clone();
         let mut previous_state = state.clone();
         let prepared_options = self
-            .effective_tunnel_options_with_state(
-                policy,
-                connection.layer,
-                connection.route_mode,
-                &mut proposed_state,
-                now_unix,
-                domain_resolution,
+            .await_while_current(
+                self.effective_tunnel_options_with_state(
+                    policy,
+                    connection.layer,
+                    connection.route_mode,
+                    &mut proposed_state,
+                    now_unix,
+                    domain_resolution,
+                ),
+                check,
             )
-            .await;
+            .await?;
         if !allowed() {
             return Ok(ConnectedPolicyApplyOutcome::Deferred);
         }
@@ -4440,11 +4511,16 @@ where
             }
             Err(error) => return Err(error),
         };
-        let native_owned =
-            connection.session_id.is_some() || self.tunnel.owns_redundant_session().await?;
+        let native_owned = connection.session_id.is_some()
+            || self
+                .await_while_current(self.tunnel.owns_redundant_session(), check)
+                .await??;
         #[cfg(not(target_os = "android"))]
         if !native_owned {
-            if self.tunnel.desktop_live_split_supported().await? {
+            if self
+                .await_while_current(self.tunnel.desktop_live_split_supported(), check)
+                .await??
+            {
                 return self
                     .apply_live_split_policy(
                         policy,
@@ -4480,19 +4556,22 @@ where
         if !native_owned && !previous.is_available_for(&connection.lease_id, cancel_epoch) {
             if let Some(working_policy) = working_policy(state).cloned() {
                 let rollback_options = self
-                    .effective_tunnel_options_with_state(
-                        &working_policy,
-                        connection.layer,
-                        connection.route_mode,
-                        &mut previous_state,
-                        now_unix,
-                        if domain_resolution == DomainResolutionMode::CachedOnly {
-                            DomainResolutionMode::CachedOnly
-                        } else {
-                            DomainResolutionMode::ResolveMissing
-                        },
+                    .await_while_current(
+                        self.effective_tunnel_options_with_state(
+                            &working_policy,
+                            connection.layer,
+                            connection.route_mode,
+                            &mut previous_state,
+                            now_unix,
+                            if domain_resolution == DomainResolutionMode::CachedOnly {
+                                DomainResolutionMode::CachedOnly
+                            } else {
+                                DomainResolutionMode::ResolveMissing
+                            },
+                        ),
+                        check,
                     )
-                    .await;
+                    .await?;
                 if !allowed() {
                     return Ok(ConnectedPolicyApplyOutcome::Deferred);
                 }
@@ -4512,10 +4591,12 @@ where
         }
         let inactive_android_split = new_options
             .has_same_effective_routes(&TunnelOptions::default())
-            && matches!(self.tunnel.capabilities().await?, capabilities
+            && matches!(self.await_while_current(self.tunnel.capabilities(), check).await??, capabilities
                 if capabilities.platform == TunnelPlatform::Android
                     && capabilities.android_api_level.is_some_and(|level| level <= 32));
-        let _connection_guard = self.connection_gate.lock().await;
+        let _connection_guard = self
+            .await_while_current(self.connection_gate.lock(), check)
+            .await?;
         let connection_is_still_current = {
             let current_state = self.state.lock().await;
             self.ensure_start_not_cancelled(cancel_epoch)?;
@@ -4711,7 +4792,10 @@ where
                     // No replacement started. Keep the desired policy cached for the
                     // existing sync path; do not report Applied/Failed or punish busy
                     // recovery with the one-hour failed-policy deadline.
-                    let phase = match self.tunnel.status().await {
+                    let phase = match self
+                        .await_while_current(self.tunnel.status(), check)
+                        .await?
+                    {
                         Ok(nelomai_client_tunnel::TunnelStatus::Running) => Phase::Connected,
                         Ok(nelomai_client_tunnel::TunnelStatus::Starting) => Phase::Connecting,
                         _ => Phase::Stopping,
@@ -4760,7 +4844,8 @@ where
                     // Inspect the real transport instead of treating an intact pair
                     // as a failed rollback or issuing an ordinary Stop/Start.
                     let phase = if matches!(
-                        self.tunnel.status().await,
+                        self.await_while_current(self.tunnel.status(), check)
+                            .await?,
                         Ok(nelomai_client_tunnel::TunnelStatus::Running)
                     ) {
                         Phase::Connected
@@ -4805,7 +4890,10 @@ where
         }
         // An independent native owner may have appeared during policy/DNS I/O.
         // The legacy backend must not replace it even with a matching old lease.
-        if self.tunnel.owns_redundant_session().await? {
+        if self
+            .await_while_current(self.tunnel.owns_redundant_session(), check)
+            .await??
+        {
             return Err(CoreError::StartCancelled);
         }
         let Some(configuration) = configuration else {
@@ -4878,7 +4966,9 @@ where
             return Ok(ConnectedPolicyApplyOutcome::StopDeferred);
         };
         if stop_result.is_err() {
-            let status = self.tunnel.status().await;
+            let status = self
+                .await_while_current(self.tunnel.status(), check)
+                .await?;
             #[cfg(target_os = "macos")]
             if !allowed() {
                 self.park_route_restart(
@@ -5071,7 +5161,13 @@ where
         let epoch = apply.cancel_epoch;
         let guard = self.connection_gate.lock().await;
         self.ensure_start_not_cancelled(epoch)?;
-        if !allowed() || !matches!(self.tunnel.status().await, Ok(TunnelStatus::Running)) {
+        if !allowed()
+            || !matches!(
+                self.await_with_start_cancellation(Some(epoch), self.tunnel.status())
+                    .await?,
+                Ok(TunnelStatus::Running)
+            )
+        {
             return Ok(ConnectedPolicyApplyOutcome::Deferred);
         }
         {
@@ -5166,7 +5262,7 @@ where
             .await;
         drop(guard);
         if self
-            .send_apply_result(access_token, &receipt, allowed)
+            .send_apply_result(access_token, &receipt, allowed, None)
             .await
             .is_ok()
         {
@@ -5225,7 +5321,11 @@ where
         };
         let _connection = self.connection_gate.lock().await;
         self.ensure_start_not_cancelled(apply.cancel_epoch)?;
-        if !matches!(self.tunnel.status().await, Ok(TunnelStatus::Stopped)) {
+        if !matches!(
+            self.await_with_start_cancellation(Some(apply.cancel_epoch), self.tunnel.status())
+                .await?,
+            Ok(TunnelStatus::Stopped)
+        ) {
             return Ok(ConnectedPolicyApplyOutcome::Deferred);
         }
         self.ensure_start_not_cancelled(apply.cancel_epoch)?;
@@ -5295,7 +5395,7 @@ where
             .await;
         drop(_connection);
         if self
-            .send_apply_result(access_token, &receipt, allowed)
+            .send_apply_result(access_token, &receipt, allowed, None)
             .await
             .is_ok()
         {
@@ -5417,20 +5517,26 @@ where
         &self,
         access_token: &mut AccessSnapshot,
         allowed: &(impl Fn() -> bool + Sync),
+        epochs: &AddressEditEpochs,
     ) -> Result<SplitTunnelRevision, CoreError> {
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
         }
-        match self.api.split_tunnel_revision(access_token).await {
+        // A normal Stop still needs the latest policy for the next Start.
+        // Only retiring this runtime cancels the HTTP wait under the split gate.
+        let current = || self.ensure_address_edit_runtime_current(epochs);
+        match self
+            .await_while_current(self.api.split_tunnel_revision(access_token), current)
+            .await?
+        {
             Ok(response) => Ok(response),
             Err(CoreApiError::Unauthorized) if allowed() => {
                 *access_token = self.refresh_access_token(access_token).await?;
                 if !allowed() {
                     return Err(CoreError::RecoveryDeferred);
                 }
-                self.api
-                    .split_tunnel_revision(access_token)
-                    .await
+                self.await_while_current(self.api.split_tunnel_revision(access_token), current)
+                    .await?
                     .map_err(Into::into)
             }
             Err(error) => Err(error.into()),
@@ -5586,20 +5692,24 @@ where
         &self,
         access_token: &mut AccessSnapshot,
         allowed: &(impl Fn() -> bool + Sync),
+        epochs: &AddressEditEpochs,
     ) -> Result<SplitTunnelPolicy, CoreError> {
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
         }
-        match self.api.split_tunnel_policy(access_token).await {
+        let current = || self.ensure_address_edit_runtime_current(epochs);
+        match self
+            .await_while_current(self.api.split_tunnel_policy(access_token), current)
+            .await?
+        {
             Ok(response) => Ok(response),
             Err(CoreApiError::Unauthorized) if allowed() => {
                 *access_token = self.refresh_access_token(access_token).await?;
                 if !allowed() {
                     return Err(CoreError::RecoveryDeferred);
                 }
-                self.api
-                    .split_tunnel_policy(access_token)
-                    .await
+                self.await_while_current(self.api.split_tunnel_policy(access_token), current)
+                    .await?
                     .map_err(Into::into)
             }
             Err(error) => Err(error.into()),
@@ -5678,14 +5788,28 @@ where
         access_token: &mut AccessSnapshot,
         result: &SplitTunnelApplyResult,
         allowed: &(impl Fn() -> bool + Sync),
+        epoch: Option<StartCancellationEpoch>,
     ) -> Result<(), CoreError> {
+        let epochs = self.address_edit_epochs();
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
         }
+        // Only the HTTP part of a queued receipt can be interrupted. Owner
+        // refresh must finish, and a cancelled receipt stays in the queue.
+        let current = || {
+            self.ensure_address_edit_runtime_current(&epochs)?;
+            if let Some(epoch) = epoch {
+                self.ensure_start_not_cancelled(epoch)?;
+            }
+            Ok(())
+        };
         match self
-            .api
-            .report_split_tunnel_apply_result(access_token, result)
-            .await
+            .await_while_current(
+                self.api
+                    .report_split_tunnel_apply_result(access_token, result),
+                current,
+            )
+            .await?
         {
             Ok(()) => Ok(()),
             Err(CoreApiError::Unauthorized) if allowed() => {
@@ -5693,10 +5817,13 @@ where
                 if !allowed() {
                     return Err(CoreError::RecoveryDeferred);
                 }
-                self.api
-                    .report_split_tunnel_apply_result(access_token, result)
-                    .await
-                    .map_err(Into::into)
+                self.await_while_current(
+                    self.api
+                        .report_split_tunnel_apply_result(access_token, result),
+                    current,
+                )
+                .await?
+                .map_err(Into::into)
             }
             Err(error) => Err(error.into()),
         }
@@ -5707,13 +5834,16 @@ where
         access_token: &mut AccessSnapshot,
         state: &mut StoredSplitTunnelState,
         allowed: &(impl Fn() -> bool + Sync),
+        epoch: Option<StartCancellationEpoch>,
     ) {
         let pending = std::mem::take(&mut state.pending_apply_results);
+        let epochs = self.address_edit_epochs();
         for result in pending {
-            if self
-                .send_apply_result(access_token, &result, allowed)
-                .await
-                .is_err()
+            if self.ensure_address_edit_runtime_current(&epochs).is_err()
+                || self
+                    .send_apply_result(access_token, &result, allowed, epoch)
+                    .await
+                    .is_err()
             {
                 state.pending_apply_results.push(result);
             }
@@ -5728,7 +5858,7 @@ where
         allowed: &(impl Fn() -> bool + Sync),
     ) {
         if self
-            .send_apply_result(access_token, &result, allowed)
+            .send_apply_result(access_token, &result, allowed, None)
             .await
             .is_err()
         {
