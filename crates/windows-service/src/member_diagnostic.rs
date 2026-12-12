@@ -14,6 +14,12 @@ pub struct PairFailure {
 }
 
 impl PairFailure {
+    // Match only the ready worker's integrity sample. In particular a failed
+    // role switch or an unverified journal must still fail the engine tick.
+    pub(crate) fn worker_link_lost(&self) -> bool {
+        self.stage == "worker_health" && matches!(self.origin, "worker_link_down" | "worker_exited")
+    }
+
     #[cfg(windows)]
     pub(crate) fn native_status(&self) -> Option<u32> {
         self.status.map(|code| code as u32)
@@ -24,6 +30,19 @@ impl PairFailure {
             return Self {
                 stage,
                 ..previous.clone()
+            };
+        }
+        // The original child handle signaled. Keep this distinct from an
+        // arbitrary I/O error (or route read failure) with similar text.
+        if error
+            .get_ref()
+            .is_some_and(|e| e.is::<crate::member_routes::WorkerExited>())
+        {
+            return Self {
+                stage,
+                origin: "worker_exited",
+                cause: "worker_exited",
+                status: None,
             };
         }
         let error = error

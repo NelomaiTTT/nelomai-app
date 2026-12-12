@@ -31,6 +31,26 @@ pub struct NativeProof {
 #[error("member_worker_exited")]
 pub(crate) struct WorkerExited;
 
+/// A failed point lookup alone cannot prove that the retained adapter
+/// disappeared. The full table must also rule out reuse of its identifiers.
+#[cfg(any(windows, test))]
+pub(crate) fn worker_mapping_failure(
+    error: io::Error,
+    absent: impl FnOnce() -> io::Result<bool>,
+) -> io::Error {
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+    };
+    if matches!(
+        error.raw_os_error().map(|n| n as u32),
+        Some(ERROR_FILE_NOT_FOUND | ERROR_NOT_FOUND | ERROR_PATH_NOT_FOUND)
+    ) && matches!(absent(), Ok(true))
+    {
+        return crate::member_diagnostic::context("worker_link_down", error);
+    }
+    error
+}
+
 /// The original worker mapping is checked independently of a route's target
 /// interface. A failed lookup supplies no FIB evidence, but a missing or
 /// changed mapping revokes the proof even if another lookup would fail.
@@ -1369,6 +1389,26 @@ mod tests {
             }
             assert!(rows.0.borrow().rows.is_empty());
         }
+    }
+
+    #[test]
+    fn worker_health_requires_confirmed_absence_after_missing_lookup() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+        };
+        for code in [ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_PATH_NOT_FOUND] {
+            let classify = |absent| {
+                let error =
+                    worker_mapping_failure(io::Error::from_raw_os_error(code as i32), || absent);
+                crate::PairFailure::io("worker_health", error).worker_link_lost()
+            };
+            assert!(classify(Ok(true)));
+            assert!(!classify(Ok(false)));
+            assert!(!classify(Err(io::Error::other("identity conflict"))));
+        }
+        let error =
+            worker_mapping_failure(io::ErrorKind::PermissionDenied.into(), || unreachable!());
+        assert!(!crate::PairFailure::io("worker_health", error).worker_link_lost());
     }
 
     #[test]

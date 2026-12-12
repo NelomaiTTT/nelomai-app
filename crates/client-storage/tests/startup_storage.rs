@@ -10,6 +10,11 @@ use std::sync::{
     Arc, Mutex,
 };
 
+// A concurrent child can inherit another test's flock between fork and exec.
+// Keep same-path close/reopen tests parallel, but outside child creation.
+// No retries: a real failure to release the lock must still fail immediately.
+static REOPEN_VS_CHILD: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 #[derive(Clone, Default)]
 struct Records {
     values: Arc<Mutex<HashMap<String, Vec<u8>>>>,
@@ -466,6 +471,7 @@ fn supported_orphan_namespace_and_corrupt_anchor_are_never_fresh_install() {
 
 #[test]
 fn windows_reinstall_recovers_the_protected_inventory_with_old_runtime_work() {
+    let _isolation = REOPEN_VS_CHILD.read().unwrap();
     let original = tempfile::tempdir().unwrap();
     let records = Records::default();
     let previous = manifest_for_platform("0.5.0", Some(("windows", "x86_64")));
@@ -843,6 +849,7 @@ fn malformed_windows_backup_does_not_replace_a_valid_inventory() {
 
 #[test]
 fn windows_reopen_after_disk_commit_interruption_preserves_new_retained_namespace() {
+    let _isolation = REOPEN_VS_CHILD.read().unwrap();
     let root = tempfile::tempdir().unwrap();
     let records = Records::default();
     let windows = Some(("windows", "x86_64"));
@@ -873,6 +880,7 @@ fn windows_reopen_after_disk_commit_interruption_preserves_new_retained_namespac
 
 #[test]
 fn windows_inventory_retries_a_failed_backup_write_without_forgetting_retained_state() {
+    let _isolation = REOPEN_VS_CHILD.read().unwrap();
     let root = tempfile::tempdir().unwrap();
     let records = Records::default();
     let previous = manifest_for_platform("0.5.0", Some(("windows", "x86_64")));
@@ -1145,6 +1153,7 @@ fn fresh_storage_child_process() {
 
 #[test]
 fn windows_upgrade_after_first_commit_recovers_before_or_after_appdata_removal() {
+    let _isolation = REOPEN_VS_CHILD.write().unwrap();
     // The fourth write commits CredMan, the fifth removes staging after disk commit.
     for (crash_after, remove_appdata) in [(4, false), (4, true), (5, false), (5, true)] {
         let original = tempfile::tempdir().unwrap();
@@ -1193,6 +1202,7 @@ fn windows_upgrade_after_first_commit_recovers_before_or_after_appdata_removal()
 
 #[test]
 fn process_exit_replays_fresh_pair_after_staging_auth_runtime_and_durable_commit() {
+    let _isolation = REOPEN_VS_CHILD.write().unwrap();
     for crash_after in 1..=4 {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("synthetic-records");

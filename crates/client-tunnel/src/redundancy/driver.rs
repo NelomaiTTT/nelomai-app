@@ -18,6 +18,11 @@ pub trait NativePair {
     fn open_probe(&mut self, slot: Slot) -> io::Result<(Self::Socket, String)>;
     fn select_active(&mut self, scope: &SessionScope, slot: Slot) -> io::Result<()>;
     fn close(&mut self, scope: &SessionScope) -> io::Result<()>;
+    /// By default keep a pending close on the original owner for the next
+    /// tick. A backend with an explicit safe deferral receipt can require it.
+    fn retry_close_on_tick(&self, _error: &io::Error) -> bool {
+        true
+    }
 }
 pub trait SessionStore {
     fn save(&mut self, snapshot: &SessionSnapshot) -> io::Result<()>;
@@ -655,7 +660,9 @@ impl<N: NativePair, S: SessionStore> SessionDriver<N, S> {
             self.stop_deadline = None;
         }
         let final_save = self.store.save(&self.state.snapshot());
-        let result = native.and(saved).and(final_save);
+        // Never let a deferrable native result mask a failed durable write.
+        // All three operations have already run, even on an earlier error.
+        let result = saved.and(final_save).and(native);
         if result.is_ok() {
             self.cleanup_acknowledged = true;
         }
@@ -683,6 +690,7 @@ impl<N: NativePair, S: SessionStore> SessionDriver<N, S> {
                 // A new failure or lost final Stopped publication still escapes.
                 if snapshot.phase != SessionPhase::Stopping
                     || self.state.snapshot().phase != SessionPhase::Stopping
+                    || !self.native.retry_close_on_tick(&error)
                 {
                     return Err(error);
                 }
@@ -691,7 +699,11 @@ impl<N: NativePair, S: SessionStore> SessionDriver<N, S> {
         }
         if snapshot.phase == SessionPhase::Running {
             if let Err(error) = self.native.check_integrity() {
-                let _ = self.stop(&snapshot.scope);
+                if let Err(close) = self.stop(&snapshot.scope) {
+                    if !self.native.retry_close_on_tick(&close) {
+                        return Err(close);
+                    }
+                }
                 return Err(error);
             }
         }

@@ -371,12 +371,19 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
             }
             self.refresh();
             if let Err(error) = result {
+                let link_lost = error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<crate::PairFailure>())
+                    .is_some_and(crate::PairFailure::worker_link_lost);
                 let failure = operation_failed("tick", error);
+                if !link_lost {
+                    return Err(failure);
+                }
                 // A failed engine tick terminates the control channel. Keep the
                 // exact stalled owner reachable for Status and PrepareRecoveryStop
-                // after a confirmed close. A failed integrity check can hide a
-                // failed first close. Require the existing scoped Stop receipt
-                // (including its DATA-withdrawn retry case) before staying alive.
+                // after a confirmed close or a DATA-withdrawn deferral. The
+                // driver propagates hard close and storage errors separately.
+                // Leave a deferred close to the next tick with a fresh budget.
                 let Some(stalled) = self
                     .snapshot
                     .as_ref()
@@ -384,14 +391,9 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
                 else {
                     return Err(failure);
                 };
-                if stalled.session.phase == SessionPhase::Stopping {
-                    let retry = self.redundant(Command::Stop {
-                        scope: stalled.session.scope.clone(),
-                    })?;
-                    if retry.session.phase != SessionPhase::Stopping && !terminal(&retry) {
-                        return Err(failure);
-                    }
-                } else if !terminal(stalled) {
+                let pending =
+                    stalled.session.phase == SessionPhase::Stopping && stalled.cleanup_pending;
+                if !pending && !terminal(stalled) {
                     return Err(failure);
                 }
             }
@@ -539,7 +541,7 @@ mod tests {
         tx: [u64; 2],
         rx: [u64; 2],
         dead: [bool; 2],
-        adapter_down: bool,
+        integrity_failure: Option<&'static str>,
         fail_recover: bool,
         fail_prepare: bool,
         fail_status: bool,
@@ -688,9 +690,18 @@ mod tests {
     struct Native(Shared);
     impl NativePair for Native {
         type Socket = Socket;
+        fn retry_close_on_tick(&self, error: &io::Error) -> bool {
+            crate::member_worker_stop::retry_worker_stop(error)
+        }
         fn check_integrity(&mut self) -> io::Result<()> {
-            if self.0.borrow().adapter_down {
-                return Err(io::Error::other("adapter down"));
+            if let Some(origin) = self.0.borrow().integrity_failure {
+                use crate::member_diagnostic::context;
+                let failure = if origin == "exited" {
+                    io::Error::other(crate::member_routes::WorkerExited)
+                } else {
+                    context(origin, io::ErrorKind::NotConnected.into())
+                };
+                return Err(context("worker_health", failure));
             }
             Ok(())
         }
@@ -1237,21 +1248,21 @@ mod tests {
             }
             assert_eq!(snapshot(&a).session.active, Slot::B);
             w.borrow_mut().deferred_closes = if delayed { 2 } else { 0 };
-            w.borrow_mut().adapter_down = true;
+            w.borrow_mut().integrity_failure = Some("worker_link_down");
             a.tick(3600).unwrap();
             let observed = a.redundant(Command::Status { scope: scope() }).unwrap();
             assert!(observed.stalled && !observed.primary_ready && !observed.standby_ready);
             assert_eq!(observed.cleanup_pending, delayed);
             assert_eq!(observed.session.active, Slot::B);
-            assert_eq!(
-                w.borrow().closed,
-                vec![scope(); if delayed { 2 } else { 1 }]
-            );
+            assert_eq!(w.borrow().closed, [scope()]);
             if delayed {
                 assert_eq!(a.status().unwrap(), ServiceTunnelState::Stopping);
                 assert!(single_start(&mut a).is_err());
+                a.tick(3650).unwrap();
+                assert_eq!(w.borrow().closed, [scope(), scope()]);
+                assert!(snapshot(&a).cleanup_pending);
             }
-            w.borrow_mut().adapter_down = false;
+            w.borrow_mut().integrity_failure = None;
             a.tick(3700).unwrap();
             assert_eq!(a.status().unwrap(), ServiceTunnelState::Stopped);
             let stopped = a.redundant(Command::Status { scope: scope() }).unwrap();
@@ -1284,11 +1295,85 @@ mod tests {
     }
 
     #[test]
+    fn exited_worker_leaves_scoped_recovery_only_after_confirmed_close() {
+        for failed_close in [false, true] {
+            let (mut a, w) = setup();
+            a.redundant(start(scope())).unwrap();
+            w.borrow_mut().integrity_failure = Some("exited");
+            w.borrow_mut().fail_close = failed_close;
+            assert_eq!(a.tick(0).is_err(), failed_close);
+            let observed = a.redundant(Command::Status { scope: scope() }).unwrap();
+            assert!(observed.stalled && !observed.primary_ready);
+            assert_eq!(observed.cleanup_pending, failed_close);
+            if !failed_close {
+                assert!(terminal(&observed));
+                assert_eq!(
+                    a.redundant(Command::PrepareRecoveryStop {
+                        scope: scope(),
+                        expected_revision: observed.session.local_revision,
+                        expected_network_epoch: observed.session.network_epoch,
+                    })
+                    .unwrap(),
+                    observed
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unrelated_integrity_failure_still_fails_tick_after_successful_close() {
+        let (mut a, w) = setup();
+        a.redundant(start(scope())).unwrap();
+        w.borrow_mut().integrity_failure = Some("worker_journal");
+        assert!(a.tick(0).is_err());
+        assert!(terminal(&snapshot(&a)));
+        assert_eq!(w.borrow().closed, [scope()]);
+    }
+
+    #[test]
+    fn adapter_loss_surfaces_hard_cleanup_failure_after_deferred_stop() {
+        let (mut a, w) = setup();
+        a.redundant(start(scope())).unwrap();
+        w.borrow_mut().integrity_failure = Some("worker_link_down");
+        w.borrow_mut().deferred_closes = 2;
+        a.tick(0).unwrap();
+        assert!(snapshot(&a).cleanup_pending);
+        w.borrow_mut().fail_close = true;
+        a.tick(100).unwrap();
+        assert_eq!(w.borrow().closed, [scope(), scope()]);
+        assert!(a.tick(200).is_err());
+        assert!(snapshot(&a).cleanup_pending);
+        assert!(single_start(&mut a).is_err());
+        w.borrow_mut().fail_close = false;
+        assert!(terminal(
+            &a.redundant(Command::Stop { scope: scope() }).unwrap()
+        ));
+    }
+
+    #[test]
+    fn deferred_worker_stop_must_not_mask_journal_failure() {
+        for explicit in [false, true] {
+            let (mut a, w) = setup();
+            a.redundant(start(scope())).unwrap();
+            w.borrow_mut().integrity_failure = Some("worker_link_down");
+            w.borrow_mut().deferred_closes = 2;
+            w.borrow_mut().fail_save = true;
+            if explicit {
+                assert!(a.redundant(Command::Stop { scope: scope() }).is_err());
+            } else {
+                assert!(a.tick(0).is_err());
+            }
+            assert!(snapshot(&a).cleanup_pending);
+            assert!(single_start(&mut a).is_err());
+        }
+    }
+
+    #[test]
     fn adapter_loss_does_not_hide_unconfirmed_close_or_terminal_storage() {
         for fail_close in [false, true] {
             let (mut a, w) = setup();
             a.redundant(start(scope())).unwrap();
-            w.borrow_mut().adapter_down = true;
+            w.borrow_mut().integrity_failure = Some("worker_link_down");
             w.borrow_mut().fail_save = !fail_close;
             w.borrow_mut().fail_close = fail_close;
             assert!(a.tick(0).is_err());

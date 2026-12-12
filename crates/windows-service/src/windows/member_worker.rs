@@ -1109,6 +1109,8 @@ pub(crate) struct Original {
     start_attempted: Cell<bool>,
     start_rejected_before_adapter: Cell<bool>,
     address_ack: Cell<bool>,
+    // Hint only. Close must confirm absence again before changing cleanup order.
+    recheck_interface_on_stop: Cell<bool>,
 }
 impl Original {
     fn verify_live(&self) -> io::Result<()> {
@@ -1140,11 +1142,23 @@ impl Original {
             return Err(failed());
         }
         if let Some(p) = self.interface.get() {
-            crate::member_routes::verify_worker_mapping(
+            let mapping = crate::member_routes::verify_worker_mapping(
                 p,
                 super::member_physical::read_identity_sample,
                 |luid| super::member_physical::read_identity_by_luid(luid, require_link_up),
-            )?;
+            );
+            if require_link_up {
+                // A down row can disappear while Closing is published. An
+                // identity-only cleanup read cannot clear this health hint.
+                self.recheck_interface_on_stop.set(mapping.is_err());
+                mapping.map_err(|error| {
+                    crate::member_routes::worker_mapping_failure(error, || {
+                        absent(self.requested, Some(p))
+                    })
+                })?;
+            } else {
+                mapping?;
+            }
         } else if require_link_up {
             return Err(failed());
         }
@@ -2042,6 +2056,7 @@ pub(crate) fn prepare(
         start_attempted: Cell::new(false),
         start_rejected_before_adapter: Cell::new(false),
         address_ack: Cell::new(false),
+        recheck_interface_on_stop: Cell::new(false),
     });
     let completed = Rc::new(RefCell::new(None));
     let files = Rc::new(RefCell::new(files));
@@ -2188,6 +2203,32 @@ impl Control {
             .ok_or_else(failed)?
             .call(value, budget)
     }
+    fn stop_child(
+        &self,
+        deadline: Instant,
+        budget: Option<Duration>,
+        error: &mut Option<io::Error>,
+    ) -> io::Result<()> {
+        if let Some(budget) = budget {
+            match self.call(json!({"op":"stop","await_absence":false}), budget) {
+                Ok(reply)
+                    if reply["closed"].as_bool() == Some(true)
+                        && reply["absent"].as_bool() == Some(false) =>
+                {
+                    self.original.close_ack.set(true);
+                }
+                _ => {
+                    error.get_or_insert_with(failed);
+                }
+            }
+        }
+        self.rpc.borrow_mut().take();
+        if !self.original.close_ack.get() {
+            let _ = self.original.terminate();
+        }
+        self.original.wait_exit(deadline)
+    }
+
     fn authorize(&self) -> io::Result<()> {
         // A probe can bypass the shared TUN. Check its existing LUID sample
         // when serving the ready pair, including metrics and health checks.
@@ -3601,19 +3642,32 @@ impl PairControl for Control {
 }
 impl NativePair for Control {
     type Socket = WorkerProbe;
+    fn retry_close_on_tick(&self, error: &io::Error) -> bool {
+        crate::member_worker_stop::retry_worker_stop(error)
+    }
     fn check_integrity(&mut self) -> io::Result<()> {
         self.authorize()
             .map_err(|error| crate::member_diagnostic::context("worker_health", error))?;
         if let Some(dns) = &mut self.dns_policy {
             dns.verify()?;
         }
-        checked(
+        // The worker can exit between the first authorization and the guard
+        // read. Preserve only the callback's own error across GuardError.
+        let mut authorization_error = None;
+        let guard = checked(
             self.guard
                 .as_ref()
                 .ok_or_else(failed)?
                 .borrow_mut()
-                .verify(|| self.original.verify_live()),
-        )
+                .verify(|| {
+                    self.original.verify_worker(self.ready).map_err(|error| {
+                        authorization_error =
+                            Some(crate::member_diagnostic::context("worker_health", error));
+                        failed()
+                    })
+                }),
+        );
+        authorization_error.map_or(guard, Err)
     }
     fn sample(&mut self, slot: Slot) -> Option<NativeHealthSample> {
         let index = slot_index(slot);
@@ -3758,15 +3812,16 @@ impl NativePair for Control {
         };
         self.ready = false;
         self.fenced = true;
+        // Taking the pipe during this call is not a prior shutdown attempt.
+        let retrying_worker_shutdown =
+            self.rpc.borrow().is_none() && self.original.start_attempted.get();
         // A worker can exit between commands or after a fail-closed Stop.
         // Read its original handle before trying any operation that requires it live.
-        let worker_exited =
+        let mut worker_exited =
             self.original.start_attempted.get() && self.original.wait_exit(Instant::now()).is_ok();
         if worker_exited {
             self.rpc.borrow_mut().take();
         }
-        let retrying_worker_shutdown =
-            self.rpc.borrow().is_none() && self.original.start_attempted.get();
         // A protected-record conflict forbids route writes. Still reach the
         // fail-closed worker shutdown if DATA withdrawal cannot be proved.
         let mut error = {
@@ -3890,6 +3945,32 @@ impl NativePair for Control {
                 }
             }
         }
+        // If the original MIB row disappeared before the worker exited,
+        // live cleanup cannot authorize an address or route operation. Close
+        // only the retained child and use the existing exited-owner proofs.
+        if !worker_exited
+            && self.original.recheck_interface_on_stop.get()
+            && self.original.start_attempted.get()
+        {
+            let missing = self
+                .original
+                .interface
+                .get()
+                .is_some_and(|p| matches!(absent(self.original.requested, Some(p)), Ok(true)));
+            if self.original.wait_exit(Instant::now()).is_ok() {
+                self.rpc.borrow_mut().take();
+                worker_exited = true;
+            } else if missing {
+                let budget = crate::member_worker_stop::graceful_stop_timeout(
+                    deadline,
+                    Instant::now(),
+                    false,
+                )?;
+                let send = self.rpc.borrow().is_some().then_some(budget);
+                self.stop_child(deadline, send, &mut error)?;
+                worker_exited = true;
+            }
+        }
         if let Some(guard) = self.guard.as_ref().filter(|_| !worker_exited) {
             let mut deny = guard.borrow().current.clone();
             deny.admitted = false;
@@ -3985,7 +4066,7 @@ impl NativePair for Control {
             return Err(error.take().ok_or_else(failed)?);
         }
         if self.original.child.borrow().is_some() && !self.original.exit_ack.get() {
-            if self.rpc.borrow().is_some() {
+            let send = if self.rpc.borrow().is_some() {
                 // Local cleanup may exhaust this attempt. Return BEFORE consuming
                 // the RPC or terminating: the same retained owner retries Stop.
                 let now = Instant::now();
@@ -4003,24 +4084,13 @@ impl NativePair for Control {
                                     (now - dns_restore_finished).as_millis(),
                                 ),
                             );
-                        })?;
-                match self.call(json!({"op":"stop","await_absence":false}), budget) {
-                    Ok(reply)
-                        if reply["closed"].as_bool() == Some(true)
-                            && reply["absent"].as_bool() == Some(false) =>
-                    {
-                        self.original.close_ack.set(true)
-                    }
-                    _ => {
-                        error = Some(failed());
-                    }
-                }
-            }
-            self.rpc.borrow_mut().take();
-            if !self.original.close_ack.get() {
-                let _ = self.original.terminate();
-            }
-            if let Err(e) = self.original.wait_exit(deadline) {
+                        })
+                        .map_err(|deferred| error.take().unwrap_or(deferred))?;
+                Some(budget)
+            } else {
+                None
+            };
+            if let Err(e) = self.stop_child(deadline, send, &mut error) {
                 error = Some(e);
             }
         }
