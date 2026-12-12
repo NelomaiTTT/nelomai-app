@@ -614,6 +614,43 @@ struct StartPolicy {
     desktop_pair: bool,
 }
 
+/// The application owns the candidate cache and the cancellable probe requests.
+pub type StartProbeRefresh<'a> = std::pin::Pin<
+    Box<
+        dyn Future<Output = Result<(Vec<ProbeResult>, Option<tokio::time::Instant>), CoreError>>
+            + Send
+            + 'a,
+    >,
+>;
+
+#[derive(Clone)]
+pub struct MeasuredRoute {
+    // An unvalidated physical network still has a handoff cursor. It cannot
+    // authorize cache reuse, even if it stays unknown throughout measurement.
+    id: Option<NonZeroU64>,
+    changes: watch::Receiver<()>,
+    pub started: Instant,
+}
+
+pub struct StartProbeRetries<'a> {
+    pub measured_route: Option<MeasuredRoute>,
+    pub valid_until: Option<tokio::time::Instant>,
+    pub before_dispatch: StartProbeRefresh<'a>,
+    pub after_rejection: StartProbeRefresh<'a>,
+}
+
+enum StartRetries<'a> {
+    Disabled,
+    Standard,
+    Android(StartProbeRetries<'a>),
+}
+
+enum ProbeStartUpdate {
+    NeedsRefresh,
+    Retire,
+    Dispatch(Option<(String, Vec<ProbeResult>)>),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StalledDataPlaneRecovery {
     RebindUdp,
@@ -1847,7 +1884,7 @@ struct StartBootstrapTransport {
     replayed_availability: bool,
 }
 
-const START_BOOTSTRAP_HANDOFF_GRACE: Duration = Duration::from_millis(2_500);
+const START_HANDOFF_GRACE: Duration = Duration::from_millis(2_500);
 
 enum BootstrapRetry {
     Handoff,
@@ -1871,7 +1908,7 @@ fn bootstrap_refused(status: &AtomicU16) -> bool {
     status != 0 && !(200..300).contains(&status)
 }
 
-async fn wait_for_start_bootstrap_network(
+async fn wait_for_start_network(
     handoff: &mut watch::Receiver<()>,
     available: Option<&mut watch::Receiver<()>>,
 ) -> BootstrapRetry {
@@ -2383,8 +2420,14 @@ where
     }
 
     pub async fn state(&self) -> CoreState {
+        self.state_with_confirmation().await.0
+    }
+
+    /// The boolean confirms Running in this observation only. A cached
+    /// Connected still owns Stop, even when a writer prevents a status read.
+    pub async fn state_with_confirmation(&self) -> (CoreState, bool) {
         if self.runtime_channel_closed() {
-            return self.disconnected_presentation().await;
+            return (self.disconnected_presentation().await, false);
         }
         let epoch = self.start_cancel_epoch.load(Ordering::SeqCst);
         let foreground_sequence = self.foreground_sequence.load(Ordering::SeqCst);
@@ -2394,7 +2437,7 @@ where
             // and desktop has no quick-state event. Reuse native reconciliation,
             // but never compete with a local Start/Stop or an unresolved start.
             let Ok(_guard) = self.connection_gate.try_lock() else {
-                return current;
+                return (current, false);
             };
             let latest = self.state.lock().await.clone();
             let recovered = self.recovered_native_transition.lock().await.clone();
@@ -2409,7 +2452,7 @@ where
                 || self.start_in_progress.load(Ordering::SeqCst)
                 || self.pending_start_active.load(Ordering::SeqCst)
             {
-                return latest;
+                return (latest, false);
             }
             let (next, owner) = self.reconcile_tunnel_state(Some(&latest)).await;
             if let Some((_, epoch)) = recovered {
@@ -2445,24 +2488,24 @@ where
                     }
                 }
             }
-            return self.state.lock().await.clone();
+            return (self.state.lock().await.clone(), false);
         }
         if current.phase != Phase::Connected {
-            return current;
+            return (current, false);
         }
         // A local restart can briefly stop the helper. Avoid observing that
         // interval and leave the writer free to start during the status IPC.
         #[cfg(not(target_os = "android"))]
         if self.connection_gate.try_lock().is_err() {
-            return self.state.lock().await.clone();
+            return (self.state.lock().await.clone(), false);
         }
         let status = self.tunnel.status().await;
         if self.runtime_channel_closed() {
-            return self.disconnected_presentation().await;
+            return (self.disconnected_presentation().await, false);
         }
         #[cfg(not(target_os = "android"))]
         let Ok(_guard) = self.connection_gate.try_lock() else {
-            return self.state.lock().await.clone();
+            return (self.state.lock().await.clone(), false);
         };
         let mut state = self.state.lock().await;
         let mut warnings = self.split_tunnel_warning.lock().await;
@@ -2470,7 +2513,7 @@ where
             || self.start_cancel_epoch.load(Ordering::SeqCst) != epoch
             || self.foreground_sequence.load(Ordering::SeqCst) != foreground_sequence
         {
-            return state.clone();
+            return (state.clone(), false);
         }
         match status {
             Ok(TunnelStatus::Stopped | TunnelStatus::Failed) => {
@@ -2479,39 +2522,46 @@ where
                     SplitTunnelWarningKind::Runtime,
                     "tunnel_runtime_stopped".into(),
                 );
-                state.clone()
+                (state.clone(), false)
             }
             Ok(status @ (TunnelStatus::Starting | TunnelStatus::Stopping)) => {
                 // Project the native transition without starting another lifecycle
                 // operation or making this read overwrite a concurrent user Stop.
-                CoreState {
-                    phase: if status == TunnelStatus::Stopping {
-                        Phase::Stopping
-                    } else {
-                        Phase::Connecting
+                (
+                    CoreState {
+                        phase: if status == TunnelStatus::Stopping {
+                            Phase::Stopping
+                        } else {
+                            Phase::Connecting
+                        },
+                        ..current
                     },
-                    ..current
-                }
+                    false,
+                )
             }
             Ok(TunnelStatus::Running) => {
                 warnings.clear(SplitTunnelWarningKind::Runtime);
-                current
+                (current, true)
             }
             Err(error) => {
-                let changed = warnings.set(
-                    SplitTunnelWarningKind::Runtime,
-                    "tunnel_status_unavailable".into(),
-                );
-                if changed {
-                    self.logger.record(CoreLogEvent {
-                        kind: "tunnel.status.unavailable",
-                        operation_id: None,
-                        request_id: None,
-                        code: Some(error.to_string()),
-                    });
-                }
-                current
+                self.record_status_unavailable(&mut warnings, &error);
+                (current, false)
             }
+        }
+    }
+
+    fn record_status_unavailable(&self, warnings: &mut SplitTunnelWarnings, error: &TunnelError) {
+        let changed = warnings.set(
+            SplitTunnelWarningKind::Runtime,
+            "tunnel_status_unavailable".into(),
+        );
+        if changed {
+            self.logger.record(CoreLogEvent {
+                kind: "tunnel.status.unavailable",
+                operation_id: None,
+                request_id: None,
+                code: Some(error.to_string()),
+            });
         }
     }
 
@@ -2614,16 +2664,27 @@ where
         intent: Option<NativeConnectionIntent>,
         allowed: impl Fn() -> bool,
     ) -> CoreState {
+        self.foreground_state_with_confirmation(observation, intent, allowed)
+            .await
+            .0
+    }
+
+    pub async fn foreground_state_with_confirmation(
+        &self,
+        observation: ForegroundObservation,
+        intent: Option<NativeConnectionIntent>,
+        allowed: impl Fn() -> bool,
+    ) -> (CoreState, bool) {
         if self.runtime_channel_closed() {
-            return self.disconnected_presentation().await;
+            return (self.disconnected_presentation().await, false);
         }
         let active = matches!(self.auth.state().await, Ok(RuntimeAuthState::Active));
         if self.runtime_channel_closed() {
-            return self.disconnected_presentation().await;
+            return (self.disconnected_presentation().await, false);
         }
         let status = self.tunnel.status().await;
         if self.runtime_channel_closed() {
-            return self.disconnected_presentation().await;
+            return (self.disconnected_presentation().await, false);
         }
         let mut state = self.state.lock().await;
         let mut previous_intent = self.foreground_intent.lock().await;
@@ -2657,12 +2718,13 @@ where
                     })
             })
         {
-            return state.clone();
+            return (state.clone(), false);
         }
         if let Some(intent) = intent {
             *previous_intent = Some((observation.epoch, intent));
         }
         let expected_stop = intent.is_some_and(|intent| !intent.desired_active);
+        let confirmed = !expected_stop && matches!(status, Ok(TunnelStatus::Running));
         match status {
             Ok(TunnelStatus::Running) => {
                 state.phase = if expected_stop {
@@ -2698,7 +2760,10 @@ where
                 if !legacy_cleanup {
                     state.phase = Phase::Ready;
                 }
-                if warnings.runtime.as_deref() == Some("tunnel_runtime_stopped") {
+                if matches!(
+                    warnings.runtime.as_deref(),
+                    Some("tunnel_runtime_stopped" | "tunnel_status_unavailable")
+                ) {
                     warnings.clear(SplitTunnelWarningKind::Runtime);
                 }
             }
@@ -2711,12 +2776,13 @@ where
                     );
                 }
             }
-            Err(_) => {
-                // Keep the last local projection on IPC failure. Missing intent
-                // is not confirmation of a voluntary stop.
+            Err(error) if state.phase == Phase::Connected => {
+                // Retain Stop, but never attest a live tunnel from cached state.
+                self.record_status_unavailable(&mut warnings, &error);
             }
+            Err(_) => {}
         }
-        state.clone()
+        (state.clone(), confirmed)
     }
 
     async fn reconcile_tunnel_state(
@@ -2939,12 +3005,12 @@ where
             let mut retry_warm_pool = start.handoff_grace_until.is_none() && *reused;
             let handoff_grace_until = *start
                 .handoff_grace_until
-                .get_or_insert_with(|| tokio::time::Instant::now() + START_BOOTSTRAP_HANDOFF_GRACE);
+                .get_or_insert_with(|| tokio::time::Instant::now() + START_HANDOFF_GRACE);
             let status = AtomicU16::new(0);
             let wake = self
                 .await_with_start_cancellation(Some(epoch), async {
                     let mut request = std::pin::pin!(self.send_start_bootstrap_get(access, &status));
-                    let mut network_wake = std::pin::pin!(wait_for_start_bootstrap_network(
+                    let mut network_wake = std::pin::pin!(wait_for_start_network(
                         &mut observed.last_reset,
                         availability.as_deref_mut(),
                     ));
@@ -2971,7 +3037,7 @@ where
                         .await_with_start_cancellation(Some(epoch), async {
                             tokio::select! {
                                 biased;
-                                wake = wait_for_start_bootstrap_network(&mut observed.last_reset, availability) => Some(wake),
+                                wake = wait_for_start_network(&mut observed.last_reset, availability) => Some(wake),
                                 _ = tokio::time::sleep_until(handoff_grace_until) =>
                                     retry_warm_pool.then_some(BootstrapRetry::WarmPoolExpired),
                             }
@@ -3481,7 +3547,7 @@ where
         self.start_internal(
             options,
             now_unix,
-            true,
+            StartRetries::Standard,
             StartPolicy {
                 contract: ConnectionStartContract::Legacy,
                 reserve: false,
@@ -3521,11 +3587,29 @@ where
         reserve_enabled: bool,
         cancel_epoch: StartCancellationEpoch,
     ) -> Result<Connection, CoreError> {
+        self.start_recovery_v2_with_probe_retry(
+            options,
+            now_unix,
+            reserve_enabled,
+            cancel_epoch,
+            None,
+        )
+        .await
+    }
+
+    pub async fn start_recovery_v2_with_probe_retry(
+        &self,
+        options: ConnectOptions,
+        now_unix: i64,
+        reserve_enabled: bool,
+        cancel_epoch: StartCancellationEpoch,
+        refresh: Option<StartProbeRetries<'_>>,
+    ) -> Result<Connection, CoreError> {
         let _intent_recovery_guard = self.intent_recovery_gate.lock().await;
         self.start_internal(
             options,
             now_unix,
-            true,
+            refresh.map_or(StartRetries::Standard, StartRetries::Android),
             StartPolicy {
                 contract: ConnectionStartContract::RecoveryV2,
                 reserve: reserve_enabled,
@@ -3561,7 +3645,7 @@ where
         let _split_guard = self.split_tunnel_gate.lock().await;
         let _connection_guard = self.connection_gate.lock().await;
         self.ensure_start_not_cancelled(cancel_epoch)?;
-        let stored = self.load_runtime()?;
+        let stored = self.load_for_start(cfg!(target_os = "android"))?;
         let Some(mut pending) = stored.pending_start.clone() else {
             return Ok(());
         };
@@ -3719,7 +3803,7 @@ where
         self.start_internal(
             options,
             now_unix,
-            false,
+            StartRetries::Disabled,
             StartPolicy {
                 contract: if reserve_enabled {
                     ConnectionStartContract::RecoveryV2
@@ -3739,7 +3823,7 @@ where
         &self,
         options: ConnectOptions,
         now_unix: i64,
-        allow_internal_retry: bool,
+        retries: StartRetries<'_>,
         start_policy: StartPolicy,
         cancel_epoch: StartCancellationEpoch,
         admission: &dyn StartAdmission,
@@ -3761,7 +3845,9 @@ where
         }
         let _split_guard = self.split_tunnel_gate.lock().await;
         let _guard = self.connection_gate.lock().await;
-        let mut stored = self.load_runtime()?;
+        let mut stored = self.load_for_start(
+            cfg!(target_os = "android") || matches!(retries, StartRetries::Android(_)),
+        )?;
         #[cfg(not(target_os = "android"))]
         if let Some(pending) = stored.pending_stalled_stop.as_ref() {
             // A fresh wake may resume as an ordinary Start. Finish the exact
@@ -3950,6 +4036,18 @@ where
                 .to_string(),
             ),
         });
+        // A pending operation may have a different contract than the new intent.
+        let retries = match retries {
+            StartRetries::Android(_)
+                if contract != ConnectionStartContract::RecoveryV2
+                    || reserve_enabled != Some(true)
+                    || !require_measured_selection =>
+            {
+                StartRetries::Standard
+            }
+            other => other,
+        };
+        let android_probe_retry = matches!(retries, StartRetries::Android(_));
         let pending_start_created_for_dispatch = stored.pending_start.is_none();
         if pending_start_created_for_dispatch {
             let mut pending_stored = self.load_runtime()?;
@@ -3957,7 +4055,8 @@ where
                 operation_id: operation_id.clone(),
                 issued_lease_id: None,
                 native_start_attempted: cfg!(not(target_os = "android")).then_some(false),
-                refresh_probes_on_retry: false,
+                // Until dispatch, a restart must measure the current network.
+                refresh_probes_on_retry: android_probe_retry,
                 layer: options.layer,
                 tic_connection_mode: options.tic_connection_mode,
                 route_mode: options.route_mode,
@@ -4009,7 +4108,7 @@ where
             .retry_start(
                 &access_token,
                 &mut request,
-                allow_internal_retry,
+                retries,
                 cancel_epoch,
                 pending_start_created_for_dispatch,
                 allowed,
@@ -4051,7 +4150,10 @@ where
                     && matches!(&error, CoreError::Api(CoreApiError::Rejected { code, .. })
                     if match contract {
                         ConnectionStartContract::RecoveryV1 => code == "connection_retryable",
-                        ConnectionStartContract::RecoveryV2 => redundant_start_probe_rejected(code),
+                        ConnectionStartContract::RecoveryV2 => {
+                            redundant_start_probe_rejected(code)
+                                && !(android_probe_retry && android_start_requires_remeasurement(code))
+                        }
                         ConnectionStartContract::Legacy => false,
                     });
                 let error = if refresh_probes {
@@ -4371,8 +4473,9 @@ where
                     .err();
                 // Cleanup remains durable and keeps Phase::Stopping. It must not
                 // replace the cause of a failed Start with an unrelated VPN hint.
-                if matches!(&error, CoreError::Tunnel(code)
-                if code == "tunnel_start_timeout" || code == "tunnel_handshake_timeout")
+                if matches!(&error, CoreError::Tunnel(code) if matches!(code.as_str(),
+                    "tunnel_start_timeout" | "tunnel_handshake_timeout" |
+                    "service_start_reply_timeout" | "service_start_reply_eof" | "service_start_reply_io"))
                     && matches!(&compensation_error, Some(CoreError::Tunnel(code))
                     if code == "redundancy_stop_pending" || code == "redundant_stop_pending")
                 {
@@ -7223,7 +7326,7 @@ where
             .start_internal(
                 replacement_options,
                 now_unix,
-                false,
+                StartRetries::Disabled,
                 StartPolicy {
                     contract: ConnectionStartContract::RecoveryV1,
                     reserve: false,
@@ -7758,6 +7861,32 @@ where
         }
         self.pending_start_active
             .store(stored.pending_start.is_some(), Ordering::SeqCst);
+        Ok(stored)
+    }
+
+    fn load_for_start(
+        &self,
+        android: bool,
+    ) -> Result<nelomai_client_storage::RuntimeStateV1, CoreError> {
+        let mut stored = self.load_runtime()?;
+        // A marked Android Start was never sent or was definitively rejected.
+        // Leave uncertain sends, desktop retries, and Stop-owned journals intact.
+        if android
+            && stored.pending_start.as_ref().is_some_and(|pending| {
+                pending.refresh_probes_on_retry
+                    && pending.cancel_operation_id.is_none()
+                    && pending.issued_lease_id.is_none()
+                    && pending.native_start_attempted != Some(true)
+                    && matches!(
+                        pending_start_contract(pending),
+                        Ok((ConnectionStartContract::RecoveryV2, _, _, Some(true), _))
+                    )
+            })
+        {
+            stored.pending_start = None;
+            self.store.save(&stored).map_err(|_| CoreError::Storage)?;
+            self.pending_start_active.store(false, Ordering::SeqCst);
+        }
         Ok(stored)
     }
 
@@ -9427,12 +9556,88 @@ where
         })
     }
 
+    /// Associate a probe batch with the same network generation as its HTTP
+    /// pool. A fresh cursor alone would discard an earlier handoff notification.
+    pub fn prepare_probe_route(&self) -> Result<Option<MeasuredRoute>, CoreError> {
+        if self.android_start_route.is_none() || self.start_network_changes.is_none() {
+            return Ok(None);
+        }
+        Ok(self
+            .refresh_start_transport(false)?
+            .map(|transport| MeasuredRoute {
+                id: transport.route,
+                changes: transport.last_reset,
+                started: Instant::now(),
+            }))
+    }
+
+    pub fn measured_start_route(&self) -> Option<MeasuredRoute> {
+        self.android_start_route.as_ref()?;
+        let mut changes = self.start_network_change_observer()?;
+        // Snapshot this measurement independently of the transport pool.
+        // Resetting the pool must never consume the measurement's handoff.
+        changes.borrow_and_update();
+        Some(MeasuredRoute {
+            id: self.read_android_start_route(&changes),
+            changes,
+            started: Instant::now(),
+        })
+    }
+
+    pub fn measured_start_route_is_current(&self, route: &MeasuredRoute) -> bool {
+        route.id.is_some() && self.measurement_network_unchanged(route)
+    }
+
+    fn measurement_network_unchanged(&self, route: &MeasuredRoute) -> bool {
+        self.read_android_start_route(&route.changes) == route.id
+            && !route.changes.has_changed().unwrap_or(true)
+    }
+
     fn read_android_start_route(&self, changes: &watch::Receiver<()>) -> Option<NonZeroU64> {
         let route = self
             .android_start_route
             .as_ref()
             .and_then(|route| route())?;
         (!changes.has_changed().ok()?).then_some(route)
+    }
+
+    /// Only read-only HTTP is droppable. Owner credential requests must finish.
+    /// Keep the original cursor intact for the one pre-dispatch remeasurement.
+    pub async fn await_probe_read<Response>(
+        &self,
+        epoch: Option<StartCancellationEpoch>,
+        route: Option<&MeasuredRoute>,
+        read: impl Future<Output = Response>,
+    ) -> Result<Response, CoreError> {
+        let Some(route) = route else {
+            return self.await_with_start_cancellation(epoch, read).await;
+        };
+        let mut available = self.android_start_network_available.clone();
+        if let Some(available) = &mut available {
+            available.borrow_and_update();
+        }
+        let mut changes = route.changes.clone();
+        self.await_with_start_cancellation(epoch, async {
+            tokio::pin!(read);
+            loop {
+                if !self.measurement_network_unchanged(route) {
+                    return Err(CoreError::Api(CoreApiError::Retryable));
+                }
+                tokio::select! {
+                    biased;
+                    result = &mut read => {
+                        // A response (including a 401) can arrive before the
+                        // network notification. Never refresh auth for a stale GET.
+                        if !self.measurement_network_unchanged(route) {
+                            return Err(CoreError::Api(CoreApiError::Retryable));
+                        }
+                        return Ok(result);
+                    }
+                    _ = wait_for_start_network(&mut changes, available.as_mut()) => (),
+                }
+            }
+        })
+        .await?
     }
 
     pub fn prepare_android_start_transport(
@@ -9597,15 +9802,124 @@ where
         Ok(())
     }
 
+    // Android can withdraw A before it reports a validated B. Only wait if
+    // we had a known route to lose. A device without a usable route observer
+    // must still be able to start. Observe both signals before sampling.
+    async fn prepare_probe_retry_route(
+        &self,
+        previous: Option<&MeasuredRoute>,
+        changes: &mut Option<watch::Receiver<()>>,
+        epoch: StartCancellationEpoch,
+        grace_until: &mut Option<tokio::time::Instant>,
+    ) -> Result<Option<MeasuredRoute>, CoreError> {
+        let known = previous.is_some_and(|route| route.id.is_some());
+        let mut available = self.android_start_network_available.clone();
+        if let Some(available) = &mut available {
+            available.borrow_and_update();
+        }
+        loop {
+            self.ensure_start_not_cancelled(epoch)?;
+            // Sample the route and pool together. If a change raced the reset,
+            // the returned cursor still has the wakeup pending.
+            let Some(mut route) = self.prepare_probe_route()? else {
+                return Ok(None);
+            };
+            self.ensure_start_not_cancelled(epoch)?;
+            if !known || route.id.is_some() {
+                *changes = Some(route.changes.clone());
+                return Ok(Some(route));
+            }
+            let deadline = *grace_until
+                .get_or_insert_with(|| tokio::time::Instant::now() + START_HANDOFF_GRACE);
+            if tokio::time::Instant::now() >= deadline {
+                return Err(CoreApiError::Retryable.into());
+            }
+            // Spurious availability does not extend the budget or consume
+            // the one remaining measurement. Sample once more at expiry.
+            self.await_with_start_cancellation(Some(epoch), async {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(deadline) => (),
+                    _ = wait_for_start_network(&mut route.changes, available.as_mut()) => (),
+                }
+            })
+            .await?;
+        }
+    }
+
+    fn update_probe_start(
+        &self,
+        request: &mut ConnectionStartRequest,
+        update: ProbeStartUpdate,
+    ) -> Result<(), CoreError> {
+        let mut stored = self.load_runtime()?;
+        let pending = stored
+            .pending_start
+            .as_mut()
+            .filter(|pending| {
+                pending.operation_id == request.operation_id
+                    && pending.request_fingerprint == request.request_fingerprint
+                    && pending.recovery_contract_version == request.recovery_contract_version
+                    && pending.redundancy_contract_version == request.redundancy_contract_version
+                    && pending.reserve_enabled == request.reserve_enabled
+                    && pending.probes == request.probes
+                    && pending.issued_lease_id.is_none()
+                    && pending.native_start_attempted != Some(true)
+                    && pending.cancel_operation_id.is_none()
+            })
+            .ok_or_else(unresolved_start_operation_error)?;
+        let (replacement_id, probes) = match update {
+            ProbeStartUpdate::NeedsRefresh => {
+                pending.refresh_probes_on_retry = true;
+                return self.store.save(&stored).map_err(|_| CoreError::Storage);
+            }
+            ProbeStartUpdate::Retire => {
+                // Only a known unsent or definitively rejected operation may be retired.
+                stored.pending_start = None;
+                self.store.save(&stored).map_err(|_| CoreError::Storage)?;
+                self.pending_start_active.store(false, Ordering::SeqCst);
+                return Ok(());
+            }
+            ProbeStartUpdate::Dispatch(None) => {
+                pending.refresh_probes_on_retry = false;
+                return self.store.save(&stored).map_err(|_| CoreError::Storage);
+            }
+            ProbeStartUpdate::Dispatch(Some(replacement)) => replacement,
+        };
+        // The fingerprint covers the selection policy, not the measurements.
+        // ID and probes must survive a lost reply as one exact replay.
+        pending.operation_id.clone_from(&replacement_id);
+        pending.probes.clone_from(&probes);
+        pending.refresh_probes_on_retry = false;
+        self.store.save(&stored).map_err(|_| CoreError::Storage)?;
+        request.operation_id = replacement_id;
+        request.probes = probes;
+        Ok(())
+    }
+
     async fn retry_start(
         &self,
         access_token: &AccessSnapshot,
         request: &mut ConnectionStartRequest,
-        allow_internal_retry: bool,
+        retries: StartRetries<'_>,
         cancel_epoch: StartCancellationEpoch,
         mut pending_unsent: bool,
         allowed: &(impl Fn() -> bool + Sync),
     ) -> Result<ConnectionStartResponse, CoreError> {
+        let allow_internal_retry = !matches!(retries, StartRetries::Disabled);
+        // A journal loaded from disk may describe an already applied Start.
+        // Its measurements are immutable, even when the current route differs.
+        let (mut probe_route, mut valid_until, mut dispatch_refresh, mut probe_refresh) =
+            match retries {
+                StartRetries::Android(refresh) if pending_unsent => (
+                    refresh.measured_route,
+                    refresh.valid_until,
+                    Some(refresh.before_dispatch),
+                    Some(refresh.after_rejection),
+                ),
+                StartRetries::Android(refresh) => (None, None, None, Some(refresh.after_rejection)),
+                _ => (None, None, None, None),
+            };
+        let android_probe_retry = probe_refresh.is_some();
         let delays = if allow_internal_retry {
             self.retry_policy.delays_millis()
         } else {
@@ -9625,11 +9939,16 @@ where
             };
         let cancel_network_send = network_changes.is_some().then_some(cancel_epoch);
         let mut replayed_after_handoff = false;
+        let mut replacement_probes: Option<(String, Vec<ProbeResult>)> = None;
+        let mut replacement_code = None;
+        let mut probe_handoff_until = None;
         loop {
             let may_send = allowed();
             let cancelled = self.start_cancel_epoch.load(Ordering::SeqCst) != cancel_epoch.0;
             if cancelled || !may_send {
-                if pending_unsent {
+                if pending_unsent && android_probe_retry {
+                    self.update_probe_start(request, ProbeStartUpdate::Retire)?;
+                } else if pending_unsent {
                     self.clear_pending_start(&request.operation_id)?;
                 }
                 let error = if cancelled {
@@ -9639,13 +9958,22 @@ where
                 };
                 return Err(error);
             }
+            let checking_probes = pending_unsent && android_probe_retry;
+            let mut check_transport = |result: Result<(), CoreError>| {
+                if result.is_err() && checking_probes {
+                    // A failed reset must not leave the old route's measurements
+                    // in the journal as a possible in-flight Start.
+                    self.update_probe_start(request, ProbeStartUpdate::Retire)?;
+                }
+                result
+            };
             if let Some(changes) = network_changes
                 .as_mut()
                 .filter(|changes| changes.has_changed().unwrap_or(false))
             {
                 // A route change during preflight or Retry-After invalidates
                 // the idle connections before the next dispatch.
-                self.reset_start_transport(changes)?;
+                check_transport(self.reset_start_transport(changes))?;
                 self.logger.record(CoreLogEvent {
                     kind: "connection.start_network_transport_reset",
                     operation_id: Some(request.operation_id.clone()),
@@ -9655,11 +9983,104 @@ where
                 continue;
             }
             if self.android_start_route.is_some() {
-                self.prepare_android_start_send(&mut network_changes)?;
+                check_transport(self.prepare_android_start_send(&mut network_changes))?;
                 if self.start_cancel_epoch.load(Ordering::SeqCst) != cancel_epoch.0 || !allowed() {
                     continue;
                 }
             }
+            // A route may first become available during preflight. Even on
+            // an unchanged or unknown route, the measurements can expire.
+            let stale = || {
+                probes_expired(valid_until)
+                    || match probe_route.as_ref() {
+                        Some(route) => !self.measurement_network_unchanged(route),
+                        None => self
+                            .measured_start_route()
+                            .is_some_and(|route| route.id.is_some()),
+                    }
+            };
+            let mut needs_measurement = checking_probes && stale();
+            if checking_probes && !needs_measurement {
+                // Commit the replay identity and measurements together, after
+                // all transport and probe waits and before polling the POST.
+                self.update_probe_start(
+                    request,
+                    ProbeStartUpdate::Dispatch(replacement_probes.take()),
+                )?;
+                if let Some(code) = replacement_code.take() {
+                    self.logger.record(CoreLogEvent {
+                        kind: "connection.start_operation_replaced",
+                        operation_id: Some(request.operation_id.clone()),
+                        request_id: None,
+                        code: Some(code),
+                    });
+                }
+                if self.start_cancel_epoch.load(Ordering::SeqCst) != cancel_epoch.0 || !allowed() {
+                    continue;
+                }
+                // Expiry or a handoff can race the save. No POST was polled,
+                // so mark the journal again before awaiting another measurement.
+                needs_measurement = stale();
+                if needs_measurement && dispatch_refresh.is_some() {
+                    self.update_probe_start(request, ProbeStartUpdate::NeedsRefresh)?;
+                    // Refresh the transport on the new route before probing.
+                    continue;
+                }
+            }
+            if needs_measurement {
+                // Expiry and handoff share one refresh.
+                let Some(refresh) = dispatch_refresh.take() else {
+                    self.update_probe_start(request, ProbeStartUpdate::Retire)?;
+                    return Err(CoreApiError::Retryable.into());
+                };
+                let route = match self
+                    .prepare_probe_retry_route(
+                        probe_route.as_ref(),
+                        &mut network_changes,
+                        cancel_epoch,
+                        &mut probe_handoff_until,
+                    )
+                    .await
+                {
+                    Ok(route) => route,
+                    Err(error) => {
+                        self.update_probe_start(request, ProbeStartUpdate::Retire)?;
+                        return Err(error);
+                    }
+                };
+                if !allowed() {
+                    self.update_probe_start(request, ProbeStartUpdate::Retire)?;
+                    return Err(CoreError::RecoveryDeferred);
+                }
+                let result = refresh.await;
+                let (probes, until) =
+                    match self.ensure_start_not_cancelled(cancel_epoch).and(result) {
+                        Ok(measured)
+                            if !network_changes
+                                .as_ref()
+                                .is_some_and(|changes| changes.has_changed().unwrap_or(true))
+                                && route.as_ref().is_none_or(|route| {
+                                    self.measurement_network_unchanged(route)
+                                }) =>
+                        {
+                            measured
+                        }
+                        other => {
+                            self.update_probe_start(request, ProbeStartUpdate::Retire)?;
+                            return Err(other
+                                .err()
+                                .unwrap_or_else(|| CoreApiError::Retryable.into()));
+                        }
+                    };
+                replacement_probes = Some((request.operation_id.clone(), probes));
+                probe_route = route;
+                valid_until = until;
+                continue;
+            }
+            // Preserve the measured route across exact replays. Only a
+            // definitive rejection can authorize new measurements.
+            valid_until = None;
+            dispatch_refresh = None;
             pending_unsent = false;
             let mut observed_retry_at = None;
             let send = self.api.start_connection_observing_retry_after(
@@ -9749,6 +10170,98 @@ where
                         CoreApiError::Rejected { code, .. } => code.as_str(),
                         _ => "",
                     };
+                    if android_probe_retry && android_start_requires_remeasurement(code) {
+                        // Only the structured Start rejection settles the old send.
+                        // Transport errors and handoffs above keep its exact request.
+                        if let Some(refresh) = probe_refresh
+                            .take()
+                            .filter(|_| !replaced_finished_operation)
+                        {
+                            // Persist the rejection before either wait. A crash
+                            // must never turn it into an ambiguous replay.
+                            self.update_probe_start(request, ProbeStartUpdate::NeedsRefresh)?;
+                            self.ensure_start_not_cancelled(cancel_epoch)?;
+                            if let Some(retry_at) = observed_retry_at {
+                                self.await_with_start_cancellation(
+                                    Some(cancel_epoch),
+                                    tokio::time::sleep_until(retry_at),
+                                )
+                                .await?;
+                            } else if let CoreApiError::Rejected {
+                                retry_after_seconds: Some(seconds),
+                                ..
+                            } = &error
+                            {
+                                self.wait_for_start_retry(
+                                    (*seconds).min(900) * 1_000,
+                                    cancel_epoch,
+                                )
+                                .await?;
+                            }
+                            // Recheck the route even if the refusal arrived together
+                            // with a network change. Do not drop owner IPC on Stop:
+                            // only the probe gate and HTTP work are cancellable.
+                            let measured_route = match self
+                                .prepare_probe_retry_route(
+                                    probe_route.as_ref(),
+                                    &mut network_changes,
+                                    cancel_epoch,
+                                    &mut probe_handoff_until,
+                                )
+                                .await
+                            {
+                                Ok(route) => route,
+                                Err(error) => {
+                                    self.update_probe_start(request, ProbeStartUpdate::Retire)?;
+                                    return Err(error);
+                                }
+                            };
+                            if !allowed() {
+                                self.update_probe_start(request, ProbeStartUpdate::Retire)?;
+                                return Err(CoreError::RecoveryDeferred);
+                            }
+                            self.ensure_start_not_cancelled(cancel_epoch)?;
+                            let probes = refresh.await;
+                            self.ensure_start_not_cancelled(cancel_epoch)?;
+                            let (probes, until) = match probes {
+                                Ok(measured) => measured,
+                                Err(error) => {
+                                    self.update_probe_start(request, ProbeStartUpdate::Retire)?;
+                                    return Err(error);
+                                }
+                            };
+                            let moved_again = network_changes.as_ref().is_some_and(|changes| {
+                                changes.has_changed().unwrap_or(true)
+                                    || self.read_android_start_route(changes)
+                                        != measured_route.as_ref().and_then(|route| route.id)
+                            });
+                            if !moved_again
+                                && !probes_expired(until)
+                                && probes.iter().any(|probe| probe.latency_ms.is_some())
+                            {
+                                replacement_probes = Some((Uuid::new_v4().to_string(), probes));
+                                replacement_code = Some(code.to_owned());
+                                valid_until = until;
+                                // No further probe retry is available here.
+                                probe_route = measured_route;
+                                pending_unsent = true;
+                                replaced_finished_operation = true;
+                                // A new UUID gets one exact handoff replay. Keep the
+                                // shared retry index and the spent probe budget.
+                                replayed_after_handoff = false;
+                                continue;
+                            }
+                        }
+                        self.update_probe_start(request, ProbeStartUpdate::Retire)?;
+                        if code != "probe_targets_unreachable" {
+                            return Err(error.into());
+                        }
+                        return Err(CoreApiError::Rejected {
+                            code: code.to_owned(),
+                            message: "Ни один доступный сервер не ответил на проверку. Повторите подключение.".into(),
+                            retry_after_seconds: None,
+                        }.into());
+                    }
                     let replace = allow_internal_retry
                         && !replaced_finished_operation
                         && code == "connection_no_longer_active";
@@ -10363,6 +10876,16 @@ fn start_probe_rejected(code: &str) -> bool {
             | "candidate_expired"
             | "candidate_unavailable"
     )
+}
+
+fn probes_expired(valid_until: Option<tokio::time::Instant>) -> bool {
+    valid_until.is_some_and(|deadline| deadline <= tokio::time::Instant::now())
+}
+
+/// Only a definitive rejection can release a sent Android Start for replacement.
+/// A closed operation also needs fresh probes: its replay can predate a handoff.
+pub fn android_start_requires_remeasurement(code: &str) -> bool {
+    redundant_start_probe_rejected(code) || code == "connection_no_longer_active"
 }
 
 fn redundant_start_probe_rejected(code: &str) -> bool {

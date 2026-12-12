@@ -48,6 +48,35 @@ describe("local protection controls", () => {
     expect(api.killSwitchStatus).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps a forced foreground check visible through superseded reads and resets on logout", async () => {
+    const { api, controls, change } = fixture();
+    await controls.refresh();
+    const first = deferred<KillSwitchStatus>();
+    const second = deferred<KillSwitchStatus>();
+    api.killSwitchStatus.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    change.mockClear();
+    const old = controls.refresh(true);
+    expect(controls.checking).toBe(true);
+    expect(controls.busy).toBe(false);
+    expect(change).toHaveBeenCalled();
+    const current = controls.refresh(true);
+    first.resolve(armed);
+    await old;
+    expect(controls.checking).toBe(true);
+    second.resolve({ ...armed, state: "off", vpnActive: false });
+    await current;
+    expect(controls.checking).toBe(false);
+    expect(controls.status?.state).toBe("off");
+    const late = deferred<KillSwitchStatus>();
+    api.killSwitchStatus.mockReturnValueOnce(late.promise);
+    const pending = controls.refresh(true);
+    controls.reset();
+    expect(controls.checking).toBe(false);
+    late.resolve(armed);
+    await pending;
+    expect(controls.status).toBeNull();
+  });
+
   it("reports unknown on IPC loss instead of retaining armed or claiming off", async () => {
     const { api, controls } = fixture(); await controls.refresh();
     api.killSwitchStatus.mockRejectedValue(new Error("unavailable"));

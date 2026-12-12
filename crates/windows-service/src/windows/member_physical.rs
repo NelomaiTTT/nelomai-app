@@ -386,11 +386,23 @@ pub(crate) fn read_identity_sample(index: u32) -> io::Result<InterfaceIdentity> 
     }
     Ok(identity)
 }
-pub(super) fn read_identity_by_luid(luid: u64) -> io::Result<InterfaceIdentity> {
+pub(super) fn read_identity_by_luid(luid: u64, require_up: bool) -> io::Result<InterfaceIdentity> {
     let mut row = MIB_IF_ROW2::default();
     row.InterfaceLuid.Value = luid;
     status(unsafe { GetIfEntry2(&mut row) })?;
-    decode_identity(&row)
+    worker_identity(&row, require_up)
+}
+
+fn worker_identity(row: &MIB_IF_ROW2, require_up: bool) -> io::Result<InterfaceIdentity> {
+    use windows_sys::Win32::NetworkManagement::Ndis::NET_IF_OPER_STATUS_UP;
+    let identity = decode_identity(row)?;
+    if require_up && row.OperStatus != NET_IF_OPER_STATUS_UP {
+        return Err(crate::member_diagnostic::context(
+            "worker_link_down",
+            io::ErrorKind::NotConnected.into(),
+        ));
+    }
+    Ok(identity)
 }
 fn decode_identity(row: &MIB_IF_ROW2) -> io::Result<InterfaceIdentity> {
     let mut guid = [0; 16];
@@ -673,6 +685,17 @@ mod tests {
             ..Default::default()
         };
         (row, ip)
+    }
+
+    #[test]
+    fn disabled_worker_cannot_supply_health_but_retains_cleanup_identity() {
+        let (mut row, _) = raw_interface();
+        let identity = worker_identity(&row, true).unwrap();
+        row.OperStatus = 2; // IfOperStatusDown
+        assert!(worker_identity(&row, true).is_err());
+        assert_eq!(worker_identity(&row, false).unwrap(), identity);
+        row.InterfaceIndex = 0;
+        assert!(worker_identity(&row, false).is_err());
     }
 
     #[test]

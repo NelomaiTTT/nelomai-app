@@ -1199,6 +1199,9 @@ impl CommandError {
                 "split_tunnel_refresh_unconfirmed" => Self::new(
                     code, "Служба VPN не подтвердила применение новых правил.",
                 ),
+                "service_start_reply_timeout" | "service_start_reply_eof" | "service_start_reply_io" => Self::new(
+                    code, "Служба VPN не подтвердила запуск. Проверьте состояние подключения перед повторной попыткой.",
+                ),
                 "tunnel_start_timeout" => Self::new(
                     "tunnel_start_timeout",
                     "Подключение не успело запуститься. Проверьте сеть и повторите запуск",
@@ -1274,6 +1277,9 @@ impl CommandError {
             nelomai_client_tunnel::TunnelError::InvalidOptions { code } => code.to_string(),
         };
         match code.as_str() {
+            "service_start_reply_timeout"
+            | "service_start_reply_eof"
+            | "service_start_reply_io" => Self::from_core(CoreError::Tunnel(code)),
             "tunnel_start_timeout" => Self::new(
                 "tunnel_start_timeout",
                 "Подключение не успело запуститься. Проверьте сеть и повторите запуск",
@@ -2000,6 +2006,17 @@ impl AppStateResponse {
         self
     }
 
+    fn with_running_confirmation(mut self, confirmed: bool) -> Self {
+        // Never publish another read's proof, or write this transient warning
+        // back into the owner's shared state.
+        if self.phase == "connected" && !confirmed {
+            self.warning = Some("tunnel_status_unavailable".into());
+            self.metrics = None;
+            self.reserve_state = None;
+        }
+        self
+    }
+
     fn with_local_stop_pending_cleanup(mut self, confirmed: bool) -> Self {
         self.local_stop_pending_cleanup = confirmed
             && (matches!(self.phase, "stopping" | "ready")
@@ -2015,6 +2032,17 @@ impl AppStateResponse {
         mut self,
         owner: &tauri_plugin_tunnel_android::ConnectionIntentStatusResponse,
     ) -> Self {
+        // An active, admitted owner takes precedence over Core's idle snapshot.
+        // Keep Stop available, but wait for the local observation before claiming
+        // a working tunnel. Preserve terminal/recovery actions and account gates.
+        if self.phase == "ready"
+            && self.connection_intent_status == "none"
+            && owner.desired_active
+            && owner.status == "none"
+        {
+            self.phase = "connecting";
+            self.metrics = None;
+        }
         // The service has accepted cancellation even if a concurrent core
         // observation still contains the previous recovery/start projection.
         if !owner.desired_active
@@ -2391,6 +2419,7 @@ fn record_start_preflight_failure(diagnostics: &AppDiagnostics, stage: &str, err
     let event = match stage {
         "status" => "connection.start.status_failed",
         "bootstrap" => "connection.start.bootstrap_failed",
+        "background_provision" => "connection.start.background_provision_failed",
         "policy" => "connection.start.policy_failed",
         "dispatch" => "connection.start.dispatch_failed",
         _ => "connection.start.preflight_failed",
@@ -2488,39 +2517,40 @@ pub async fn app_state(
                     .take_quick_state_change()
                     .unwrap_or_default();
                 let quick_state_changed = quick_state_change.changed;
-                let state = if quick_state_changed && quick_reconcile_is_due(now_unix()) {
-                    match application.bootstrap(now_unix()).await {
-                        Ok(response) => {
-                            #[cfg(desktop)]
-                            diagnostics.set_automatic_device(&response.device.id);
-                            provision_android_background_resilient(
-                                app.clone(),
-                                application.inner().clone(),
-                                diagnostics.inner().clone(),
-                                response,
-                            )
-                            .await;
-                            if app
-                                .tunnel_android()
-                                .acknowledge_quick_state_change(quick_state_change.revision)
-                                .is_ok()
-                            {
-                                clear_quick_reconcile_retry();
-                            } else {
-                                defer_quick_reconcile(now_unix());
+                let (state, confirmed) =
+                    if quick_state_changed && quick_reconcile_is_due(now_unix()) {
+                        match application.bootstrap(now_unix()).await {
+                            Ok(response) => {
+                                #[cfg(desktop)]
+                                diagnostics.set_automatic_device(&response.device.id);
+                                provision_android_background_resilient(
+                                    app.clone(),
+                                    application.inner().clone(),
+                                    diagnostics.inner().clone(),
+                                    response,
+                                )
+                                .await;
+                                if app
+                                    .tunnel_android()
+                                    .acknowledge_quick_state_change(quick_state_change.revision)
+                                    .is_ok()
+                                {
+                                    clear_quick_reconcile_retry();
+                                } else {
+                                    defer_quick_reconcile(now_unix());
+                                }
+                                application.state_with_confirmation().await
                             }
-                            application.state().await
+                            Err(_) => {
+                                defer_quick_reconcile(now_unix());
+                                (application.reconcile_external_tunnel_state().await, false)
+                            }
                         }
-                        Err(_) => {
-                            defer_quick_reconcile(now_unix());
-                            application.reconcile_external_tunnel_state().await
-                        }
-                    }
-                } else if quick_state_changed {
-                    application.reconcile_external_tunnel_state().await
-                } else {
-                    application.state().await
-                };
+                    } else if quick_state_changed {
+                        (application.reconcile_external_tunnel_state().await, false)
+                    } else {
+                        application.state_with_confirmation().await
+                    };
                 let warning = application.split_tunnel_warning().await;
                 let metrics_context = application.connection_metrics_context().await;
                 let current_metrics =
@@ -2544,6 +2574,7 @@ pub async fn app_state(
                 )
                 .with_desktop_active_slot(desktop_active_slot)
                 .with_desktop_tunnel_backend(desktop_backend)
+                .with_running_confirmation(confirmed)
                 .with_local_stop_pending_cleanup(local_cleanup))
             }
         }),
@@ -2587,8 +2618,8 @@ async fn android_app_state(
     let enrichment_application = application.clone();
     android_foreground_snapshot(
         async {
-            let state = application
-                .foreground_state_guarded(
+            let (state, confirmed) = application
+                .foreground_state_with_confirmation(
                     observation,
                     owner
                         .as_ref()
@@ -2628,6 +2659,7 @@ async fn android_app_state(
             );
             let response =
                 AppStateResponse::new(state, warning, current_metrics, intent, retry, reserve)
+                    .with_running_confirmation(confirmed)
                     .with_local_stop_pending_cleanup(local_cleanup);
             Ok(match owner.as_ref() {
                 Some(owner) => response.with_android_owner(owner),
@@ -3156,7 +3188,7 @@ pub(crate) async fn quick_toggle(
             }
         }
     }
-    let state = application.state().await;
+    let (state, confirmed) = application.state_with_confirmation().await;
     let warning = application.split_tunnel_warning().await;
     let metrics = app.state::<Arc<ConnectionMetricsTracker>>();
     let metrics_context = application.connection_metrics_context().await;
@@ -3181,6 +3213,7 @@ pub(crate) async fn quick_toggle(
     )
     .with_desktop_active_slot(desktop_active_slot)
     .with_desktop_tunnel_backend(desktop_backend)
+    .with_running_confirmation(confirmed)
     .with_local_stop_pending_cleanup(local_cleanup))
 }
 
@@ -3904,6 +3937,7 @@ pub async fn app_start(
                 .run_start(android_start_ticket, || async move {
                     let now = now_unix();
                     let projection_ticket = ANDROID_UI_START_STOP_COORDINATOR.projection_ticket();
+                    let status_started = Instant::now();
                     let current_intent = service_app
                         .tunnel_android()
                         .connection_intent_status()
@@ -3915,6 +3949,13 @@ pub async fn app_start(
                             record_start_preflight_failure(&start_diagnostics, "status", &error);
                             error
                         })?;
+                    start_diagnostics.record_timed_named(
+                        "connection.start_owner_status",
+                        None,
+                        None,
+                        None,
+                        status_started.elapsed(),
+                    );
                     ANDROID_UI_START_STOP_COORDINATOR.observe_projected_status(
                         projection_ticket,
                         &ANDROID_DESIRED_ACTIVE_PROJECTION,
@@ -3984,6 +4025,13 @@ pub async fn app_start(
                                 );
                                 error
                             })?;
+                        start_diagnostics.record_timed_named(
+                            "connection.start_background_provision",
+                            None,
+                            None,
+                            None,
+                            provision_started.elapsed(),
+                        );
                     }
                     let recovery_capability = current_bootstrap
                         .as_ref()
@@ -4015,7 +4063,7 @@ pub async fn app_start(
                                 rust_application
                                     .start_recovery_v2_with_cancellation_epoch(
                                         options,
-                                        now,
+                                        now_unix(),
                                         true,
                                         start_epoch,
                                     )
@@ -4294,22 +4342,47 @@ pub struct KillSwitchResponse {
 }
 
 #[cfg(desktop)]
+async fn killswitch_observation(
+    status: Result<Option<nelomai_client_tunnel::KillSwitchState>, ApplicationError>,
+    path: impl std::future::Future<Output = Result<Option<bool>, ApplicationError>>,
+) -> (bool, &'static str, Option<&'static str>) {
+    use nelomai_client_tunnel::KillSwitchState;
+    match status {
+        Ok(None) => (false, "unavailable", None),
+        Ok(Some(KillSwitchState::Off)) => (true, "off", None),
+        Ok(Some(KillSwitchState::Enforced)) => match path.await {
+            Ok(Some(true)) => (true, "armed", None),
+            Ok(Some(false)) => (true, "blocked", None),
+            Ok(None) => (true, "unknown", Some("path_pending")),
+            Err(_) => (true, "unknown", Some("path_read_failed")),
+        },
+        Err(_) => (false, "unknown", Some("status_read_failed")),
+    }
+}
+
+#[cfg(desktop)]
 async fn killswitch_response(
+    app: &AppHandle,
     store: &crate::preferences::KillSwitchStore,
     application: &NativeApplication,
 ) -> KillSwitchResponse {
-    use nelomai_client_tunnel::KillSwitchState;
     let preference = store.get();
-    let (supported, state) = match application.killswitch_status().await {
-        Ok(None) => (false, "unavailable"),
-        Ok(Some(KillSwitchState::Off)) => (true, "off"),
-        Ok(Some(KillSwitchState::Enforced)) => match application.killswitch_path_health().await {
-            Ok(Some(true)) => (true, "armed"),
-            Ok(Some(false)) => (true, "blocked"),
-            _ => (true, "unknown"),
-        },
-        Err(_) => (false, "unknown"),
-    };
+    let (supported, state, reason) = killswitch_observation(
+        application.killswitch_status().await,
+        application.killswitch_path_health(),
+    )
+    .await;
+    // Repeated UI reads should not flood the support log. Only diagnostics
+    // remember the last failure. Each response uses fresh native observations.
+    static LAST_REASON: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+    let changed = LAST_REASON
+        .try_lock()
+        .is_ok_and(|mut previous| std::mem::replace(&mut *previous, reason) != reason);
+    if changed {
+        if let (Some(code), Some(diagnostics)) = (reason, app.try_state::<Arc<AppDiagnostics>>()) {
+            diagnostics.record_named("kill_switch.status_unconfirmed", None, None, Some(code));
+        }
+    }
     KillSwitchResponse {
         enabled: preference.enabled,
         disclosed: preference.disclosed,
@@ -4325,7 +4398,7 @@ pub async fn app_killswitch(
 ) -> Result<KillSwitchResponse, CommandError> {
     #[cfg(desktop)]
     if let Some(store) = app.try_state::<Arc<KillSwitchStore>>() {
-        return Ok(Box::pin(killswitch_response(&store, &application)).await);
+        return Ok(Box::pin(killswitch_response(&app, &store, &application)).await);
     }
     let _ = (app, application);
     Ok(KillSwitchResponse {
@@ -4438,7 +4511,7 @@ async fn set_killswitch(
             ))
             .await?;
         }
-        return Ok(Box::pin(killswitch_response(&store, application)).await);
+        return Ok(Box::pin(killswitch_response(app, &store, application)).await);
     }
     let _ = (app, application, enabled, confirmed);
     Err(CommandError::new(
@@ -7121,6 +7194,32 @@ mod tests {
     }
 
     #[test]
+    fn cached_connected_keeps_stop_without_claiming_a_verified_path() {
+        let response = |phase, confirmed| {
+            AppStateResponse::new(
+                CoreState {
+                    phase,
+                    connection: None,
+                },
+                None,
+                None,
+                nelomai_client_core::ConnectionIntentStatus::None,
+                None,
+                Some("ready".into()),
+            )
+            .with_running_confirmation(confirmed)
+        };
+        let cached = response(Phase::Connected, false);
+        assert_eq!(cached.phase, "connected");
+        assert_eq!(cached.warning.as_deref(), Some("tunnel_status_unavailable"));
+        assert!(cached.reserve_state.is_none());
+        let running = response(Phase::Connected, true);
+        assert!(running.warning.is_none());
+        assert_eq!(running.reserve_state.as_deref(), Some("ready"));
+        assert!(response(Phase::Ready, false).warning.is_none());
+    }
+
+    #[test]
     fn local_stop_projection_preserves_cleanup_and_recovery_intent() {
         use nelomai_client_core::ConnectionIntentStatus;
         for (phase, intent, confirmed, expected) in [
@@ -7192,6 +7291,37 @@ mod tests {
             .with_local_stop_pending_cleanup(true)
             .with_android_owner(&owner);
             assert_eq!(response.local_stop_pending_cleanup, expected);
+        }
+    }
+
+    #[test]
+    fn android_active_owner_does_not_expose_start_from_an_idle_snapshot() {
+        for (desired_active, phase, expected) in [
+            (true, Phase::Ready, "connecting"),
+            (false, Phase::Ready, "ready"),
+            (true, Phase::SignedOut, "signed_out"),
+            (true, Phase::UpdateRequired, "update_required"),
+            (true, Phase::Connected, "connected"),
+        ] {
+            let response = AppStateResponse::new(
+                CoreState {
+                    phase,
+                    connection: None,
+                },
+                None,
+                None,
+                nelomai_client_core::ConnectionIntentStatus::None,
+                None,
+                None,
+            )
+            .with_android_owner(
+                &tauri_plugin_tunnel_android::ConnectionIntentStatusResponse {
+                    desired_active,
+                    status: "none".into(),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(response.phase, expected);
         }
     }
 
@@ -7683,6 +7813,54 @@ mod tests {
             CommandError::from_core(CoreError::Tunnel("tunnel_handshake_timeout".to_string()));
         assert_eq!(handshake.code, "tunnel_handshake_timeout");
         assert!(handshake.message.contains("Stray-сервер"));
+    }
+
+    #[test]
+    fn uncertain_start_reply_preserves_the_reason_without_offering_installer_repair() {
+        for code in [
+            "service_start_reply_timeout",
+            "service_start_reply_eof",
+            "service_start_reply_io",
+        ] {
+            let core = CommandError::from_core(CoreError::Tunnel(code.into()));
+            let native =
+                CommandError::from_tunnel(nelomai_client_tunnel::TunnelError::Backend(code.into()));
+            assert_eq!(core.code, code);
+            assert_eq!(native.code, code);
+            assert!(!core.message.contains("Переустановите"));
+            assert_eq!(
+                nelomai_client_core::classify_recovery(code, Default::default()),
+                nelomai_client_core::RecoveryDecision::Terminal,
+            );
+            assert!(!repairable_stop_error(&ApplicationError::Core(
+                CoreError::Tunnel(code.into())
+            )));
+        }
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn killswitch_rechecks_both_enforcement_and_path_after_uncertain_observations() {
+        use super::killswitch_observation;
+        use nelomai_client_tunnel::KillSwitchState;
+        let failure = || ApplicationError::Core(CoreError::Tunnel("private detail".into()));
+        assert_eq!(
+            killswitch_observation(Err(failure()), async { panic!("no enforcement receipt") })
+                .await,
+            (false, "unknown", Some("status_read_failed"))
+        );
+        let enforced = || Ok(Some(KillSwitchState::Enforced));
+        for (path, expected) in [
+            (Ok(None), ("unknown", Some("path_pending"))),
+            (Err(failure()), ("unknown", Some("path_read_failed"))),
+            (Ok(Some(false)), ("blocked", None)),
+            (Ok(Some(true)), ("armed", None)),
+        ] {
+            assert_eq!(
+                killswitch_observation(enforced(), std::future::ready(path)).await,
+                (true, expected.0, expected.1)
+            );
+        }
     }
 
     #[test]

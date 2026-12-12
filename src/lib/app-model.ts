@@ -242,12 +242,18 @@ export interface AppState {
   reserveState: ReserveState | null;
 }
 
+export function ownerDisagreesWithIdlePhase(phase: Phase, vpnActive?: boolean | null): boolean {
+  return vpnActive === true && ["ready", "measuring", "server_unavailable", "error"].includes(phase);
+}
+
 export function primaryAction(state: {
   phase: Phase;
+  vpnActive?: boolean | null;
   connectionIntentStatus: ConnectionIntentStatus;
 }): PrimaryConnectionAction {
   if (state.connectionIntentStatus === "recovering") return "stop";
   if (state.connectionIntentStatus === "blocked_terminal") return "retry";
+  if (ownerDisagreesWithIdlePhase(state.phase, state.vpnActive)) return "stop";
   return ["connecting", "connected", "stopping"].includes(state.phase) ? "stop" : "start";
 }
 

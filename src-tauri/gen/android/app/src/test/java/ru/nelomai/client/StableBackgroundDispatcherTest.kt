@@ -7,6 +7,7 @@ import android.os.Messenger
 import android.os.Message
 import android.os.Parcel
 import android.os.Looper
+import java.time.Duration
 import org.robolectric.Shadows.shadowOf
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -185,6 +186,166 @@ class StableBackgroundDispatcherTest {
         service.onStartCommand(Intent(RuntimeServiceIntents.CLIENT_STOP)
             .putExtra("api_version", RuntimeServiceIntents.VPN_API_VERSION), 0, 2)
         assertEquals(listOf(RuntimeServiceIntents.CLIENT_STOP), StableEngineAdapterShadow.actions)
+        controller.destroy()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun dispatchStableStop(service: RuntimeVpnDispatcherService, id: Int, replies: MutableList<Int>): ResultReceiver {
+        // This command is shared by the signed Stable 0.5.2 and Latest.
+        val stop = Intent(RuntimeServiceIntents.CLIENT_STOP)
+            .putExtra("api_version", RuntimeServiceIntents.VPN_API_VERSION)
+            .putExtra("result_receiver", object : ResultReceiver(null) {
+                override fun onReceiveResult(resultCode: Int, resultData: Bundle?) { replies += resultCode }
+            })
+        service.onStartCommand(stop, 0, id)
+        assertEquals(stop.action, StableEngineAdapterShadow.actions.last())
+        return requireNotNull(stop.getParcelableExtra<ResultReceiver>("result_receiver"))
+    }
+
+    @Test fun stableSwitchHasOneBoundedStopReplyEvenIfTheEngineFinishesLate() {
+        val main = shadowOf(Looper.getMainLooper())
+        TileSelectionShadow.result = Result.success(selected.copy(pendingSlot = "latest"))
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        val replies = mutableListOf<Int>()
+        val token = ReflectionHelpers.getStaticField<StableStopToken>(RuntimeVpnDispatcherService::class.java, "processToken")
+        val start = android.os.SystemClock.uptimeMillis()
+        StableStopToken.notifyWindow(token, start, start + 10_000)
+        val late = dispatchStableStop(controller.get(), 1, replies)
+        main.idleFor(Duration.ofMillis(6999))
+        assertTrue(replies.isEmpty())
+        main.idleFor(Duration.ofMillis(1))
+        assertEquals(listOf(2), replies)
+        late.send(1, Bundle.EMPTY)
+        val timely = dispatchStableStop(controller.get(), 2, replies)
+        timely.send(1, Bundle.EMPTY)
+        main.idleFor(Duration.ofSeconds(10))
+        assertEquals(listOf(2, 1), replies)
+        val next = android.os.SystemClock.uptimeMillis()
+        StableStopToken.notifyWindow(token, next, next + 10_000)
+        main.idle()
+        val abandoned = dispatchStableStop(controller.get(), 3, replies)
+        controller.destroy()
+        StableStopToken.notifyWindow(token, next, 0)
+        main.idle()
+        abandoned.send(1, Bundle.EMPTY)
+        assertEquals(listOf(2, 1, 2), replies)
+    }
+
+    @Test fun overlappingStableLogoutAndTransitionEachHaveABoundedReply() {
+        val main = shadowOf(Looper.getMainLooper())
+        TileSelectionShadow.result = Result.success(selected.copy(pendingSlot = "latest"))
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        val token = ReflectionHelpers.getStaticField<StableStopToken>(RuntimeVpnDispatcherService::class.java, "processToken")
+        try {
+            for (logoutFirst in listOf(true, false)) {
+                val logout = mutableListOf<Int>()
+                val transition = mutableListOf<Int>()
+                val start = android.os.SystemClock.uptimeMillis()
+                val first = dispatchStableStop(controller.get(), 1, if (logoutFirst) logout else transition)
+                main.idleFor(Duration.ofMillis(100))
+                val second = dispatchStableStop(controller.get(), 2, if (logoutFirst) transition else logout)
+                // On the signed V1 wire both requests are full CLIENT_STOP.
+                // The hint can reach the VPN looper after both commands.
+                StableStopToken.notifyWindow(token, start, start + 10_000)
+                main.idleFor(Duration.ofMillis(6899))
+                assertTrue(transition.isEmpty() && logout.isEmpty())
+                main.idleFor(Duration.ofMillis(1))
+                assertEquals(listOf(2), transition)
+                assertEquals(listOf(2), logout)
+                StableStopToken.notifyWindow(token, start, 0)
+                main.idle()
+                second.send(1, Bundle.EMPTY)
+                first.send(1, Bundle.EMPTY)
+                assertEquals(listOf(2), transition)
+                assertEquals(listOf(2), logout)
+            }
+        } finally {
+            StableStopToken.notifyWindow(token, android.os.SystemClock.uptimeMillis(), 0)
+            main.idle()
+            controller.destroy()
+        }
+    }
+
+    @Test fun stableStopUsesOwnerDeadlineEvenIfTheBrokerSelectionIsStuck() {
+        val main = shadowOf(Looper.getMainLooper())
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        val token = ReflectionHelpers.getStaticField<StableStopToken>(RuntimeVpnDispatcherService::class.java, "processToken")
+        val replies = mutableListOf<Int>()
+        try {
+            dispatchStableStop(controller.get(), 1, replies).send(1, Bundle.EMPTY)
+            main.idle()
+            TileSelectionShadow.pending = mutableListOf()
+            val started = android.os.SystemClock.uptimeMillis()
+            main.idleFor(Duration.ofSeconds(2))
+            val delayed = dispatchStableStop(controller.get(), 2, replies)
+            // The one-way hint can reach the main looper after the command.
+            StableStopToken.notifyWindow(token, started, started + 10_000)
+            main.idleFor(Duration.ofMillis(4999))
+            assertEquals(listOf(1), replies)
+            main.idleFor(Duration.ofMillis(1))
+            assertEquals(listOf(1, 2), replies)
+            delayed.send(1, Bundle.EMPTY)
+            StableStopToken.notifyWindow(token, started, 0)
+            main.idle()
+            val ordinary = dispatchStableStop(controller.get(), 3, replies)
+            main.idleFor(Duration.ofSeconds(10))
+            ordinary.send(1, Bundle.EMPTY)
+            assertEquals(listOf(1, 2, 1), replies)
+        } finally {
+            StableStopToken.notifyWindow(token, android.os.SystemClock.uptimeMillis(), 0)
+            main.idle()
+            TileSelectionShadow.pending = null
+            controller.destroy()
+        }
+    }
+
+    @Test fun latePendingSelectionDoesNotShortenAnIndependentStableStop() {
+        val main = shadowOf(Looper.getMainLooper())
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        val replies = mutableListOf<Int>()
+        try {
+            dispatchStableStop(controller.get(), 1, replies).send(1, Bundle.EMPTY)
+            main.idle()
+            TileSelectionShadow.pending = mutableListOf()
+            val delayed = dispatchStableStop(controller.get(), 2, replies)
+            main.idleFor(Duration.ofSeconds(8))
+            assertEquals(listOf(1), replies)
+            val verification = requireNotNull(TileSelectionShadow.pending).single()
+            TileSelectionShadow.pending = null
+            TileSelectionShadow.result = Result.success(selected.copy(pendingSlot = "latest"))
+            verification(TileSelectionShadow.result)
+            assertEquals(listOf(1), replies)
+            delayed.send(1, Bundle.EMPTY)
+            main.idleFor(Duration.ofSeconds(4))
+            assertEquals(listOf(1, 1), replies)
+        } finally {
+            TileSelectionShadow.pending = null
+            controller.destroy()
+        }
+    }
+
+    @Test fun pendingSlotDoesNotShortenStopsBeforeOrAfterTheV1Command() {
+        val main = shadowOf(Looper.getMainLooper())
+        TileSelectionShadow.result = Result.success(selected.copy(pendingSlot = "latest"))
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        val token = ReflectionHelpers.getStaticField<StableStopToken>(RuntimeVpnDispatcherService::class.java, "processToken")
+        val replies = mutableListOf<Int>()
+        val earlier = dispatchStableStop(controller.get(), 1, replies)
+        main.idleFor(Duration.ofSeconds(1))
+        val started = android.os.SystemClock.uptimeMillis()
+        StableStopToken.notifyWindow(token, started, started + 10_000)
+        val transition = dispatchStableStop(controller.get(), 2, replies)
+        main.idleFor(Duration.ofSeconds(7))
+        assertEquals(listOf(2), replies)
+        transition.send(1, Bundle.EMPTY)
+        earlier.send(1, Bundle.EMPTY)
+        StableStopToken.notifyWindow(token, started, 0)
+        main.idle()
+        val nativeStop = dispatchStableStop(controller.get(), 3, replies)
+        main.idleFor(Duration.ofSeconds(8))
+        assertEquals(listOf(2, 1), replies)
+        nativeStop.send(1, Bundle.EMPTY)
+        assertEquals(listOf(2, 1, 1), replies)
         controller.destroy()
     }
 

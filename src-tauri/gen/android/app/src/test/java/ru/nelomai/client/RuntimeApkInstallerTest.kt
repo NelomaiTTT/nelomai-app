@@ -32,6 +32,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowApplicationPackageManager
+import org.robolectric.shadows.ShadowToast
 import org.robolectric.util.ReflectionHelpers
 
 @RunWith(RobolectricTestRunner::class)
@@ -147,6 +148,40 @@ class RuntimeApkInstallerTest {
         assertThrows(IllegalArgumentException::class.java) { register("old-incarnation") }
         register("test-incarnation")
         assertThrows(IllegalArgumentException::class.java) { register("test-incarnation") }
+    }
+
+    @Test
+    @Config(shadows = [UpdateForegroundShadow::class])
+    fun lateSwitchErrorIsShownOnceOnlyForItsOriginalAttemptAndOwner() {
+        val service = Robolectric.buildService(RuntimeAuthBrokerService::class.java).get()
+        RuntimeAuthBrokerService::class.java.getDeclaredField("host").apply { isAccessible = true; setLong(service, 1L) }
+        val callbacks = RuntimeNativeCallbacks(service)
+        val pid = android.os.Process.myPid()
+        val visible = attachVisibleUpdateRuntime(service)
+        val main = shadowOf(Looper.getMainLooper())
+        val initial = ShadowToast.shownToastCount()
+        try {
+            assertFalse(callbacks.delayedRuntimeSwitchFailed(pid))
+            assertTrue(service.runtimeSwitchUiForeground(pid))
+            assertFalse(callbacks.delayedRuntimeSwitchFailed(pid + 1))
+            assertTrue(callbacks.delayedRuntimeSwitchFailed(pid))
+            assertTrue(service.runtimeSwitchUiForeground(pid)) // new prompt before delivery
+            main.idle()
+            assertEquals(initial, ShadowToast.shownToastCount())
+
+            assertTrue(callbacks.delayedRuntimeSwitchFailed(pid))
+            main.idle()
+            assertEquals(initial + 1, ShadowToast.shownToastCount())
+            assertEquals("Не удалось сменить версию. Повторите выбор.", ShadowToast.getTextOfLatestToast())
+            assertFalse(callbacks.delayedRuntimeSwitchFailed(pid))
+
+            assertTrue(service.runtimeSwitchUiForeground(pid))
+            assertTrue(callbacks.delayedRuntimeSwitchFailed(pid))
+            seedUpdateAdmission(service, pid) // same pid but another attachment
+            main.idle()
+            assertEquals(initial + 1, ShadowToast.shownToastCount())
+            assertNull(shadowOf(service).nextStartedActivity)
+        } finally { RuntimeUpdateVisibility.paused(visible) }
     }
 
     @Test

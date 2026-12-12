@@ -4,7 +4,7 @@ import { parse } from "svelte/compiler";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StartupRetry } from "./startup-retry";
 import { RuntimeStatusRefresher } from "./runtime-status-refresher";
-import { beginConnectionStop, beginRuntimeStateSync, initialConnectionActionState,
+import { shouldObserveConnection, beginConnectionStop, beginRuntimeStateSync, initialConnectionActionState,
   initialRuntimeStateSync, isCurrentConnectionAction } from "./connection-action";
 import { clearOwnedConnectionIntentNotice } from "./connection-intent-notice";
 import { commandCode, commandMessage } from "./native-client";
@@ -18,7 +18,7 @@ import { KillSwitchControls, confirmAndroidUpdate, unknownProtection } from "./k
 // native boundary replaced by controlled responses.
 const script = page.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1];
 const ast = ts.createSourceFile("page.ts", script, ts.ScriptTarget.Latest, true);
-const names = ["isAndroidRuntime", "restore", "retryPendingStartup", "applyBootstrap", "applyRuntimeChannelClosure",
+const names = ["applyConnectionActionSnapshot", "readActionState", "retireConnectionObservation", "refreshAfterRuntimeSelection", "isAndroidRuntime", "restore", "retryPendingStartup", "applyBootstrap", "applyRuntimeChannelClosure",
   "selectRuntime", "restartRuntime", "logout", "finishLogout", "observeUpdateStatus", "synchronizeRuntimeState",
   "updateViewFromRuntimeState", "refreshUpdateStatus", "restartForUpdate", "readDesktopTunnelBackend", "submitLogin",
   "confirmProtectionUpdate", "refreshProtection", "resetProtection", "installUpdate"];
@@ -73,7 +73,8 @@ function fixture(bootstrap: () => Promise<unknown>) {
     get busy() { return this.pageBusy || this.connectionActionState.startBusy || this.connectionActionState.cancelBusy; },
     set busy(value: boolean) { this.pageBusy = value; },
     navigator: {userAgent: "Android"}, bootstrap: null, runtimeChannelClosed: false, runtimeSelectionBusy: false,
-    connectionObservationRevision: 0,
+    shouldObserveConnection, supportAvailable: false, transitionText: null, snapshotStale: false,
+    loggingOut: false, connectionObservationRevision: 0, lifecycleRevision: 0,
     protectionBusy: false, protectionActionEpoch: 0, protectionActionError: null,
     protectionStopPending: false, mayHaveLocalProtection: false, transitionConfirming: false, confirmAndroidUpdate, unknownProtection,
     protection: new KillSwitchControls({

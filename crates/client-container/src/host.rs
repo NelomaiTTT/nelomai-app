@@ -129,6 +129,9 @@ pub trait ShutdownConsent: Send + Sync {
     ) -> bool;
 
     fn runtime_switch_failed(&self) {}
+
+    // A confirmed Android selection already returned a pollable V1 status.
+    fn delayed_runtime_switch_failed(&self, _runtime_pid: u32) {}
 }
 
 #[async_trait::async_trait]
@@ -462,7 +465,7 @@ struct HostCommands {
     migration: Option<Arc<dyn MigrationCompletion>>,
     runtime_pid: Option<u32>,
     ui_generation: u64,
-    desktop_switch: Arc<tokio::sync::Mutex<()>>,
+    switch_task: Arc<tokio::sync::Mutex<()>>,
 }
 impl HostCommands {
     async fn start_desktop_switch(
@@ -474,11 +477,7 @@ impl HostCommands {
         let Some(consent) = bridge.shutdown_consent.get().cloned() else {
             return Ok(false);
         };
-        let waiting = self
-            .desktop_switch
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| PrivateError::RecoveryRequired)?;
+        let waiting = self.try_switch_gate()?;
         let broker = bridge
             .broker
             .get()
@@ -606,7 +605,7 @@ impl HostCommands {
     fn runtime_status(&self) -> Result<crate::RuntimeSwitchStatusV1, PrivateError> {
         // Observe the task before the journal so completion cannot be missed
         // between a stale journal read and releasing the in-memory wait marker.
-        let waiting = self.desktop_switch.try_lock().is_err();
+        let waiting = self.switch_task.try_lock().is_err();
         let mut status = self
             .coordinator
             .status_for(&self.target)
@@ -624,15 +623,10 @@ impl HostCommands {
         Ok(status)
     }
 
-    fn try_desktop_switch_gate(
-        &self,
-    ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, PrivateError> {
-        if self.runtime_pid.is_some() {
-            return Ok(None);
-        }
-        self.desktop_switch
-            .try_lock()
-            .map(Some)
+    fn try_switch_gate(&self) -> Result<tokio::sync::OwnedMutexGuard<()>, PrivateError> {
+        self.switch_task
+            .clone()
+            .try_lock_owned()
             .map_err(|_| PrivateError::RecoveryRequired)
     }
 
@@ -902,22 +896,26 @@ impl PrivateOwnerCommands for HostCommands {
                         status: self.runtime_status()?,
                     });
                 }
-                let scope = if self.runtime_pid.is_some() {
+                let (waiting, scope) = if self.runtime_pid.is_some() {
+                    let Ok(waiting) = self.try_switch_gate() else {
+                        return Ok(HostResponseV1::RuntimeStatus {
+                            status: self.runtime_status()?,
+                        });
+                    };
                     let bridge = self.bridge.upgrade().ok_or(PrivateError::Closed)?;
                     let broker = bridge
                         .broker
                         .get()
                         .and_then(std::sync::Weak::upgrade)
                         .ok_or(PrivateError::Closed)?;
-                    Some(
-                        broker
-                            .observe_stamped()
+                    let (scope, _) =
+                        timeout_at(deadline - AUTH_REPLY_MARGIN, broker.observe_stamped())
                             .await
                             .map_err(|_| PrivateError::RecoveryRequired)?
-                            .0,
-                    )
+                            .map_err(|_| PrivateError::RecoveryRequired)?;
+                    (Some(waiting), Some(scope))
                 } else {
-                    None
+                    (None, None)
                 };
                 let consent = self
                     .confirm_shutdown(ShutdownAction::RuntimeSwitch, deadline)
@@ -934,8 +932,8 @@ impl PrivateOwnerCommands for HostCommands {
                         let admission = self
                             .runtime_pid
                             .map(|_| self.android_switch_admission(deadline));
-                        let request = tokio::spawn(async move {
-                            if let Some(admission) = admission {
+                        let mut request = tokio::spawn(async move {
+                            let result = if let Some(admission) = admission {
                                 coordinator
                                     .stop_after_confirmation(
                                         &target,
@@ -947,12 +945,53 @@ impl PrivateOwnerCommands for HostCommands {
                                     .await
                             } else {
                                 coordinator.request(slot).await.map(|_| ())
-                            }
+                            };
+                            // Keep the gate until the receiver has chosen either
+                            // the synchronous error or the late notification.
+                            result.map_err(|_| (waiting, scope, current))
                         });
-                        matches!(
-                            timeout_at(deadline - AUTH_REPLY_MARGIN / 2, request).await,
-                            Ok(Ok(Ok(_)))
-                        )
+                        match timeout_at(deadline - AUTH_REPLY_MARGIN, &mut request).await {
+                            Ok(result) => matches!(result, Ok(Ok(()))),
+                            Err(_) => {
+                                let pid = self.runtime_pid.ok_or(PrivateError::RecoveryRequired)?;
+                                let status = self.runtime_status()?;
+                                let switch_id = status.switch_id.clone();
+                                let bridge = self.bridge.clone();
+                                let generation = self.ui_generation;
+                                let target = self.target.clone();
+                                let coordinator = self.coordinator.clone();
+                                // Await the *same* handle even when completion
+                                // races the reply deadline. Only the early reply
+                                // needs a separate way to report failure.
+                                tokio::spawn(async move {
+                                    let Ok(Err((Some(_waiting), Some(scope), previous))) =
+                                        request.await
+                                    else {
+                                        return;
+                                    };
+                                    let Some(bridge) = bridge.upgrade() else {
+                                        return;
+                                    };
+                                    let relevant =
+                                        coordinator.status_for(&target).is_ok_and(|now| {
+                                            // Failure before begin_requested leaves the old
+                                            // selection intact. A failed Stop leaves the same
+                                            // journal pending and must never authorize Restart.
+                                            (now == previous && !now.restart_required())
+                                                || (now.pending_slot == Some(slot)
+                                                    && !now.local_stop_confirmed()
+                                                    && (switch_id.is_none()
+                                                        || now.switch_id == switch_id))
+                                        });
+                                    if relevant {
+                                        bridge
+                                            .delayed_switch_failure(generation, pid, &scope)
+                                            .await;
+                                    }
+                                });
+                                return Ok(HostResponseV1::RuntimeStatus { status });
+                            }
+                        }
                     }
                 };
                 if !complete {
@@ -966,7 +1005,7 @@ impl PrivateOwnerCommands for HostCommands {
                 }
             }
             HostRequestV1::RuntimeCancel => {
-                let _switch = self.try_desktop_switch_gate()?;
+                let _switch = self.try_switch_gate()?;
                 let reverse = self
                     .coordinator
                     .completed_reverse_for(target)
@@ -1022,7 +1061,7 @@ impl PrivateOwnerCommands for HostCommands {
                 }
             }
             HostRequestV1::RuntimeRestart => {
-                let _switch = self.try_desktop_switch_gate()?;
+                let _switch = self.try_switch_gate()?;
                 let admission = self.android_switch_admission(deadline);
                 let status = if self.runtime_pid.is_some() {
                     let current = self
@@ -1115,34 +1154,25 @@ impl PrivateOwnerCommands for HostCommands {
                 return Ok(HostResponseV1::RuntimeStatus { status });
             }
             HostRequestV1::BeforeTunnelStart => {
-                if self.runtime_pid.is_some() {
-                    self.updater.recover(None).await?;
-                    self.coordinator
-                        .before_tunnel_start_for(target)
-                        .await
-                        .map_err(|_| PrivateError::RecoveryRequired)?;
-                } else {
-                    // A dialog alone is not a switch. Keep serving the current
-                    // runtime until the durable handoff says it must stop.
-                    let status = self
-                        .coordinator
-                        .status_for(target)
-                        .map_err(|_| PrivateError::RecoveryRequired)?;
-                    if status.restart_required() {
-                        return Err(PrivateError::RecoveryRequired);
-                    }
-                    let recovery_deadline = deadline - AUTH_REPLY_MARGIN;
-                    self.updater.recover(Some(recovery_deadline)).await?;
-                    self.coordinator
-                        .before_tunnel_start_until(Some(target), recovery_deadline)
-                        .await
-                        .map_err(|error| match error {
-                            crate::SwitchError::Broker(BrokerError::Timeout) => {
-                                PrivateError::Service
-                            }
-                            _ => PrivateError::RecoveryRequired,
-                        })?;
+                // A dialog alone is not a switch. Once the handoff is durable,
+                // refuse preflight without waiting behind Stop. A racing
+                // foreground request still has to leave time for its V1 reply.
+                let status = self
+                    .coordinator
+                    .status_for(target)
+                    .map_err(|_| PrivateError::RecoveryRequired)?;
+                if status.restart_required() {
+                    return Err(PrivateError::RecoveryRequired);
                 }
+                let recovery_deadline = deadline - AUTH_REPLY_MARGIN;
+                self.updater.recover(Some(recovery_deadline)).await?;
+                self.coordinator
+                    .before_tunnel_start_until(Some(target), recovery_deadline)
+                    .await
+                    .map_err(|error| match error {
+                        crate::SwitchError::Broker(BrokerError::Timeout) => PrivateError::Service,
+                        _ => PrivateError::RecoveryRequired,
+                    })?;
                 return Ok(HostResponseV1::Done);
             }
         }
@@ -1434,6 +1464,21 @@ impl HostBridge {
             .filter(|peer| peer.ui_generation == generation && peer.owner.is_connected())
             .map(|peer| peer.owner.clone())
     }
+    async fn delayed_switch_failure(&self, generation: u64, pid: u32, scope: &crate::ScopeStamp) {
+        let Some(broker) = self.broker.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let check = broker.with_current_scope(scope, || ());
+        if matches!(
+            tokio::time::timeout(AUTH_REPLY_MARGIN, check).await,
+            Ok(Ok(()))
+        ) && self.ui_peer(generation).is_some()
+        {
+            if let Some(consent) = self.shutdown_consent.get() {
+                consent.delayed_runtime_switch_failed(pid);
+            }
+        }
+    }
     fn close(&self) {
         if let Ok(mut peer) = self.peer.lock() {
             if let Some(old) = peer.take() {
@@ -1507,6 +1552,14 @@ impl LocalAuthStop for HostBridge {
         runtime.and(native)
     }
 }
+struct StableStopWindow<'a>(&'a dyn RuntimeForceStop);
+
+impl Drop for StableStopWindow<'_> {
+    fn drop(&mut self) {
+        self.0.stable_stop_window(std::time::Duration::ZERO);
+    }
+}
+
 #[async_trait::async_trait]
 impl RuntimeSwitchControl for HostBridge {
     async fn handoff_cleanup(
@@ -1526,7 +1579,17 @@ impl RuntimeSwitchControl for HostBridge {
         // Runtime transition/update stops preserve the authenticated UI state;
         // logout uses LocalAuthStop::stop_local and remains signed out.
         let runtime = match self.peer() {
-            Ok(peer) => peer.stop_local_for_transition().await,
+            Ok(peer) => {
+                // A reversed switch can hand off a different slot's records.
+                // The live V1 recipient determines the stop deadline hint.
+                let _window = peer.is_android_stable().then(|| {
+                    self.native
+                        .force
+                        .stable_stop_window(crate::ipc::REQUEST_BUDGET);
+                    StableStopWindow(self.native.force.as_ref())
+                });
+                peer.stop_local_for_transition().await
+            }
             Err(_) => Ok(()),
         };
         let native = self.native.stop.stop_local_for_transition().await;
@@ -2050,7 +2113,7 @@ impl CommonHost {
                 migration: self.migration.clone(),
                 runtime_pid: None,
                 ui_generation,
-                desktop_switch: self.bridge.desktop_switch.clone(),
+                switch_task: self.bridge.desktop_switch.clone(),
             })),
         )
         .map_err(|_| HostError::RecoveryRequired)?;
@@ -2209,7 +2272,7 @@ impl CommonHost {
                 migration: self.migration.clone(),
                 runtime_pid: Some(caller_pid),
                 ui_generation,
-                desktop_switch: Default::default(),
+                switch_task: Default::default(),
             })),
         )
         .map_err(|_| HostError::RecoveryRequired)?;

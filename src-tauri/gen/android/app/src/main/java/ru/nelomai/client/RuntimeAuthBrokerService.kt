@@ -3,18 +3,23 @@ package ru.nelomai.client
 import android.app.Service
 import android.content.Intent
 import android.os.Binder
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import android.widget.Toast
 
 class RuntimeAuthBrokerService : Service() {
     private var host: Long = 0
     private data class UpdateUiAdmission(val pid: Int, val incarnation: String, val probe: IBinder? = null)
     private val updateUiLock = Any()
     private var updateUiAdmission: UpdateUiAdmission? = null
+    private class SwitchAttempt(val owner: UpdateUiAdmission)
+    private var switchAttempt: SwitchAttempt? = null
     fun currentSelection(): String = RuntimeNativeHost.nativeSelection(host)
     fun updateUiForeground(): Boolean {
         val admitted = synchronized(updateUiLock) { updateUiAdmission } ?: return false
@@ -23,9 +28,27 @@ class RuntimeAuthBrokerService : Service() {
             synchronized(updateUiLock) { updateUiAdmission === admitted }
     }
     fun runtimeSwitchUiForeground(runtimePid: Int): Boolean {
-        val admitted = synchronized(updateUiLock) { updateUiAdmission } ?: return false
-        return admitted.pid == runtimePid && RuntimeUpdateVisibility.isForeground(admitted.probe) &&
-            synchronized(updateUiLock) { updateUiAdmission === admitted }
+        val attempt = synchronized(updateUiLock) {
+            val admitted = updateUiAdmission?.takeIf { it.pid == runtimePid } ?: return false
+            SwitchAttempt(admitted).also { switchAttempt = it }
+        }
+        return RuntimeUpdateVisibility.isForeground(attempt.owner.probe) &&
+            synchronized(updateUiLock) { updateUiAdmission === attempt.owner && switchAttempt === attempt }
+    }
+    fun postRuntimeSwitchFailure(runtimePid: Int): Boolean {
+        val attempt = synchronized(updateUiLock) {
+            switchAttempt?.takeIf { it.owner.pid == runtimePid && it.owner === updateUiAdmission }
+        } ?: return false
+        // A retry or a replacement attachment (even with the same pid) invalidates queued messages.
+        return Handler(Looper.getMainLooper()).post {
+            synchronized(updateUiLock) {
+                if (switchAttempt !== attempt || updateUiAdmission !== attempt.owner) return@post
+                switchAttempt = null
+            }
+            runCatching {
+                Toast.makeText(this, "Не удалось сменить версию. Повторите выбор.", Toast.LENGTH_LONG).show()
+            }
+        }
     }
     private val binder = object : Binder() {
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
@@ -121,6 +144,18 @@ class RuntimeAuthBrokerService : Service() {
 // A service binding may go away with its client. Keep the death recipient for the process lifetime.
 internal object VpnProcessDeaths {
     private val watched = mutableMapOf<IBinder, IBinder.DeathRecipient>()
+    private var stopStarted = 0L
+    private var stopDeadline = 0L
+
+    // V1 starts its clock before the signed child dispatches CLIENT_STOP.
+    // Send only a timeout hint, never a request to stop or a Stop receipt.
+    @Synchronized
+    fun stableStopWindow(budgetMillis: Long) {
+        stopStarted = SystemClock.uptimeMillis()
+        stopDeadline = if (budgetMillis > 0) stopStarted + budgetMillis else 0L
+        watched.keys.toList().forEach { StableStopToken.notifyWindow(it, stopStarted, stopDeadline) }
+    }
+
 
     @Synchronized
     fun observe(token: IBinder, onDeath: () -> Unit) {
@@ -131,6 +166,10 @@ internal object VpnProcessDeaths {
         watched[token] = recipient
         try {
             token.linkToDeath(recipient, 0)
+            // A cold :vpn registers before its first selection read.
+            if (SystemClock.uptimeMillis() < stopDeadline) {
+                StableStopToken.notifyWindow(token, stopStarted, stopDeadline)
+            }
         } catch (_: android.os.RemoteException) {
             recipient.binderDied()
         }

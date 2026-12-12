@@ -2,6 +2,7 @@ package ru.nelomai.tunnel
 
 import java.time.Instant
 import org.json.JSONObject
+import ru.nelomai.runtime.v1.KillSwitchLogFields
 
 internal data class KillSwitchDiagnostic(
     val stage: String,
@@ -15,8 +16,8 @@ internal data class KillSwitchDiagnostic(
     }
 
     private fun sanitized(): KillSwitchDiagnostic? {
-        if (stage !in stages || outcome !in outcomes || state !in states) return null
-        return if (reason == null || reason in reasons) this else copy(reason = null)
+        if (!KillSwitchLogFields.valid(stage, outcome, state)) return null
+        return if (KillSwitchLogFields.validReason(reason)) this else copy(reason = null)
     }
 
     private fun fields(): Map<String, Any?> = mapOf(
@@ -28,24 +29,6 @@ internal data class KillSwitchDiagnostic(
 
     companion object {
         const val EVENT = "kill_switch.operation"
-        private val stages = setOf("enable", "disable", "establish", "arm", "retain", "recovery", "release", "permission")
-        private val outcomes = setOf("ok", "failed", "deferred")
-        private val states = setOf("off", "armed", "blocked", "unknown")
-        private val reasons = setOf(
-            "confirmation_required", "preference_write_failed", "enforcement_failed",
-            "tun_establish_failed", "tun_permission_denied", "tun_unavailable", "owner_changed", "descriptor_duplicate_failed",
-            "owner_proof_unavailable", "start_cancelled", "preference_disabled",
-            "descriptor_close_failed", "local_stop_unconfirmed", "transport_closed", "path_unavailable",
-            "protection_lost", "vpn_permission_revoked",
-            "service_dispatch_unavailable", "service_timeout",
-            "recovery_record_corrupt", "recovery_record_read_failed", "recovery_record_write_failed",
-            "boot_identity_unavailable", "recovery_store_unavailable",
-            "connection_intent_not_active", "recovery_template_missing",
-            "connection_intent_invalid", "redundant_recovery_invalid",
-            "android_stop_history_unavailable", "connection_intent_generation_conflict",
-            "recovery_store_uninitialized", "local_stop_process_unverified",
-            "local_stop_intent_still_active",
-        )
 
         fun sanitized(source: JSONObject): JSONObject? {
             val safe = KillSwitchDiagnostic(

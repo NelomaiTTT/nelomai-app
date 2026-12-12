@@ -585,7 +585,7 @@ class RuntimeVpnBrokerRecoveryTest {
     }
 
     @Test fun stableTileStopCancelsWaitingStartAndRoutesBothKindsOfCleanup() {
-        val stable = selection("stable", slot = "stable", runtimeVersion = "0.2.21")
+        val stable = selection("stable", slot = "stable", runtimeVersion = "0.5.2")
         val prefix = "ru.nelomai.runtime.stable.tunnel."
         BrokerRecoverySelectionShadow.selected = stable
         ReflectionHelpers.setStaticField(RuntimeVpnDispatcherService::class.java, "engineWasLoaded", true)
@@ -606,7 +606,7 @@ class RuntimeVpnBrokerRecoveryTest {
             assertEquals(listOf(start.action, stop.action), BrokerRecoveryAdaptersShadow.actions)
             BrokerRecoveryAdaptersShadow.stableStopLease = false
             service.onStartCommand(Intent(stop), 0, 4)
-            assertEquals(listOf(start.action, stop.action, stop.action, prefix + "CLIENT_STOP"),
+            assertEquals(listOf(start.action, stop.action, stop.action, RuntimeServiceIntents.CLIENT_STOP),
                 BrokerRecoveryAdaptersShadow.actions)
         } finally {
             BrokerRecoverySelectionShadow.pending = null

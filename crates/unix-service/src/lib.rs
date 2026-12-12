@@ -768,6 +768,8 @@ pub enum ServiceError {
     FrameTooLarge,
     #[error("IPC frame is truncated")]
     TruncatedFrame,
+    #[error("could not read the Start reply: {0:?}")]
+    StartReply(std::io::ErrorKind),
     #[error("IPC request is invalid")]
     InvalidRequest,
     #[error("IPC client is not authorized")]
@@ -794,6 +796,11 @@ impl ServiceError {
         match self {
             Self::FrameTooLarge => "frame_too_large",
             Self::TruncatedFrame => "truncated_frame",
+            Self::StartReply(std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                "service_start_reply_timeout"
+            }
+            Self::StartReply(std::io::ErrorKind::UnexpectedEof) => "service_start_reply_eof",
+            Self::StartReply(_) => "service_start_reply_io",
             Self::InvalidRequest => "invalid_request",
             Self::UnauthorizedClient | Self::BrokerRejected(_) => "unauthorized_client",
             Self::DispatcherTimeout | Self::DispatcherBusy => "service_unavailable",

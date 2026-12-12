@@ -2,15 +2,15 @@ import page from "../routes/+page.svelte?raw";
 import ts from "typescript";
 import { parse } from "svelte/compiler";
 import { describe, expect, it } from "vitest";
-import { beginConnectionStart, beginConnectionStop, initialConnectionActionState, isCurrentConnectionAction,
+import { shouldObserveConnection, beginConnectionStart, beginConnectionStop, initialConnectionActionState, isCurrentConnectionAction,
   beginRuntimeStateSync, initialRuntimeStateSync, canBeginConnectionAction, finishConnectionStart,
   finishConnectionStop, prepareConnectionStartForPlatform } from "./connection-action";
 import { clearOwnedConnectionIntentNotice } from "./connection-intent-notice";
-import { KillSwitchControls } from "./kill-switch";
+import { KillSwitchControls, unknownProtection } from "./kill-switch";
 import { commandCode, commandMessage, waitForSettlement,
   START_FAILURE_DIAGNOSTICS_UI_TIMEOUT_MILLIS } from "./native-client";
 import { bindingPreferenceUpdateRequest, connectionEgressMode, primaryAction,
-  viewForAppState, type Phase, type ConnectionIntentStatus } from "./app-model";
+  viewForAppState, requiresServerProbes, type Phase, type ConnectionIntentStatus } from "./app-model";
 import type { SplitTunnelState } from "./split-tunnel";
 
 // Execute the page's actual async callback with controlled native replies. No
@@ -20,7 +20,7 @@ const ast = ts.createSourceFile("page.ts", script, ts.ScriptTarget.Latest, true)
 const callback = ast.statements.find((node) => ts.isFunctionDeclaration(node)
   && node.name?.text === "synchronizeRuntimeState")!;
 const sharedFunctions = ast.statements.filter((node) => ts.isFunctionDeclaration(node)
-  && ["applyRuntimeChannelClosure", "requireRuntimeChannelOpen", "observeUpdateStatus", "finishLogout", "readDesktopTunnelBackend", "defenderRepairStatusMessage", "changeSplitTunnelAddressRule", "isAndroidRuntime", "applyConnectionActionSnapshot",
+  && ["readActionState", "retireConnectionObservation", "observeCurrentConnection", "retireDesktopProtection", "applyRuntimeChannelClosure", "requireRuntimeChannelOpen", "observeUpdateStatus", "finishLogout", "readDesktopTunnelBackend", "defenderRepairStatusMessage", "changeSplitTunnelAddressRule", "isAndroidRuntime", "applyConnectionActionSnapshot",
     "updateViewFromRuntimeState", "refreshProtection", "resetProtection"].includes(node.name?.text ?? ""))
   .map((node) => node.getText(ast)).join("\n");
 const executable = ts.transpile(sharedFunctions + callback.getText(ast), { target: ts.ScriptTarget.ES2022 });
@@ -86,7 +86,8 @@ function fixture() {
     pageBusy: false,
     get busy() { return this.pageBusy || this.connectionActionState.startBusy || this.connectionActionState.cancelBusy; },
     set busy(value: boolean) { this.pageBusy = value; },
-    supportAvailable: false, killSwitchMutation: null, connectionObservationRevision: 0,
+    shouldObserveConnection, snapshotStale: false, loggingOut: false, transitionText: null,
+    supportAvailable: false, desktopProtectionChecking: false, killSwitchMutation: null, connectionObservationRevision: 0, lifecycleRevision: 0,
     protectionBusy: false, protectionActionEpoch: 0, protectionActionError: null, protectionStopPending: false,
     mayHaveLocalProtection: false,
     protection: new KillSwitchControls({
@@ -128,6 +129,165 @@ function logoutFixture() {
   });
   return result;
 }
+
+it.each(["ready", "connected", "stopping"])("keeps local measurement progress during a %s poll only while idle", async (phase) => {
+  const { context, reply, state } = fixture();
+  let complete!: () => void;
+  Object.assign(context, {
+    requiresServerProbes, probeBusy: false, availableCandidates: 0,
+    selectedLayer: "tic", selectedEgressMode: "ipv4", ticConnectionMode: "dynamic",
+  });
+  Object.assign(context.nativeClient, {
+    refreshProbes: () => new Promise(resolve => {
+      complete = () => resolve({ layer: "tic", egress_mode: "ipv4", probes: [{}] });
+    }),
+  });
+  const pending = executePageFunction("refreshProbes", context);
+  expect(context.phase).toBe("measuring");
+  const poll = synchronize(context, false);
+  reply({ ...state, phase, warning: "split_tunnel_policy_unavailable" });
+  await poll;
+  expect(context.runtimeWarning).toBe("split_tunnel_policy_unavailable");
+  expect(context.phase).toBe(phase === "ready" ? "measuring" : phase);
+  complete();
+  await pending;
+  expect(context.phase).toBe(phase);
+});
+
+it("rejects older VPN and protection results on a native physical network wake", async () => {
+  const { context, reply, state } = fixture();
+  const armed = { ...unknownProtection(), state: "armed" as const, enabled: true, vpnActive: true };
+  const stopped = { ...armed, state: "off" as const, vpnActive: false };
+  const responses: ((value: typeof armed | typeof stopped) => void)[] = [];
+  const protection = new KillSwitchControls({
+    killSwitchStatus: () => new Promise(resolve => responses.push(resolve)),
+    setKillSwitchPreference: async () => armed, stopProtection: async () => {}, retryProtectedConnection: async () => {},
+  }, () => {});
+  Object.assign(context, {
+    protection, phase: "connected", wakeStartup: () => {},
+    bootstrap: { device: { platform: "android" }, binding: {} },
+  });
+  const oldState = synchronize(context, false);
+  const oldProtection = protection.refresh();
+  let resolveState!: (value: unknown) => void;
+  context.nativeClient.state = () => new Promise(resolve => { resolveState = resolve; });
+  let handler!: ts.FunctionDeclaration;
+  function find(node: ts.Node) {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === "networkRestored") handler = node;
+    ts.forEachChild(node, find);
+  }
+  find(ast);
+  new Function("context", `with (context) { ${ts.transpile(
+    sharedFunctions + callback.getText(ast) + handler.getText(ast), { target: ts.ScriptTarget.ES2022 })};
+    networkRestored(); }`)(context);
+  reply({ ...state, metrics: { ping: 7 } });
+  responses[0](armed);
+  await Promise.all([oldState, oldProtection]);
+  expect(context.snapshotStale).toBe(true);
+  expect(context.connectionMetrics).toBeNull();
+  expect(protection.checking).toBe(true);
+  expect(protection.status).toBeNull();
+  resolveState({ ...state, phase: "ready" });
+  responses[1](stopped);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(context.phase).toBe("ready");
+  expect(context.snapshotStale).toBe(false);
+  expect(protection.status).toEqual(stopped);
+  expect(protection.checking).toBe(false);
+});
+
+it("keeps the foreground protection check pending after a fast Connected and an older Armed", async () => {
+  const { context, reply, state } = fixture();
+  const armed = { state: "armed", enabled: true, disclosed: true, supported: true };
+  const failed = { ...armed, state: "blocked" };
+  const replies: ((value: unknown) => void)[] = [];
+  Object.assign(context, {
+    supportAvailable: true, killSwitch: armed, killSwitchRevision: 0, killSwitchBusy: false,
+    killSwitchRead: null, nextProtectionRead: 0, phase: "connected", snapshotStale: true,
+  });
+  Object.assign(context.nativeClient, {
+    killSwitch: () => new Promise(resolve => { replies.push(resolve); }),
+  });
+  const previous = executePageFunction("refreshKillSwitch", context);
+  const resumed = executePageFunction("refreshKillSwitch", context, "confirm");
+  const observing = synchronize(context);
+  reply(state);
+  await observing;
+  replies[0](armed);
+  await previous;
+  expect(context).toMatchObject({ phase: "connected", snapshotStale: false, desktopProtectionChecking: true });
+  const latest = executePageFunction("refreshKillSwitch", context);
+  replies[1](armed);
+  await resumed;
+  expect(context.desktopProtectionChecking).toBe(true);
+  replies[2](failed);
+  await latest;
+  expect(context).toMatchObject({ desktopProtectionChecking: false, killSwitch: failed });
+});
+
+it("retires blocked desktop status throughout Logout until a new read confirms Off", async () => {
+  const { context } = logoutFixture();
+  const blocked = { state: "blocked", enabled: true, disclosed: true, supported: true };
+  const checking = { ...blocked, state: "unknown" };
+  const off = { ...blocked, state: "off" };
+  let finish!: () => void;
+  let late!: (value: unknown) => void;
+  let fresh!: (value: unknown) => void;
+  let readback!: Promise<void>;
+  let reads = 0;
+  Object.assign(context, {
+    bootstrap: { device: { platform: "windows" }, binding: {} },
+    supportAvailable: true, killSwitch: blocked, killSwitchRevision: 0, killSwitchBusy: false,
+    killSwitchRead: null, nextProtectionRead: 0, killSwitchDialog: null, killSwitchStopError: null,
+    refreshKillSwitch: () => (readback = executePageFunction("refreshKillSwitch", context)),
+  });
+  Object.assign(context.nativeClient, {
+    logout: () => new Promise<void>(resolve => { finish = resolve; }),
+    killSwitch: () => new Promise(resolve => {
+      if (++reads === 1) late = resolve;
+      else fresh = resolve;
+    }),
+  });
+  const pending = executePageFunction("refreshKillSwitch", context);
+  const leaving = executePageFunction("logout", context);
+  late(blocked);
+  await pending;
+  expect(context).toMatchObject({ killSwitch: checking, loggingOut: true });
+  await executePageFunction("refreshKillSwitch", context);
+  expect(reads).toBe(1);
+  finish();
+  await leaving;
+  expect(context).toMatchObject({ killSwitch: checking, view: "sign_in" });
+  expect(showKillSwitchStop(checking, context.phase)).toBe(true);
+  expect(reads).toBe(2);
+  fresh(off);
+  await readback;
+  expect(context).toMatchObject({ killSwitch: off, killSwitchRead: null });
+  expect(showKillSwitchStop(off, context.phase)).toBe(false);
+});
+
+it("retains the Kill Switch control during an unreadable status and applies the latest observation", async () => {
+  const { context } = fixture();
+  const armed = { state: "armed", enabled: true, disclosed: true, supported: true };
+  const failed = { ...armed, state: "unknown", enabled: false, supported: false };
+  Object.assign(context, { killSwitch: armed, killSwitchRevision: 0, killSwitchBusy: false,
+    killSwitchRead: null, nextProtectionRead: 0 });
+  let complete!: (value: unknown) => void;
+  const delayed = new Promise(resolve => { complete = resolve; });
+  Object.assign(context.nativeClient, { killSwitch: () => delayed });
+  const first = executePageFunction("refreshKillSwitch", context);
+  Object.assign(context.nativeClient, { killSwitch: async () => failed });
+  await executePageFunction("refreshKillSwitch", context);
+  expect(context).toMatchObject({ killSwitch: failed, killSwitchRead: null });
+  const condition = page.match(/\{#if (killSwitch && [^}]+)\}\s*<label class="update-preference"/)![1];
+  expect(new Function("killSwitch", "return " + condition)(failed)).toBe(true);
+  complete(armed);
+  await first;
+  expect(context).toMatchObject({ killSwitch: failed });
+  Object.assign(context.nativeClient, { killSwitch: async () => armed });
+  await executePageFunction("refreshKillSwitch", context);
+  expect(context).toMatchObject({ killSwitch: armed });
+});
 
 describe("confirmed Kill Switch disable", () => {
   const durabilityWarning = {
@@ -401,7 +561,7 @@ describe("retired Start cancellation", () => {
   }
   visit(ast);
   const notify = new Function("context", "event", `with (context) {
-    ${ts.transpile("const handler = " + listener!.getText(ast), { target: ts.ScriptTarget.ES2022 })};
+    ${ts.transpile(sharedFunctions + "\nconst handler = " + listener!.getText(ast), { target: ts.ScriptTarget.ES2022 })};
     return handler(event);
   }`);
 
@@ -468,6 +628,25 @@ describe("retired Start cancellation", () => {
     await pending;
     expect(context.phase).toBe("stopping");
     expect(context.error).toBe("Current Stop error");
+  });
+
+  it.each(["connected", "recovering"])("reconciles an accepted %s Start after a transient state read failure", async (status) => {
+    const { context, current } = startFixture();
+    let starts = 0;
+    let reads = 0;
+    Object.assign(context.nativeClient, {
+      start: async () => { starts++; return { status, connection: current.connection }; },
+      state: async () => {
+        if (++reads === 1) throw { code: "temporarily_unavailable" };
+        return current;
+      },
+    });
+    await toggle(context);
+    expect(starts).toBe(1);
+    expect(reads).toBe(2);
+    expect(context.phase).toBe("connected");
+    expect(context.snapshotStale).toBe(false);
+    expect(context.error).toBeNull();
   });
 
   it("still presents a genuine failure of the current Start", async () => {
@@ -661,6 +840,57 @@ describe("async Stop presentation", () => {
     context.phase = "stopping";
     context.localStopPendingCleanup = true;
     expect(buttonLabel(context)).toBe("Выключен");
+  });
+
+  it("rereads the post-Stop snapshot after a foreground wake while busy", async () => {
+    const { context, reply, state } = stopFixture();
+    let started!: () => void;
+    const requested = new Promise<void>(resolve => { started = resolve; });
+    const first = context.nativeClient.state;
+    let reads = 0;
+    Object.assign(context.nativeClient, {
+      stop: async () => null,
+      state: () => { started(); return ++reads === 1 ? first() : Promise.resolve({ ...state, phase: "ready" }); },
+    });
+    const stopping = toggle(context);
+    await requested;
+    executePageFunction("retireConnectionObservation", context);
+    reply(state);
+    await stopping;
+    expect(context.phase).toBe("ready");
+    expect(context.snapshotStale).toBe(false);
+    expect(reads).toBe(2);
+  });
+
+  it("does not revive a protected heading on a trailing connected sample after Android accepted Stop", async () => {
+    const { context, reply, state } = stopFixture();
+    Object.assign(context.nativeClient, { stop: async () => null });
+    const stopping = toggle(context);
+    reply(state);
+    await stopping;
+    expect(context.snapshotStale).toBe(true);
+    expect(buttonLabel(context)).toBe("Стоп");
+    context.nativeClient.state = async () => ({ ...state, phase: "ready" });
+    await synchronize(context, false);
+    expect(context.snapshotStale).toBe(false);
+    expect(buttonLabel(context)).toBe("Старт");
+  });
+
+  it("keeps a trailing connected sample stale even if the first post-Stop read failed", async () => {
+    const { context, state } = stopFixture();
+    let reads = 0;
+    Object.assign(context.nativeClient, {
+      stop: async () => null,
+      state: async () => {
+        if (++reads === 1) throw { code: "temporarily_unavailable" };
+        return state;
+      },
+    });
+    await toggle(context);
+    expect(reads).toBe(2);
+    expect(context.snapshotStale).toBe(true);
+    expect(buttonLabel(context)).toBe("Стоп");
+    expect(context.error).toBeNull();
   });
 
   it("restores Stop after a failed cancellation while the tunnel remains connected", async () => {
@@ -941,6 +1171,46 @@ describe("binding preferences across native Start", () => {
     expect(second.c.error).toBeNull();
   });
 
+  it.each(["service_start_reply_timeout", "service_start_reply_eof", "service_start_reply_io",
+    "tunnel_failed", "tunnel_service_unavailable", "storage_unavailable"])(
+    "keeps Stop and polls after an ambiguous desktop Start (%s) and an unreadable state", async (code) => {
+      const { c } = bindingFixture();
+      c.bootstrap.device.platform = "macos";
+      c.connectionIntentStatus = "blocked_terminal";
+      let sends = 0;
+      c.nativeClient.start = async () => { sends++; throw { code }; };
+      c.nativeClient.state = async () => { throw { code: "temporarily_unavailable" }; };
+      await toggle(c);
+      expect(sends).toBe(1);
+      expect(c.snapshotStale).toBe(true);
+      c.connectionAction = primaryAction(c);
+      expect(c.connectionAction).toBe("stop");
+      expect(buttonLabel(c)).toBe("Стоп");
+      expect(canBeginConnectionAction(c.connectionActionState, c.busy, true, c.snapshotStale)).toBe(true);
+      await synchronize(c, false);
+      expect(c.snapshotStale).toBe(true);
+      c.nativeClient.state = async () => ({ phase: "ready", connection: null, connectionIntentStatus: "none" });
+      await synchronize(c, false);
+      expect(c.snapshotStale).toBe(false);
+      expect(primaryAction(c)).toBe("start");
+      expect(sends).toBe(1);
+    },
+  );
+
+  it("does not leave Start blocked after a permission wake and a failed state read", async () => {
+    const { c } = bindingFixture();
+    c.nativeClient.start = async () => {
+      executePageFunction("retireConnectionObservation", c);
+      throw { code: "vpn_permission_denied" };
+    };
+    c.nativeClient.state = async () => { throw { code: "temporarily_unavailable" }; };
+    await toggle(c);
+    expect(c.phase).toBe("error");
+    expect(c.snapshotStale).toBe(false);
+    expect(c.error).toContain("Разрешите VPN");
+    expect(c.busy).toBe(false);
+  });
+
   it("retries the desired preferences even if a rejected Start did not commit the bind", async () => {
     const f = bindingFixture();
     const start = f.c.nativeClient.start;
@@ -999,6 +1269,8 @@ describe("foreground native state callback", () => {
     });
     const sync = synchronize(context);
     const logout = executePageFunction("logout", context);
+    expect(context.loggingOut).toBe(true);
+    expect(context.snapshotStale).toBe(true);
     reject({ code: "runtime_channel_closed" });
     await sync;
     expect(context.view).toBe("unavailable");
@@ -1037,6 +1309,48 @@ describe("foreground native state callback", () => {
     expect(context.view).toBe("unavailable");
     expect(context.phase).toBe("error");
     expect(restores).toBe(0);
+  });
+
+  it("rechecks Android protection after a failed Logout even when bootstrap also fails", async () => {
+    const { context } = logoutFixture();
+    const armed = { ...unknownProtection(), state: "armed" as const, enabled: true, vpnActive: true };
+    const stopped = { ...armed, state: "off" as const, vpnActive: false };
+    const reads: ((value: typeof armed | typeof stopped) => void)[] = [];
+    const checked: boolean[] = [];
+    const protection = new KillSwitchControls({
+      killSwitchStatus: (check) => {
+        checked.push(!!check);
+        return new Promise(resolve => reads.push(resolve));
+      },
+      setKillSwitchPreference: async () => armed, stopProtection: async () => {}, retryProtectedConnection: async () => {},
+    }, () => {});
+    protection.status = armed;
+    const beforeLogout = protection.refresh();
+    let failBootstrap!: (reason: unknown) => void;
+    let restoring: Promise<void> | undefined;
+    Object.assign(context, {
+      protection, phase: "connected", refreshPending: false, startupSlow: false, startupTimer: null,
+      window: { setTimeout: () => 1, clearTimeout: () => {} },
+      restore: () => restoring = executePageFunction("restore", context),
+    });
+    Object.assign(context.nativeClient, {
+      logout: async () => { throw { code: "temporarily_unavailable" }; },
+      bootstrap: () => new Promise((_resolve, reject) => { failBootstrap = reject; }),
+    });
+    await executePageFunction("logout", context);
+    expect(context.snapshotStale).toBe(true);
+    failBootstrap({ code: "auth_recovery_required" });
+    await restoring;
+    expect(context.view).toBe("unavailable");
+    reads[0](armed);
+    await beforeLogout;
+    expect(protection.checking).toBe(true);
+    expect(protection.status).not.toBeNull(); // Keep the emergency Stop.
+    expect(checked).toEqual([false, true]);
+    reads[1](stopped);
+    await Promise.resolve();
+    expect(protection.status).toEqual(stopped);
+    expect(protection.checking).toBe(false);
   });
 
   it("reconciles an Android logout from peer selection once the owner confirms it", async () => {
@@ -1359,6 +1673,61 @@ describe("foreground native state callback", () => {
     expect(closedView).toContain("Полностью завершите Nelomai");
     expect(closedView).toContain("Данные очищать не нужно");
     expect(closedView).not.toContain("{error}");
+  });
+
+  it.each(["ready", "connected"])("polls a failed bound Start again and accepts %s", async (phase) => {
+    const { context, reply, state } = fixture();
+    Object.assign(context, { phase: "server_unavailable", runtimeStateUnavailable: true,
+      bootstrap: { device: { platform: "android" }, binding: {} }, viewForAppState });
+    const pending = synchronize(context, false);
+    reply({ ...state, phase });
+    await pending;
+    expect(context.phase).toBe(phase);
+    expect(context.view).toBe("connection");
+    expect(context.runtimeStateUnavailable).toBe(false);
+  });
+
+  it("keeps Stop but hides unverified protection and metrics until native Status recovers", async () => {
+    const { context, state } = fixture();
+    context.phase = "connected";
+    executePageFunction("retireConnectionObservation", context);
+    const unavailable = { ...state, warning: "tunnel_status_unavailable", metrics: { latencyMs: 42 }, reserveState: "ready" };
+    context.nativeClient.state = async () => unavailable;
+    await synchronize(context);
+    expect(context.snapshotStale).toBe(true);
+    expect(context.connectionMetrics).toBeNull();
+    expect(context.reserveState).toBeNull();
+    expect(primaryAction({ phase: context.phase as Phase, connectionIntentStatus: "none" })).toBe("stop");
+    context.nativeClient.state = async () => ({ ...unavailable, warning: null });
+    await synchronize(context, false);
+    expect(context.snapshotStale).toBe(false);
+    expect(context.connectionMetrics).toEqual({ latencyMs: 42 });
+    expect(context.reserveState).toBe("ready");
+  });
+
+  it("keeps a suspended snapshot invalid before another poll starts", async () => {
+    const { context, reply, state } = fixture();
+    const old = synchronize(context, false);
+    executePageFunction("retireConnectionObservation", context);
+    reply(state);
+    await old;
+    expect(context.phase).toBe("ready");
+    expect(context.snapshotStale).toBe(true);
+    expect(context.runtimeStateSync.pending).toBe(false);
+  });
+
+  it("rejects a pre-suspend connected reply after a fresh foreground observation", async () => {
+    const { context, reply, state } = fixture();
+    context.phase = "connected";
+    const old = synchronize(context, false);
+    executePageFunction("retireConnectionObservation", context);
+    expect(context.snapshotStale).toBe(true);
+    context.nativeClient.state = async () => ({ ...state, phase: "ready" });
+    await synchronize(context);
+    reply(state);
+    await old;
+    expect(context.phase).toBe("ready");
+    expect(context.snapshotStale).toBe(false);
   });
 
   it("does not expose a blocking state during a periodic poll", async () => {
@@ -1959,11 +2328,23 @@ describe("Windows Defender repair and transport warning", () => {
     finishStart({ status: "connected", connection: { layer: "stray", lease_id: "worker" }, nextRetryAtUnix: null });
     await pending;
     expect(reads).toBe(2);
-    expect(c.phase).toBe("error");
+    expect(c.phase).toBe("connected");
+    expect(c.snapshotStale).toBe(true);
+    expect(c.error).toBeNull();
     expect(c.runtimeChannelClosed).toBe(false);
     expect(c.connection.lease_id).toBe("worker");
     expect(c.desktopTunnelBackend).toBeNull();
     expect(c.busy).toBe(false);
+    expect(visible(c)).toBe(false);
+    c.connectionAction = primaryAction(c);
+    expect(buttonLabel(c)).toBe("Стоп");
+    expect(canBeginConnectionAction(c.connectionActionState, c.busy,
+      c.connectionAction === "stop", c.snapshotStale)).toBe(true);
+
+    c.nativeClient.state = async () => ({ ...f.state, connection: c.connection, desktopTunnelBackend: "worker" });
+    await synchronize(c, false);
+    expect(c.snapshotStale).toBe(false);
+    expect(c.desktopTunnelBackend).toBe("worker");
     expect(visible(c)).toBe(false);
   });
   it.each([["worker", false], ["legacy", true], [null, false]])("keeps backend %s unknown after runtime channel closure", (backend, before) => {

@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 
 import {
   beginConnectionStart,
+  connectionTransition,
+  needsProtectionReadback,
+  shouldObserveConnection,
   beginConnectionStop,
   canBeginConnectionAction,
   initialConnectionActionState,
@@ -116,5 +119,53 @@ describe("connection action coordination", () => {
     finishPreparation?.();
 
     await expect(preparation).resolves.toBe(false);
+  });
+});
+
+describe("authoritative connection display", () => {
+  const steady = {
+    phase: "connected" as const, loggingOut: false, switching: false, stopping: false,
+    stale: false, localStopPendingCleanup: false, androidProtection: null,
+  };
+  it("retires positive copy before the owner can release the tunnel", () => {
+    expect(connectionTransition(steady)).toBeNull();
+    for (const transition of ["loggingOut", "switching", "stopping", "stale"]) {
+      expect(connectionTransition({ ...steady, [transition]: true })).toBeTruthy();
+    }
+  });
+  it("keeps stale VPN and Kill Switch claims hidden while a local Stop awaits cleanup", () => {
+    for (const androidProtection of [null, { vpnActive: true }, { vpnActive: false }]) {
+      const cleanup = { ...steady, localStopPendingCleanup: true, androidProtection };
+      expect(connectionTransition(cleanup)).toBe("Туннель выключен");
+      expect(connectionTransition({ ...cleanup, phase: "stopping", stopping: true })).toBe("Туннель выключен");
+      expect(connectionTransition({ ...cleanup, loggingOut: true })).toBe("Выходим из аккаунта");
+    }
+  });
+  it("does not claim security or readiness when the service disagrees", () => {
+    for (const vpnActive of [false, null]) {
+      expect(connectionTransition({ ...steady, androidProtection: { vpnActive } })).toBeTruthy();
+    }
+    for (const phase of ["ready", "measuring", "server_unavailable", "error"] as const) {
+      expect(connectionTransition({ ...steady, phase, androidProtection: { vpnActive: true } })).toBeTruthy();
+    }
+    expect(connectionTransition({ ...steady, androidProtection: { vpnActive: true } })).toBeNull();
+  });
+  it("keeps polling after failed or interrupted actions without bypassing admission", () => {
+    for (const phase of ["server_unavailable", "measuring", "ready"] as const) {
+      expect(shouldObserveConnection("connection", phase, "none")).toBe(true);
+      expect(shouldObserveConnection("unavailable", phase, "none")).toBe(false);
+    }
+    expect(shouldObserveConnection("sign_in", "ready", "none")).toBe(false);
+    expect(shouldObserveConnection("connection", "signed_out", "none")).toBe(false);
+  });
+  it("rechecks active and uncertain enforcement, including a path that can become stale", () => {
+    expect(needsProtectionReadback(null)).toBe(true);
+    for (const state of ["off", "unknown", "unavailable", "blocked"] as const) {
+      expect(needsProtectionReadback({ enabled: true, state })).toBe(true);
+    }
+    expect(needsProtectionReadback({ enabled: false, state: "off" })).toBe(false);
+    expect(needsProtectionReadback({ enabled: true, state: "armed" })).toBe(true);
+    expect(needsProtectionReadback({ enabled: false, state: "unavailable" })).toBe(false);
+    expect(needsProtectionReadback({ enabled: false, state: "blocked" })).toBe(true);
   });
 });

@@ -1112,6 +1112,9 @@ pub(crate) struct Original {
 }
 impl Original {
     fn verify_live(&self) -> io::Result<()> {
+        self.verify_worker(false)
+    }
+    fn verify_worker(&self, require_link_up: bool) -> io::Result<()> {
         checked(self.source.verify())?;
         let child = self.child.try_borrow().map_err(|_| failed())?;
         let child = child.as_ref().ok_or_else(failed)?;
@@ -1140,8 +1143,10 @@ impl Original {
             crate::member_routes::verify_worker_mapping(
                 p,
                 super::member_physical::read_identity_sample,
-                super::member_physical::read_identity_by_luid,
+                |luid| super::member_physical::read_identity_by_luid(luid, require_link_up),
             )?;
+        } else if require_link_up {
+            return Err(failed());
         }
         Ok(())
     }
@@ -2184,7 +2189,10 @@ impl Control {
             .call(value, budget)
     }
     fn authorize(&self) -> io::Result<()> {
-        self.original.verify_live()?;
+        // A probe can bypass the shared TUN. Check its existing LUID sample
+        // when serving the ready pair, including metrics and health checks.
+        // Stop clears ready first and still needs the exact identity if down.
+        self.original.verify_worker(self.ready)?;
         self.journal.borrow_mut().verify()
     }
     fn guard_transition(&mut self, desired: Model, retired: bool) -> io::Result<()> {
@@ -3594,7 +3602,8 @@ impl PairControl for Control {
 impl NativePair for Control {
     type Socket = WorkerProbe;
     fn check_integrity(&mut self) -> io::Result<()> {
-        self.authorize()?;
+        self.authorize()
+            .map_err(|error| crate::member_diagnostic::context("worker_health", error))?;
         if let Some(dns) = &mut self.dns_policy {
             dns.verify()?;
         }

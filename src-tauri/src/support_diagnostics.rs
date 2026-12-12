@@ -710,6 +710,7 @@ pub(super) fn safe_event(value: Value) -> Option<Map<String, Value>> {
             | "kill_switch.release_stopped"
             | "kill_switch.enable_failed"
             | "kill_switch.disable_failed"
+            | "kill_switch.status_unconfirmed"
             | "desktop.redundancy.primary_report_started"
             | "desktop.redundancy.primary_report_failed"
             | "desktop.redundancy.primary_report_confirmed"
@@ -839,6 +840,30 @@ pub(super) fn safe_event(value: Value) -> Option<Map<String, Value>> {
             let kill_switch_code = code
                 .strip_prefix("не удалось изменить состояние туннеля: ")
                 .unwrap_or(code);
+            if field == "code" && kind == "kill_switch.status_unconfirmed" {
+                if matches!(
+                    code,
+                    "status_read_failed" | "path_pending" | "path_read_failed"
+                ) {
+                    event.insert(field.into(), json!(code));
+                }
+                continue;
+            }
+            if field == "code"
+                && matches!(
+                    kind,
+                    "connection.local_start_failed" | "connection.local_start_rejected"
+                )
+                && matches!(
+                    kill_switch_code,
+                    "service_start_reply_timeout"
+                        | "service_start_reply_eof"
+                        | "service_start_reply_io"
+                )
+            {
+                event.insert(field.into(), json!(kill_switch_code));
+                continue;
+            }
             if field == "code"
                 && ((matches!(
                     kind,
@@ -1109,6 +1134,36 @@ mod tests {
     use super::*;
     use serde_json::Value;
     use std::fs;
+
+    #[test]
+    fn support_projection_keeps_only_known_reply_and_protection_observations() {
+        for code in ["status_read_failed", "path_pending", "path_read_failed"] {
+            let event = safe_event(json!({"kind": "kill_switch.status_unconfirmed", "code": code}))
+                .unwrap();
+            assert_eq!(event["code"], code);
+        }
+        for code in [
+            "service_start_reply_timeout",
+            "service_start_reply_eof",
+            "service_start_reply_io",
+        ] {
+            let event = safe_event(json!({
+                "kind": "connection.local_start_rejected",
+                "code": format!("не удалось изменить состояние туннеля: {code}")
+            }))
+            .unwrap();
+            assert_eq!(event["code"], code);
+        }
+        for kind in [
+            "kill_switch.status_unconfirmed",
+            "connection.local_start_failed",
+        ] {
+            let event =
+                safe_event(json!({"kind": kind, "code": "service_start_reply_io private detail"}))
+                    .unwrap();
+            assert!(!event.contains_key("code"));
+        }
+    }
 
     #[test]
     fn support_projection_keeps_bounded_kill_switch_codes() {

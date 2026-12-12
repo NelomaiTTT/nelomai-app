@@ -1,3 +1,43 @@
+import { ownerDisagreesWithIdlePhase, type AppView, type ConnectionIntentStatus, type KillSwitchStatus, type Phase } from "./app-model";
+import type { KillSwitchStatus as AndroidProtection } from "./kill-switch";
+
+// The account/upgrade gates still own admission. A failed action on an
+// already admitted connection screen must not turn off state polling.
+export function shouldObserveConnection(view: AppView, phase: Phase, intent: ConnectionIntentStatus): boolean {
+  if (phase === "error") return view === "connection" && intent === "recovering";
+  return view === "connection" && [
+    "ready", "measuring", "connecting", "connected", "stopping", "server_unavailable",
+  ].includes(phase);
+}
+
+export function needsProtectionReadback(status: Pick<KillSwitchStatus, "enabled" | "state"> | null): boolean {
+  // A handshake can age out even while the same tunnel and slot are Running.
+  return !status || status.enabled || status.state === "unknown" ||
+    status.state === "blocked" || status.state === "armed";
+}
+
+export function connectionTransition(input: {
+  phase: Phase;
+  loggingOut: boolean;
+  switching: boolean;
+  stopping: boolean;
+  localStopPendingCleanup: boolean;
+  stale: boolean;
+  androidProtection: Pick<AndroidProtection, "vpnActive"> | null;
+}): string | null {
+  if (input.loggingOut) return "Выходим из аккаунта";
+  if (input.stopping && !input.localStopPendingCleanup) return "Завершаем подключение";
+  if (input.switching) return "Переключение версии";
+  if (input.stale) return "Проверяем состояние";
+  // Native Stop can confirm closure before the independent protection
+  // readback. Keep that stale status and metrics behind the same transition.
+  if (input.localStopPendingCleanup) return "Туннель выключен";
+  const owner = input.androidProtection;
+  if (owner && input.phase === "connected" && owner.vpnActive !== true) return "Статус VPN не подтверждён";
+  if (ownerDisagreesWithIdlePhase(input.phase, owner?.vpnActive)) return "Уточняем состояние VPN";
+  return null;
+}
+
 export interface ConnectionActionState {
   epoch: number;
   startBusy: boolean;

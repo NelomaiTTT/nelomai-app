@@ -22,6 +22,7 @@ interface ProtectionApi {
 export class KillSwitchControls {
   status: KillSwitchStatus | null = null;
   busy = false;
+  checking = false;
   private revision = 0;
   private polling = false;
   private readRevision = 0;
@@ -31,13 +32,20 @@ export class KillSwitchControls {
     const revision = this.revision;
     const readRevision = ++this.readRevision;
     this.polling = true;
+    if (force) {
+      this.checking = true;
+      this.changed();
+    }
     try {
       const status = await this.api.killSwitchStatus(checkSession);
       if (revision === this.revision && readRevision === this.readRevision) this.status = status;
     } catch {
       if (revision === this.revision && readRevision === this.readRevision) this.status = unknownProtection();
     } finally {
-      if (readRevision === this.readRevision) this.polling = false;
+      if (readRevision === this.readRevision) {
+        this.polling = false;
+        this.checking = false;
+      }
       this.changed();
     }
   }
@@ -45,6 +53,7 @@ export class KillSwitchControls {
     ++this.revision;
     ++this.readRevision;
     this.polling = false;
+    this.checking = false;
     this.busy = false;
     this.status = null;
     this.changed();

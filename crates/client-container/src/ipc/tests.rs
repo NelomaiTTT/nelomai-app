@@ -1706,6 +1706,39 @@ async fn completed_private_requests_do_not_accumulate_or_expire_idle_channel() {
     assert!(fixture.parent.is_connected());
 }
 
+#[tokio::test(start_paused = true)]
+async fn delayed_android_transition_stop_returns_a_negative_ack_before_wire_expiry() {
+    let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), false);
+    fixture.tunnel.5.store(true, Ordering::SeqCst);
+    let (mut owner, socket) = tokio::io::duplex(8192);
+    let client =
+        PrivateRuntimeAuthClient::new(socket, fixture.child.clone(), fixture.local.clone());
+    let started = Instant::now();
+    let deadline = started + REQUEST_BUDGET;
+    write_frame(
+        &mut owner,
+        FrameV1::new(1, MessageV1::Control(ControlV1::StopForTransition)),
+        deadline,
+    )
+    .await
+    .unwrap();
+    let ack = read_frame(&mut owner, deadline).await.unwrap();
+    assert_eq!(ack.id, 1);
+    assert!(matches!(
+        ack.message,
+        MessageV1::Ack(ControlAckV1::Error {
+            error: PrivateError::RecoveryRequired
+        })
+    ));
+    assert_eq!(fixture.tunnel.0.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() >= REQUEST_BUDGET - AUTH_REPLY_MARGIN);
+    assert!(started.elapsed() < REQUEST_BUDGET);
+    fixture.tunnel.6.notify_one();
+    tokio::time::advance(AUTH_REPLY_MARGIN).await;
+    assert!(!client.is_channel_closed());
+    assert!(client.check_start_barrier().is_err());
+}
+
 #[tokio::test]
 async fn pending_limit_is_diagnosed_and_still_closes_the_channel() {
     let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), false);

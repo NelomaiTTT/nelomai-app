@@ -29,6 +29,9 @@
     beginConnectionStart,
     beginConnectionStop,
     canBeginConnectionAction,
+    connectionTransition,
+    needsProtectionReadback,
+    shouldObserveConnection,
     finishConnectionStart,
     finishConnectionStop,
     initialConnectionActionState,
@@ -109,6 +112,7 @@
 
   let protectionStatus = $state<AndroidKillSwitchStatus | null>(null);
   let protectionBusy = $state(false);
+  let protectionChecking = $state(false);
   let protectionStopPending = $state(false);
   let slowStop = $state(false);
   let protectionActionError = $state<string | null>(null);
@@ -116,6 +120,7 @@
   const protection = new KillSwitchControls(nativeClient, () => {
     protectionStatus = protection.status;
     protectionBusy = protection.busy;
+    protectionChecking = protection.checking;
   });
   function refreshProtection(force = false) {
     if (isAndroidRuntime() && (view !== "sign_in" || mayHaveLocalProtection)) {
@@ -134,7 +139,13 @@
     if (stopping) protectionStopPending = true;
     try { await action(); }
     catch (reason) { if (epoch === protectionActionEpoch) protectionActionError = commandMessage(reason, "stop"); }
-    finally { if (epoch === protectionActionEpoch) protectionStopPending = false; }
+    finally {
+      if (epoch === protectionActionEpoch) {
+        protectionStopPending = false;
+        retireConnectionObservation();
+        void synchronizeRuntimeState();
+      }
+    }
   }
   let transitionConfirming = false;
   async function confirmProtectionUpdate() {
@@ -170,6 +181,22 @@
   let connectionActionState = $state(initialConnectionActionState());
   let busy = $derived(pageBusy || connectionActionState.startBusy || connectionActionState.cancelBusy);
   let connectionObservationRevision = 0;
+  let lifecycleRevision = 0;
+  let snapshotStale = $state(false);
+  let loggingOut = $state(false);
+  function retireConnectionObservation() {
+    ++lifecycleRevision;
+    ++connectionObservationRevision;
+    runtimeStateSync = initialRuntimeStateSync();
+    snapshotStale = shouldObserveConnection(view, phase, connectionIntentStatus);
+  }
+  function observeCurrentConnection() {
+    // Pre-suspension or pre-handoff polls cannot confirm the current path.
+    retireConnectionObservation();
+    void refreshProtection(true);
+    if (supportAvailable && preferencesLoaded) void refreshKillSwitch("confirm");
+    void synchronizeRuntimeState();
+  }
   let probeBusy = $state(false);
   let availableCandidates = $state(0);
   let connection = $state<Connection | null>(null);
@@ -199,7 +226,7 @@
   });
   let nextRetryAtUnix = $state<number | null>(null);
   let connectionAction = $derived(
-    primaryAction({ phase, connectionIntentStatus }),
+    primaryAction({ phase, connectionIntentStatus, vpnActive: protectionStatus?.vpnActive }),
   );
   let connectionHasSecondaryStop = $derived(
     hasSecondaryStop({ connectionIntentStatus }),
@@ -290,11 +317,19 @@
   let killSwitchMutation = $state<"setting" | "confirmed-disable" | null>(null);
   let killSwitchBusy = $derived(killSwitchMutation !== null);
   let killSwitchRevision = 0;
+  let desktopProtectionChecking = $state(false);
   let killSwitchStopError = $state<string | null>(null);
   let killSwitchDialog = $state<HTMLDialogElement>();
   let killSwitchConfirmation = $state<"enable" | "disable">("enable");
+  const transitionText = $derived(connectionTransition({
+    phase, loggingOut, switching: runtimeSelectionBusy || runtimeStartBlocked(runtimeStatus),
+    stopping: stopInProgress, localStopPendingCleanup,
+    stale: (snapshotStale || ((protectionChecking || desktopProtectionChecking) && phase === "connected")) && view === "connection",
+    androidProtection: visibleConnectionIntent === "none" ? protectionStatus : null,
+  }));
   let connectedHeading = $derived(
-    killSwitch?.state === "blocked" || (killSwitch?.enabled && killSwitch.state !== "armed")
+    killSwitch?.state === "blocked" || (killSwitch?.enabled && killSwitch.state !== "armed") ||
+    protectionStatus?.state === "blocked" || (protectionStatus?.enabled && protectionStatus.state !== "armed")
       ? "VPN подключён"
       : "Интернет защищён",
   );
@@ -423,7 +458,7 @@
           void refreshWindowsDefender();
         }
       }
-      void synchronizeRuntimeState();
+      observeCurrentConnection();
     }).then((unlisten) => {
       if (disposed) unlisten();
       else nativeStateUnlisten = unlisten;
@@ -450,6 +485,11 @@
           void refreshProtection();
         }
         void synchronizeRuntimeState(false);
+        if (supportAvailable && preferencesLoaded &&
+            (phase === "connected" || (phase === "ready" &&
+              killSwitch?.state !== "off" && killSwitch?.state !== "unavailable")) &&
+            needsProtectionReadback(killSwitch) && killSwitchRead === null &&
+            performance.now() >= nextProtectionRead) void refreshKillSwitch();
         if (bootstrap) void refreshUpdateStatus();
       }
     }, 1_000);
@@ -464,25 +504,30 @@
     const handleVisibility = () => {
       updateUiVisible = document.visibilityState === "visible";
       if (document.visibilityState === "visible") {
-        void refreshProtection();
+        observeCurrentConnection();
         wakeStartup();
         void nativeClient.wakeConnectionIntent();
-        void synchronizeRuntimeState();
         void refreshProbes();
         void refreshRuntimeStatus();
         if (bootstrap) {
           void refreshNotifications(false, true);
           void refreshUpdateStatus();
         }
+      } else {
+        retireConnectionObservation();
       }
     };
     document.addEventListener("visibilitychange", handleVisibility);
     const handleOnline = () => {
-      wakeStartup();
+      networkRestored();
       void nativeClient.wakeConnectionIntent();
     };
+    function networkRestored() {
+      if (view === "connection") observeCurrentConnection();
+      wakeStartup();
+    }
     window.addEventListener("online", handleOnline);
-    window.addEventListener("nelomai-network-restored", wakeStartup);
+    window.addEventListener("nelomai-network-restored", networkRestored);
     const handleHistoryChange = () => {
       const overlay = bootstrap
         ? overlayFromHistoryState(window.history.state)
@@ -503,7 +548,7 @@
       if (runtimeStatusTimer !== null) window.clearTimeout(runtimeStatusTimer);
       document.removeEventListener("visibilitychange", handleVisibility);
       window.removeEventListener("online", handleOnline);
-      window.removeEventListener("nelomai-network-restored", wakeStartup);
+      window.removeEventListener("nelomai-network-restored", networkRestored);
       window.removeEventListener("popstate", handleHistoryChange);
       clearUpdateTimer();
       nativeStateUnlisten?.();
@@ -543,22 +588,51 @@
     }
   }
 
+  let killSwitchRead: number | null = null;
+  let nextProtectionRead = 0;
   $effect(() => {
+    // A failover can change the enforced path without a phase change.
+    void desktopActiveSlot;
     if (preferencesLoaded && supportAvailable && (connectionIntentStatus !== "none" ||
       (phase !== "connecting" && phase !== "stopping"))) {
-      untrack(() => void refreshKillSwitch());
+      untrack(() => void refreshKillSwitch("confirm"));
     }
   });
 
-  async function refreshKillSwitch(afterStop = false) {
-    if (killSwitchBusy || (connectionActionState.cancelBusy && !afterStop)) return;
+  function retireDesktopProtection() {
+    // The owner can release enforcement even when account or slot cleanup fails.
+    ++killSwitchRevision;
+    killSwitchRead = null;
+    desktopProtectionChecking = false;
+    killSwitchMutation = null;
+    killSwitchDialog?.close();
+    killSwitchStopError = null;
+    if (killSwitch && (killSwitch.supported || killSwitch.enabled)) {
+      killSwitch = { ...killSwitch, state: "unknown" };
+    }
+  }
+
+  async function refreshKillSwitch(reason: "poll" | "confirm" | "stop" = "poll") {
+    if (loggingOut || runtimeSelectionBusy || (connectionActionState.cancelBusy && reason !== "stop")) return;
+    // A fast Connected reply cannot confirm enforcement on the resumed path.
+    // Keep this check through any newer read or pending preference mutation.
+    if (reason === "confirm" && (!killSwitch || killSwitch.enabled ||
+      killSwitch.state === "armed" || killSwitch.state === "blocked")) desktopProtectionChecking = true;
+    if (killSwitchBusy) return;
     const revision = ++killSwitchRevision;
+    killSwitchRead = revision;
     try {
       const observed = await nativeClient.killSwitch();
       if (revision === killSwitchRevision) killSwitch = observed;
     } catch {
       if (revision === killSwitchRevision && killSwitch) {
         killSwitch = { ...killSwitch, state: "unknown" };
+      }
+    } finally {
+      if (killSwitchRead === revision) {
+        killSwitchRead = null;
+        if (revision === killSwitchRevision) desktopProtectionChecking = false;
+        nextProtectionRead = performance.now() + 3_000;
       }
     }
   }
@@ -755,6 +829,8 @@
     const previous = runtimeStatus;
     const desired = useStable ? "stable" : "latest";
     runtimeSelectionBusy = true;
+    retireConnectionObservation();
+    if (supportAvailable) retireDesktopProtection();
     error = null;
     try {
       runtimeStatusRefresher.commit(
@@ -773,7 +849,15 @@
       await refreshRuntimeStatus();
     } finally {
       runtimeSelectionBusy = false;
+      refreshAfterRuntimeSelection();
     }
+  }
+
+  function refreshAfterRuntimeSelection() {
+    if (supportAvailable) void refreshKillSwitch();
+    if (view !== "connection" || runtimeChannelClosed) return;
+    void synchronizeRuntimeState();
+    void refreshProtection(true);
   }
 
   async function restartRuntime() {
@@ -781,14 +865,17 @@
     const android = isAndroidRuntime();
     if (!android) startupRetry.cancel();
     runtimeSelectionBusy = true;
+    retireConnectionObservation();
+    if (supportAvailable) retireDesktopProtection();
     error = null;
     try {
       await nativeClient.restartRuntime();
       if (android) startupRetry.cancel();
     } catch (reason) {
       error = commandMessage(reason, "runtime");
-      runtimeSelectionBusy = false;
       await refreshRuntimeStatus();
+      runtimeSelectionBusy = false;
+      refreshAfterRuntimeSelection();
     }
   }
 
@@ -830,16 +917,33 @@
     if (!keepView) view = nextView;
   }
 
+  // Action reads run while normal foreground polling can be suppressed by
+  // busy. A resume invalidates the observation, not Start/Stop itself. Read
+  // again only for the same action and binding, never replay the mutation.
+  async function readActionState(epoch: number, admitted: () => boolean = () => true): Promise<AppState> {
+    const owner = bootstrap;
+    for (;;) {
+      const revision = lifecycleRevision;
+      const needsFreshRead = () => revision !== lifecycleRevision && bootstrap === owner && admitted() &&
+        !runtimeChannelClosed && isCurrentConnectionAction(connectionActionState, epoch);
+      try {
+        const state = await nativeClient.state();
+        if (!needsFreshRead()) return state;
+      } catch (reason) {
+        if (commandCode(reason) === "runtime_channel_closed" || !needsFreshRead()) throw reason;
+      }
+    }
+  }
+
   async function synchronizeRuntimeState(foreground = true) {
     // Only a native state snapshot can keep the recovery poll active.
     // A failed bootstrap must not recover from cached state alone.
     const observingUnavailable = runtimeStateUnavailable && isAndroidRuntime() &&
-      !runtimeSelectionBusy && (view === "unavailable" || view === "connection");
+      view === "unavailable";
     if (
       runtimeChannelClosed || (busy && !connectionActionState.cancelBusy) ||
-      !bootstrap?.binding ||
-      (!observingUnavailable && !["ready", "connecting", "connected", "stopping"].includes(phase) &&
-        !(phase === "error" && connectionIntentStatus === "recovering"))
+      runtimeSelectionBusy || !bootstrap?.binding ||
+      (!observingUnavailable && !shouldObserveConnection(view, phase, connectionIntentStatus))
     ) {
       return;
     }
@@ -865,7 +969,11 @@
         applyRuntimeChannelClosure(stateError)) return;
       if (observationRevision !== connectionObservationRevision) return;
       if (!sameBootstrap || (isRecoveryCurrent !== null && !isRecoveryCurrent())) return;
-      if (!current || (observingStop && !connectionActionState.cancelBusy)) return;
+      if (!current) {
+        if (view === "connection" && phase === "connected") snapshotStale = true;
+        return;
+      }
+      if (observingStop && !connectionActionState.cancelBusy) return;
       if (connectionActionState.cancelBusy) {
         // Observe local closure while the same Stop still awaits server cleanup.
         // Do not retire the action or enable Start from an intermediate snapshot.
@@ -873,23 +981,20 @@
         return;
       }
       if (busy) return;
-      localStopPendingCleanup = current.localStopPendingCleanup === true;
       if (observingUnavailable) {
-        if (current.phase !== "ready" || current.connectionIntentStatus !== "none") return;
-        if (view === "unavailable") {
-          // A local Ready observation wakes startup. Bootstrap still owns
-          // admission before the unavailable screen can expose Start.
-          if (!localStopPendingCleanup) await restore();
-          return;
-        }
+        localStopPendingCleanup = current.localStopPendingCleanup === true;
+        // Bootstrap still owns admission before an unavailable screen can expose Start.
+        if (view === "unavailable" && current.phase === "ready" &&
+            current.connectionIntentStatus === "none" && !localStopPendingCleanup) await restore();
+        return;
       }
-      runtimeWarning = current.warning;
-      connectionMetrics = current.metrics;
-      reserveState = current.reserveState;
-      desktopActiveSlot = readDesktopActiveSlot(current);
-      desktopTunnelBackend = readDesktopTunnelBackend(current);
-      connectionIntentStatus = current.connectionIntentStatus;
-      nextRetryAtUnix = current.nextRetryAtUnix;
+      // Measuring is local to this page. A normal idle poll can update
+      // warnings, but only the probe owner finishes its progress indicator.
+      const keepMeasuring = phase === "measuring" && probeBusy && current.phase === "ready" &&
+        current.connectionIntentStatus === "none" && !current.localStopPendingCleanup;
+      const phaseChanged = current.phase !== phase && !keepMeasuring;
+      applyConnectionActionSnapshot(current);
+      if (keepMeasuring) phase = "measuring";
       if (
         ownedConnectionIntentNotice !== null &&
         (current.phase === "connected" || current.connectionIntentStatus === "none")
@@ -898,12 +1003,7 @@
         error = cleared.error;
         ownedConnectionIntentNotice = cleared.ownedNotice;
       }
-      if (current.phase === phase && !observingUnavailable) {
-        connection = current.connection;
-        return;
-      }
-      phase = current.phase;
-      connection = current.connection;
+      if (!phaseChanged) return;
       updateViewFromRuntimeState(current);
       if (view === "sign_in") {
         void nativeClient.recordStartupStage("sign_in_bootstrap_signed_out");
@@ -1065,21 +1165,12 @@
       return;
     }
 
-    const state = await nativeClient.state();
+    const state = await readActionState(actionEpoch, isStartupCurrent);
     if (!isStartupCurrent() || runtimeChannelClosed || bootstrap !== observedBootstrap ||
       !isCurrentConnectionAction(connectionActionState, actionEpoch)) return;
     if (runtimeChannelClosed) return;
     bootstrapPending = false;
-    phase = state.phase;
-    localStopPendingCleanup = state.localStopPendingCleanup === true;
-    connection = state.connection;
-    connectionIntentStatus = state.connectionIntentStatus;
-    nextRetryAtUnix = state.nextRetryAtUnix;
-    connectionMetrics = state.metrics;
-    reserveState = state.reserveState;
-    desktopActiveSlot = readDesktopActiveSlot(state);
-    desktopTunnelBackend = readDesktopTunnelBackend(state);
-    runtimeWarning = state.warning;
+    applyConnectionActionSnapshot(state);
     updateViewFromRuntimeState(state);
     void refreshProtection(true);
     if (view === "sign_in") {
@@ -1159,11 +1250,17 @@
   }
 
   function applyConnectionActionSnapshot(current: AppState) {
+    // Core preserves Connected on a failed native status read to allow Stop.
+    // Only a subsequent confirmed observation can restore positive claims.
+    snapshotStale = current.phase === "connected" && current.warning === "tunnel_status_unavailable";
     localStopPendingCleanup = current.localStopPendingCleanup === true;
+    connection = current.connection;
+    connectionIntentStatus = current.connectionIntentStatus;
+    nextRetryAtUnix = current.nextRetryAtUnix;
     phase = current.phase;
     runtimeWarning = current.warning;
-    connectionMetrics = current.metrics;
-    reserveState = current.reserveState;
+    connectionMetrics = snapshotStale ? null : current.metrics;
+    reserveState = snapshotStale ? null : current.reserveState;
     desktopActiveSlot = readDesktopActiveSlot(current);
     desktopTunnelBackend = readDesktopTunnelBackend(current);
   }
@@ -1179,9 +1276,6 @@
       const current = await nativeClient.state();
       if (!isCurrent() || observationRevision !== connectionObservationRevision) return;
       applyConnectionActionSnapshot(current);
-      connection = current.connection;
-      connectionIntentStatus = current.connectionIntentStatus;
-      nextRetryAtUnix = current.nextRetryAtUnix;
       updateViewFromRuntimeState(current);
     } catch (reason) {
       if (isCurrent()) applyRuntimeChannelClosure(reason);
@@ -1205,7 +1299,7 @@
     }
     const stopping =
       forceStop || connectionAction === "stop" || connectionActionState.startBusy;
-    if (!stopping && (protectionBusy || killSwitchMutation === "confirmed-disable")) return;
+    if (!stopping && (snapshotStale || runtimeSelectionBusy || protectionBusy || killSwitchMutation === "confirmed-disable")) return;
     const priorityStop = forceStop && killSwitchNeedsStop;
     if (!canBeginConnectionAction(connectionActionState, busy && !priorityStop, stopping, runtimeStateSync.blocking)) return;
     const keepAdmissionView = priorityStop && view !== "connection";
@@ -1217,15 +1311,13 @@
       ? beginConnectionStop(connectionActionState)
       : beginConnectionStart(connectionActionState);
     connectionActionState = action.state;
+    retireConnectionObservation();
+    snapshotStale = false;
     runtimeStateUnavailable = false;
     let shouldReportStartFailure = !stopping;
+    let startDispatched = false;
     const refreshProtectionAfterStop = stopping && supportAvailable;
-    if (refreshProtectionAfterStop) {
-      // Stop supersedes both the pending preference change and its older readback.
-      ++killSwitchRevision;
-      killSwitchMutation = null;
-      killSwitchDialog?.close();
-    }
+    if (refreshProtectionAfterStop) retireDesktopProtection();
     if (priorityStop) killSwitchStopError = null;
     else error = null;
     try {
@@ -1235,11 +1327,8 @@
           connection = await nativeClient.stop();
         } finally {
           if (refreshProtectionAfterStop) {
-            if (killSwitch && (killSwitch.supported || killSwitch.enabled)) {
-              killSwitch = { ...killSwitch, state: "unknown" };
-            }
             // Read native enforcement even if the full connection state is still pending.
-            void refreshKillSwitch(true);
+            void refreshKillSwitch("stop");
           }
         }
         if (runtimeChannelClosed) return;
@@ -1267,6 +1356,7 @@
         )) return;
         const effectiveTicConnectionMode =
           selectedLayer === "stray" ? "dynamic" : ticConnectionMode;
+        startDispatched = true;
         const startResult = await nativeClient.start({
           deviceId: startDeviceId,
           bindingRequest: pendingBindingPreferenceRequest(),
@@ -1292,10 +1382,27 @@
         ownedConnectionIntentNotice = clearedNotice.ownedNotice;
       }
       view = "connection";
-      const current = await nativeClient.state();
-      if (runtimeChannelClosed || !isCurrentConnectionAction(connectionActionState, action.token)) return;
+      // The mutation succeeded. Retry its observation once, then let polling
+      // reconcile the accepted phase. Never turn a live Start into another Start.
+      let current: AppState | null = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          current = await readActionState(action.token);
+          break;
+        } catch (reason) {
+          if (runtimeChannelClosed || !isCurrentConnectionAction(connectionActionState, action.token)) return;
+          if (applyRuntimeChannelClosure(reason)) return;
+          snapshotStale = true;
+        }
+      }
+      if (!current || runtimeChannelClosed || !isCurrentConnectionAction(connectionActionState, action.token)) return;
       applyConnectionActionSnapshot(current);
-      if (stopping && isAndroidRuntime()) updateViewFromRuntimeState(current, true);
+      if (stopping && isAndroidRuntime()) {
+        // The owner accepted Stop; a trailing Core snapshot can still describe
+        // the prior tunnel. Keep Stop available until the separate poll agrees.
+        snapshotStale = current.phase === "connected";
+        updateViewFromRuntimeState(current, true);
+      }
     } catch (reason) {
       if (runtimeChannelClosed || !isCurrentConnectionAction(connectionActionState, action.token)) return;
       if (applyRuntimeChannelClosure(reason)) return;
@@ -1319,23 +1426,32 @@
         );
       }
       let stateError: unknown;
-      const current = await nativeClient.state().catch((reason) => {
+      const current = await readActionState(action.token).catch((reason) => {
         stateError = reason;
         return null;
       });
       if (runtimeChannelClosed || !isCurrentConnectionAction(connectionActionState, action.token)) return;
       if (applyRuntimeChannelClosure(stateError)) return;
-      localStopPendingCleanup = current?.localStopPendingCleanup === true;
-      phase = current?.phase ?? (stopping ? "stopping" : "error");
-      connection = current?.connection ?? connection;
-      connectionIntentStatus = current?.connectionIntentStatus ?? connectionIntentStatus;
-      nextRetryAtUnix = current?.nextRetryAtUnix ?? nextRetryAtUnix;
-      connectionMetrics = current?.metrics ?? connectionMetrics;
-      reserveState = current?.reserveState ?? reserveState;
-      desktopActiveSlot = current ? readDesktopActiveSlot(current) : null;
-      desktopTunnelBackend = readDesktopTunnelBackend(current);
-      runtimeWarning = current?.warning ?? runtimeWarning;
-      if (current && stopping && isAndroidRuntime()) updateViewFromRuntimeState(current, true);
+      if (current) {
+        applyConnectionActionSnapshot(current);
+        if (stopping && isAndroidRuntime()) updateViewFromRuntimeState(current, true);
+      } else {
+        // A lost service reply or failed compensation can leave a live tunnel.
+        // Keep polling with Stop available until native state settles ownership.
+        const uncertainStart = startDispatched && [
+          "service_start_reply_timeout", "service_start_reply_eof", "service_start_reply_io",
+          "tunnel_failed", "tunnel_service_unavailable", "storage_unavailable",
+        ].includes(failureCode ?? "");
+        snapshotStale = uncertainStart;
+        localStopPendingCleanup = false;
+        if (uncertainStart) {
+          connectionIntentStatus = "none";
+          nextRetryAtUnix = null;
+        }
+        phase = stopping ? "stopping" : uncertainStart ? "connecting" : "error";
+        desktopActiveSlot = null;
+        desktopTunnelBackend = null;
+      }
       if (failureCode !== "connection_intent_cancelled") {
         error = commandMessage(reason, stopping ? "stop" : "start", {
           personalPeer:
@@ -1356,6 +1472,7 @@
       connectionActionState = stopping
         ? finishConnectionStop(connectionActionState)
         : finishConnectionStart(connectionActionState);
+      if (isCurrentConnectionAction(connectionActionState, action.token)) void refreshProtection(true);
       // The stop epoch retired any pending bootstrap snapshot along with Start.
       if (restartBootstrap) void restore();
     }
@@ -1503,6 +1620,13 @@
 
   function finishLogout() {
     logoutRecoveryRequired = false;
+    snapshotStale = false;
+    connectionIntentStatus = "none";
+    nextRetryAtUnix = null;
+    connectionMetrics = null;
+    reserveState = null;
+    desktopActiveSlot = null;
+    desktopTunnelBackend = null;
     splitTunnelRequestId++;
     splitTunnelBusy = false;
     restoringLogout = false;
@@ -1545,8 +1669,11 @@
   }
 
   async function logout() {
-    if (busy) return;
+    if (busy || runtimeSelectionBusy) return;
     startupRetry.cancel();
+    loggingOut = true;
+    retireConnectionObservation();
+    if (supportAvailable) retireDesktopProtection();
     const android = isAndroidRuntime();
     pageBusy = true;
     error = null;
@@ -1560,8 +1687,15 @@
       // also reconciles the account screen when no peer is bound to poll.
       restoringLogout = android && !applyRuntimeChannelClosure(reason);
     } finally {
+      loggingOut = false;
       pageBusy = false;
-      if (restoringLogout) void restore();
+      if (supportAvailable) void refreshKillSwitch();
+      if (restoringLogout) {
+        // Local Stop may have succeeded before revocation failed. Supersede
+        // earlier reads even if bootstrap cannot return to the connection view.
+        void protection.refresh(true, true);
+        void restore();
+      } else if (!runtimeChannelClosed && snapshotStale) void synchronizeRuntimeState();
       else if (startupPending) startupRetry.schedule("runtime_startup_pending", retryPendingStartup);
     }
   }
@@ -1904,7 +2038,7 @@
         !isCurrentConnectionAction(connectionActionState, actionEpoch)) throw reason;
       if (applyRuntimeChannelClosure(reason)) throw reason;
       let stateError: unknown;
-      const current = await nativeClient.state().catch((reason) => {
+      const current = await readActionState(actionEpoch).catch((reason) => {
         stateError = reason;
         return null;
       });
@@ -1912,13 +2046,7 @@
         !isCurrentConnectionAction(connectionActionState, actionEpoch)) throw reason;
       if (applyRuntimeChannelClosure(stateError)) throw reason;
       if (current) {
-        phase = current.phase;
-        localStopPendingCleanup = current.localStopPendingCleanup === true;
-        connection = current.connection;
-        desktopTunnelBackend = readDesktopTunnelBackend(current);
-        connectionIntentStatus = current.connectionIntentStatus;
-        nextRetryAtUnix = current.nextRetryAtUnix;
-        connectionMetrics = current.metrics;
+        applyConnectionActionSnapshot(current);
         view = viewForAppState(current);
       }
       await loadSplitTunnel(false);
@@ -1994,7 +2122,7 @@
 </svelte:head>
 
 {#snippet protectionPanel(status: AndroidKillSwitchStatus)}
-  <KillSwitchPanel {status} busy={protectionBusy} actionError={protectionActionError}
+  <KillSwitchPanel {status} checking={protectionChecking || transitionText !== null || runtimeChannelClosed} busy={protectionBusy} actionError={protectionActionError}
     onenabled={(enabled) => void protectionAction(() => protection.setEnabled(enabled, (message) => window.confirm(message)))}
     onstop={() => void protectionAction(() => protection.stop(), true)}
     onretry={() => void protectionAction(() => protection.retry())} />
@@ -2007,12 +2135,12 @@
       <span>Nelomai</span>
     </a>
     <div class="header-actions">
-      <span class="status" data-phase={startupConnection || (!runtimeChannelClosed && (startupPending || (bootstrapPending && view === "unavailable"))) ? "preparing" : phase}>
+      <span class="status" data-phase={transitionText || startupConnection || (!runtimeChannelClosed && (startupPending || (bootstrapPending && view === "unavailable"))) ? "preparing" : phase}>
         <span aria-hidden="true"></span>
         {runtimeChannelClosed ? "Статус защиты неизвестен" : startupConnection ? "Проверяем сессию"
           : !runtimeChannelClosed && (startupPending || (bootstrapPending && view === "unavailable"))
           ? (refreshPending ? "Восстановление соединения" : "Подготовка приложения")
-          : localStopPendingCleanup ? "Туннель выключен" : phase === "connected" ? connectionPresentation.statusText : phaseLabels[phase]}
+          : transitionText ?? (phase === "connected" ? connectionPresentation.statusText : phaseLabels[phase])}
       </span>
       {#if bootstrap}
         <button class="quiet-button" type="button" onclick={openChangelog}>
@@ -2046,7 +2174,7 @@
         >
           {diagnosticsBusy ? "Отправляем…" : "Отправить логи"}
         </button>
-        <button class="quiet-button" type="button" onclick={logout} disabled={busy}>
+        <button class="quiet-button" type="button" onclick={logout} disabled={busy || runtimeSelectionBusy}>
           Выйти
         </button>
       {/if}
@@ -2062,7 +2190,8 @@
     <section class="killswitch-banner" aria-live="polite">
       <div>
         <strong>Kill Switch</strong>
-        <span>{killSwitch.state === "off"
+        <span>{desktopProtectionChecking ? "Проверяем состояние защиты"
+          : killSwitch.state === "off"
           ? "Защита не действует. Нажмите «Отключить VPN»."
           : killSwitchMessages[killSwitch.state]}</span>
         {#if killSwitchStopError}<p role="alert">{killSwitchStopError}</p>{/if}
@@ -2239,8 +2368,7 @@
             {#if !startupConnection}<p class="eyebrow">Подключение</p>{/if}
             <h1>
               {startupConnection ? "Подключение"
-                : localStopPendingCleanup
-                ? "Туннель выключен"
+                : transitionText ? transitionText
                 : visibleConnectionIntent === "recovering"
                 ? "Восстанавливаем подключение"
                 : visibleConnectionIntent === "blocked_terminal"
@@ -2269,7 +2397,7 @@
               connectionActionState,
               busy,
               connectionAction === "stop" || connectionActionState.startBusy,
-              runtimeStateSync.blocking,
+              runtimeStateSync.blocking || snapshotStale || runtimeSelectionBusy,
             ) ||
               (connectionAction === "start" &&
                 (!splitTunnelLoaded || splitTunnelBlocksStart)) ||
@@ -2285,7 +2413,7 @@
                   ? "Выключаем"
                 : connectionAction === "stop"
                 ? "Стоп"
-                : runtimeStateSync.blocking ? "Проверяем состояние"
+                : runtimeStateSync.blocking || snapshotStale ? "Проверяем состояние"
                 : connectionAction === "retry"
                   ? "Повторить"
                   : "Старт"}
@@ -2295,6 +2423,7 @@
                 ? "Станет доступен после проверки"
                 : localStopPendingCleanup
                 ? "Завершаем очистку на сервере"
+                : transitionText ? transitionText
                 : busy
                 ? phaseLabels[phase]
                 : connectionAction === "stop"
@@ -2341,7 +2470,7 @@
             </p>
           {/if}
 
-          {#if !startupConnection && phase === "connected" && reserveState !== null}
+          {#if !startupConnection && !transitionText && phase === "connected" && reserveState !== null}
             <p class="reserve-status" aria-live="polite">
               {connectionPresentation.statusText}
               {#if desktopActiveSlot !== null}
@@ -2350,7 +2479,7 @@
             </p>
           {/if}
 
-          {#if !startupConnection && phase === "connected"}
+          {#if !startupConnection && !transitionText && phase === "connected"}
             <dl class="connection-metrics" aria-label="Показатели подключения">
               <div>
                 <dt>Трафик сессии</dt>
@@ -2537,12 +2666,13 @@
               </small>
             </label>
           {/if}
-          {#if killSwitch && (killSwitch.supported || killSwitch.enabled)}
+          {#if killSwitch && (killSwitch.supported || killSwitch.enabled || killSwitch.state === "unknown")}
             <label class="update-preference">
               <span>
                 <strong>Kill Switch</strong>
-                <small aria-live="polite">
-                  {killSwitch.enabled || killSwitch.state !== "off"
+                <small id="kill-switch-status" aria-live="polite">
+                  {desktopProtectionChecking || (transitionText && killSwitch.state === "armed") ? "Проверяем состояние защиты"
+                    : killSwitch.enabled || killSwitch.state !== "off"
                     ? killSwitch.state === "off" && (phase === "connected" || phase === "stopping")
                       ? "Защита не действует"
                       : killSwitchMessages[killSwitch.state]
@@ -2551,8 +2681,10 @@
               </span>
               <input
                 type="checkbox"
+                aria-label="Kill Switch"
+                aria-describedby="kill-switch-status"
                 checked={killSwitch.enabled}
-                disabled={killSwitchBusy || busy || phase === "connecting" ||
+                disabled={killSwitchBusy || busy || runtimeSelectionBusy || (!killSwitch.supported && !killSwitch.enabled) || phase === "connecting" ||
                   (phase === "stopping" && !(killSwitch.enabled && killSwitchNeedsStop))}
                 onchange={setKillSwitch}
               />

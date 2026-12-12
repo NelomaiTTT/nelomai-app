@@ -1292,7 +1292,7 @@ async fn android_runtime_selection_cannot_start_without_an_owner_confirmation() 
         .unwrap();
     }
 
-    struct Consent(Mutex<std::collections::VecDeque<bool>>);
+    struct Consent(Mutex<std::collections::VecDeque<bool>>, Mutex<Vec<u32>>);
     #[async_trait::async_trait]
     impl ShutdownConsent for Consent {
         async fn confirm(
@@ -1309,6 +1309,10 @@ async fn android_runtime_selection_cannot_start_without_an_owner_confirmation() 
                 tokio::time::sleep(Duration::from_secs(7)).await;
             }
             approved
+        }
+
+        fn delayed_runtime_switch_failed(&self, pid: u32) {
+            self.1.lock().unwrap().push(pid);
         }
     }
 
@@ -1340,12 +1344,69 @@ async fn android_runtime_selection_cannot_start_without_an_owner_confirmation() 
         }
     }
 
-    for (from, to, restart) in [
-        (RuntimeSlot::Stable, RuntimeSlot::Latest, false),
-        (RuntimeSlot::Latest, RuntimeSlot::Stable, false),
-        (RuntimeSlot::Stable, RuntimeSlot::Latest, true),
-        (RuntimeSlot::Latest, RuntimeSlot::Stable, true),
+    #[derive(Default)]
+    struct StopWindows(Mutex<Vec<Duration>>);
+    #[async_trait::async_trait]
+    impl nelomai_client_container::RuntimeForceStop for StopWindows {
+        fn stable_stop_window(&self, budget: Duration) {
+            self.0.lock().unwrap().push(budget);
+        }
+
+        async fn force_stop(&self, _: &str) -> Result<(), nelomai_client_container::BrokerError> {
+            Err(nelomai_client_container::BrokerError::RecoveryRequired)
+        }
+    }
+
+    enum Command {
+        Select,
+        EarlyFailure,
+        LatePrepareFailure,
+        Superseded,
+        LateStopFailure,
+        DropStopWaiter,
+        Reverse,
+        Restart,
+    }
+    for (from, to, case) in [
+        (RuntimeSlot::Stable, RuntimeSlot::Latest, Command::Select),
+        (RuntimeSlot::Latest, RuntimeSlot::Stable, Command::Select),
+        (
+            RuntimeSlot::Stable,
+            RuntimeSlot::Latest,
+            Command::EarlyFailure,
+        ),
+        (
+            RuntimeSlot::Stable,
+            RuntimeSlot::Latest,
+            Command::LatePrepareFailure,
+        ),
+        (
+            RuntimeSlot::Latest,
+            RuntimeSlot::Stable,
+            Command::Superseded,
+        ),
+        (
+            RuntimeSlot::Latest,
+            RuntimeSlot::Stable,
+            Command::LateStopFailure,
+        ),
+        (
+            RuntimeSlot::Stable,
+            RuntimeSlot::Latest,
+            Command::LateStopFailure,
+        ),
+        (
+            RuntimeSlot::Stable,
+            RuntimeSlot::Latest,
+            Command::DropStopWaiter,
+        ),
+        (RuntimeSlot::Stable, RuntimeSlot::Latest, Command::Reverse),
+        (RuntimeSlot::Latest, RuntimeSlot::Stable, Command::Reverse),
+        (RuntimeSlot::Stable, RuntimeSlot::Latest, Command::Restart),
+        (RuntimeSlot::Latest, RuntimeSlot::Stable, Command::Restart),
     ] {
+        let select = !matches!(case, Command::Reverse | Command::Restart);
+        let restart = matches!(case, Command::Restart);
         let data = tempfile::tempdir().unwrap();
         let resources = tempfile::tempdir().unwrap();
         let key = install_manifest_platform(resources.path(), "0.2.16", true, "android", "aarch64");
@@ -1364,6 +1425,7 @@ async fn android_runtime_selection_cannot_start_without_an_owner_confirmation() 
         .unwrap();
         let records = Records::default();
         let relaunch = Arc::new(SlowRelaunch::default());
+        let windows = Arc::new(StopWindows::default());
         let host = CommonHost::open(
             data.path(),
             resources.path(),
@@ -1379,7 +1441,7 @@ async fn android_runtime_selection_cannot_start_without_an_owner_confirmation() 
             },
             HostNativePorts {
                 stop: Arc::new(NoNativeWork),
-                force: Arc::new(nelomai_client_container::UnavailableRuntimeForceStop),
+                force: windows.clone(),
                 background: Arc::new(NoNativeWork),
                 updater: None,
                 storage: None,
@@ -1544,7 +1606,9 @@ async fn android_runtime_selection_cannot_start_without_an_owner_confirmation() 
 
         // A previous client might have left an unconfirmed restart, or already
         // completed Apply while its old UI remains alive. Both need new consent.
-        let (phase_before, selection_before, expected_scope) = if restart {
+        let (phase_before, selection_before, expected_scope) = if select {
+            (completed, from, from)
+        } else if restart {
             prepared["phase"] = json!("requested");
             (prepared, from, from)
         } else {
@@ -1565,14 +1629,12 @@ async fn android_runtime_selection_cannot_start_without_an_owner_confirmation() 
         .unwrap();
         std::fs::write(&selection, &selected_bytes).unwrap();
 
-        let consent = Arc::new(Consent(Mutex::new([false, true].into())));
+        let consent = Arc::new(Consent(Mutex::new([false, true].into()), Mutex::default()));
         host.set_shutdown_consent(consent.clone()).unwrap();
-        let command = || {
-            if restart {
-                HostRequestV1::RuntimeRestart
-            } else {
-                HostRequestV1::RuntimeCancel
-            }
+        let command = || match case {
+            Command::Restart => HostRequestV1::RuntimeRestart,
+            Command::Reverse => HostRequestV1::RuntimeCancel,
+            _ => HostRequestV1::RuntimeSelect { slot: to },
         };
         let declined = request(&mut client, 4, command()).await;
         if restart {
@@ -1589,17 +1651,89 @@ async fn android_runtime_selection_cannot_start_without_an_owner_confirmation() 
             assert!(
                 matches!(declined.message, MessageV1::Response(AuthResponseV1::Owner {
                     response: HostResponseV1::RuntimeStatus { ref status },
-                }) if status.active_slot == from && status.selected_slot == to),
-                "declining the reverse must leave the completed operation untouched, got {declined:?}",
+                }) if status.active_slot == from && status.selected_slot == selection_before
+                    && status.pending_slot.is_none()),
+                "declining must leave the completed operation untouched, got {declined:?}",
             );
         }
         assert_eq!(std::fs::read(&selection).unwrap(), selected_bytes);
         assert_eq!(std::fs::read(&journal).unwrap(), journal_before);
 
-        let prepare = request(&mut client, 5, command()).await;
+        let started = Instant::now();
+        // Drive the same coordinator directly to cancel its future mid-Stop.
+        // A V1 command otherwise intentionally outlives its caller.
+        let mut stop_waiter = None;
+        let prepare = if matches!(case, Command::DropStopWaiter) {
+            let coordinator = host.coordinator().clone();
+            stop_waiter = Some(tokio::spawn(async move { coordinator.request(to).await }));
+            read_frame(&mut client, started + REQUEST_BUDGET)
+                .await
+                .unwrap()
+        } else {
+            request(&mut client, 5, command()).await
+        };
         let MessageV1::Control(ControlV1::Prepare { incarnation }) = prepare.message else {
             panic!("an approved transition must reach the native handoff, got {prepare:?}");
         };
+        let rejected = || ControlAckV1::Error {
+            error: PrivateError::RecoveryRequired,
+        };
+        if matches!(
+            case,
+            Command::EarlyFailure | Command::LatePrepareFailure | Command::Superseded
+        ) {
+            use nelomai_client_container::SwitchPhase;
+            let deadline = Instant::now() + REQUEST_BUDGET;
+            if !matches!(case, Command::EarlyFailure) {
+                let pending = read_frame(&mut client, deadline).await.unwrap();
+                assert_eq!(pending.id, 5);
+                assert!(matches!(pending.message,
+                    MessageV1::Response(AuthResponseV1::Owner {
+                        response: HostResponseV1::RuntimeStatus { status },
+                    }) if status.phase == Some(SwitchPhase::Requested)
+                        && status.switch_id.is_none() && !status.restart_required()
+                ));
+            }
+            if matches!(case, Command::Superseded) {
+                state.auth_epoch += 1;
+                auth.save(&state).unwrap();
+            }
+            ack(&mut client, prepare.id, rejected()).await;
+            if matches!(case, Command::EarlyFailure) {
+                let failed = read_frame(&mut client, deadline).await.unwrap();
+                assert_eq!(failed.id, 5);
+                assert!(matches!(
+                    failed.message,
+                    MessageV1::Response(AuthResponseV1::Error {
+                        error: PrivateError::RecoveryRequired
+                    })
+                ));
+            }
+            // After the gate drops the original selection is pollable again.
+            for id in 6..20 {
+                let polled = request(&mut client, id, HostRequestV1::RuntimeStatus).await;
+                let MessageV1::Response(AuthResponseV1::Owner {
+                    response: HostResponseV1::RuntimeStatus { status },
+                }) = polled.message
+                else {
+                    panic!("status must stay available")
+                };
+                assert!(!status.restart_required());
+                if status.phase == Some(SwitchPhase::Complete) {
+                    break;
+                }
+                assert!(id < 19, "late failure must release the switch gate");
+            }
+            let notify = matches!(case, Command::LatePrepareFailure);
+            assert_eq!(
+                *consent.1.lock().unwrap(),
+                if notify { vec![999] } else { vec![] }
+            );
+            assert_eq!(std::fs::read(&journal).unwrap(), journal_before);
+            assert_eq!(std::fs::read(&selection).unwrap(), selected_bytes);
+            assert!(windows.0.lock().unwrap().is_empty());
+            continue;
+        }
         ack(
             &mut client,
             prepare.id,
@@ -1623,6 +1757,7 @@ async fn android_runtime_selection_cannot_start_without_an_owner_confirmation() 
             );
         };
         assert_eq!(scope.identity.slot, expected_scope);
+        assert!(windows.0.lock().unwrap().is_empty());
         ack(
             &mut client,
             cleanup.id,
@@ -1644,19 +1779,111 @@ async fn android_runtime_selection_cannot_start_without_an_owner_confirmation() 
             stop.message,
             MessageV1::Control(ControlV1::StopForTransition)
         ));
+        let (open, closed): (&[Duration], &[Duration]) = if from == RuntimeSlot::Stable {
+            (&[REQUEST_BUDGET], &[REQUEST_BUDGET, Duration::ZERO])
+        } else {
+            (&[], &[])
+        };
+        assert_eq!(windows.0.lock().unwrap().as_slice(), open);
+        if let Some(waiter) = stop_waiter {
+            waiter.abort();
+            assert!(waiter.await.is_err_and(|error| error.is_cancelled()));
+            assert_eq!(windows.0.lock().unwrap().as_slice(), closed);
+            assert!(!host
+                .coordinator()
+                .status_for(&active)
+                .unwrap()
+                .local_stop_confirmed());
+            continue;
+        }
+        let stop_started = Instant::now();
         let pending = read_frame(&mut client, deadline).await.unwrap();
         assert_eq!(pending.id, 5);
-        assert!(matches!(
-            pending.message,
-            MessageV1::Response(AuthResponseV1::Error {
-                error: PrivateError::RecoveryRequired,
-            })
-        ));
+        if select {
+            use nelomai_client_container::SwitchPhase;
+            assert!(started.elapsed() < REQUEST_BUDGET - Duration::from_secs(1));
+            let MessageV1::Response(AuthResponseV1::Owner {
+                response: HostResponseV1::RuntimeStatus { status },
+            }) = pending.message
+            else {
+                panic!("an accepted selection must return a pollable V1 status");
+            };
+            assert_eq!(status.phase, Some(SwitchPhase::RuntimeStopping));
+            assert!(!status.restart_required());
+            assert!(status.switch_id.is_some());
+            tokio::time::sleep_until(stop_started + Duration::from_secs(6)).await;
+            // Same V1 channel, past the old 5s cancellation point. Neither a
+            // foreground request nor a second click may start another handoff.
+            for (id, blocked) in [
+                (7, HostRequestV1::RuntimeRestart),
+                (8, HostRequestV1::RuntimeCancel),
+                (9, HostRequestV1::BeforeTunnelStart),
+            ] {
+                let denied = request(&mut client, id, blocked).await;
+                assert!(matches!(
+                    denied.message,
+                    MessageV1::Response(AuthResponseV1::Error {
+                        error: PrivateError::RecoveryRequired
+                    })
+                ));
+            }
+            // Stable must offer Restart from one click after the decline.
+            // Also cover a duplicate delivery from Latest while Stop is held.
+            let duplicate = (from == RuntimeSlot::Latest).then(|| (11, command()));
+            for (id, query) in [(10, HostRequestV1::RuntimeStatus)]
+                .into_iter()
+                .chain(duplicate)
+            {
+                let polled = request(&mut client, id, query).await;
+                assert!(matches!(polled.message,
+                    MessageV1::Response(AuthResponseV1::Owner {
+                        response: HostResponseV1::RuntimeStatus { status: ref visible },
+                    }) if visible == &status
+                ));
+            }
+        } else {
+            assert!(matches!(
+                pending.message,
+                MessageV1::Response(AuthResponseV1::Error {
+                    error: PrivateError::RecoveryRequired,
+                })
+            ));
+        }
         assert!(!host
             .coordinator()
             .status_for(&active)
             .unwrap()
             .local_stop_confirmed());
+        assert_eq!(windows.0.lock().unwrap().as_slice(), open);
+        if matches!(case, Command::LateStopFailure) {
+            ack(&mut client, stop.id, rejected()).await;
+            let abort = read_frame(&mut client, deadline).await.unwrap();
+            assert_eq!(windows.0.lock().unwrap().as_slice(), closed);
+            assert!(matches!(
+                abort.message,
+                MessageV1::Control(ControlV1::Abort { .. })
+            ));
+            let polled = request(&mut client, 12, HostRequestV1::RuntimeStatus).await;
+            assert!(matches!(polled.message,
+                MessageV1::Response(AuthResponseV1::Owner {
+                    response: HostResponseV1::RuntimeStatus { status },
+                }) if status.phase == Some(nelomai_client_container::SwitchPhase::RuntimeStopping)
+                    && !status.local_stop_confirmed() && !status.restart_required()
+            ));
+            // A retry must reach a fresh prompt. Declining it cannot replay
+            // the failure, grant a stop receipt or authorize a relaunch.
+            consent.0.lock().unwrap().push_back(false);
+            let retry = request(&mut client, 13, command()).await;
+            assert!(matches!(retry.message,
+                MessageV1::Response(AuthResponseV1::Owner {
+                    response: HostResponseV1::RuntimeStatus { status },
+                }) if !status.restart_required()
+            ));
+            assert!(consent.0.lock().unwrap().is_empty());
+            assert_eq!(*consent.1.lock().unwrap(), [999]);
+            assert!(relaunch.calls.lock().unwrap().is_empty());
+            continue;
+        }
         ack(&mut client, stop.id, ControlAckV1::Done).await;
         for _ in 0..20 {
             if host
@@ -1674,14 +1901,26 @@ async fn android_runtime_selection_cannot_start_without_an_owner_confirmation() 
             .status_for(&active)
             .unwrap()
             .local_stop_confirmed());
+        assert_eq!(windows.0.lock().unwrap().as_slice(), closed);
         assert!(consent.0.lock().unwrap().is_empty());
-        if restart {
+        assert!(consent.1.lock().unwrap().is_empty());
+        if restart || select {
             let abort = read_frame(&mut client, deadline).await.unwrap();
             assert!(matches!(
                 abort.message,
                 MessageV1::Control(ControlV1::Abort { .. })
             ));
-            let result = request(&mut client, 6, HostRequestV1::RuntimeRestart).await;
+            if select {
+                let polled = request(&mut client, 12, HostRequestV1::RuntimeStatus).await;
+                assert!(matches!(polled.message,
+                    MessageV1::Response(AuthResponseV1::Owner {
+                        response: HostResponseV1::RuntimeStatus { status },
+                    }) if status.pending_slot == Some(to) && status.active_slot == from
+                        && status.local_stop_confirmed() && status.restart_required()
+                ));
+                assert!(relaunch.calls.lock().unwrap().is_empty());
+            }
+            let result = request(&mut client, 13, HostRequestV1::RuntimeRestart).await;
             assert!(
                 matches!(
                     result.message,
@@ -2436,7 +2675,9 @@ async fn common_host_restart_case(
     assert_eq!(consent.calls.load(Ordering::SeqCst), 1);
     if let Some(release_stop) = release_stop {
         assert!(
-            matches!(reply, Err(PrivateError::RecoveryRequired)),
+            matches!(&reply, Ok(HostResponseV1::RuntimeStatus { status })
+                if status.phase == Some(nelomai_client_container::SwitchPhase::RuntimeStopping)
+                    && !status.restart_required()),
             "{reply:?}"
         );
         tokio::time::advance(Duration::from_secs(2)).await;

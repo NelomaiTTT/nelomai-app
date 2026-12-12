@@ -60,6 +60,10 @@ pub struct RuntimeCacheAdmission<S> {
 
 #[async_trait]
 pub trait RuntimeForceStop: Send + Sync {
+    /// Advisory V1 reply budget for Android Stable. Zero clears the hint.
+    /// It neither authorizes a stop nor acknowledges one.
+    fn stable_stop_window(&self, _budget: Duration) {}
+
     async fn force_stop(&self, operation_id: &str) -> Result<(), BrokerError>;
 }
 

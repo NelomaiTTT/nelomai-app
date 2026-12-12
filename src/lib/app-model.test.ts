@@ -182,6 +182,14 @@ describe("connectionEgressMode", () => {
 });
 
 describe("connection intent recovery", () => {
+  it("keeps Stop available when the Android owner outlives a stale foreground phase", () => {
+    for (const phase of ["ready", "measuring", "server_unavailable", "error"] as const) {
+      expect(primaryAction({ phase, connectionIntentStatus: "none", vpnActive: true })).toBe("stop");
+      expect(primaryAction({ phase, connectionIntentStatus: "none", vpnActive: false })).toBe("start");
+      expect(primaryAction({ phase, connectionIntentStatus: "blocked_terminal", vpnActive: true })).toBe("retry");
+    }
+  });
+
   it("keeps Stop available while the native coordinator is recovering", () => {
     expect(
       primaryAction({

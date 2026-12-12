@@ -3,7 +3,7 @@ import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KillSwitchControls } from "./kill-switch";
 import { StartupRetry } from "./startup-retry";
-import { beginConnectionStop, initialConnectionActionState, isCurrentConnectionAction } from "./connection-action";
+import { shouldObserveConnection, initialRuntimeStateSync, beginConnectionStop, initialConnectionActionState, isCurrentConnectionAction } from "./connection-action";
 import { commandCode, commandMessage } from "./native-client";
 import { viewForAppState } from "./app-model";
 
@@ -12,7 +12,7 @@ import { viewForAppState } from "./app-model";
 // as controller errors; the test does not implement its own restore loop.
 const script = page.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1];
 const ast = ts.createSourceFile("page.ts", script, ts.ScriptTarget.Latest, true);
-const names = ["restore", "applyBootstrap", "retryPendingStartup", "wakeStartup", "isAndroidRuntime", "logout",
+const names = ["applyConnectionActionSnapshot", "readActionState", "retireConnectionObservation", "observeCurrentConnection", "restore", "applyBootstrap", "retryPendingStartup", "wakeStartup", "isAndroidRuntime", "logout",
   "finishLogout", "observeUpdateStatus", "applyRuntimeChannelClosure", "updateViewFromRuntimeState",
   "refreshProtection", "resetProtection"];
 const functions = ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""))
@@ -21,6 +21,7 @@ const handlers: string[] = [];
 const registrations: string[] = [];
 const removals: string[] = [];
 function walk(node: ts.Node) {
+  if (ts.isFunctionDeclaration(node) && node.name?.text === "networkRestored") handlers.push(node.getText(ast));
   if (ts.isVariableDeclaration(node) && ["handleOnline", "handleVisibility"].includes(node.name.getText(ast))) {
     handlers.push("const " + node.getText(ast) + ";");
   }
@@ -45,7 +46,8 @@ const readyState = {phase: "ready", connection: null, warning: null, metrics: nu
 function fixture(call: () => Promise<unknown>) {
   const listeners = new Map<string, () => void>();
   const context: Record<string, any> = {
-    pageBusy: false,
+    pageBusy: false, shouldObserveConnection, initialRuntimeStateSync, loggingOut: false, snapshotStale: false,
+    supportAvailable: false, connectionObservationRevision: 0, lifecycleRevision: 0, runtimeStateSync: initialRuntimeStateSync(),
     get busy() { return this.pageBusy || this.connectionActionState.startBusy || this.connectionActionState.cancelBusy; },
     protectionActionEpoch: 0, protectionActionError: null, protectionStopPending: false, mayHaveLocalProtection: false,
     protection: new KillSwitchControls({
@@ -132,6 +134,21 @@ describe("Android bootstrap recovery through lifecycle events", () => {
     await vi.advanceTimersByTimeAsync(2000);
     expect(attempts).toBe(4);
     expect(f.context.view).toBe("connection");
+  });
+
+  it("refreshes a bootstrap snapshot requested before resuming the activity", async () => {
+    const f = fixture(async () => response);
+    let resolve!: (value: unknown) => void;
+    let reads = 0;
+    f.context.nativeClient.state = () => ++reads === 1
+      ? new Promise(done => { resolve = done; }) : Promise.resolve(readyState);
+    const restoring = f.page.restore();
+    await vi.advanceTimersByTimeAsync(1);
+    f.page.handleVisibility();
+    resolve({ ...readyState, phase: "connected" });
+    await restoring;
+    expect(f.context.phase).toBe("ready");
+    expect(reads).toBe(2);
   });
 
   it("subscribes to native physical-network wakes and removes the subscription", async () => {

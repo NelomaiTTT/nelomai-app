@@ -77,9 +77,13 @@ describe("native client", () => {
     expect(
       commandMessage(commandError("connection_no_longer_active"), "start"),
     ).toBe("Нажмите «Старт» ещё раз");
-    expect(
-      commandMessage(commandError("tunnel_service_unavailable"), "start"),
-    ).toContain("Нажмите «Старт» ещё раз");
+    for (const code of ["service_start_reply_timeout", "service_start_reply_eof", "service_start_reply_io"]) {
+      expect(commandMessage(commandError(code), "start")).toContain("не подтвердила запуск");
+    }
+    const unavailable = commandMessage(commandError("tunnel_service_unavailable"), "start");
+    expect(unavailable).toContain("Перезапустите Nelomai");
+    expect(unavailable).not.toContain("и подтвердите восстановление");
+    expect(commandMessage(commandError("probe_targets_unreachable"), "start")).toContain("Проверьте интернет");
     expect(
       commandMessage(commandError("tunnel_service_unavailable"), "stop"),
     ).toContain("Нажмите «Повторить»");

@@ -1910,10 +1910,13 @@ impl SwitchCoordinator {
             true
         } else {
             let mut graceful_budget = std::time::Duration::from_secs(5);
-            if self.manifest.latest().platform != "android" {
-                // The first step on desktop is a V1 control. Dropping its
-                // waiter before the wire deadline would close a healthy IPC
-                // channel. Reserve the local Stop budget after the child ACK.
+            if self.manifest.latest().platform != "android"
+                || (!preserve_child && snapshot.slot != journal.target_identity.runtime_slot)
+            {
+                // A live slot switch starts with a V1 control on Android too.
+                // Dropping its waiter at 5s closes the whole channel before
+                // the 10s ACK deadline. Keep the local Stop budget after it.
+                // Leave inherited and same-slot Android update budgets intact.
                 graceful_budget += crate::ipc::REQUEST_BUDGET;
             }
             match tokio::time::timeout(

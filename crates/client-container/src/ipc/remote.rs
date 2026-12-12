@@ -185,6 +185,10 @@ impl RemoteOwner {
     pub fn is_connected(&self) -> bool {
         !self.outbox.is_closed()
     }
+    pub(crate) fn is_android_stable(&self) -> bool {
+        self.profile.platform == Platform::Android
+            && self.binding.target.runtime_slot == nelomai_contracts::RuntimeSlot::Stable
+    }
     pub fn new<S>(
         stream: S,
         binding: LaunchBinding,
@@ -1642,7 +1646,7 @@ impl PrivateRuntimeAuthClient {
                                 let outbox = client_box.clone();
                                 controls.spawn(async move {
                                     let ack = match timeout_at(
-                                        deadline,
+                                        reply_deadline,
                                         stop.stop_local_for_transition(),
                                     )
                                     .await

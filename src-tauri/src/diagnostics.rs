@@ -748,6 +748,28 @@ impl AppDiagnostics {
         }
     }
 
+    // Serialize the two rotating tails with the writer. Platform probes, logcat
+    // and the other independent report sources must not hold up Start logging.
+    fn application_log_snapshot(&self) -> io::Result<String> {
+        let _guard = self
+            .write_gate
+            .lock()
+            .map_err(|_| io::Error::other("diagnostics lock poisoned"))?;
+        let previous = read_tail(
+            &self.directory.join(PREVIOUS_LOG),
+            MAX_APPLICATION_REPORT_BYTES / 2,
+        )?;
+        let current = read_tail(
+            &self.directory.join(CURRENT_LOG),
+            MAX_APPLICATION_REPORT_BYTES,
+        )?;
+        Ok(if previous.is_empty() {
+            current
+        } else {
+            format!("{previous}{current}")
+        })
+    }
+
     #[cfg(test)]
     pub fn build_report(
         &self,
@@ -778,23 +800,7 @@ impl AppDiagnostics {
         connection_lease_id: Option<&str>,
         identity: DiagnosticRuntimeIdentity,
     ) -> io::Result<DiagnosticUploadRequest> {
-        let _guard = self
-            .write_gate
-            .lock()
-            .map_err(|_| io::Error::other("diagnostics lock poisoned"))?;
-        let previous = read_tail(
-            &self.directory.join(PREVIOUS_LOG),
-            MAX_APPLICATION_REPORT_BYTES / 2,
-        )?;
-        let current = read_tail(
-            &self.directory.join(CURRENT_LOG),
-            MAX_APPLICATION_REPORT_BYTES,
-        )?;
-        let mut application_log = if previous.is_empty() {
-            current
-        } else {
-            format!("{previous}{current}")
-        };
+        let mut application_log = self.application_log_snapshot()?;
         application_log = include_android_startup_log(&self.directory, application_log);
         application_log = include_refresh_log(&self.directory, application_log);
         #[cfg(desktop)]
@@ -938,21 +944,9 @@ impl AppDiagnostics {
         generated_at: i64,
         identity: DiagnosticRuntimeIdentity,
     ) -> io::Result<()> {
-        let _guard = self
-            .write_gate
-            .lock()
-            .map_err(|_| io::Error::other("diagnostics lock poisoned"))?;
-        let previous = read_tail(
-            &self.directory.join(PREVIOUS_LOG),
-            MAX_APPLICATION_REPORT_BYTES / 2,
-        )?;
-        let current = read_tail(
-            &self.directory.join(CURRENT_LOG),
-            MAX_APPLICATION_REPORT_BYTES,
-        )?;
         let application_log = include_refresh_log(
             &self.directory,
-            safe_connection_intent_log(&format!("{previous}{current}")),
+            safe_connection_intent_log(&self.application_log_snapshot()?),
         );
         let report = DiagnosticUploadRequest {
             runtime_identity: identity.clone(),
@@ -977,7 +971,6 @@ impl AppDiagnostics {
             network_incidents: None,
             resource_usage: None,
         };
-        drop(_guard);
         self.automatic
             .queue_connection_intent_report(&report, generated_at)
     }
@@ -1010,26 +1003,8 @@ impl AppDiagnostics {
         };
         let seal = &frozen_seal;
         let identity = seal.runtime_identity.clone();
-        let _guard = self
-            .write_gate
-            .lock()
-            .map_err(|_| io::Error::other("diagnostics lock poisoned"))?;
-        let previous = read_tail(
-            &self.directory.join(PREVIOUS_LOG),
-            MAX_APPLICATION_REPORT_BYTES / 2,
-        )?;
-        let current = read_tail(
-            &self.directory.join(CURRENT_LOG),
-            MAX_APPLICATION_REPORT_BYTES,
-        )?;
-        let application_log = include_refresh_log(
-            &self.directory,
-            if previous.is_empty() {
-                current
-            } else {
-                format!("{previous}{current}")
-            },
-        );
+        let application_log =
+            include_refresh_log(&self.directory, self.application_log_snapshot()?);
         let application_log = self.include_update_log(application_log);
         let resource_usage = self
             .automatic_resource_baseline
@@ -1072,7 +1047,6 @@ impl AppDiagnostics {
             logcat_log: None,
             resource_usage,
         };
-        drop(_guard);
         if !self.automatic.materialize(seal, &report)? {
             return Ok(false);
         }
@@ -2340,6 +2314,32 @@ mod tests {
         let tail = read_tail(&path, 1024).unwrap();
 
         assert_eq!(tail.len(), 1024);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn report_snapshot_releases_writer_before_independent_collection() {
+        let directory = std::env::temp_dir().join(format!(
+            "nelomai-diagnostics-snapshot-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        let diagnostics =
+            AppDiagnostics::new(directory.clone(), ResourceSnapshot::capture_for_test()).unwrap();
+        diagnostics.record_named("before_snapshot", None, None, None);
+        let snapshot = diagnostics.application_log_snapshot().unwrap();
+        assert!(diagnostics.write_gate.try_lock().is_ok());
+        diagnostics.record_timed_named(
+            "connection.start_candidates",
+            None,
+            None,
+            None,
+            std::time::Duration::from_millis(27),
+        );
+        assert!(snapshot.contains("before_snapshot"));
+        assert!(!snapshot.contains("connection.start_candidates"));
+        let next = diagnostics.application_log_snapshot().unwrap();
+        assert!(next.contains("connection.start_candidates"));
         let _ = fs::remove_dir_all(directory);
     }
 

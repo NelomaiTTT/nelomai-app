@@ -6,6 +6,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import ru.nelomai.runtime.v1.LogcatJournal
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -26,6 +27,13 @@ import okio.buffer
 @Config(sdk = [28], manifest = Config.NONE)
 class SupportDiagnosticsTest {
     private val uploadCode = "nld_" + "A".repeat(43)
+    private val diagnosticSources = listOf(
+        "runtime/latest/state/${BuildConfig.VERSION_NAME}/diagnostics",
+        "runtime/stable/state/0.5.2/diagnostics",
+        "runtime/latest/state/0.3.2/diagnostics",
+        "runtime/stable/state/0.2.20/diagnostics",
+        "diagnostics",
+    )
     private fun roots(test: (File, File) -> Unit) {
         val root = Files.createTempDirectory("support-diagnostics").toFile()
         try { test(File(root, "files").apply { mkdirs() }, File(root, "no_backup").apply { mkdirs() }) }
@@ -126,9 +134,8 @@ class SupportDiagnosticsTest {
     }
 
     @Test fun fullRotatedLogsPreserveTheLatestRecordFromEverySource() = roots { files, backup ->
-        val directories = listOf("runtime/latest/state/${BuildConfig.VERSION_NAME}/diagnostics", "runtime/latest/state/0.3.2/diagnostics", "runtime/stable/state/0.2.20/diagnostics", "diagnostics")
         val markers = mutableListOf<Pair<String, String>>()
-        for ((index, directory) in directories.withIndex()) {
+        for ((index, directory) in diagnosticSources.withIndex()) {
             for (name in listOf("android-startup.jsonl", "application.previous.jsonl", "application.jsonl", "auth-refresh.previous.jsonl", "auth-refresh.jsonl", "android-tunnel.previous.jsonl", "android-tunnel.jsonl")) {
                 val marker = "last-$index-$name"
                 log(files, "$directory/$name", "старое событие\n".repeat(4000) + "$marker\n")
@@ -149,9 +156,96 @@ class SupportDiagnosticsTest {
         }
     }
 
+    @Test fun rotationBetweenLogcatOpensKeepsTheFailureExactlyOnceAndReadsNewCurrent() = roots { files, backup ->
+        val event = "12-12 02:51:55.517 16965 16965 I NelomaiTunnel: kill_switch.operation " +
+            "stage=permission outcome=failed state=armed reason=vpn_permission_revoked"
+        log(backup, "diagnostics/logcat/logcat.previous.log", "obsolete-segment\n")
+        val current = log(backup, "diagnostics/logcat/logcat.log",
+            "$event\n" + "ordinary event\n".repeat(3600) + "before-rotation\n")
+        val journal = LogcatJournal(requireNotNull(current.parentFile), current.length().toInt())
+        var rotated = false
+        val collector = SupportDiagnosticCollector(files, backup, null) { input ->
+            // Stand in for fstat with three distinct fixture lengths. Each remains
+            // stable across the actual writer's rename.
+            val id = 1L to input.length()
+            if (!rotated) {
+                rotated = true
+                journal.append("after-rotation")
+            }
+            id
+        }
+        val text = JSONObject(collector.collect("").payload).getString("logcat_log")
+        val split = "[persistent.logcat.log]\n"
+        assertTrue(rotated)
+        assertEquals(1, text.lineSequence().count { it == event })
+        assertTrue(text.substringBefore(split).contains("before-rotation"))
+        assertTrue(text.substringAfter(split).contains("after-rotation"))
+        assertFalse(text.contains("obsolete-segment"))
+        assertTrue(text.toByteArray().size <= 96 * 1024)
+    }
+
+    @Test fun missingOrRedirectedCurrentStillExportsOnlyTheRenamedLogcat() = roots { files, backup ->
+        val current = log(backup, "diagnostics/logcat/logcat.log", "before-rotation\n")
+        assertTrue(current.renameTo(File(current.parentFile, "logcat.previous.log")))
+        val collector = SupportDiagnosticCollector(files, backup, null)
+        fun checkPrevious() {
+            val text = JSONObject(collector.collect("").payload).getString("logcat_log")
+            assertTrue(text.contains("[persistent.logcat.previous.log]\nbefore-rotation"))
+            assertTrue(text.contains("[persistent.logcat.log]\n[unavailable: log_missing_or_unsafe]"))
+            assertFalse(text.contains("DO_NOT_EXPORT"))
+            assertFalse(File(current.parentFile, "journal.lock").exists())
+        }
+        checkPrevious()
+        val forbidden = log(files, "auth.json", "DO_NOT_EXPORT")
+        Files.createSymbolicLink(current.toPath(), forbidden.toPath())
+        checkPrevious()
+    }
+
+    @Test fun emptyOrSparseProtectionHistoryLeavesUnusedSpaceForRecentLogcat() = roots { files, backup ->
+        val prefix = "12-12 02:51:55.517 16965 16965 I NelomaiTunnel: kill_switch.operation "
+        for ((index, name) in listOf("logcat.previous.log", "logcat.log").withIndex()) {
+            log(backup, "diagnostics/logcat/$name", buildString {
+                if (index == 1) appendLine(prefix + "stage=retain outcome=ok state=blocked reason=path_unavailable")
+                repeat(400) { appendLine("older details 12345") }
+                appendLine("tail-boundary-$index")
+                repeat(2330) { appendLine("event details 12345") } // 46,600 bytes after the marker
+            })
+        }
+        val text = JSONObject(SupportDiagnosticCollector(files, backup, null).collect("").payload)
+            .getString("logcat_log")
+        assertTrue(text.contains("tail-boundary-0"))
+        assertTrue(text.contains("tail-boundary-1"))
+        assertEquals(1, text.lineSequence().count { "reason=path_unavailable" in it })
+        assertTrue(text.toByteArray().size <= 96 * 1024)
+    }
+
+    @Test fun bothLogcatSegmentsKeepOlderProtectionFailuresWithoutCopyingOtherFields() = roots { files, backup ->
+        val prefix = "12-12 02:51:55.517 16965 16965 I NelomaiTunnel: kill_switch.operation "
+        for ((index, name) in listOf("logcat.previous.log", "logcat.log").withIndex()) {
+            val event = if (index == 0) "retain outcome=ok state=blocked reason=path_unavailable"
+                else "permission outcome=failed state=armed reason=vpn_permission_revoked"
+            log(backup, "diagnostics/logcat/$name", buildString {
+                appendLine("ordinary private detail")
+                appendLine(prefix + "stage=retain outcome=ok state=blocked reason=untrusted_reason")
+                appendLine(prefix + "stage=arm outcome=ok state=armed extra=untrusted_data")
+                appendLine(prefix + "stage=$event")
+                repeat(1000) { appendLine("recent " + "x".repeat(64)) }
+                appendLine("marker-$index")
+            })
+        }
+        val text = JSONObject(SupportDiagnosticCollector(files, backup, null).collect("").payload)
+            .getString("logcat_log")
+        for (marker in listOf("marker-0", "marker-1", "reason=path_unavailable", "reason=vpn_permission_revoked")) {
+            assertTrue(marker, text.contains(marker))
+        }
+        assertFalse(text.contains("ordinary private detail"))
+        assertFalse(text.contains("untrusted"))
+        assertTrue(text.toByteArray().size <= 96 * 1024)
+    }
+
     @Test fun refreshJournalsAreCollectedBoundedAndSanitizedFromEveryNamespace() = roots { files, backup ->
         val markers = mutableListOf<String>()
-        for ((index, directory) in listOf("runtime/latest/state/${BuildConfig.VERSION_NAME}/diagnostics", "runtime/latest/state/0.3.2/diagnostics", "runtime/stable/state/0.2.20/diagnostics", "diagnostics").withIndex()) {
+        for ((index, directory) in diagnosticSources.withIndex()) {
             for (name in listOf("auth-refresh.previous.jsonl", "auth-refresh.jsonl")) {
                 val marker = "refresh-$index-$name"
                 log(files, "$directory/$name", "old refresh event\n".repeat(5000) + "$marker\npassword=do-not-include\n")

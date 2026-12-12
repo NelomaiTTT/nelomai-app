@@ -46,6 +46,11 @@ class RuntimeNativeCallbacks(private val context: RuntimeAuthBrokerService) {
         RuntimeApkInstaller.install(context, path, version, signer, context::updateUiForeground)
     fun confirmRuntimeSwitch(runtimePid: Int, timeoutMillis: Long): Boolean =
         RuntimeSwitchConfirmation.confirm(context, timeoutMillis) { context.runtimeSwitchUiForeground(runtimePid) }
+    fun delayedRuntimeSwitchFailed(runtimePid: Int): Boolean = context.postRuntimeSwitchFailure(runtimePid)
+    fun stableStopWindow(budgetMillis: Long): Boolean {
+        VpnProcessDeaths.stableStopWindow(budgetMillis)
+        return true
+    }
     private fun bridge(): RuntimeNativeBridgeV1 {
         val selected = RuntimeSelectionStore.decode(context.currentSelection())
         val namespace = when (selected.slot) {

@@ -428,6 +428,8 @@ export function commandMessage(
     case "saved_connection_unavailable":
     case "saved_stray_unavailable":
       return "Сохранённый сервер не отвечает. Нажмите «Старт», чтобы выбрать другой доступный сервер.";
+    case "probe_targets_unreachable":
+      return "Серверы не ответили на проверку. Проверьте интернет и повторите подключение.";
     case "probe_results_required":
       return "Не удалось проверить доступные серверы. Проверьте интернет и нажмите «Старт» ещё раз.";
     case "connection_stop_failed":
@@ -435,9 +437,13 @@ export function commandMessage(
     case "vpn_permission_denied":
     case "vpn_permission_required":
       return "Разрешите VPN-подключение в системном окне Android. Затем нажмите «Старт» ещё раз.";
+    case "service_start_reply_timeout":
+    case "service_start_reply_eof":
+    case "service_start_reply_io":
+      return "Служба VPN не подтвердила запуск. Проверьте состояние подключения перед повторной попыткой.";
     case "tunnel_service_unavailable":
       return context === "start"
-        ? "Системный компонент VPN не отвечает. Нажмите «Старт» ещё раз и подтвердите восстановление. Если ошибка повторится — переустановите Nelomai."
+        ? "Системный компонент VPN не отвечает. Перезапустите Nelomai. Если появится запрос на восстановление, подтвердите его."
         : "Системный компонент VPN не отвечает. Нажмите «Повторить» и подтвердите восстановление. Если ошибка повторится — переустановите Nelomai.";
     case "tunnel_backend_unavailable":
       return "Система VPN недоступна на этом устройстве. Перезапустите Nelomai и попробуйте снова.";

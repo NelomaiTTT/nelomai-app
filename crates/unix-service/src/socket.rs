@@ -14,9 +14,12 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+// macOS may still be installing routes after the regular socket timeout.
+// Bound the entire private Start response below the 40s service watchdog.
+const START_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 const DISPATCHER_BUSY: &str = "dispatcher_busy";
 const REQUEST_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(40);
 
@@ -217,8 +220,7 @@ impl UnixSocketTransport {
             // capabilities, but never starts a tunnel. Unbound Common queries
             // retain their passive pre-auth behavior; only a bound runtime may
             // acquire lifecycle authority. Status/Stop/Attach remain passive.
-            let starts_engine = matches!(&request, Request::Start { .. })
-                || matches!(&request, Request::Redundant { request, .. } if request.is_start())
+            let starts_engine = is_tunnel_start(&request)
                 || (matches!(&request, Request::Version { .. })
                     && !version.running
                     && (self.common.is_none() || expected.is_some()));
@@ -284,8 +286,16 @@ impl UnixSocketTransport {
         // engine. A request that has already started writing can finish.
         check_dispatch()?;
         stream.write_all(&frame).map_err(transport_error)?;
-        let response = read_frame(&mut stream)?;
-        decode_response(&response)
+        let deadline = (cfg!(target_os = "macos") && is_tunnel_start(&request))
+            .then(|| Instant::now() + START_REPLY_TIMEOUT);
+        match read_frame(&mut stream, deadline) {
+            Ok(response) => decode_response(&response),
+            // Common propagates product codes, but collapses transport errors
+            // into a generic failed exchange. Leave compensation to the exact
+            // owner recorded before dispatch. Never replay a possibly live Start.
+            Err(error @ ServiceError::StartReply(_)) => Ok(Response::failure(error.code())),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -410,7 +420,7 @@ pub fn serve_one<B: ServiceTunnelBackend>(
     let identity = peer_identity(&stream).map_err(transport_error)?;
     authorize_peer(policy, &identity)?;
 
-    let response = match read_frame(&mut stream).and_then(|frame| decode_request(&frame)) {
+    let response = match read_frame(&mut stream, None).and_then(|frame| decode_request(&frame)) {
         Ok(request) => {
             let watchdog = RequestWatchdog::arm()?;
             let response = handler.handle(request);
@@ -835,11 +845,70 @@ fn configure_stream(stream: &UnixStream) -> Result<(), ServiceError> {
         .map_err(transport_error)
 }
 
-fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>, ServiceError> {
+fn is_tunnel_start(request: &Request) -> bool {
+    matches!(request, Request::Start { .. })
+        || matches!(request, Request::Redundant { request, .. } if request.is_start())
+}
+
+fn read_frame(
+    stream: &mut UnixStream,
+    start_deadline: Option<Instant>,
+) -> Result<Vec<u8>, ServiceError> {
+    let mut read = |mut bytes: &mut [u8]| {
+        let Some(deadline) = start_deadline else {
+            return stream
+                .read_exact(bytes)
+                .map_err(|_| ServiceError::TruncatedFrame);
+        };
+        while !bytes.is_empty() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ServiceError::StartReply(io::ErrorKind::TimedOut));
+            }
+            // Darwin can reject SO_RCVTIMEO after the peer closes even when
+            // the entire reply is buffered. Drain it on POLLHUP as well.
+            let mut fd = libc::pollfd {
+                fd: stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let millis = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            // SAFETY: fd is a single live descriptor borrowed from stream.
+            let ready = unsafe { libc::poll(&mut fd, 1, millis) };
+            if ready == 0 {
+                continue;
+            }
+            if ready > 0 {
+                // SAFETY: bytes is a writable slice. A spurious wakeup must
+                // not turn into a blocking read past the shared deadline.
+                let n = unsafe {
+                    libc::recv(
+                        fd.fd,
+                        bytes.as_mut_ptr().cast(),
+                        bytes.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if n == 0 {
+                    return Err(ServiceError::StartReply(io::ErrorKind::UnexpectedEof));
+                }
+                if n > 0 {
+                    bytes = &mut bytes[n as usize..];
+                    continue;
+                }
+            }
+            let error = io::Error::last_os_error().kind();
+            if !matches!(
+                error,
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            ) {
+                return Err(ServiceError::StartReply(error));
+            }
+        }
+        Ok(())
+    };
     let mut length_bytes = [0; 4];
-    stream
-        .read_exact(&mut length_bytes)
-        .map_err(|_| ServiceError::TruncatedFrame)?;
+    read(&mut length_bytes)?;
     let body_length = u32::from_le_bytes(length_bytes) as usize;
     if body_length > MAX_FRAME_SIZE {
         return Err(ServiceError::FrameTooLarge);
@@ -848,9 +917,7 @@ fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>, ServiceError> {
     let mut frame = Vec::with_capacity(body_length + 4);
     frame.extend_from_slice(&length_bytes);
     frame.resize(body_length + 4, 0);
-    stream
-        .read_exact(&mut frame[4..])
-        .map_err(|_| ServiceError::TruncatedFrame)?;
+    read(&mut frame[4..])?;
     Ok(frame)
 }
 
@@ -882,6 +949,111 @@ mod dispatcher_response_tests {
     use super::*;
     use nelomai_contracts::dispatcher as d;
     use std::sync::mpsc;
+
+    #[test]
+    fn start_reply_distinguishes_deadline_from_eof_on_header_and_body() {
+        for prefix in [vec![2, 0], vec![2, 0, 0, 0, b'{']] {
+            for eof in [false, true] {
+                let (mut client, mut peer) = UnixStream::pair().unwrap();
+                configure_stream(&client).unwrap();
+                peer.write_all(&prefix).unwrap();
+                if eof {
+                    peer.shutdown(std::net::Shutdown::Write).unwrap();
+                }
+                let deadline = Instant::now() + Duration::from_millis(100);
+                let error = read_frame(&mut client, Some(deadline)).unwrap_err();
+                let expected = if eof {
+                    "service_start_reply_eof"
+                } else {
+                    "service_start_reply_timeout"
+                };
+                assert_eq!(error.code(), expected);
+            }
+        }
+        assert_eq!(
+            ServiceError::StartReply(io::ErrorKind::ConnectionReset).code(),
+            "service_start_reply_io"
+        );
+        let (mut client, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(&0u32.to_le_bytes()).unwrap();
+        assert_eq!(
+            read_frame(&mut client, Some(Instant::now()))
+                .unwrap_err()
+                .code(),
+            "service_start_reply_timeout"
+        );
+        assert_eq!(read_frame(&mut client, None).unwrap(), [0; 4]);
+    }
+
+    #[test]
+    fn start_reply_drains_buffered_bytes_after_peer_close() {
+        let frame = [2, 0, 0, 0, b'{', b'}'];
+        for length in [2, 5, frame.len()] {
+            let (mut client, mut peer) = UnixStream::pair().unwrap();
+            configure_stream(&client).unwrap();
+            peer.write_all(&frame[..length]).unwrap();
+            drop(peer);
+            let result = read_frame(&mut client, Some(Instant::now() + Duration::from_secs(1)));
+            if length == frame.len() {
+                assert_eq!(result.unwrap(), frame);
+            } else {
+                assert_eq!(result.unwrap_err().code(), "service_start_reply_eof");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn delayed_start_keeps_one_request_and_a_lost_reply_allows_status_then_stop() {
+        use crate::ServiceTunnelState::{Running, Stopped};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("private.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            // exchange_bound lowers each StopIfUnowned below to protocol v5
+            // Stop on the private socket. Check the actual wire sequence.
+            for expected in [
+                Request::start("first".into()),
+                Request::stop(),
+                Request::start("second".into()),
+                Request::status(),
+                Request::stop(),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                configure_stream(&socket).unwrap();
+                let frame = read_frame(&mut socket, None).unwrap();
+                assert_eq!(frame, encode_request(&expected).unwrap());
+                if let Request::Start { configuration, .. } = &expected {
+                    if configuration.as_str() == "second" {
+                        socket.write_all(&[1, 0]).unwrap();
+                        continue;
+                    }
+                    std::thread::sleep(IO_TIMEOUT + Duration::from_millis(250));
+                }
+                let state = if matches!(expected, Request::Stop { .. }) {
+                    Stopped
+                } else {
+                    Running
+                };
+                socket
+                    .write_all(&encode_response(&Response::success(Some(state))).unwrap())
+                    .unwrap();
+            }
+        });
+        let transport = UnixSocketTransport::new(path);
+        let exchange = |request| transport.exchange_blocking(request, || Ok(())).unwrap();
+        assert_eq!(
+            exchange(Request::start("first".into())).state,
+            Some(Running)
+        );
+        assert_eq!(exchange(Request::stop_if_unowned()).state, Some(Stopped));
+        let lost = exchange(Request::start("second".into()));
+        assert!(!lost.ok);
+        assert_eq!(lost.error_code.as_deref(), Some("service_start_reply_eof"));
+        assert_eq!(exchange(Request::status()).state, Some(Running));
+        assert_eq!(exchange(Request::stop_if_unowned()).state, Some(Stopped));
+        server.join().unwrap();
+    }
 
     #[test]
     fn bound_unix_transport_reports_pending_cleanup_until_the_same_engine_stops() {

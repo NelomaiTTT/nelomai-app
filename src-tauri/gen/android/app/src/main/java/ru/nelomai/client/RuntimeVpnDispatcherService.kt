@@ -2,6 +2,8 @@ package ru.nelomai.client
 
 import android.content.Intent
 import android.net.VpnService
+import android.os.Binder
+import android.os.Parcel
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -15,6 +17,7 @@ import android.os.Message
 import android.os.ResultReceiver
 import android.os.SystemClock
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONObject
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -26,13 +29,63 @@ import ru.nelomai.runtime.v1.RuntimeVpnTransportV1
 import ru.nelomai.runtime.v1.RuntimeServiceIntents
 import ru.nelomai.runtime.v1.VpnNotificationChannel
 
+// Both ends of the existing process watch belong to Common. The relocated
+// Stable runtime and its wire ABI do not need to understand this deadline.
+internal class StableStopToken : Binder() {
+    private val main = Handler(Looper.getMainLooper())
+    private var started = 0L
+    private var deadline = 0L
+    var changed: (() -> Unit)? = null
+
+    // Signed Stable can issue concurrent Logout and transition controls.
+    // Both use the same full Stop wire command. Bound each pending reply
+    // during the live V1 window, which closes before Common verifies Stop.
+    fun deadlineFor(received: Long): Long? =
+        deadline.takeIf { received >= started && SystemClock.uptimeMillis() < it }
+
+    fun active(end: Long): Boolean = end == deadline && SystemClock.uptimeMillis() < end
+
+    override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+        if (code != WINDOW) return super.onTransact(code, data, reply, flags)
+        if (Binder.getCallingUid() != Process.myUid()) throw SecurityException("runtime_binder_rejected")
+        data.enforceInterface(DESCRIPTOR)
+        val begin = data.readLong()
+        val end = data.readLong()
+        require(data.dataAvail() == 0)
+        main.post {
+            started = begin
+            deadline = end
+            changed?.invoke()
+        }
+        return true
+    }
+
+    companion object {
+        private const val DESCRIPTOR = "ru.nelomai.client.VpnStopWindow"
+        private const val WINDOW = IBinder.FIRST_CALL_TRANSACTION
+        fun notifyWindow(token: IBinder, started: Long, deadline: Long) {
+            val data = Parcel.obtain()
+            try {
+                data.writeInterfaceToken(DESCRIPTOR)
+                data.writeLong(started)
+                data.writeLong(deadline)
+                token.transact(WINDOW, data, null, IBinder.FLAG_ONEWAY)
+            } catch (_: android.os.RemoteException) {
+                // A dead VPN process cannot acknowledge a teardown.
+            } finally { data.recycle() }
+        }
+    }
+}
+
 class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAuthorityV1 {
     private companion object {
         const val BROKER_RECOVERY_MILLIS = 10_000L
+        const val STABLE_CONTROL_MILLIS = 10_000L
+        const val STABLE_REPLY_MARGIN_MILLIS = 3_000L
         // A destroyed Service does not prove that every old engine executor
         // has exited. Only physical :vpn process exit resets this marker.
         var engineWasLoaded = false
-        val processToken = android.os.Binder()
+        val processToken = StableStopToken()
     }
     override val service: VpnService get() = this
     private lateinit var selection: RuntimeSelectionStore
@@ -63,6 +116,52 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
     private var forwardedLogoutEpoch: Long? = null
     private var logoutRetryAt = 0L
     private val handler = Handler(Looper.getMainLooper())
+    private val stableStopReplies = mutableSetOf<StableStopReply>()
+
+    // Stable 0.5.2 waits 30s for CLIENT_STOP, longer than its V1 control
+    // deadline (10s). Bound pending replies during a switch so Common can
+    // verify physical shutdown independently. Never infer Stop from silence.
+    private inner class StableStopReply(private val receiver: ResultReceiver) : ResultReceiver(null), Runnable {
+        private val completed = AtomicBoolean()
+        private val receivedAt = SystemClock.uptimeMillis()
+        private var controlDeadline: Long? = null
+
+        fun schedule() {
+            if (completed.get()) return
+            // The one-way window can arrive after CLIENT_STOP. A pending
+            // selection alone outlives the control and cannot identify it.
+            if (controlDeadline == null) controlDeadline = processToken.deadlineFor(receivedAt)
+            val replyAt = controlDeadline?.let { it - STABLE_REPLY_MARGIN_MILLIS }
+                ?: (receivedAt + STABLE_CONTROL_MILLIS)
+            handler.removeCallbacks(this)
+            handler.postAtTime(this, replyAt)
+        }
+
+        override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+            if (!completed.compareAndSet(false, true)) return
+            handler.removeCallbacks(this)
+            handler.post { stableStopReplies.remove(this) }
+            receiver.send(resultCode, resultData)
+        }
+
+        override fun run() {
+            handler.removeCallbacks(this)
+            stableStopReplies.remove(this)
+            if (controlDeadline?.let(processToken::active) == true) {
+                onReceiveResult(2, Bundle().apply { putString("error_code", "runtime_teardown_failed") })
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun boundStableStop(intent: Intent) {
+        val receiver = intent.getParcelableExtra<ResultReceiver>("result_receiver") ?: return
+        val reply = StableStopReply(receiver)
+        stableStopReplies.add(reply)
+        reply.schedule()
+        intent.putExtra("result_receiver", reply)
+    }
+
     private val verifySelection = object : Runnable {
         override fun run() {
             if (destroyed) return
@@ -83,6 +182,7 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
 
     override fun onCreate() {
         super.onCreate()
+        processToken.changed = { stableStopReplies.forEach { it.schedule() } }
         selection = RuntimeSelectionStore(this, vpnProcessToken = processToken)
         handler.post(verifySelection)
     }
@@ -120,6 +220,12 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
             return START_NOT_STICKY
         }
         if (invalidatesWaitingStarts(intent) && (!scopedClick || admittedOwner != null)) stopRevision++
+        // CLIENT_STOP belongs to the shared ABI, even in the relocated Stable
+        // engine. A cold dispatch learns its owner only after the broker read.
+        if (intent != null && action == RuntimeServiceIntents.CLIENT_STOP &&
+            admittedOwner?.slot != "latest" && !scopedClick && invalidatesWaitingStarts(intent)) {
+            boundStableStop(intent)
+        }
         val waitingCommand = intent?.takeIf {
             action == "ru.nelomai.tunnel.CLIENT_START" ||
                 (action == RuntimeServiceIntents.QUICK_TOGGLE && !isTeardownCommand(it))
@@ -178,7 +284,10 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
             var recoveryResult = RuntimeServiceIntents.TASK_REMOVAL_REJECTED
             try {
                 val cancelled = waitingCommand != null && !waitingStartsAndToggles.remove(waitingCommand)
-                if (destroyed) return@read
+                if (destroyed) {
+                    if (action == RuntimeServiceIntents.CLIENT_STOP) rejectStart(intent, "runtime_teardown_failed")
+                    return@read
+                }
                 val active = result.getOrElse {
                     if (preparedRecovery?.stopRevision == stopRevision && vpnOwnerNotRetired()) {
                         recoveryResult = RuntimeServiceIntents.TASK_REMOVAL_RETRY
@@ -308,6 +417,7 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
                     if (preparedRecovery == null || engine == null) stopSelf(androidStartId(startId))
                 } catch (_: Exception) {
                     recoveryResult = RuntimeServiceIntents.TASK_REMOVAL_RETRY
+                    if (action == RuntimeServiceIntents.CLIENT_STOP) rejectStart(intent, "runtime_teardown_failed")
                     if (preparedRecovery == null || engine == null) stopSelf(androidStartId(startId))
                 }
             } finally {
@@ -360,7 +470,7 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
                     override fun onReceiveResult(code: Int, data: Bundle?) {
                         if (code == 1 && data != null && data.getString("lease_phase") == null &&
                             !destroyed && target === engine && tileClickIsCurrent(intent, RuntimeProcessSelection.tileOwner())) {
-                            target.start(Intent("ru.nelomai.runtime.stable.tunnel.CLIENT_STOP")
+                            target.start(Intent(RuntimeServiceIntents.CLIENT_STOP)
                                 .putExtra("api_version", RuntimeServiceIntents.VPN_API_VERSION), flags, lastEngineStartId)
                         }
                     }
@@ -717,6 +827,8 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
         handler.removeCallbacks(verifySelection)
         val current = engine
         current?.destroy()
+        processToken.changed = null
+        stableStopReplies.toList().forEach { it.run() }
         synchronized(watchdogLock) {
             if ((current as? RuntimeVpnTransportV1)?.localTransportClosed() == true) {
                 vpnWatchdog?.looper?.quitSafely()

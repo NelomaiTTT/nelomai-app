@@ -72,6 +72,7 @@ struct Callbacks {
 enum Call {
     Revoke(u64),
     Stop(bool),
+    StableStopWindow(Duration),
     Background(String, String),
     Storage(String, String, bool, bool),
     StorageAck,
@@ -79,6 +80,7 @@ enum Call {
     Relaunch(u32),
     ReleaseOwnerReload(u32, bool),
     ConfirmRuntimeSwitch(u32, tokio::time::Instant),
+    DelayedRuntimeSwitchFailed(u32),
 }
 impl Callbacks {
     fn apk(&self, method: &str, path: &str, version: &str, signer: &str) -> Result<bool, ()> {
@@ -150,6 +152,15 @@ impl Callbacks {
                 )
                 .and_then(|v| v.z())
                 .map(|ok| ok.then_some(None)),
+            Call::StableStopWindow(budget) => env
+                .call_method(
+                    self.object.as_obj(),
+                    "stableStopWindow",
+                    "(J)Z",
+                    &[JValue::Long(budget.as_millis().try_into().map_err(|_| ())?)],
+                )
+                .and_then(|v| v.z())
+                .map(|ok| ok.then_some(None)),
             Call::Relaunch(runtime_pid) => env
                 .call_method(
                     self.object.as_obj(),
@@ -189,6 +200,15 @@ impl Callbacks {
                 .and_then(|v| v.z())
                 .map(|ok| ok.then_some(None))
             }
+            Call::DelayedRuntimeSwitchFailed(runtime_pid) => env
+                .call_method(
+                    self.object.as_obj(),
+                    "delayedRuntimeSwitchFailed",
+                    "(I)Z",
+                    &[JValue::Int(runtime_pid.try_into().map_err(|_| ())?)],
+                )
+                .and_then(|v| v.z())
+                .map(|ok| ok.then_some(None)),
             Call::Background(action, request) => {
                 let action = env.new_string(action).map_err(|_| ())?;
                 let request = env.new_string(request).map_err(|_| ())?;
@@ -321,6 +341,11 @@ impl ShutdownConsent for Native {
             .await
             .is_ok()
     }
+
+    fn delayed_runtime_switch_failed(&self, runtime_pid: u32) {
+        // Enqueue on Android's main thread before releasing this attempt's gate.
+        let _ = self.0.call(Call::DelayedRuntimeSwitchFailed(runtime_pid));
+    }
 }
 #[async_trait::async_trait]
 impl LocalAuthStop for Native {
@@ -343,6 +368,11 @@ impl LocalAuthStop for Native {
 }
 #[async_trait::async_trait]
 impl RuntimeForceStop for Native {
+    fn stable_stop_window(&self, budget: Duration) {
+        // Publish before the V1 frame, and clear even if its waiter is dropped.
+        let _ = self.0.call(Call::StableStopWindow(budget));
+    }
+
     async fn force_stop(&self, _: &str) -> Result<(), BrokerError> {
         self.call(Call::Stop(true)).await.map(|_| ())
     }

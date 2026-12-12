@@ -370,7 +370,31 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
                 }
             }
             self.refresh();
-            result.map_err(|e| operation_failed("tick", e))?;
+            if let Err(error) = result {
+                let failure = operation_failed("tick", error);
+                // A failed engine tick terminates the control channel. Keep the
+                // exact stalled owner reachable for Status and PrepareRecoveryStop
+                // after a confirmed close. A failed integrity check can hide a
+                // failed first close. Require the existing scoped Stop receipt
+                // (including its DATA-withdrawn retry case) before staying alive.
+                let Some(stalled) = self
+                    .snapshot
+                    .as_ref()
+                    .filter(|s| !backwards && s.stalled && !s.primary_ready)
+                else {
+                    return Err(failure);
+                };
+                if stalled.session.phase == SessionPhase::Stopping {
+                    let retry = self.redundant(Command::Stop {
+                        scope: stalled.session.scope.clone(),
+                    })?;
+                    if retry.session.phase != SessionPhase::Stopping && !terminal(&retry) {
+                        return Err(failure);
+                    }
+                } else if !terminal(stalled) {
+                    return Err(failure);
+                }
+            }
             if backwards {
                 return Err(failed());
             }
@@ -515,12 +539,13 @@ mod tests {
         tx: [u64; 2],
         rx: [u64; 2],
         dead: [bool; 2],
+        adapter_down: bool,
         fail_recover: bool,
         fail_prepare: bool,
         fail_status: bool,
         fail_start: bool,
         fail_close: bool,
-        defer_worker_close: bool,
+        deferred_closes: usize,
         residual: bool,
         fail_save: bool,
         lose_starting_ack: bool,
@@ -663,6 +688,12 @@ mod tests {
     struct Native(Shared);
     impl NativePair for Native {
         type Socket = Socket;
+        fn check_integrity(&mut self) -> io::Result<()> {
+            if self.0.borrow().adapter_down {
+                return Err(io::Error::other("adapter down"));
+            }
+            Ok(())
+        }
         fn sample(&mut self, slot: Slot) -> Option<NativeHealthSample> {
             let mut w = self.0.borrow_mut();
             w.events.push(format!("sample {slot:?}"));
@@ -695,7 +726,8 @@ mod tests {
             let mut w = self.0.borrow_mut();
             w.events.push("close".into());
             w.closed.push(scope.clone());
-            if std::mem::take(&mut w.defer_worker_close) {
+            if w.deferred_closes > 0 {
+                w.deferred_closes -= 1;
                 let now = std::time::Instant::now();
                 crate::member_worker_stop::graceful_stop_timeout(now, now, true)?;
             }
@@ -1016,7 +1048,7 @@ mod tests {
     fn worker_stop_budget_returns_scoped_pending_snapshot_until_retry() {
         let (mut actor, world) = setup();
         actor.redundant(start(scope())).unwrap();
-        world.borrow_mut().defer_worker_close = true;
+        world.borrow_mut().deferred_closes = 1;
 
         let pending = actor
             .redundant(Command::Stop { scope: scope() })
@@ -1191,6 +1223,80 @@ mod tests {
             .iter()
             .any(|e| e.starts_with("single tick")));
     }
+    #[test]
+    fn adapter_loss_after_promotion_preserves_exact_cold_recovery_until_stop() {
+        for delayed in [false, true] {
+            let (mut a, w) = setup();
+            a.redundant(start(scope())).unwrap();
+            attach(&mut a);
+            a.tick(0).unwrap();
+            a.tick(100).unwrap();
+            w.borrow_mut().dead[0] = true;
+            for now in (200..=3500).step_by(100) {
+                a.tick(now).unwrap();
+            }
+            assert_eq!(snapshot(&a).session.active, Slot::B);
+            w.borrow_mut().deferred_closes = if delayed { 2 } else { 0 };
+            w.borrow_mut().adapter_down = true;
+            a.tick(3600).unwrap();
+            let observed = a.redundant(Command::Status { scope: scope() }).unwrap();
+            assert!(observed.stalled && !observed.primary_ready && !observed.standby_ready);
+            assert_eq!(observed.cleanup_pending, delayed);
+            assert_eq!(observed.session.active, Slot::B);
+            assert_eq!(
+                w.borrow().closed,
+                vec![scope(); if delayed { 2 } else { 1 }]
+            );
+            if delayed {
+                assert_eq!(a.status().unwrap(), ServiceTunnelState::Stopping);
+                assert!(single_start(&mut a).is_err());
+            }
+            w.borrow_mut().adapter_down = false;
+            a.tick(3700).unwrap();
+            assert_eq!(a.status().unwrap(), ServiceTunnelState::Stopped);
+            let stopped = a.redundant(Command::Status { scope: scope() }).unwrap();
+            assert!(stopped.stalled && !stopped.cleanup_pending);
+            assert_eq!(stopped.current_leases, observed.current_leases);
+            let freeze = |revision| Command::PrepareRecoveryStop {
+                scope: scope(),
+                expected_revision: revision,
+                expected_network_epoch: stopped.session.network_epoch,
+            };
+            assert!(a
+                .redundant(freeze(stopped.session.local_revision + 1))
+                .is_err());
+            for _ in 0..2 {
+                assert_eq!(
+                    a.redundant(freeze(stopped.session.local_revision)).unwrap(),
+                    stopped
+                );
+            }
+            assert!(terminal(
+                &a.redundant(Command::Stop { scope: scope() }).unwrap()
+            ));
+            let mut next = scope();
+            next.connection_generation += 1;
+            a.redundant(start(next.clone())).unwrap();
+            assert!(a.redundant(freeze(stopped.session.local_revision)).is_err());
+            assert_eq!(snapshot(&a).session.scope, next);
+            assert!(!snapshot(&a).stalled);
+        }
+    }
+
+    #[test]
+    fn adapter_loss_does_not_hide_unconfirmed_close_or_terminal_storage() {
+        for fail_close in [false, true] {
+            let (mut a, w) = setup();
+            a.redundant(start(scope())).unwrap();
+            w.borrow_mut().adapter_down = true;
+            w.borrow_mut().fail_save = !fail_close;
+            w.borrow_mut().fail_close = fail_close;
+            assert!(a.tick(0).is_err());
+            assert!(snapshot(&a).cleanup_pending);
+            assert!(single_start(&mut a).is_err());
+        }
+    }
+
     #[test]
     fn tick_deadline_closes_prepared_pair_and_backward_time_retains_cleanup() {
         let (mut a, w) = setup();
