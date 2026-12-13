@@ -29,6 +29,14 @@ import java.util.concurrent.ExecutorService
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], manifest = Config.NONE)
 class OwnedRedundantPolicyServiceTest {
+    private fun deliverPluginNetworks(service: NelomaiVpnService, networks: List<android.net.Network>) {
+        // A live network update carries no initial probe identity. Reflection
+        // must supply Kotlin's default value explicitly on the JVM.
+        ReflectionHelpers.callInstanceMethod<Unit>(service, "applyPluginPhysicalNetworks",
+            ReflectionHelpers.ClassParameter.from(List::class.java, networks),
+            ReflectionHelpers.ClassParameter.from(String::class.java, null))
+    }
+
     private enum class RouteChangeRace {
         NONE, STOP, LOOKUP_BEFORE_WORK, LOOKUP_DURING_ESTABLISH, WIFI_RETURN,
         LOOKUP_DURING_REBIND, UNREADABLE_LOGOUT, UNREADABLE_RECOVERY, UNREADABLE_ROUTE_PREFLIGHT,
@@ -236,8 +244,7 @@ class OwnedRedundantPolicyServiceTest {
                 val looper = shadowOf(Looper.getMainLooper())
                 fun deliver(state: PhysicalNetworkState) {
                     if (pluginCallback) {
-                        ReflectionHelpers.callInstanceMethod<Unit>(service, "applyPluginPhysicalNetworks",
-                            ReflectionHelpers.ClassParameter.from(List::class.java, state.networks))
+                        deliverPluginNetworks(service, state.networks)
                     } else {
                         ReflectionHelpers.callInstanceMethod<Unit>(service, "applyRedundantPhysicalNetworks",
                             ReflectionHelpers.ClassParameter.from(RedundantPhysicalNetworkCallbackIdentity::class.java, identity),
@@ -872,8 +879,7 @@ class OwnedRedundantPolicyServiceTest {
                     looper.idle()
                     assertEquals(listOf(0, 1), f.backend.reboundSlots)
                     if (pluginReadFailureAfterResample) {
-                        ReflectionHelpers.callInstanceMethod<Unit>(service, "applyPluginPhysicalNetworks",
-                            ReflectionHelpers.ClassParameter.from(List::class.java, newNetwork.networks))
+                        deliverPluginNetworks(service, newNetwork.networks)
                         f.record.beforeRead = { error("recovery unreadable") }
                         jobs.removeAt(0).run()
                         f.record.beforeRead = {}
@@ -1045,8 +1051,7 @@ class OwnedRedundantPolicyServiceTest {
                         shadowOf(context.getSystemService(ConnectivityManager::class.java)).clearAllNetworks()
                         when (race) {
                             RouteChangeRace.RESAMPLED_TUN_REPLACEMENT_AFTER_PLUGIN_LOSS -> {
-                                ReflectionHelpers.callInstanceMethod<Unit>(service, "applyPluginPhysicalNetworks",
-                                    ReflectionHelpers.ClassParameter.from(List::class.java, emptyList<android.net.Network>()))
+                                deliverPluginNetworks(service, emptyList())
                             }
                             RouteChangeRace.RESAMPLED_TUN_REPLACEMENT_AFTER_MANUAL_REBIND -> {
                                 ReflectionHelpers.callInstanceMethod<Unit>(service, "handleClientRebindUdp",

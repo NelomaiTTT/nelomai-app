@@ -24,8 +24,9 @@ class ReleaseWorkflowTest(unittest.TestCase):
         commands = (ROOT / "src-tauri/src/commands.rs").read_text()
         checker.assert_windows_defender_preflight_routing(intent, commands)
         mutations = (
-            (intent.replace("&initial_preflight,\n                    reserve_requested,",
-                            "&initial_preflight,\n                    false,"), commands),
+            (intent.replace("fresh_binding.as_ref(),\n                    reserve_requested,",
+                            "fresh_binding.as_ref(),\n                    false,"), commands),
+            (intent.replace("fresh_binding.as_ref(),", "None,"), commands),
             (intent.replace("state.reserve_requested,", "false,"), commands),
             (intent.replace("&& !desktop_reserve_eligible(options, reserve_requested)", ""), commands),
             (intent.replace("&& !desktop_reserve_eligible(options, reserve_requested)",

@@ -38,9 +38,10 @@ def assert_windows_defender_preflight_routing(intent: str, commands: str) -> Non
     saved = commands.split("pubasyncfnapp_start_saved_stray(", 1)[1].split("#[tauri::command]", 1)[0]
     if not (
         "state.initial_preflight.clone(),state.reserve_requested," in attempt
-        and ".run_initial_desktop_preflight(&options,&initial_preflight,reserve_requested,"
-            "start_admission,)" in attempt
-        and "preflight:&InitialDesktopPreflight,reserve_requested:bool," in preflight
+        and ".run_initial_desktop_preflight(&options,&initial_preflight,fresh_binding.as_ref(),"
+            "reserve_requested,start_admission,)" in attempt
+        and "preflight:&InitialDesktopPreflight,fresh_binding:Option<&PeerBinding>,"
+            "reserve_requested:bool," in preflight
         and preflight.count("ensure_defender_ready_for_awg(") == 1
         and "#[cfg(windows)]ifoptions.layer==nelomai_contracts::Layer::Stray"
             "&&!desktop_reserve_eligible(options,reserve_requested){"
