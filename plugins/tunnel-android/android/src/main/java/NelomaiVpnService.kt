@@ -4673,7 +4673,7 @@ class NelomaiVpnService(
                             )
                         },
                         rotate = { revision ->
-                            try { rotateBackgroundCredential(revision, operations) } catch (error: CredentialRotationFailure) {
+                            try { rotateBackgroundCredential(revision, operations, provisionRead) } catch (error: CredentialRotationFailure) {
                                 throw BackgroundConnectionException(error.code)
                             }
                         },
@@ -4720,6 +4720,7 @@ class NelomaiVpnService(
     private fun rotateBackgroundCredential(
         expectedRevision: Long,
         operations: BackgroundOperationClient = BackgroundConnectionClient.operations,
+        freshRead: ProvisionCapabilityRead? = null,
     ) {
         val store = AndroidBackgroundCredentialStores.open(applicationContext)
         var envelope = store.read().credentialOrThrow()
@@ -4742,7 +4743,10 @@ class NelomaiVpnService(
             envelope = store.updateCapability(envelope.revision, capability).credentialOrThrow()
             synchronizeRedundantCapability(requireNotNull(envelope.capability))
             if (!capability.enabled || capability.expiresAtUnix <= nowUnix) return
-            if (credential.expiresAtUnix > nowUnix + BACKGROUND_REFRESH_WINDOW_SECONDS) return
+            if (credential.expiresAtUnix > nowUnix + BACKGROUND_REFRESH_WINDOW_SECONDS) {
+                if (envelope.capability == capability) freshRead?.remember(envelope)
+                return
+            }
         }
 
         val preparedState = prepareBackgroundTokenDurably(
@@ -6614,6 +6618,7 @@ class NelomaiVpnService(
             template = template,
             nowUnix = Instant.now().epochSecond,
             provisionInFlight = backgroundCredentialProvisionInFlight.get(),
+            provisionRead = provisionRead,
             fetch = BackgroundConnectionClient::capabilities,
         )
     }
@@ -6856,6 +6861,8 @@ class NelomaiVpnService(
     }
 
     companion object {
+        private val provisionRead = ProvisionCapabilityRead { SystemClock.elapsedRealtime() }
+
         @Volatile
         private var serviceReady = CompletableFuture<Unit>()
 
@@ -7474,14 +7481,50 @@ internal fun beginDispatchedLogout(
     return begin()
 }
 
+// A foreground provision has just read /background/capabilities with the
+// active credential. Hand that one observation to admission in this VPN
+// process only. Do not copy the token or persist a second capability cache.
+internal class ProvisionCapabilityRead(private val elapsedMillis: () -> Long) {
+    private class Observation(envelope: BackgroundCredentialEnvelope, val at: Long) {
+        val device = envelope.deviceId
+        val owner = envelope.ownerScope
+        val generation = envelope.installGeneration
+        val revision = envelope.revision
+        val capability = envelope.capability
+    }
+
+    private var last: Observation? = null
+
+    @Synchronized fun remember(envelope: BackgroundCredentialEnvelope) {
+        last = Observation(envelope, elapsedMillis())
+    }
+
+    @Synchronized fun consume(
+        current: BackgroundCredentialEnvelope,
+        nowUnix: Long,
+    ): BackgroundCapabilitySnapshot? {
+        val read = last ?: return null
+        last = null
+        return read.capability?.takeIf {
+            elapsedMillis() - read.at in 0L until 3_000L &&
+                current.revision == read.revision && current.deviceId == read.device &&
+                current.ownerScope == read.owner && current.installGeneration == read.generation &&
+                current.pending == null && current.reservation == null && !current.requiresFreshProvision &&
+                current.active?.expiresAtUnix?.let { expiry -> expiry > nowUnix } == true &&
+                it == current.capability && it.enabled && it.expiresAtUnix > nowUnix
+        }
+    }
+}
+
 internal fun refreshAndValidateNewIntentCapability(
     store: BackgroundCredentialStore,
     template: AndroidIntentTemplate,
     nowUnix: Long,
     provisionInFlight: Boolean = false,
+    provisionRead: ProvisionCapabilityRead? = null,
     fetch: (BackgroundCredential) -> BackgroundCapabilitySnapshot,
 ) {
-    if (selectQuickStartPolicy(store, template, nowUnix, provisionInFlight, fetch) ==
+    if (selectQuickStartPolicy(store, template, nowUnix, provisionInFlight, provisionRead, fetch) ==
         AndroidQuickStartPolicy.LEGACY
     ) {
         throw BackgroundConnectionException("background_credential_capability_unavailable")
@@ -7498,6 +7541,7 @@ internal fun selectQuickStartPolicy(
     template: AndroidIntentTemplate,
     nowUnix: Long,
     provisionInFlight: Boolean = false,
+    provisionRead: ProvisionCapabilityRead? = null,
     fetch: (BackgroundCredential) -> BackgroundCapabilitySnapshot,
 ): AndroidQuickStartPolicy {
     val before = when (val result = store.read()) {
@@ -7517,9 +7561,8 @@ internal fun selectQuickStartPolicy(
         }
         return AndroidQuickStartPolicy.LEGACY
     }
-    val refreshed = refreshBackgroundCapability(before.capability, nowUnix) {
-        fetch(credential)
-    }
+    val refreshed = provisionRead?.takeUnless { provisionInFlight }?.consume(before, nowUnix)
+        ?: refreshBackgroundCapability(before.capability, nowUnix) { fetch(credential) }
     val effective = conservativeBackgroundCapability(before.capability, refreshed)
     val after = when (val result = store.updateCapability(before.revision, effective)) {
         is CredentialStoreResult.Success -> result.value

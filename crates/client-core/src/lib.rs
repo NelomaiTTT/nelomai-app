@@ -78,6 +78,10 @@ fn killswitch_tunnel_diagnostic_code(code: &str) -> &str {
         || matches!(
             code,
             "service_unavailable"
+                | "service_timeout"
+                | "missing_killswitch_receipt"
+                | "tunnel_handshake_timeout"
+                | "redundant_actor_failed"
                 | "unauthorized_client"
                 | "unsupported_protocol"
                 | "invalid_request"
@@ -2156,20 +2160,72 @@ where
         self.killswitch_requested.load(Ordering::Acquire)
     }
 
+    fn killswitch_enable_failure(&self, kind: &'static str, error: CoreError) -> CoreError {
+        let code = match &error {
+            CoreError::Tunnel(code) => killswitch_tunnel_diagnostic_code(code),
+            CoreError::Storage => "storage_failed",
+            CoreError::StartCancelled => "cancelled",
+            _ => "unclassified_failure",
+        };
+        record_killswitch(self.logger.as_ref(), kind, code);
+        error
+    }
+
+    pub async fn killswitch_supported_for_enable(&self) -> Result<bool, CoreError> {
+        self.read_killswitch_status(true)
+            .await
+            .map(|status| status.is_some())
+    }
+
     pub async fn killswitch_status(&self) -> Result<Option<KillSwitchState>, CoreError> {
-        if !self.tunnel.desktop_killswitch_supported().await? {
+        self.read_killswitch_status(false).await
+    }
+
+    async fn read_killswitch_status(
+        &self,
+        for_enable: bool,
+    ) -> Result<Option<KillSwitchState>, CoreError> {
+        // Only the explicit preflight needs a native cause before UI error
+        // mapping. Status polling already has deduplicated diagnostics.
+        let failed = |kind, error: TunnelError| {
+            if for_enable {
+                self.killswitch_enable_failure(kind, error.into())
+            } else {
+                error.into()
+            }
+        };
+        if !self
+            .tunnel
+            .desktop_killswitch_supported()
+            .await
+            .map_err(|error| failed("kill_switch.enable_support", error))?
+        {
             return Ok(None);
         }
-        Ok(Some(
-            self.tunnel
-                .desktop_killswitch(KillSwitchAction::Status)
-                .await?,
-        ))
+        self.tunnel
+            .desktop_killswitch(KillSwitchAction::Status)
+            .await
+            .map(Some)
+            .map_err(|error| failed("kill_switch.enable_status", error))
     }
 
     pub async fn killswitch_path_health(&self) -> Result<Option<bool>, CoreError> {
         let _writer = self.connection_gate.lock().await;
         self.killswitch_path_health_locked().await
+    }
+
+    #[cfg(not(target_os = "android"))]
+    async fn desktop_pair_killswitch_health_locked(&self) -> Result<Option<bool>, CoreError> {
+        use nelomai_client_tunnel::redundancy::session::SessionPhase;
+        Ok(self
+            .desktop_redundancy_status_locked()
+            .await?
+            .map(|snapshot| {
+                snapshot.session.phase == SessionPhase::Running
+                    && snapshot.primary_ready
+                    && !snapshot.stalled
+                    && !snapshot.cleanup_pending
+            }))
     }
 
     async fn killswitch_path_health_locked(&self) -> Result<Option<bool>, CoreError> {
@@ -2181,14 +2237,8 @@ where
             _ => return Ok(None),
         }
         #[cfg(not(target_os = "android"))]
-        if let Some(snapshot) = self.desktop_redundancy_status_locked().await? {
-            use nelomai_client_tunnel::redundancy::session::SessionPhase;
-            return Ok(Some(
-                snapshot.session.phase == SessionPhase::Running
-                    && snapshot.primary_ready
-                    && !snapshot.stalled
-                    && !snapshot.cleanup_pending,
-            ));
+        if let Some(ready) = self.desktop_pair_killswitch_health_locked().await? {
+            return Ok(Some(ready));
         }
         let metrics = self.tunnel.metrics(false).await?;
         let handshake = metrics.and_then(|metrics| metrics.latest_handshake_epoch_millis);
@@ -2214,12 +2264,45 @@ where
         let _connection = self.connection_gate.lock().await;
         if enabled {
             self.set_killswitch_preference(true);
-            if !self.tunnel.desktop_killswitch_supported().await? {
-                return Err(killswitch_unavailable());
+            // Capture the failed step before fallback Stop replaces its error.
+            let failed = |kind, error| self.killswitch_enable_failure(kind, error);
+            if !self
+                .tunnel
+                .desktop_killswitch_supported()
+                .await
+                .map_err(|e| failed("kill_switch.enable_support", e.into()))?
+            {
+                return Err(failed(
+                    "kill_switch.enable_support",
+                    killswitch_unavailable(),
+                ));
             }
             let state = self.state.lock().await.clone();
             if let Some(connection) = state.connection.filter(|_| state.phase == Phase::Connected) {
-                if !self.tunnel.owns_redundant_session().await? {
+                // The scoped receipt verifies both ownership and readiness. Arm
+                // also rechecks readiness inside the native pair actor.
+                #[cfg(not(target_os = "android"))]
+                let pair_ready = self
+                    .desktop_pair_killswitch_health_locked()
+                    .await
+                    .map_err(|e| failed("kill_switch.enable_pair", e))?;
+                #[cfg(target_os = "android")]
+                let pair_ready: Option<bool> = None;
+                if let Some(ready) = pair_ready {
+                    if !ready {
+                        record_killswitch(
+                            self.logger.as_ref(),
+                            "kill_switch.enable_pair",
+                            "path_pending",
+                        );
+                        return Err(killswitch_unavailable());
+                    }
+                } else if !self
+                    .tunnel
+                    .owns_redundant_session()
+                    .await
+                    .map_err(|e| failed("kill_switch.enable_owner", e.into()))?
+                {
                     self.ensure_awg3_handshake(
                         &connection.lease_id,
                         None,
@@ -2227,12 +2310,15 @@ where
                         #[cfg(target_os = "macos")]
                         None,
                     )
-                    .await?;
+                    .await
+                    .map_err(|e| failed("kill_switch.enable_handshake", e))?;
                 }
                 self.arm_killswitch().await?;
                 return Ok(Some(KillSwitchState::Enforced));
             }
-            self.killswitch_status().await
+            self.killswitch_status()
+                .await
+                .map_err(|e| failed("kill_switch.enable_status", e))
         } else {
             let requested = self.killswitch_requested();
             let restore_on_failure = requested
@@ -4076,6 +4162,50 @@ where
             }
             options
         };
+        // A retained desktop guard permits the control plane but can block every
+        // node probe until a tunnel exists. Only a NEW pair may request panel
+        // selection. Replay the exact mode committed in the v2 fingerprint.
+        #[cfg(target_os = "android")]
+        let panel_selection = false;
+        #[cfg(not(target_os = "android"))]
+        let panel_selection = {
+            let blocked = start_policy.desktop_pair
+                && requested_reserve_enabled
+                && initial_killswitch == Some(StartingKillSwitch::Retained)
+                && !options.probes.is_empty()
+                && options.probes.iter().all(|probe| {
+                    use nelomai_contracts::ProbeFailureCode::{NetworkError, Timeout};
+                    probe.latency_ms.is_none()
+                        && matches!(probe.failure_code, Some(NetworkError | Timeout))
+                });
+            if let Some(pending) = &stored.pending_start {
+                let pair = pending.recovery_contract_version == Some(2)
+                    && pending.reserve_enabled == Some(true);
+                if pair && blocked && pending.refresh_probes_on_retry {
+                    // The panel rejected the original samples. Fresh ones cannot
+                    // get through the retained guard. Settle the measured Start
+                    // before selecting a different mode under a new operation.
+                    return Err(CoreApiError::Rejected {
+                        code: "guarded_probe_refresh_blocked".into(),
+                        message: "Проверяем состояние предыдущего подключения.".into(),
+                        retry_after_seconds: None,
+                    }
+                    .into());
+                }
+                pair && pending.probes.is_empty()
+                    && pending.request_fingerprint.as_deref()
+                        == Some(
+                            connection_intent::request_fingerprint_v2(&options, false, true)
+                                .as_str(),
+                        )
+            } else {
+                blocked
+            }
+        };
+        let mut options = options;
+        if panel_selection {
+            options.probes.clear();
+        }
         let (
             contract,
             operation_id,
@@ -4097,11 +4227,13 @@ where
                 )
             }
             None => {
-                let require_measured_selection = matches!(
-                    requested_contract,
-                    ConnectionStartContract::RecoveryV1 | ConnectionStartContract::RecoveryV2
-                ) && (options.layer != Layer::Tic
-                    || options.tic_connection_mode == TicConnectionMode::Dynamic);
+                let require_measured_selection = !panel_selection
+                    && matches!(
+                        requested_contract,
+                        ConnectionStartContract::RecoveryV1 | ConnectionStartContract::RecoveryV2
+                    )
+                    && (options.layer != Layer::Tic
+                        || options.tic_connection_mode == TicConnectionMode::Dynamic);
                 let fingerprint = match requested_contract {
                     ConnectionStartContract::Legacy => None,
                     ConnectionStartContract::RecoveryV1 => {
@@ -4162,11 +4294,13 @@ where
             .filter(|_| !refresh_pending_probes)
             .map(|pending| pending.probes.clone())
             .unwrap_or_else(|| options.probes.clone());
-        let require_measured_selection = matches!(
-            contract,
-            ConnectionStartContract::RecoveryV1 | ConnectionStartContract::RecoveryV2
-        ) && (options.layer != Layer::Tic
-            || options.tic_connection_mode == TicConnectionMode::Dynamic);
+        let require_measured_selection = !panel_selection
+            && matches!(
+                contract,
+                ConnectionStartContract::RecoveryV1 | ConnectionStartContract::RecoveryV2
+            )
+            && (options.layer != Layer::Tic
+                || options.tic_connection_mode == TicConnectionMode::Dynamic);
         let mut operation_id = operation_id;
         self.logger.record(CoreLogEvent {
             kind: "connection.egress_selected",
@@ -5656,8 +5790,8 @@ where
         let Some(mut pending) = stored.pending_start.clone() else {
             return Ok(());
         };
+        let epoch = self.start_cancellation_epoch();
         if pending.cancel_operation_id.is_some() {
-            let epoch = StartCancellationEpoch(self.start_cancel_epoch.load(Ordering::SeqCst));
             return self
                 .resume_cancelled_start(&mut pending, epoch)
                 .await
@@ -5703,6 +5837,47 @@ where
             // Preserve the journal for the exact Start replay, which can
             // still succeed if a member of that session remains active.
             return Ok(());
+        }
+        let client_pair = contract_version == 2
+            && pending.reserve_enabled == Some(true)
+            && pending.native_start_attempted == Some(false)
+            && pending.issued_lease_id.is_none()
+            && !reconciliation.cancel_requested;
+        if client_pair
+            && reconciliation.state == OperationState::Pending
+            && !pending.refresh_probes_on_retry
+            && reconciliation.lease_id.is_some() == reconciliation.lease_status.is_some()
+        {
+            // Pending v2 waits for an exact POST after capacity or issuance
+            // was deferred. Polling alone cannot finish it. Keep the journal
+            // intact, including when the panel has already allocated a member.
+            return Ok(());
+        }
+        if client_pair
+            && pending.refresh_probes_on_retry
+            && matches!(
+                reconciliation.state,
+                OperationState::Pending | OperationState::NotFound
+            )
+            && reconciliation.lease_id.is_none()
+            && reconciliation.lease_status.is_none()
+        {
+            // A rejected measurement can leave legacy warm cleanup waiting for
+            // another client POST. A worker alone cannot advance this Start.
+            let guard = self
+                .await_with_start_cancellation(Some(epoch), self.starting_killswitch())
+                .await??;
+            if !allowed() {
+                return Err(CoreError::RecoveryDeferred);
+            }
+            if guard != Some(StartingKillSwitch::Retained) {
+                return Ok(()); // Remeasure and replay the same operation.
+            }
+            // Settle the measured fingerprint before switching selection mode.
+            return self
+                .resume_cancelled_start(&mut pending, epoch)
+                .await
+                .map(|_| ());
         }
         match reconciliation.state {
             OperationState::Pending | OperationState::Applying | OperationState::Compensating => {
@@ -9917,13 +10092,17 @@ where
             )
             .await?;
         let mut legacy_cancel_confirmed = false;
-        if error_code == "connection_no_longer_active"
+        let legacy_projection = error_code == "connection_no_longer_active"
             && (legacy_start_projects_only_lease(&reply)
-                || legacy_cancelled_start_has_reused_lease(&reply))
-        {
-            // The old projection describes the lease, including when a
-            // successor has reused it. Confirm this exact Start's
-            // cancellation under the same local ownership and auth checks.
+                || legacy_cancelled_start_has_reused_lease(&reply));
+        let unseen_rejection = error_code == "request_fingerprint_mismatch"
+            && reply.state == OperationState::NotFound
+            && reply.lease_id.is_none()
+            && reply.lease_status.is_none();
+        if legacy_projection || unseen_rejection {
+            // A legacy lease projection can refer to a successor. A panel
+            // declining unmeasured selection can reject before journaling.
+            // In either case fence this exact Start before clearing it.
             let projected_lease = reply.lease_id.clone();
             reconciliation.cancel_if_absent = true;
             (access, reply) = self
@@ -9937,7 +10116,8 @@ where
             if !reply.cancel_requested {
                 return Err(invalid_operation_reconcile_response());
             }
-            legacy_cancel_confirmed = legacy_cancelled_start_has_reused_lease(&reply)
+            legacy_cancel_confirmed = legacy_projection
+                && legacy_cancelled_start_has_reused_lease(&reply)
                 && reply.lease_id == projected_lease;
         }
         self.ensure_start_not_cancelled(epoch)?;
@@ -10724,8 +10904,13 @@ where
                     let replace = allow_internal_retry
                         && !replaced_finished_operation
                         && code == "connection_no_longer_active";
+                    let rejected_panel_selection = code == "request_fingerprint_mismatch"
+                        && request.reserve_enabled == Some(true)
+                        && !request.require_measured_selection
+                        && request.probes.is_empty();
                     let reconcile = desktop_redundant
-                        && matches!(code, "connection_no_longer_active" | "operation_cancelled");
+                        && (matches!(code, "connection_no_longer_active" | "operation_cancelled")
+                            || rejected_panel_selection);
                     if replace || reconcile {
                         let replacement_id = replace.then(|| Uuid::new_v4().to_string());
                         if reconcile {
@@ -10738,6 +10923,17 @@ where
                                     replacement_id.as_deref(),
                                 )
                                 .await?;
+                            if rejected_panel_selection {
+                                // This panel could not select without probes. The exact
+                                // operation is settled, so keep the intent and remeasure
+                                // on its normal backoff, even across a panel upgrade.
+                                return Err(CoreApiError::Rejected {
+                                    code: "probe_targets_unreachable".into(),
+                                    message: "Панель не смогла выбрать сервер без замеров. Повторяем проверку.".into(),
+                                    retry_after_seconds: None,
+                                }
+                                .into());
+                            }
                         } else if let Some(replacement_id) = &replacement_id {
                             self.replace_pending_start_operation(
                                 &request.operation_id,

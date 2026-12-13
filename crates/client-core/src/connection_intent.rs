@@ -173,6 +173,7 @@ pub fn classify_recovery(code: &str, context: RecoveryPolicyContext) -> Recovery
             }
         }
         "connection_already_active"
+        | "guarded_probe_refresh_blocked"
         | "service_timeout"
         | "tunnel_service_timeout"
         | "tunnel_start_timeout"

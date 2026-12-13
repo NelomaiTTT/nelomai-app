@@ -706,6 +706,11 @@ pub(super) fn safe_event(value: Value) -> Option<Map<String, Value>> {
             | "connection.stop_failed"
             | "kill_switch.start_check"
             | "kill_switch.arm"
+            | "kill_switch.enable_support"
+            | "kill_switch.enable_owner"
+            | "kill_switch.enable_pair"
+            | "kill_switch.enable_handshake"
+            | "kill_switch.enable_status"
             | "kill_switch.release"
             | "kill_switch.release_stopped"
             | "kill_switch.enable_failed"
@@ -884,6 +889,13 @@ pub(super) fn safe_event(value: Value) -> Option<Map<String, Value>> {
                                     | "enforced"
                                     | "unsupported"
                                     | "service_unavailable"
+                                    | "service_timeout"
+                                    | "missing_killswitch_receipt"
+                                    | "tunnel_handshake_timeout"
+                                    | "redundant_actor_failed"
+                                    | "storage_failed"
+                                    | "path_pending"
+                                    | "cancelled"
                                     | "unauthorized_client"
                                     | "unsupported_protocol"
                                     | "invalid_request"
@@ -1167,6 +1179,18 @@ mod tests {
 
     #[test]
     fn support_projection_keeps_bounded_kill_switch_codes() {
+        for (kind, code) in [
+            ("kill_switch.enable_support", "service_timeout"),
+            ("kill_switch.enable_owner", "storage_failed"),
+            ("kill_switch.enable_pair", "path_pending"),
+            ("kill_switch.enable_handshake", "tunnel_handshake_timeout"),
+            ("kill_switch.enable_status", "missing_killswitch_receipt"),
+        ] {
+            let event = safe_event(json!({"kind": kind, "code": code})).unwrap();
+            assert_eq!(event["code"], code);
+            let raw = safe_event(json!({"kind": kind, "code": "raw private detail"})).unwrap();
+            assert!(!raw.contains_key("code"));
+        }
         let event = safe_event(json!({
             "kind": "kill_switch.arm",
             "timestamp_unix": 1796994940,

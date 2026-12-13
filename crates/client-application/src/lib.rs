@@ -815,6 +815,13 @@ where
         self.core.set_killswitch_preference(enabled);
     }
 
+    pub async fn killswitch_supported_for_enable(&self) -> Result<bool, ApplicationError> {
+        self.core
+            .killswitch_supported_for_enable()
+            .await
+            .map_err(Into::into)
+    }
+
     pub async fn killswitch_status(
         &self,
     ) -> Result<Option<nelomai_client_tunnel::KillSwitchState>, ApplicationError> {
@@ -1072,6 +1079,28 @@ where
         result
     }
 
+    /// Only pass the authenticated bootstrap of this Start, never a UI snapshot.
+    pub fn start_binding_is_current(
+        &self,
+        request: &BindPeerRequest,
+        fresh_binding: Option<&PeerBinding>,
+    ) -> Result<bool, ApplicationError> {
+        let Some(binding) = fresh_binding else {
+            return Ok(false);
+        };
+        Ok(requested_binding_matches(request, binding)
+            && request
+                .expected_preference_revision
+                .is_none_or(|revision| Some(revision) == binding.preference_revision)
+            && self
+                .probe_cache
+                .lock()
+                .map_err(|_| ApplicationError::Storage)?
+                .binding
+                .as_deref()
+                == Some(binding))
+    }
+
     #[cfg(not(target_os = "android"))]
     pub async fn ensure_desktop_start_binding(
         &self,
@@ -1084,23 +1113,8 @@ where
             return Err(ApplicationError::RecoveryDeferred);
         }
         self.core.prepare_binding_change_guarded(admission).await?;
-        // The native Bootstrap of this attempt is authoritative, never a UI
-        // snapshot. A concurrent binding change invalidates this observation.
-        if let Some(binding) = fresh_binding {
-            if requested_binding_matches(&request, binding)
-                && request
-                    .expected_preference_revision
-                    .is_none_or(|revision| Some(revision) == binding.preference_revision)
-                && self
-                    .probe_cache
-                    .lock()
-                    .map_err(|_| ApplicationError::Storage)?
-                    .binding
-                    .as_deref()
-                    == Some(binding)
-            {
-                return Ok(());
-            }
+        if self.start_binding_is_current(&request, fresh_binding)? {
+            return Ok(());
         }
         self.bind_peer_locked(request, admission, None, false)
             .await

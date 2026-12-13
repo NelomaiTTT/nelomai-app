@@ -116,7 +116,11 @@ try {
     executablePath,
     headless: true,
   });
-  if (process.env.KILLSWITCH_CONFIRMATION_SMOKE) {
+  if (process.env.STOP_POSITION_SMOKE) {
+    for (const width of [1280, 980, 840]) {
+      await capture("stop-position", { width, height: 800 }, "killswitch-stop-position");
+    }
+  } else if (process.env.KILLSWITCH_CONFIRMATION_SMOKE) {
     await capture("killswitch-confirmation", { width: 1280, height: 800 }, "killswitch-confirmation");
   } else if (process.env.KILLSWITCH_STOP_SMOKE) {
     await captureKillSwitchRecovery();
@@ -180,6 +184,7 @@ try {
 
 async function captureKillSwitchRecovery() {
   const scenarios = [
+    "killswitch-stop-position",
     "killswitch-stop-pending-confirmation",
     "killswitch-stop-pending-preference",
     "killswitch-stop-pending-start",
@@ -235,7 +240,7 @@ async function capture(name, viewport, scenario) {
         pinned: false,
         stopped_at: null,
       };
-      let connection = currentScenario === "killswitch-stop-pending-confirmation" ? connectedFixture : null;
+      let connection = ["killswitch-stop-pending-confirmation", "killswitch-stop-position"].includes(currentScenario) ? connectedFixture : null;
       let cleanupPending = false;
       let killSwitch = { enabled: false, disclosed: false, supported: true, state: "off" };
       if (killSwitchDesktop && currentScenario !== "killswitch-confirmation" &&
@@ -245,7 +250,7 @@ async function capture(name, viewport, scenario) {
           enabled: true,
           disclosed: true,
           state: currentScenario === "killswitch-disable-healthy" ? "off"
-            : restoreFailed ? "armed"
+            : restoreFailed || currentScenario === "killswitch-stop-position" ? "armed"
             : currentScenario === "killswitch-stop-pending-start" ? "unknown" : "blocked",
         };
       }
@@ -408,6 +413,7 @@ async function capture(name, viewport, scenario) {
               await new Promise((resolve) => { window.__RELEASE_STARTUP_STATE__ = resolve; });
             }
             const snapshot = {
+              reserveState: currentScenario === "killswitch-stop-position" ? "ready" : null,
               phase: cleanupPending ? "stopping" : connection ? "connected" : "ready",
               connection,
               connectionIntentStatus: "none",
@@ -616,6 +622,28 @@ async function capture(name, viewport, scenario) {
     });
   }
   await page.goto(scenario === "startup-failure" ? `${baseUrl}/startup-failure.html` : baseUrl, { waitUntil: "networkidle" });
+  if (scenario === "killswitch-stop-position") {
+    const button = page.locator(".connect-button.stop");
+    await button.waitFor({ timeout: 5000 });
+    await page.locator(".connection-metrics").waitFor({ timeout: 5000 });
+    const before = await button.boundingBox();
+    assert.ok(before);
+    await page.evaluate(() => { window.__HOLD_KILLSWITCH_RUNTIME_STATE__ = true; });
+    await waitForKillSwitchReply(page, "app_state");
+    await page.locator("h1").filter({ hasText: "Проверяем состояние" }).waitFor({ timeout: 5000 });
+    const after = await button.boundingBox();
+    assert.ok(after && Math.abs(before.y - after.y) < 2,
+      `Stop moved while checking the connection: ${before.y} -> ${after?.y}`);
+    await page.mouse.click(before.x + before.width / 2, before.y + before.height / 2);
+    await waitForKillSwitchReply(page, "app_stop");
+    assert.equal(await page.evaluate(() =>
+      window.__TAURI_CALLS__.filter((call) => call.command === "app_stop").length), 1);
+    await releaseKillSwitchReply(page, "app_state");
+    await releaseKillSwitchReply(page, "app_stop");
+    await context.close();
+    console.log(`PASS Stop during delayed state read at ${viewport.width}px`);
+    return;
+  }
   if (scenario === "killswitch-confirmation") {
     const checkbox = page.getByRole("checkbox", { name: /^Kill Switch/ });
     const dialog = page.getByRole("dialog", { name: "Включить Kill Switch?" });

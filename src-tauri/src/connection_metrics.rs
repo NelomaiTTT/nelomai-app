@@ -53,11 +53,27 @@ struct SessionMetrics {
     last_probe_at: Option<Instant>,
 }
 
+impl SessionMetrics {
+    fn push_probe(&mut self, latency: Option<u32>) {
+        if self.probes.len() == PROBE_WINDOW {
+            self.probes.pop_front();
+        }
+        self.probes.push_back(latency);
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+struct ProbeLease {
+    hash: Option<String>,
+    suspended_at: Option<Instant>,
+}
+
 pub struct ConnectionMetricsTracker {
     session: Mutex<Option<SessionMetrics>>,
     last_observed_at: Mutex<Option<Instant>>,
     #[cfg(any(target_os = "android", test))]
-    confirmed_probe_lease: Mutex<Option<String>>,
+    confirmed_probe_lease: Mutex<ProbeLease>,
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
@@ -120,7 +136,10 @@ impl ConnectionMetricsTracker {
         is_current: impl FnOnce() -> bool,
     ) {
         let mut confirmed = self.confirmed_probe_lease.lock().await;
-        if confirmed.as_deref() != lease_hash {
+        let expired = confirmed
+            .suspended_at
+            .is_some_and(|at| at.elapsed() >= OBSERVATION_TTL);
+        if confirmed.hash.as_deref() != lease_hash || expired {
             let mut session = self.session.lock().await;
             // A newer foreground observation can finish during either lock wait.
             if !is_current() {
@@ -131,7 +150,20 @@ impl ConnectionMetricsTracker {
                 session.probes.clear();
                 session.last_probe_at = None;
             }
-            *confirmed = lease_hash.map(str::to_owned);
+            confirmed.hash = lease_hash.map(str::to_owned);
+            confirmed.suspended_at = None;
+        } else if confirmed.suspended_at.is_some() && is_current() {
+            confirmed.suspended_at = None;
+        }
+    }
+
+    // A missed IPC observation is not a change of active member. Stop probing
+    // and hide the samples until the same owner is confirmed again.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) async fn suspend_probe_lease(&self, is_current: impl FnOnce() -> bool) {
+        let mut confirmed = self.confirmed_probe_lease.lock().await;
+        if is_current() {
+            confirmed.suspended_at.get_or_insert_with(Instant::now);
         }
     }
 
@@ -142,7 +174,9 @@ impl ConnectionMetricsTracker {
     ) -> Option<String> {
         use sha2::{Digest, Sha256};
         let expected = format!("{:x}", Sha256::digest(context.session_id.as_bytes()));
-        if self.confirmed_probe_lease.lock().await.as_deref() != Some(expected.as_str()) {
+        let confirmed = self.confirmed_probe_lease.lock().await;
+        if confirmed.suspended_at.is_some() || confirmed.hash.as_deref() != Some(expected.as_str())
+        {
             return None;
         }
         crate::metrics_probe_url(true, context.probe_url.as_deref(), None)
@@ -153,7 +187,7 @@ impl ConnectionMetricsTracker {
             session: Mutex::new(None),
             last_observed_at: Mutex::new(None),
             #[cfg(any(target_os = "android", test))]
-            confirmed_probe_lease: Mutex::new(None),
+            confirmed_probe_lease: Mutex::new(ProbeLease::default()),
         }
     }
 
@@ -200,6 +234,26 @@ impl ConnectionMetricsTracker {
         due
     }
 
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) async fn record_android_probe(
+        &self,
+        lease: &str,
+        target: &str,
+        latency: Option<u32>,
+    ) {
+        let confirmed = self.confirmed_probe_lease.lock().await;
+        if confirmed.suspended_at.is_some() || confirmed.hash.is_none() {
+            return;
+        }
+        let mut session = self.session.lock().await;
+        if let Some(current) = session
+            .as_mut()
+            .filter(|s| s.lease_id == lease && s.probe_target.as_deref() == Some(target))
+        {
+            current.push_probe(latency);
+        }
+    }
+
     pub async fn record(
         &self,
         lease_id: &str,
@@ -234,10 +288,7 @@ impl ConnectionMetricsTracker {
         current.sent_bytes = current.sent_offset.saturating_add(sample.sent_bytes);
 
         if let Some(latency_ms) = probe_result {
-            if current.probes.len() == PROBE_WINDOW {
-                current.probes.pop_front();
-            }
-            current.probes.push_back(latency_ms);
+            current.push_probe(latency_ms);
         }
     }
 
@@ -455,6 +506,92 @@ mod tests {
             .unwrap();
         assert_eq!(snapshot.received_bytes, 605);
         assert_eq!(snapshot.latency_ms, None);
+    }
+
+    #[tokio::test]
+    async fn transient_android_owner_read_suspends_but_does_not_starve_the_same_lease() {
+        let tracker = ConnectionMetricsTracker::new();
+        let context = nelomai_client_core::ConnectionMetricsContext {
+            session_id: "lease-a".into(),
+            layer: nelomai_contracts::Layer::Tic,
+            probe_url: Some("https://node.example/health".into()),
+        };
+        let hash = "cfdd1a8f80ac95cc58a31db8e57a69c78884706daeb1cefeb5b69c304f022486";
+        for ms in [50, 80, 60] {
+            tracker.confirm_probe_lease(Some(hash), || true).await;
+            let target = tracker.android_target(&context).await;
+            assert_eq!(target, context.probe_url);
+            tracker.should_probe("lease-a", target.as_deref()).await;
+            tracker
+                .record("lease-a", TunnelMetrics::default(), Some(Some(ms)))
+                .await;
+            tracker.suspend_probe_lease(|| true).await;
+            assert!(tracker.android_target(&context).await.is_none());
+            assert!(tracker
+                .snapshot_for_probe("lease-a", true, None)
+                .await
+                .unwrap()
+                .latency_ms
+                .is_none());
+        }
+        tracker.confirm_probe_lease(Some(hash), || true).await;
+        let snapshot = || tracker.snapshot_for_probe("lease-a", true, context.probe_url.as_deref());
+        assert_eq!(snapshot().await.unwrap().latency_ms, Some(60));
+        tracker.suspend_probe_lease(|| true).await;
+        tracker.confirm_probe_lease(Some("other"), || true).await;
+        tracker.confirm_probe_lease(Some(hash), || true).await;
+        assert_eq!(snapshot().await.unwrap().latency_ms, None);
+    }
+
+    #[tokio::test]
+    async fn android_probe_window_is_independent_of_missing_traffic_counters() {
+        let tracker = ConnectionMetricsTracker::new();
+        let target = "https://node.example/health";
+        let hash = "cfdd1a8f80ac95cc58a31db8e57a69c78884706daeb1cefeb5b69c304f022486";
+        tracker.confirm_probe_lease(Some(hash), || true).await;
+        tracker.should_probe("lease-a", Some(target)).await;
+        tracker
+            .record(
+                "lease-a",
+                TunnelMetrics {
+                    received_bytes: 555,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        let snapshot = || tracker.snapshot_for_probe("lease-a", true, Some(target));
+        for sample in [Some(80), None, Some(40)] {
+            tracker
+                .record_android_probe("lease-a", target, sample)
+                .await;
+        }
+        let visible = snapshot().await.unwrap();
+        assert_eq!(visible.received_bytes, 555);
+        assert_eq!(visible.latency_ms, Some(60));
+        assert_eq!(visible.packet_loss_percent, Some(33));
+        tracker.suspend_probe_lease(|| true).await;
+        tracker
+            .record_android_probe("lease-a", target, Some(5))
+            .await;
+        tracker.confirm_probe_lease(Some(hash), || true).await;
+        tracker
+            .record_android_probe("lease-b", target, Some(5))
+            .await;
+        tracker
+            .record_android_probe("lease-a", "https://other.example/", Some(5))
+            .await;
+        assert_eq!(snapshot().await.unwrap().latency_ms, Some(60));
+        tracker.suspend_probe_lease(|| true).await;
+        tracker.confirmed_probe_lease.lock().await.suspended_at =
+            Some(Instant::now() - OBSERVATION_TTL);
+        tracker.confirm_probe_lease(Some(hash), || true).await;
+        assert_eq!(snapshot().await.unwrap().latency_ms, None);
+        tracker.clear().await;
+        tracker
+            .record_android_probe("lease-a", target, Some(5))
+            .await;
+        assert!(snapshot().await.is_none());
     }
 
     #[tokio::test]

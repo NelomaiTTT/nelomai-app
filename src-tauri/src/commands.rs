@@ -2687,15 +2687,20 @@ async fn android_app_state(
                 )
                 .await;
             let warning = application.split_tunnel_warning().await;
-            metrics
-                .confirm_probe_lease(
-                    owner
-                        .as_ref()
-                        .filter(|_| confirmed)
-                        .and_then(|owner| owner.probe_lease_sha256.as_deref()),
-                    || ANDROID_UI_START_STOP_COORDINATOR.projection_observation_is_current(ticket),
-                )
-                .await;
+            let current =
+                || ANDROID_UI_START_STOP_COORDINATOR.projection_observation_is_current(ticket);
+            let hash = owner
+                .as_ref()
+                .and_then(|owner| owner.probe_lease_sha256.as_deref());
+            if state.phase == Phase::Connected
+                && (owner.is_none() || (!confirmed && hash.is_some()))
+            {
+                metrics.suspend_probe_lease(current).await;
+            } else {
+                metrics
+                    .confirm_probe_lease(hash.filter(|_| confirmed), current)
+                    .await;
+            }
             metrics.mark_observed().await;
             let context = application.connection_metrics_context().await;
             // This reads the cached metrics only; it does not probe the network.
@@ -4112,10 +4117,19 @@ pub async fn app_start(
                                 now,
                                 reserve_enabled,
                             );
+                    let fresh_binding = current_bootstrap.as_ref().and_then(|b| b.binding.as_ref());
+                    let sync_preferences = match &binding_request {
+                        Some(request) => !rust_application
+                            .start_binding_is_current(request, fresh_binding)
+                            .map_err(CommandError::from)?,
+                        None => false,
+                    };
                     if let Some(start_epoch) = start_epoch.filter(|_| use_recovery_v2) {
                         return ANDROID_UI_START_STOP_COORDINATOR
                             .run_start_side_effect(android_start_ticket, async move {
-                                if let Some(binding_request) = binding_request {
+                                if let Some(binding_request) =
+                                    binding_request.filter(|_| sync_preferences)
+                                {
                                     let fresh_binding = current_bootstrap
                                         .as_ref()
                                         .and_then(|bootstrap| bootstrap.binding.as_ref());
@@ -4149,7 +4163,7 @@ pub async fn app_start(
                     let recovery_route_mode = request.route_mode;
                     let recovery_egress_mode = request.egress_mode;
                     let recovery_allow_alternate = request.allow_alternate;
-                    let recovery_sync_binding_preferences = binding_request.is_some();
+                    let recovery_sync_binding_preferences = sync_preferences;
                     let policy_diagnostics = start_diagnostics.clone();
                     let response = route_android_app_start_with_capability(
                         &current_intent,
@@ -4516,7 +4530,7 @@ async fn set_killswitch(
         let mut preference = store.get();
         let publish = |enabled| application.set_killswitch_preference(enabled);
         if enabled {
-            if !kill_switch_supported_for_enable(application).await? {
+            if !application.killswitch_supported_for_enable().await? {
                 return Err(CommandError::new(
                     "desktop_killswitch_unsupported",
                     "Kill Switch недоступен в текущей версии",
@@ -4726,17 +4740,6 @@ async fn finish_failed_killswitch_disable(
         }
         result => result,
     }
-}
-
-#[cfg(desktop)]
-async fn kill_switch_supported_for_enable(
-    application: &NativeApplication,
-) -> Result<bool, CommandError> {
-    application
-        .killswitch_status()
-        .await
-        .map(|status| status.is_some())
-        .map_err(Into::into)
 }
 
 // Explicit local protection actions do not wait for panel ACKs.

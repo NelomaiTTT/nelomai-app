@@ -6991,6 +6991,34 @@ class NelomaiVpnServiceTest {
     }
 
     @Test
+    fun onlyOneNewIntentCanConsumeTheMatchingLiveProvisionRead() {
+        for (case in listOf("same", "late", "revision", "expired", "restart", "clock", "other")) {
+            val store = configuredCredentialStore(BackgroundCapabilitySnapshot(2, true, 500))
+            var elapsed = 100L
+            val read = ProvisionCapabilityRead { elapsed }
+            val snapshot = (store.read() as CredentialStoreResult.Success).value
+            read.remember(if (case == "other") snapshot.copy(deviceId = "other") else snapshot)
+            if (case == "revision") store.updateCapability(snapshot.revision, requireNotNull(snapshot.capability))
+            elapsed = when (case) {
+                "clock" -> 99L
+                "late" -> 3_100L
+                else -> 3_099L
+            }
+            var calls = 0
+            repeat(2) {
+                refreshAndValidateNewIntentCapability(
+                    store, template(), if (case == "expired") 500 else 200,
+                    provisionRead = if (case == "restart") null else read,
+                ) {
+                    calls++
+                    BackgroundCapabilitySnapshot(3L + calls, true, 700)
+                }
+                assertEquals(case, if (case == "same") it else it + 1, calls)
+            }
+        }
+    }
+
+    @Test
     fun genuinelyNewIntentRefreshesCapabilityBeforePersistenceWhileDuplicateBeginBypassesRefresh() {
         val recovery = recoveryStore(ServiceRecoveryBackend())
         val connection = coordinator(recovery)

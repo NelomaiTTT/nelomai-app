@@ -3562,7 +3562,9 @@
   .connection-panel {
     min-height: 450px;
     display: grid;
-    align-content: space-between;
+    /* A delayed state read hides metrics. Keep Stop anchored above them
+       even when the adjacent settings panel stretches the grid row. */
+    align-content: start;
     gap: 36px;
   }
 

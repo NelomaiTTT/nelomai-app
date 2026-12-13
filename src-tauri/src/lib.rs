@@ -423,6 +423,9 @@ pub(crate) fn run_product(
                     title: "Nelomai".into(),
                     width: 800.0,
                     height: 600.0,
+                    // A menu-bar action can leave the visible runtime inactive.
+                    // Deliver the next click to the control it was aimed at.
+                    accept_first_mouse: cfg!(target_os = "macos"),
                     ..Default::default()
                 });
             context
@@ -1192,6 +1195,18 @@ fn metrics_probe_url(
     })
 }
 
+async fn measure_connection_probe(
+    application: &NativeApplication,
+    target: Option<&str>,
+) -> Option<Result<u32, nelomai_contracts::ProbeFailureCode>> {
+    Some(
+        application
+            .probe_connection_latency_ms(target?)
+            .await
+            .map(|ms| ms.ceil().clamp(1.0, u32::MAX as f64) as u32),
+    )
+}
+
 fn start_connection_metrics_scheduler(
     _app: tauri::AppHandle,
     application: Arc<NativeApplication>,
@@ -1377,6 +1392,7 @@ fn start_connection_metrics_scheduler(
             #[cfg(not(target_os = "android"))]
             let direct_target: Option<String> = None;
             let probe = observed
+                && (!cfg!(target_os = "android") || direct_target.is_some())
                 && tracker
                     .should_probe(&context.session_id, direct_target.as_deref())
                     .await;
@@ -1420,8 +1436,55 @@ fn start_connection_metrics_scheduler(
             } else {
                 (tunnel.metrics(collect_probe_target).await, None)
             };
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "android")))]
             let metrics = tunnel.metrics(collect_probe_target).await;
+            // Android's direct HTTPS sample is independent of the VPN worker
+            // queue. A counter timeout must neither drop it nor count as loss.
+            #[cfg(target_os = "android")]
+            let (metrics, probe_result) = {
+                let target = direct_target.as_deref().filter(|_| probe);
+                let (metrics, result) = tokio::join!(
+                    tunnel.metrics(collect_probe_target),
+                    measure_connection_probe(&application, target),
+                );
+                let current = application.connection_metrics_context().await;
+                if application
+                    .check_start_cancellation(measurement_epoch)
+                    .is_err()
+                    || current
+                        .as_ref()
+                        .is_none_or(|active| active.session_id != context.session_id)
+                {
+                    tracker.clear().await;
+                    continue;
+                }
+                if current.as_ref() != Some(&context)
+                    || tracker.android_target(&context).await != direct_target
+                {
+                    if let Ok(Some(sample)) = metrics {
+                        tracker.record(&context.session_id, sample, None).await;
+                    }
+                    continue;
+                }
+                if let (Some(url), Some(sample)) = (target, result.as_ref()) {
+                    tracker
+                        .record_android_probe(
+                            &context.session_id,
+                            url,
+                            sample.as_ref().ok().copied(),
+                        )
+                        .await;
+                }
+                if !matches!(&metrics, Ok(Some(_))) {
+                    if let Some(sample) = result.as_ref() {
+                        if probe_diagnostics.should_record(diagnostics_due, sample.is_err()) {
+                            diagnostics
+                                .record_android_probe_without_counters(&context.session_id, sample);
+                        }
+                    }
+                }
+                (metrics, result)
+            };
             match metrics {
                 Ok(Some(sample)) => {
                     #[cfg(target_os = "macos")]
@@ -1521,48 +1584,17 @@ fn start_connection_metrics_scheduler(
                     } else {
                         None
                     };
-                    let target = if probe && cfg!(target_os = "android") {
-                        direct_target.clone()
-                    } else if probe {
-                        metrics_probe_url(
+                    #[cfg(not(target_os = "android"))]
+                    let probe_result = if probe {
+                        let url = metrics_probe_url(
                             false,
                             context.probe_url.as_deref(),
                             request_id.as_deref(),
-                        )
+                        );
+                        measure_connection_probe(&application, url.as_deref()).await
                     } else {
                         None
                     };
-                    let probe_result = if let Some(url) = target {
-                        Some(
-                            application
-                                .probe_connection_latency_ms(&url)
-                                .await
-                                .map(|latency| latency.ceil().clamp(1.0, u32::MAX as f64) as u32),
-                        )
-                    } else {
-                        None
-                    };
-                    #[cfg(target_os = "android")]
-                    {
-                        let current = application.connection_metrics_context().await;
-                        if application
-                            .check_start_cancellation(measurement_epoch)
-                            .is_err()
-                            || current
-                                .as_ref()
-                                .is_none_or(|active| active.session_id != context.session_id)
-                        {
-                            tracker.clear().await;
-                            continue;
-                        }
-                        if current.as_ref() != Some(&context)
-                            || tracker.android_target(&context).await != direct_target
-                        {
-                            // The native counters still belong to this session.
-                            tracker.record(&context.session_id, sample, None).await;
-                            continue;
-                        }
-                    }
                     if probe_diagnostics.should_record(
                         diagnostics_due,
                         probe_result.as_ref().is_some_and(Result::is_err),
@@ -1576,9 +1608,12 @@ fn start_connection_metrics_scheduler(
                         );
                         last_diagnostics_sample = Some(sample.clone());
                     }
+                    #[cfg(not(target_os = "android"))]
                     tracker
                         .record(&context.session_id, sample, probe_result.map(Result::ok))
                         .await;
+                    #[cfg(target_os = "android")]
+                    tracker.record(&context.session_id, sample, None).await;
                 }
                 Ok(None) => {
                     if !failure_recorded {

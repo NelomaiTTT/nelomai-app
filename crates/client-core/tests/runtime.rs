@@ -1717,6 +1717,15 @@ struct DesktopPairTunnel {
 }
 #[async_trait]
 impl TunnelController for DesktopPairTunnel {
+    async fn desktop_killswitch_supported(&self) -> Result<bool, TunnelError> {
+        self.legacy.desktop_killswitch_supported().await
+    }
+    async fn desktop_killswitch(
+        &self,
+        action: KillSwitchAction,
+    ) -> Result<KillSwitchState, TunnelError> {
+        self.legacy.desktop_killswitch(action).await
+    }
     async fn capabilities(&self) -> Result<nelomai_client_tunnel::TunnelCapabilities, TunnelError> {
         Ok(nelomai_client_tunnel::TunnelCapabilities {
             platform: nelomai_client_tunnel::TunnelPlatform::Windows,
@@ -3006,6 +3015,106 @@ fn desktop_pair_fixture() -> (
         Arc::new(MemoryLogger::default()),
     );
     (core, api, store, tunnel)
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn killswitch_enable_checks_pair_readiness_instead_of_singleton_metrics() {
+    let (core, _, _, tunnel) = desktop_pair_fixture();
+    let epoch = core.begin_start_attempt();
+    core.desktop_connection_intent_attempt_with_cancellation_epoch(
+        options(),
+        1_700_000_000,
+        true,
+        epoch,
+    )
+    .await
+    .unwrap();
+    core.finish_start_attempt();
+    tunnel
+        .legacy
+        .killswitch_supported
+        .store(true, Ordering::SeqCst);
+    tunnel.pair.lock().unwrap().as_mut().unwrap().stalled = true;
+    let enable = || core.apply_killswitch_preference(true, || Ok(()), || Ok(()));
+    assert!(enable().await.is_err());
+    assert!(!tunnel.legacy.killswitch_enforced.load(Ordering::SeqCst));
+    tunnel.pair.lock().unwrap().as_mut().unwrap().stalled = false;
+    // A scoped pair receipt already establishes readiness. An unrelated
+    // unscoped Status call must not turn a healthy pair into a fallback Stop.
+    tunnel.legacy.status_failures.store(1, Ordering::SeqCst);
+    let commands = tunnel.commands.lock().unwrap().len();
+    assert_eq!(enable().await.unwrap(), Some(KillSwitchState::Enforced));
+    assert_eq!(tunnel.legacy.status_failures.load(Ordering::SeqCst), 1);
+    assert_eq!(&tunnel.commands.lock().unwrap()[commands..], &["status"]);
+}
+
+#[tokio::test]
+async fn killswitch_enable_preflight_records_native_failure_before_ui_mapping() {
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let logger = Arc::new(MemoryLogger::default());
+    let core = support::core(
+        Arc::new(MockApi::new(0)),
+        Arc::new(MemoryStore::new(auth())),
+        tunnel.clone(),
+        logger.clone(),
+    );
+    tunnel.killswitch_supported.store(true, Ordering::SeqCst);
+    for failure in ["service_timeout", "missing_killswitch_receipt", "private"] {
+        *tunnel.killswitch_status_error.lock().unwrap() = Some(failure);
+        // Ordinary status polling has its own deduplicated diagnostics.
+        assert!(core.killswitch_status().await.is_err());
+        assert!(matches!(
+            core.killswitch_supported_for_enable().await,
+            Err(CoreError::Tunnel(code)) if code == failure
+        ));
+    }
+    *tunnel.killswitch_status_error.lock().unwrap() = None;
+    assert!(core.killswitch_supported_for_enable().await.unwrap());
+    assert!(!tunnel.killswitch_enforced.load(Ordering::SeqCst));
+    let events = logger.0.lock().unwrap();
+    let codes: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "kill_switch.enable_status")
+        .map(|event| event.code.as_deref().unwrap())
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            "service_timeout",
+            "missing_killswitch_receipt",
+            "unclassified_failure"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn killswitch_enable_diagnoses_pre_arm_failure_before_stop() {
+    let api = Arc::new(MockApi::new(0));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let logger = Arc::new(MemoryLogger::default());
+    let core = support::core(
+        api,
+        Arc::new(MemoryStore::new(auth())),
+        tunnel.clone(),
+        logger.clone(),
+    );
+    core.start(options(), 1_700_000_000).await.unwrap();
+    tunnel.killswitch_supported.store(true, Ordering::SeqCst);
+    tunnel
+        .redundant_ownership_unavailable
+        .store(true, Ordering::SeqCst);
+    assert!(core
+        .apply_killswitch_preference(true, || Ok(()), || Ok(()))
+        .await
+        .is_err());
+    let events = logger.0.lock().unwrap();
+    let event = events
+        .iter()
+        .find(|e| e.kind == "kill_switch.enable_owner")
+        .unwrap();
+    assert_eq!(event.code.as_deref(), Some("unclassified_failure"));
+    assert!(!events.iter().any(|e| e.kind == "kill_switch.arm"));
 }
 
 #[cfg(not(target_os = "android"))]
@@ -24111,6 +24220,7 @@ async fn unreachable_probes_retry_with_fresh_operation_and_keep_validation_termi
         "invalid_probe_results",
         "invalid_probe_result",
         "invalid_candidate",
+        "request_fingerprint_mismatch",
     ] {
         assert_eq!(
             classify_recovery(code, RecoveryPolicyContext::default()),
@@ -24413,6 +24523,306 @@ async fn failed_auth_refresh_after_replayed_desktop_start_keeps_the_offline_barr
         core.start_saved_stray_offline(1_700_000_001).await,
         Err(CoreError::SavedConnectionUnavailable)
     ));
+}
+
+#[cfg(not(target_os = "android"))]
+fn guarded_pair_fixture() -> (
+    PairCore,
+    Arc<MockApi>,
+    Arc<PairRuntime>,
+    Arc<DesktopPairTunnel>,
+) {
+    let (core, api, store, tunnel) = desktop_pair_fixture();
+    tunnel
+        .legacy
+        .killswitch_supported
+        .store(true, Ordering::SeqCst);
+    tunnel
+        .legacy
+        .killswitch_enforced
+        .store(true, Ordering::SeqCst);
+    core.set_killswitch_preference(true);
+    (core, api, store, tunnel)
+}
+
+#[cfg(not(target_os = "android"))]
+async fn pair_attempt(
+    core: &PairCore,
+    probes: Vec<ProbeResult>,
+    now: i64,
+) -> Result<Connection, CoreError> {
+    let epoch = core.begin_start_attempt();
+    let result = core
+        .desktop_connection_intent_attempt_with_cancellation_epoch(
+            ConnectOptions {
+                probes,
+                ..options()
+            },
+            now,
+            true,
+            epoch,
+        )
+        .await;
+    core.finish_start_attempt();
+    result
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn pending_pair_replays_after_killswitch_timeout_without_replacing_the_operation() {
+    for allocated in [false, true] {
+        for (state, cancel_requested) in [
+            (OperationState::Applying, false),
+            (OperationState::Compensating, false),
+            (OperationState::Pending, true),
+            (OperationState::Pending, false),
+        ] {
+            let (core, api, store, tunnel) = guarded_pair_fixture();
+            let mut blocked = reserve_probe("blocked");
+            blocked[0].latency_ms = None;
+            blocked[0].failure_code = Some(nelomai_contracts::ProbeFailureCode::Timeout);
+            api.start_errors
+                .lock()
+                .unwrap()
+                .push_back(CoreApiError::Rejected {
+                    code: "connection_retryable".into(),
+                    message: "pending".into(),
+                    retry_after_seconds: Some(2),
+                });
+            assert!(pair_attempt(&core, blocked.clone(), 1_700_000_000)
+                .await
+                .is_err());
+            let original = store.value.lock().unwrap().pending_start.clone().unwrap();
+            assert!(!original.refresh_probes_on_retry);
+            *tunnel.legacy.killswitch_status_error.lock().unwrap() = Some("service_timeout");
+            let Err(CoreError::Tunnel(code)) = pair_attempt(&core, blocked, 1_700_000_002).await
+            else {
+                panic!("expected a single service timeout");
+            };
+            assert_eq!(
+                classify_recovery(&code, RecoveryPolicyContext::default()),
+                RecoveryDecision::ReconcileThenRetry
+            );
+            *tunnel.legacy.killswitch_status_error.lock().unwrap() = None;
+            api.reconcile_responses
+                .lock()
+                .unwrap()
+                .push_back(OperationReconcileResponse {
+                    cancel_requested,
+                    lease_id: allocated.then(|| "primary".into()),
+                    lease_status: allocated.then_some(LeaseStatus::Allocating),
+                    ..cleanup_reconciliation(state)
+                });
+            let result = core.reconcile_pending_operation_for_retry().await;
+            assert_eq!(
+                result.is_ok(),
+                state == OperationState::Pending && !cancel_requested,
+                "{state:?} {cancel_requested} {result:?}"
+            );
+            assert_eq!(
+                store.value.lock().unwrap().pending_start.as_ref(),
+                Some(&original)
+            );
+            assert!(api
+                .reconcile_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| !r.cancel_if_absent));
+            if result.is_err() {
+                assert_eq!(api.start_requests.lock().unwrap().len(), 1);
+                continue;
+            }
+            pair_attempt(&core, reserve_probe("fresh"), 1_700_000_010)
+                .await
+                .unwrap();
+            let starts = api.start_requests.lock().unwrap();
+            assert_eq!(starts.len(), 2);
+            assert!(!starts[0].require_measured_selection);
+            assert_eq!(starts[0], starts[1]);
+            assert!(store.value.lock().unwrap().pending_start.is_none());
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn guarded_pair_rejection_fences_the_unseen_start_before_a_measured_retry() {
+    let (core, api, store, _) = guarded_pair_fixture();
+    for _ in 0..2 {
+        api.start_errors
+            .lock()
+            .unwrap()
+            .push_back(CoreApiError::Rejected {
+                code: "request_fingerprint_mismatch".into(),
+                message: "panel declined unmeasured selection".into(),
+                retry_after_seconds: None,
+            });
+    }
+    api.reconcile_errors
+        .lock()
+        .unwrap()
+        .push_back(CoreApiError::Retryable);
+    api.reconcile_responses.lock().unwrap().extend([
+        OperationReconcileResponse {
+            cancel_requested: false,
+            ..cleanup_reconciliation(OperationState::NotFound)
+        },
+        cleanup_reconciliation(OperationState::Cancelled),
+    ]);
+    let mut blocked = reserve_probe("blocked");
+    blocked[0].latency_ms = None;
+    blocked[0].failure_code = Some(nelomai_contracts::ProbeFailureCode::Timeout);
+    assert!(matches!(
+        pair_attempt(&core, blocked, 1_700_000_000).await,
+        Err(CoreError::Api(CoreApiError::Retryable))
+    ));
+    let pending = store.value.lock().unwrap().pending_start.clone().unwrap();
+    core.set_killswitch_preference(false);
+    let Err(CoreError::Api(CoreApiError::Rejected { code, .. })) =
+        pair_attempt(&core, reserve_probe("available"), 1_700_000_003).await
+    else {
+        panic!("expect a scheduled retry after the confirmed cancellation");
+    };
+    assert_eq!(
+        classify_recovery(&code, RecoveryPolicyContext::default()),
+        RecoveryDecision::RetryNewOperation,
+    );
+    assert_eq!(core.state().await.phase, Phase::ServerUnavailable);
+    assert!(store.value.lock().unwrap().pending_start.is_none());
+    {
+        let checks = api.reconcile_requests.lock().unwrap();
+        assert_eq!(checks.len(), 3);
+        assert!(checks.iter().all(|r| r.operation_id == pending.operation_id
+            && Some(&r.request_fingerprint) == pending.request_fingerprint.as_ref()));
+        assert!(
+            !checks[0].cancel_if_absent
+                && !checks[1].cancel_if_absent
+                && checks[2].cancel_if_absent
+        );
+    }
+    pair_attempt(&core, reserve_probe("available"), 1_700_000_006)
+        .await
+        .unwrap();
+    let starts = api.start_requests.lock().unwrap();
+    assert_eq!(starts.len(), 3);
+    assert_eq!(starts[0], starts[1]);
+    assert_ne!(starts[2].operation_id, pending.operation_id);
+    assert!(starts[2].require_measured_selection);
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn guarded_probe_refresh_requires_terminal_reconciliation_before_new_pair() {
+    for state in [
+        OperationState::Terminal,
+        OperationState::Pending,
+        OperationState::NotFound,
+    ] {
+        assert_guarded_probe_refresh(state, true).await;
+    }
+    assert_guarded_probe_refresh(OperationState::Pending, false).await;
+}
+
+#[cfg(not(target_os = "android"))]
+async fn assert_guarded_probe_refresh(state: OperationState, retained: bool) {
+    let (core, api, store, tunnel) = guarded_pair_fixture();
+    api.start_errors
+        .lock()
+        .unwrap()
+        .push_back(CoreApiError::Rejected {
+            code: "stale_probe_result".into(),
+            message: "expired".into(),
+            retry_after_seconds: None,
+        });
+    let measured = reserve_probe("measured");
+    assert!(pair_attempt(&core, measured, 1_700_000_000).await.is_err());
+    let original = store.value.lock().unwrap().pending_start.clone().unwrap();
+    assert!(original.refresh_probes_on_retry);
+    let mut blocked = reserve_probe("blocked");
+    blocked[0].latency_ms = None;
+    blocked[0].failure_code = Some(nelomai_contracts::ProbeFailureCode::Timeout);
+    let Err(CoreError::Api(CoreApiError::Rejected { code, .. })) =
+        pair_attempt(&core, blocked.clone(), 1_700_000_003).await
+    else {
+        panic!("blocked refresh must keep the original journal");
+    };
+    assert_eq!(
+        classify_recovery(&code, RecoveryPolicyContext::default()),
+        RecoveryDecision::ReconcileThenRetry
+    );
+    let receipt = |state| OperationReconcileResponse {
+        cancel_requested: false,
+        invalidated_lease_ids: Some(vec![]),
+        ..cleanup_reconciliation(state)
+    };
+    let needs_cancel = state != OperationState::Terminal;
+    api.reconcile_outcomes.lock().unwrap().extend([
+        Ok(receipt(OperationState::Compensating)),
+        Ok(receipt(state)),
+    ]);
+    assert!(core.reconcile_pending_operation_for_retry().await.is_err());
+    assert_eq!(
+        store.value.lock().unwrap().pending_start.as_ref(),
+        Some(&original)
+    );
+    assert_eq!(api.start_requests.lock().unwrap().len(), 1);
+    if !retained {
+        tunnel
+            .legacy
+            .killswitch_enforced
+            .store(false, Ordering::SeqCst);
+        core.set_killswitch_preference(false);
+        core.reconcile_pending_operation_for_retry().await.unwrap();
+        assert_eq!(
+            store.value.lock().unwrap().pending_start.as_ref(),
+            Some(&original)
+        );
+        pair_attempt(&core, reserve_probe("fresh"), 1_700_000_009)
+            .await
+            .unwrap();
+        let requests = api.start_requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].operation_id, original.operation_id);
+        assert!(requests[1].require_measured_selection);
+        assert_eq!(requests[1].probes, reserve_probe("fresh"));
+        return;
+    }
+    if needs_cancel {
+        api.reconcile_outcomes.lock().unwrap().extend([
+            Err(CoreApiError::Retryable),
+            Ok(cleanup_reconciliation(OperationState::Cancelled)),
+        ]);
+        assert!(core.reconcile_pending_operation_for_retry().await.is_err());
+        let interrupted = store.value.lock().unwrap().pending_start.clone().unwrap();
+        assert_eq!(interrupted.operation_id, original.operation_id);
+        assert!(interrupted.cancel_operation_id.is_some());
+    }
+    core.reconcile_pending_operation_for_retry().await.unwrap();
+    assert!(store.value.lock().unwrap().pending_start.is_none());
+    {
+        let checks = api.reconcile_requests.lock().unwrap();
+        assert_eq!(checks.len(), if needs_cancel { 4 } else { 2 });
+        for (index, request) in checks.iter().enumerate() {
+            assert_eq!(request.operation_id, original.operation_id);
+            assert_eq!(
+                Some(&request.request_fingerprint),
+                original.request_fingerprint.as_ref()
+            );
+            assert_eq!(request.cancel_if_absent, index >= 2);
+        }
+    }
+    pair_attempt(&core, blocked, 1_700_000_009).await.unwrap();
+    let requests = api.start_requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].require_measured_selection);
+    assert_ne!(requests[1].operation_id, original.operation_id);
+    assert_ne!(
+        requests[1].request_fingerprint,
+        original.request_fingerprint
+    );
+    assert!(!requests[1].require_measured_selection);
+    assert!(requests[1].probes.is_empty());
 }
 
 #[cfg(not(target_os = "android"))]

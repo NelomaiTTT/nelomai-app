@@ -33,6 +33,7 @@ struct ProbeApi {
     measured_generations: Mutex<Vec<usize>>,
     probe_calls: AtomicUsize,
     all_probes_fail: AtomicBool,
+    forced_failure: Mutex<Option<nelomai_contracts::ProbeFailureCode>>,
     down_recovered: AtomicBool,
     down_listed: AtomicBool,
     start_request: Mutex<Option<ConnectionStartRequest>>,
@@ -232,6 +233,9 @@ impl ApplicationApi for ProbeApi {
         probe_url: &str,
     ) -> Result<(f64, Option<nelomai_client_api::ProbePath>), nelomai_contracts::ProbeFailureCode>
     {
+        if let Some(code) = self.forced_failure.lock().unwrap().clone() {
+            return Err(code);
+        }
         let ms = self.probe_candidate_latency_ms(probe_url).await?;
         let local = if self.altered_probe_source.swap(false, Ordering::SeqCst) {
             "127.0.0.2"
@@ -438,6 +442,16 @@ mod desktop_reserve_probes {
     struct PairTunnel(Mutex<Snapshot>);
     #[async_trait]
     impl TunnelController for PairTunnel {
+        async fn desktop_killswitch_supported(&self) -> Result<bool, TunnelError> {
+            Ok(true)
+        }
+        async fn desktop_killswitch(
+            &self,
+            action: nelomai_client_tunnel::KillSwitchAction,
+        ) -> Result<nelomai_client_tunnel::KillSwitchState, TunnelError> {
+            assert_eq!(action, nelomai_client_tunnel::KillSwitchAction::Status);
+            Ok(nelomai_client_tunnel::KillSwitchState::Enforced)
+        }
         async fn desktop_redundancy_supported(&self) -> Result<bool, TunnelError> {
             Ok(true)
         }
@@ -591,6 +605,43 @@ mod desktop_reserve_probes {
                 "{result:?}, candidate_http_failed={candidate_http_failed}"
             );
             assert_eq!(*api.start_request.lock().unwrap(), Some(first));
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_guard_recovers_a_pair_when_no_direct_probe_can_leave() {
+        use nelomai_contracts::ProbeFailureCode::*;
+        for (error, guarded, measured) in [
+            (Some(Timeout), true, false),
+            (Some(NetworkError), true, false),
+            (Some(Timeout), false, true),
+            (Some(HttpError), true, true),
+            (Some(InvalidUrl), true, true),
+            (None, true, true),
+        ] {
+            let (app, api, store, _) = pair_application();
+            store.state.lock().unwrap().desktop_redundancy = None;
+            let options = ConnectOptions::unix_desktop_default();
+            app.set_killswitch_preference(guarded);
+            *api.forced_failure.lock().unwrap() = error;
+            let attempt = |now| {
+                app.desktop_connection_intent_attempt_guarded(options.clone(), now, true, || true)
+            };
+            *api.next_start_error.lock().unwrap() = Some(CoreApiError::Retryable);
+            assert!(attempt(1_800_000_000).await.is_err());
+            let first = api.start_request.lock().unwrap().take().unwrap();
+            assert_eq!(first.require_measured_selection, measured);
+            assert_eq!(first.probes.is_empty(), !measured);
+            assert_eq!(first.recovery_contract_version, Some(2));
+            assert_eq!(first.reserve_enabled, Some(true));
+
+            // A lost response must replay exactly, even if conditions changed.
+            app.set_killswitch_preference(false);
+            *api.forced_failure.lock().unwrap() = None;
+            api.all_probes_fail.store(measured, Ordering::SeqCst);
+            *api.next_start_error.lock().unwrap() = Some(CoreApiError::Retryable);
+            assert!(attempt(1_800_000_600).await.is_err());
+            assert_eq!(api.start_request.lock().unwrap().take(), Some(first));
         }
     }
 
@@ -2274,6 +2325,66 @@ async fn desktop_rebind_keeps_the_new_scope_and_checks_its_network() {
 }
 
 #[tokio::test]
+async fn android_preflight_avoids_only_the_unchanged_preference_write() {
+    let (app, api) = application();
+    let now = 1_800_000_000;
+    let epoch = app.begin_start_attempt();
+    let fresh = app
+        .bootstrap_for_android_start(now, epoch)
+        .await
+        .unwrap()
+        .binding
+        .unwrap();
+    let request = BindPeerRequest {
+        peer_id: fresh.peer_id.clone(),
+        expected_binding_id: Some(fresh.id.clone()),
+        expected_preference_revision: None,
+        preferred_layer: fresh.preferred_layer,
+        tic_connection_mode: fresh.tic_connection_mode,
+        route_mode: fresh.route_mode,
+        egress_mode: fresh.egress_mode,
+    };
+    assert!(app
+        .start_binding_is_current(&request, Some(&fresh))
+        .unwrap());
+    assert!(!app.start_binding_is_current(&request, None).unwrap());
+    for change in 0..5 {
+        let mut other = request.clone();
+        match change {
+            0 => other.expected_binding_id = None,
+            1 => other.peer_id.push('2'),
+            2 => other.preferred_layer = Layer::Tic,
+            3 => other.egress_mode = EgressMode::PreferIpv6,
+            _ => other.expected_preference_revision = std::num::NonZeroU64::new(4),
+        }
+        assert!(
+            !app.start_binding_is_current(&other, Some(&fresh)).unwrap(),
+            "{change}"
+        );
+    }
+    api.binding_revision.store(2, Ordering::SeqCst);
+    let next = app
+        .bootstrap_for_android_start(now + 1, epoch)
+        .await
+        .unwrap();
+    assert!(!app
+        .start_binding_is_current(&request, Some(&fresh))
+        .unwrap());
+    assert!(app
+        .start_binding_is_current(&request, next.binding.as_ref())
+        .unwrap());
+    api.binding_revision.store(0, Ordering::SeqCst);
+    let legacy = app
+        .bootstrap_for_android_start(now + 2, epoch)
+        .await
+        .unwrap();
+    assert!(!app
+        .start_binding_is_current(&request, legacy.binding.as_ref())
+        .unwrap());
+    app.finish_start_attempt();
+}
+
+#[tokio::test]
 async fn desktop_preflight_skips_only_a_fresh_unchanged_binding_and_reuses_its_probes() {
     for case in [
         "network_changed",
@@ -2635,6 +2746,7 @@ fn application_with_preflight(
         measured_generations: Mutex::new(Vec::new()),
         probe_calls: AtomicUsize::new(0),
         all_probes_fail: AtomicBool::new(false),
+        forced_failure: Mutex::new(None),
         down_recovered: AtomicBool::new(false),
         down_listed: AtomicBool::new(true),
         start_request: Mutex::new(None),

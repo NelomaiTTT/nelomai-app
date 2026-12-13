@@ -576,6 +576,23 @@ impl AppDiagnostics {
         }
     }
 
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn record_android_probe_without_counters(
+        &self,
+        operation_id: &str,
+        result: &Result<u32, ProbeFailureCode>,
+    ) {
+        self.append_serialized(&serde_json::json!({
+            "timestamp_unix": now_unix(),
+            "kind": "tunnel.probe_without_counters",
+            "operation_id": operation_id,
+            "probe_path": "direct_node_https",
+            "probe_succeeded": result.is_ok(),
+            "latency_ms": result.as_ref().ok(),
+            "probe_failure_code": result.as_ref().err(),
+        }));
+    }
+
     pub fn record_tunnel_metrics(
         &self,
         operation_id: &str,
@@ -2435,6 +2452,42 @@ mod tests {
 
         assert!(combined.contains("lease-current"));
         assert!(!combined.contains("lease-old"));
+    }
+
+    #[test]
+    fn android_probe_report_does_not_invent_missing_counters() {
+        let directory = std::env::temp_dir().join(format!(
+            "nelomai-diagnostics-probe-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let diagnostics =
+            AppDiagnostics::new(directory.clone(), ResourceSnapshot::capture_for_test()).unwrap();
+        for result in [
+            Err(ProbeFailureCode::HttpError),
+            Err(ProbeFailureCode::Timeout),
+            Ok(42),
+        ] {
+            diagnostics.record_android_probe_without_counters("session", &result);
+        }
+        let report = diagnostics
+            .build_report(ResourceSnapshot::capture_for_test())
+            .unwrap();
+        let probes: Vec<_> = report
+            .application_log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|record| record["kind"] == "tunnel.probe_without_counters")
+            .collect();
+        assert_eq!(probes.len(), 3);
+        assert_eq!(probes[0]["probe_failure_code"], "http_error");
+        assert_eq!(probes[1]["probe_failure_code"], "timeout");
+        assert_eq!(probes[2]["latency_ms"], 42);
+        for probe in probes {
+            assert_eq!(probe["operation_id"], "session");
+            assert!(probe.get("received_bytes").is_none());
+            assert!(probe.get("sent_bytes").is_none());
+        }
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
