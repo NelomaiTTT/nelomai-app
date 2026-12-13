@@ -15,9 +15,14 @@ import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.time.Instant
-import java.util.concurrent.Callable
+import java.util.concurrent.CancellationException
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.FutureTask
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.Locale
 import java.util.UUID
 import javax.net.SocketFactory
@@ -135,90 +140,220 @@ internal fun requiresMeasuredCandidateSelection(
     allowAlternate: Boolean = true,
 ): Boolean = allowAlternate && (layer != "tic" || ticConnectionMode != "personal")
 
+internal data class BackgroundProbeRoute(val identity: String, val network: android.net.Network? = null) {
+    companion object {
+        val Unavailable = BackgroundProbeRoute("unavailable")
+    }
+}
+
 internal class BackgroundCandidateProbeCache(
     private val nowMillis: () -> Long = System::currentTimeMillis,
     private val deadlineMillis: Int = BACKGROUND_PROBE_TIMEOUT_MILLIS,
-    private val probe: (BackgroundServerCandidate, Int) -> BackgroundProbeResult =
-        ::probeBackgroundCandidate,
+    private val probe: ((BackgroundServerCandidate, Int, CompletableFuture<Unit>) -> BackgroundProbeResult)? = null,
 ) {
+    data class Scope(
+        val owner: NativeOwnerScope,
+        val account: String,
+        val panel: String,
+        val routeMode: String,
+    )
+
     private data class CacheEntry(
         val layer: String,
         val egressMode: String,
         val networkIdentity: String,
-        val candidateIds: List<String>,
+        val scope: Scope?,
+        val candidates: List<BackgroundServerCandidate>,
+        val measuredAtMillis: Long,
         val validUntilMillis: Long,
         val results: List<BackgroundProbeResult>,
-    )
+    ) {
+        fun forCandidates(fresh: List<BackgroundServerCandidate>, now: Long): List<BackgroundProbeResult?>? {
+            if (now !in measuredAtMillis until validUntilMillis || candidates.size != fresh.size) return null
+            if (candidates == fresh) return results.map { it.takeIf { it.latencyMillis != null && it.failureCode == null } }
+            // The panel issues new tokens on every GET. Reuse only successful
+            // measurements of the same endpoints, with their original timestamps.
+            if (scope == null) return null
+            val remaining = candidates.indices.associateBy { candidates[it].probeUrl to candidates[it].regionLabel }
+                .toMutableMap()
+            if (remaining.size != candidates.size) return null
+            return fresh.map { candidate ->
+                val index = remaining.remove(candidate.probeUrl to candidate.regionLabel) ?: return null
+                if (candidate.layer != layer || candidates[index].layer != layer ||
+                    candidate.expiresAtUnix <= now / 1_000) return null
+                results[index].takeIf { it.latencyMillis != null && it.failureCode == null }
+                    ?.copy(candidateId = candidate.candidateId)
+            }
+        }
+    }
 
     private val gate = Any()
     private var cached: CacheEntry? = null
+    private var generation = 0L
+    @Volatile var networkEpoch = 0L
+        private set
+
+    // Transfer only a completed, scoped batch within this VPN process.
+    // Late callbacks and writes by the retired service retain their own gate.
+    fun forNextService(): BackgroundCandidateProbeCache {
+        val next = BackgroundCandidateProbeCache(nowMillis, deadlineMillis, probe)
+        val entry = synchronized(gate) { cached } ?: return next
+        if (entry.scope != null && nowMillis() in entry.measuredAtMillis until entry.validUntilMillis) {
+            next.cached = entry.copy(
+                candidates = entry.candidates.map { it.copy(candidateId = "") },
+                results = entry.results.map { it.copy(candidateId = "") },
+            )
+        }
+        return next
+    }
 
     fun measure(
         layer: String,
         egressMode: String,
         networkIdentity: String,
         candidates: List<BackgroundServerCandidate>,
+        scope: Scope? = null,
+        network: android.net.Network? = null,
+        cancellation: CompletableFuture<Unit>? = null,
+        networkCurrent: () -> Boolean = { true },
     ): List<BackgroundProbeResult> {
+        cancellation.checkProbeCancellation()
         if (candidates.size > BACKGROUND_MAX_CANDIDATES) {
             throw BackgroundConnectionException("invalid_background_response")
         }
         val now = nowMillis()
-        val ids = candidates.map(BackgroundServerCandidate::candidateId)
-        synchronized(gate) {
-            cached?.takeIf {
-                it.layer == layer && it.egressMode == egressMode &&
-                    it.networkIdentity == networkIdentity && it.candidateIds == ids &&
-                    now < it.validUntilMillis
-            }?.let { return it.results }
+        var cacheable = networkIdentity.isNotBlank() && networkIdentity != "unavailable"
+        val previous = synchronized(gate) { cached }
+        var partial: List<BackgroundProbeResult?>? = null
+        if (cacheable && previous != null && previous.scope == scope &&
+            previous.layer == layer && previous.egressMode == egressMode &&
+            previous.networkIdentity == networkIdentity
+        ) {
+            previous.forCandidates(candidates, now)?.let { hit ->
+                // Android's live network read can race a callback. Keep it outside the lock.
+                if (networkCurrent() && synchronized(gate) { cached === previous }) {
+                    if (hit.all { it != null }) return hit.filterNotNull()
+                    // Retry failed endpoints so a recovered reserve can participate.
+                    if (previous.validUntilMillis - now > deadlineMillis + 1_000L) partial = hit
+                } else {
+                    cacheable = false
+                }
+            }
+        }
+        val batch = synchronized(gate) {
+            if (cached !== previous) partial = null
+            cached = null
+            ++generation
         }
         if (candidates.isEmpty()) return emptyList()
-        val executor = Executors.newFixedThreadPool(minOf(4, candidates.size)) { task ->
+        // The wire limit bounds the pool. A slow endpoint must never occupy
+        // the slot needed to try another candidate.
+        val executor = Executors.newFixedThreadPool(candidates.size) { task ->
             Thread(task, "nelomai-background-probe").apply { isDaemon = true }
         }
+        val deadlines = ScheduledThreadPoolExecutor(1) { task ->
+            Thread(task, "nelomai-probe-deadlines").apply { isDaemon = true }
+        }.apply {
+            // Drop pending timers on interruption without interrupting an active disconnect.
+            setExecuteExistingDelayedTasksAfterShutdownPolicy(false)
+        }
         val measuredAt = Instant.ofEpochMilli(nowMillis()).toString()
+        val requests = ArrayList<Future<BackgroundProbeResult>>(candidates.size)
+        var onStop: CompletableFuture<*>? = null
         val results = try {
-            executor.invokeAll(
-                candidates.map { candidate ->
-                    Callable { probe(candidate, deadlineMillis) }
-                },
-                deadlineMillis.toLong(),
-                TimeUnit.MILLISECONDS,
-            ).mapIndexed { index, future ->
-                if (future.isCancelled) {
-                    BackgroundProbeResult(candidates[index].candidateId, null, "timeout", measuredAt)
-                } else {
-                    runCatching { future.get() }.getOrElse {
-                        BackgroundProbeResult(
-                            candidates[index].candidateId,
-                            null,
-                            "network_error",
-                            measuredAt,
-                        )
+            candidates.forEachIndexed { index, candidate ->
+                cancellation.checkProbeCancellation()
+                partial?.get(index)?.let {
+                    requests.add(CompletableFuture.completedFuture(it))
+                    return@forEachIndexed
+                }
+                val closeRequest = CompletableFuture<Unit>()
+                val request = object : FutureTask<BackgroundProbeResult>({
+                    probe?.invoke(candidate, deadlineMillis, closeRequest)
+                        ?: probeBackgroundCandidate(candidate, deadlineMillis, closeRequest, network)
+                }) {
+                    override fun done() {
+                        // A blocking disconnect must not hold up the next timeout or the caller.
+                        if (isCancelled) CompletableFuture.runAsync { closeRequest.complete(Unit) }
                     }
+
+                    override fun run() {
+                        if (isCancelled) return
+                        // Bound the entire request, including DNS, connect and read,
+                        // from the moment this worker runs, independent of its peers.
+                        val alarm = try {
+                            deadlines.schedule({ cancel(true) }, deadlineMillis.toLong(), TimeUnit.MILLISECONDS)
+                        } catch (error: RuntimeException) {
+                            // The caller can be interrupted while this worker is starting.
+                            setException(error)
+                            return
+                        }
+                        try {
+                            super.run()
+                        } finally {
+                            alarm.cancel(false)
+                        }
+                    }
+                }
+                requests.add(request)
+                executor.execute(request)
+            }
+            // Register only once the list is stable. A Stop during dispatch
+            // is observed immediately even if the future is already completed.
+            onStop = cancellation?.whenComplete { _, _ -> requests.forEach { it.cancel(true) } }
+            // A stalled timer must not turn a single batch into N sequential waits.
+            val guard = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(deadlineMillis + 1_000L)
+            requests.mapIndexed { index, future ->
+                try {
+                    future.get(guard - System.nanoTime(), TimeUnit.NANOSECONDS)
+                } catch (_: TimeoutException) {
+                    future.cancel(true)
+                    BackgroundProbeResult(candidates[index].candidateId, null, "timeout", measuredAt)
+                } catch (_: CancellationException) {
+                    BackgroundProbeResult(candidates[index].candidateId, null, "timeout", measuredAt)
+                } catch (_: ExecutionException) {
+                    BackgroundProbeResult(candidates[index].candidateId, null, "network_error", measuredAt)
                 }
             }
         } finally {
+            onStop?.cancel(false)
+            requests.forEach { it.cancel(true) }
             executor.shutdownNow()
+            deadlines.shutdown()
         }
+        cancellation.checkProbeCancellation()
         val earliestCandidateExpiry = candidates.minOf { it.expiresAtUnix }
             .coerceAtMost(Long.MAX_VALUE / 1_000)
             .times(1_000)
+        val reused = previous?.takeIf { partial != null }
         val validUntil = minOf(
-            now.saturatingAdd(BACKGROUND_PROBE_CACHE_MILLIS),
+            reused?.validUntilMillis ?: now.saturatingAdd(BACKGROUND_PROBE_CACHE_MILLIS),
             earliestCandidateExpiry,
         )
-        synchronized(gate) {
-            // A temporary outage must not poison the next retry on the same network.
-            cached = if (results.any { it.latencyMillis != null && it.failureCode == null }) {
-                CacheEntry(layer, egressMode, networkIdentity, ids, validUntil, results)
-            } else null
+        // A temporary outage must not poison the next retry on the same network.
+        if (cacheable && results.any { it.latencyMillis != null && it.failureCode == null } && networkCurrent()) {
+            synchronized(gate) {
+                cancellation.checkProbeCancellation()
+                if (generation != batch) return results
+                cached = CacheEntry(layer, egressMode, networkIdentity, scope, candidates.toList(),
+                    reused?.measuredAtMillis ?: now, validUntil, results)
+            }
         }
         return results
     }
 
-    fun invalidateNetwork() = synchronized(gate) {
+    // TunnelRuntime announces the same initial physical links both before and
+    // after bringing the backend up. Live changes never carry this exemption.
+    fun invalidateNetwork(initialIdentity: String? = null) = synchronized(gate) {
+        if (initialIdentity != null && cached?.networkIdentity == initialIdentity) return@synchronized
+        generation++
+        networkEpoch++
         cached = null
     }
+}
+
+private fun CompletableFuture<Unit>?.checkProbeCancellation() {
+    if (this?.isDone == true) throw BackgroundConnectionException("tunnel_start_cancelled")
 }
 
 private const val BACKGROUND_PROBE_TIMEOUT_MILLIS = 3_000
@@ -230,13 +365,21 @@ private fun Long.saturatingAdd(other: Long): Long =
 private fun probeBackgroundCandidate(
     candidate: BackgroundServerCandidate,
     timeoutMillis: Int,
+    closeRequest: CompletableFuture<Unit>,
+    network: android.net.Network?,
 ): BackgroundProbeResult {
     val measuredAtMillis = System.currentTimeMillis()
     val startedAt = System.nanoTime()
     val connection = try {
         val url = URI(candidate.probeUrl)
         require(url.scheme.equals("https", ignoreCase = true))
-        url.toURL().openConnection() as HttpsURLConnection
+        // Pin DNS and sockets to the observed default for this batch. The
+        // default can move A -> B -> A while both networks remain available.
+        val target = url.toURL()
+        (if (network != null) network.openConnection(target) else target.openConnection()) as HttpsURLConnection
+    } catch (_: IOException) {
+        return BackgroundProbeResult(candidate.candidateId, null, "network_error",
+            Instant.ofEpochMilli(measuredAtMillis).toString())
     } catch (_: Throwable) {
         return BackgroundProbeResult(
             candidate.candidateId,
@@ -245,12 +388,15 @@ private fun probeBackgroundCandidate(
             Instant.ofEpochMilli(measuredAtMillis).toString(),
         )
     }
+    // Interrupting a worker alone does not wake Android's blocking TLS reads.
+    val interruptRead = closeRequest.thenRun { connection.disconnect() }
     return try {
         connection.requestMethod = "GET"
         connection.instanceFollowRedirects = false
         connection.connectTimeout = timeoutMillis
         connection.readTimeout = timeoutMillis
         connection.setRequestProperty("Accept", "application/json")
+        if (Thread.currentThread().isInterrupted || closeRequest.isDone) throw SocketTimeoutException()
         val status = connection.responseCode
         if (status in 200..299) {
             BackgroundProbeResult(
@@ -282,6 +428,8 @@ private fun probeBackgroundCandidate(
             Instant.ofEpochMilli(measuredAtMillis).toString(),
         )
     } finally {
+        // Cancellation can race with opening the socket, so always close it here as well.
+        interruptRead.cancel(false)
         connection.disconnect()
     }
 }
@@ -734,24 +882,46 @@ internal class BackgroundOperationClient(
         transaction: AndroidLeaseTransaction,
         alreadyIssued: Boolean,
         probeCache: BackgroundCandidateProbeCache,
-        networkIdentity: () -> String,
+        probeOwner: NativeOwnerScope? = null,
+        cancellation: CompletableFuture<Unit>? = null,
+        probeRoute: () -> BackgroundProbeRoute,
     ): BackgroundStartResult {
+        cancellation.checkProbeCancellation()
         val measured = requiresMeasuredCandidateSelection(
             template.layer,
             template.ticConnectionMode,
             template.allowAlternate,
         )
-        val probes = if (measured && !alreadyIssued) {
-            probeCache.measure(
-                template.layer,
-                template.egressMode,
-                networkIdentity(),
-                serverCandidates(credential, template.layer, template.egressMode),
-            )
+        val request = if (measured && !alreadyIssued) {
+            val candidates = serverCandidates(credential, template.layer, template.egressMode)
+            val scope = probeOwner?.takeIf { it.deviceId == credential.deviceId && it.deviceId == template.deviceId }
+                ?.let { BackgroundCandidateProbeCache.Scope(it, template.accountScope, credential.panelBase, template.routeMode) }
+            fun measuredRequest(): JSONObject? {
+                val epoch = probeCache.networkEpoch
+                val route = probeRoute()
+                fun current() = probeRoute().identity == route.identity && epoch == probeCache.networkEpoch
+                val probes = probeCache.measure(
+                    template.layer,
+                    template.egressMode,
+                    route.identity,
+                    candidates,
+                    scope,
+                    network = route.network,
+                    cancellation = cancellation,
+                    networkCurrent = ::current,
+                )
+                cancellation.checkProbeCancellation()
+                if (!current()) return null
+                return backgroundExactStartPayload(template, transaction, probes)
+                    .takeIf { epoch == probeCache.networkEpoch }
+            }
+            // Only repeat read-only measurements before the first POST.
+            // A callback can observe A -> B -> A between identical snapshots.
+            measuredRequest() ?: measuredRequest() ?: throw BackgroundConnectionException("server_probes_unavailable")
         } else {
-            emptyList()
+            backgroundExactStartPayload(template, transaction, emptyList())
         }
-        val request = backgroundExactStartPayload(template, transaction, probes)
+        cancellation.checkProbeCancellation()
         val payload = transport.execute(credential, "POST", "background/connections/start", request)
         return backgroundExactStartResult(payload, template, transaction)
     }

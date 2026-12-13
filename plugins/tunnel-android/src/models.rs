@@ -520,6 +520,8 @@ pub struct ConnectionIntentStatusResponse {
     pub redundant_session_owned: bool,
     #[serde(default)]
     pub local_stop_pending_cleanup: bool,
+    #[serde(default, skip_serializing)]
+    pub probe_lease_sha256: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]

@@ -2726,6 +2726,20 @@ class NelomaiVpnServiceTest {
     }
 
     @Test
+    fun probeIdentityFollowsTheLocalLeaseAndDisappearsOnStop() {
+        val initial = serviceV2Envelope()
+        val envelope = initial.copy(intent = initial.intent.copy(desiredActive = true))
+        val first = connectionIntentServiceStatus(envelope).probeLeaseSha256
+        assertEquals("cfdd1a8f80ac95cc58a31db8e57a69c78884706daeb1cefeb5b69c304f022486", first)
+        val localSwitch = envelope.copy(redundantTransaction =
+            requireNotNull(envelope.redundantTransaction).copy(localActiveLeaseId = "lease-b"))
+        val next = connectionIntentServiceStatus(localSwitch).probeLeaseSha256
+        assertTrue(next != null && next != first)
+        assertNull(connectionIntentServiceStatus(initial).probeLeaseSha256)
+        assertNull(connectionIntentServiceStatus(serviceV1Envelope()).probeLeaseSha256)
+    }
+
+    @Test
     fun cancelledRedundantSessionStillProjectsServiceOwnedCleanup() {
         val recovery = recoveryStore(ServiceRecoveryBackend())
         recovery.beginRedundant(requireNotNull(serviceV2Envelope().redundantTransaction))

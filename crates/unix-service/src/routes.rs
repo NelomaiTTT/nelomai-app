@@ -131,14 +131,30 @@ impl<B: RouteBackend> RouteManager<B> {
     }
 
     pub(crate) fn physical_network_fingerprint(&self) -> Result<String, ServiceError> {
-        let egress = self.backend.discover_egress()?;
-        let mut local_networks = self.backend.local_networks(&egress)?;
-        local_networks.sort_unstable();
-        local_networks.dedup();
-        let material = self.backend.fingerprint_material(&egress, &local_networks);
-        let digest = Sha256::digest(material.as_bytes());
-        Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+        network_fingerprint(&self.backend)
     }
+}
+
+fn network_fingerprint(backend: &impl RouteBackend) -> Result<String, ServiceError> {
+    let egress = backend.discover_egress()?;
+    let mut local_networks = backend.local_networks(&egress)?;
+    local_networks.sort_unstable();
+    local_networks.dedup();
+    let material = backend.fingerprint_material(&egress, &local_networks);
+    let digest = Sha256::digest(material.as_bytes());
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+pub(crate) fn local_probe_network() -> Option<String> {
+    // The local tools have their own timeouts. Never queue another read if
+    // a previous one outlived the optional cache budget.
+    static BUSY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = BUSY.try_lock().ok()?;
+    #[cfg(target_os = "linux")]
+    let backend = SystemRouteBackend::new().ok()?;
+    #[cfg(target_os = "macos")]
+    let backend = SystemRouteBackend;
+    network_fingerprint(&backend).ok()
 }
 
 fn load_state(path: &Path) -> Result<OwnedRouteState, ServiceError> {

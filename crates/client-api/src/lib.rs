@@ -1039,6 +1039,13 @@ impl ClientApiError {
     }
 }
 
+/// Endpoint metadata kept in memory only, never included in the panel payload.
+#[derive(Clone, Copy)]
+pub struct ProbePath {
+    pub local: IpAddr,
+    pub remote: SocketAddr,
+}
+
 #[derive(Clone)]
 pub struct ClientApi {
     http: ResettableHttpClient,
@@ -1988,6 +1995,15 @@ impl ClientApi {
         &self,
         probe_url: &str,
     ) -> Result<f64, ProbeFailureCode> {
+        self.probe_candidate_sample(probe_url)
+            .await
+            .map(|(ms, _)| ms)
+    }
+
+    pub async fn probe_candidate_sample(
+        &self,
+        probe_url: &str,
+    ) -> Result<(f64, Option<ProbePath>), ProbeFailureCode> {
         let endpoint = Url::parse(probe_url).map_err(|_| ProbeFailureCode::InvalidUrl)?;
         let scheme_allowed =
             endpoint.scheme() == "https" || (cfg!(debug_assertions) && endpoint.scheme() == "http");
@@ -2013,7 +2029,18 @@ impl ClientApi {
         if !response.status().is_success() {
             return Err(ProbeFailureCode::HttpError);
         }
-        Ok(started.elapsed().as_secs_f64() * 1_000.0)
+        let latency = started.elapsed().as_secs_f64() * 1_000.0;
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        let path = response
+            .extensions()
+            .get::<hyper_util::client::legacy::connect::HttpInfo>()
+            .map(|info| ProbePath {
+                local: info.local_addr().ip(),
+                remote: info.remote_addr(),
+            });
+        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+        let path = None;
+        Ok((latency, path))
     }
 
     fn fresh_probe_request(
@@ -2614,6 +2641,33 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("close"),
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[tokio::test]
+    async fn candidate_sample_observes_the_actual_source_and_destination() {
+        for host in ["127.0.0.1", "::1"] {
+            let listener = TcpListener::bind((host, 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut stream, source) = listener.accept().unwrap();
+                let mut request = [0; 1024];
+                assert!(stream.read(&mut request).unwrap() > 0);
+                stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                source.ip()
+            });
+            let client = ClientApi::new("https://nelomai.ru").unwrap();
+            let (_, path) = client
+                .probe_candidate_sample(&format!("http://{address}/probe"))
+                .await
+                .unwrap();
+            let source = server.join().unwrap();
+            let path = path.expect("successful HTTP probe must expose local routing context");
+            assert_eq!(path.remote, address);
+            assert_eq!(path.local, source);
+        }
     }
 
     #[tokio::test]

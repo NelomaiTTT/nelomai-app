@@ -42,6 +42,7 @@ impl ProbeDiagnostics {
 #[derive(Default)]
 struct SessionMetrics {
     lease_id: String,
+    probe_target: Option<String>,
     received_offset: u64,
     sent_offset: u64,
     previous_received: u64,
@@ -55,6 +56,8 @@ struct SessionMetrics {
 pub struct ConnectionMetricsTracker {
     session: Mutex<Option<SessionMetrics>>,
     last_observed_at: Mutex<Option<Instant>>,
+    #[cfg(any(target_os = "android", test))]
+    confirmed_probe_lease: Mutex<Option<String>>,
 }
 
 #[cfg(any(target_os = "macos", windows, test))]
@@ -110,10 +113,47 @@ impl StallRecoveryLimiter {
 }
 
 impl ConnectionMetricsTracker {
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) async fn confirm_probe_lease(
+        &self,
+        lease_hash: Option<&str>,
+        is_current: impl FnOnce() -> bool,
+    ) {
+        let mut confirmed = self.confirmed_probe_lease.lock().await;
+        if confirmed.as_deref() != lease_hash {
+            let mut session = self.session.lock().await;
+            // A newer foreground observation can finish during either lock wait.
+            if !is_current() {
+                return;
+            }
+            if let Some(session) = session.as_mut() {
+                session.probe_target = None;
+                session.probes.clear();
+                session.last_probe_at = None;
+            }
+            *confirmed = lease_hash.map(str::to_owned);
+        }
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) async fn android_target(
+        &self,
+        context: &nelomai_client_core::ConnectionMetricsContext,
+    ) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let expected = format!("{:x}", Sha256::digest(context.session_id.as_bytes()));
+        if self.confirmed_probe_lease.lock().await.as_deref() != Some(expected.as_str()) {
+            return None;
+        }
+        crate::metrics_probe_url(true, context.probe_url.as_deref(), None)
+    }
+
     pub fn new() -> Self {
         Self {
             session: Mutex::new(None),
             last_observed_at: Mutex::new(None),
+            #[cfg(any(target_os = "android", test))]
+            confirmed_probe_lease: Mutex::new(None),
         }
     }
 
@@ -128,7 +168,7 @@ impl ConnectionMetricsTracker {
             .is_some_and(|observed| observed.elapsed() <= OBSERVATION_TTL)
     }
 
-    pub async fn should_probe(&self, lease_id: &str) -> bool {
+    pub async fn should_probe(&self, lease_id: &str, target: Option<&str>) -> bool {
         let mut session = self.session.lock().await;
         let current = session.get_or_insert_with(|| SessionMetrics {
             lease_id: lease_id.to_string(),
@@ -139,6 +179,11 @@ impl ConnectionMetricsTracker {
                 lease_id: lease_id.to_string(),
                 ..SessionMetrics::default()
             };
+        }
+        if current.probe_target.as_deref() != target {
+            current.probe_target = target.map(str::to_owned);
+            current.probes.clear();
+            current.last_probe_at = None;
         }
         let now = Instant::now();
         let interval = if current.probes.len() < INITIAL_PROBE_SAMPLES {
@@ -196,13 +241,25 @@ impl ConnectionMetricsTracker {
         }
     }
 
+    #[cfg(any(not(target_os = "android"), test))]
     pub async fn snapshot(&self, lease_id: &str) -> Option<ConnectionMetricsResponse> {
+        self.snapshot_for_probe(lease_id, cfg!(target_os = "android"), None)
+            .await
+    }
+
+    pub(crate) async fn snapshot_for_probe(
+        &self,
+        lease_id: &str,
+        direct_https: bool,
+        target: Option<&str>,
+    ) -> Option<ConnectionMetricsResponse> {
         let session = self.session.lock().await;
         let current = session
             .as_ref()
             .filter(|session| session.lease_id == lease_id)?;
         let mut successful = current.probes.iter().flatten().copied().collect::<Vec<_>>();
-        let initial_sample_ready = current.probes.len() >= INITIAL_PROBE_SAMPLES;
+        let initial_sample_ready = current.probes.len() >= INITIAL_PROBE_SAMPLES
+            && (!direct_https || (target.is_some() && current.probe_target.as_deref() == target));
         let latency_ms = (initial_sample_ready && !successful.is_empty()).then(|| {
             successful.sort_unstable();
             let middle = successful.len() / 2;
@@ -214,14 +271,15 @@ impl ConnectionMetricsTracker {
                 successful[middle]
             }
         });
-        let packet_loss_percent = (initial_sample_ready && !successful.is_empty()).then(|| {
-            let lost = current
-                .probes
-                .iter()
-                .filter(|probe| probe.is_none())
-                .count();
-            ((lost * 100 + current.probes.len() / 2) / current.probes.len()).min(100) as u8
-        });
+        let packet_loss_percent =
+            (initial_sample_ready && (direct_https || !successful.is_empty())).then(|| {
+                let lost = current
+                    .probes
+                    .iter()
+                    .filter(|probe| probe.is_none())
+                    .count();
+                ((lost * 100 + current.probes.len() / 2) / current.probes.len()).min(100) as u8
+            });
         Some(ConnectionMetricsResponse {
             received_bytes: current.received_bytes,
             sent_bytes: current.sent_bytes,
@@ -334,8 +392,120 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reports_unavailable_loss_until_a_probe_succeeds() {
+    async fn kotlin_owner_must_confirm_the_context_before_exposing_a_target() {
         let tracker = ConnectionMetricsTracker::new();
+        let mut context = nelomai_client_core::ConnectionMetricsContext {
+            session_id: "lease-a".into(),
+            layer: nelomai_contracts::Layer::Stray,
+            probe_url: Some("https://node.example/health".into()),
+        };
+        assert_eq!(tracker.android_target(&context).await, None);
+        tracker
+            .confirm_probe_lease(
+                Some("cfdd1a8f80ac95cc58a31db8e57a69c78884706daeb1cefeb5b69c304f022486"),
+                || true,
+            )
+            .await;
+        assert_eq!(tracker.android_target(&context).await, context.probe_url);
+        assert!(
+            tracker
+                .should_probe("lease-a", context.probe_url.as_deref())
+                .await
+        );
+        for _ in 0..INITIAL_PROBE_SAMPLES {
+            tracker
+                .record(
+                    "lease-a",
+                    TunnelMetrics {
+                        received_bytes: 555,
+                        ..Default::default()
+                    },
+                    Some(Some(25)),
+                )
+                .await;
+        }
+        tracker.confirm_probe_lease(None, || false).await;
+        assert_eq!(tracker.android_target(&context).await, context.probe_url);
+        assert_eq!(
+            tracker
+                .snapshot_for_probe("lease-a", true, context.probe_url.as_deref())
+                .await
+                .unwrap()
+                .latency_ms,
+            Some(25)
+        );
+        context.session_id = "lease-b".into();
+        assert_eq!(tracker.android_target(&context).await, None);
+        tracker.confirm_probe_lease(None, || true).await;
+        context.session_id = "lease-a".into();
+        assert_eq!(tracker.android_target(&context).await, None);
+        tracker
+            .record(
+                "lease-a",
+                TunnelMetrics {
+                    received_bytes: 50,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        let snapshot = tracker
+            .snapshot_for_probe("lease-a", true, context.probe_url.as_deref())
+            .await
+            .unwrap();
+        assert_eq!(snapshot.received_bytes, 605);
+        assert_eq!(snapshot.latency_ms, None);
+    }
+
+    #[tokio::test]
+    async fn changing_the_direct_probe_target_hides_old_samples_and_keeps_counters() {
+        let tracker = ConnectionMetricsTracker::new();
+        let a = Some("https://a.example/health");
+        let b = Some("https://b.example/health");
+        assert!(tracker.should_probe("lease", a).await);
+        for _ in 0..3 {
+            tracker
+                .record(
+                    "lease",
+                    TunnelMetrics {
+                        received_bytes: 555,
+                        ..Default::default()
+                    },
+                    Some(Some(25)),
+                )
+                .await;
+        }
+        assert_eq!(
+            tracker
+                .snapshot_for_probe("lease", true, a)
+                .await
+                .unwrap()
+                .latency_ms,
+            Some(25)
+        );
+        for target in [None, b] {
+            let snapshot = tracker
+                .snapshot_for_probe("lease", true, target)
+                .await
+                .unwrap();
+            assert_eq!(snapshot.received_bytes, 555);
+            assert_eq!(snapshot.latency_ms, None);
+            assert_eq!(snapshot.packet_loss_percent, None);
+        }
+        assert!(tracker.should_probe("lease", b).await);
+        tracker
+            .record("lease", TunnelMetrics::default(), Some(Some(5)))
+            .await;
+        let snapshot = tracker.snapshot_for_probe("lease", true, b).await.unwrap();
+        assert_eq!(snapshot.latency_ms, None);
+        assert_eq!(snapshot.received_bytes, 555);
+    }
+
+    #[tokio::test]
+    async fn missing_samples_and_failed_http_attempts_are_distinct() {
+        let tracker = ConnectionMetricsTracker::new();
+        let target = Some("https://a.example/health");
+        assert!(tracker.should_probe("lease", target).await);
         tracker
             .record(
                 "lease",
@@ -349,6 +519,34 @@ mod tests {
         let metrics = tracker.snapshot("lease").await.unwrap();
         assert_eq!(metrics.latency_ms, None);
         assert_eq!(metrics.packet_loss_percent, None);
+        for _ in 0..3 {
+            tracker
+                .record("lease", TunnelMetrics::default(), None)
+                .await;
+        }
+        assert_eq!(
+            tracker.snapshot("lease").await.unwrap().packet_loss_percent,
+            None
+        );
+        for _ in 0..2 {
+            tracker
+                .record("lease", TunnelMetrics::default(), Some(None))
+                .await;
+        }
+        let failed = tracker
+            .snapshot_for_probe("lease", true, target)
+            .await
+            .unwrap();
+        assert_eq!(failed.latency_ms, None);
+        assert_eq!(failed.packet_loss_percent, Some(100));
+        assert_eq!(
+            tracker
+                .snapshot_for_probe("lease", false, None)
+                .await
+                .unwrap()
+                .packet_loss_percent,
+            None
+        );
     }
 
     #[tokio::test]

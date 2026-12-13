@@ -398,6 +398,7 @@ struct HeldStallStart {
 
 #[derive(Default)]
 struct MemoryTunnel {
+    link_pending: AtomicBool,
     rejected_start_operations: Mutex<Vec<String>>,
     start_operations: Mutex<Vec<String>>,
     starts: AtomicUsize,
@@ -757,6 +758,14 @@ impl TunnelController for MemoryTunnel {
         }
         *self.status.lock().unwrap() = TunnelStatus::Stopped;
         Ok(())
+    }
+
+    async fn status_with_readiness(&self) -> Result<(TunnelStatus, bool), TunnelError> {
+        let status = self.status().await?;
+        Ok((
+            status,
+            status == TunnelStatus::Running && !self.link_pending.load(Ordering::SeqCst),
+        ))
     }
 
     async fn status(&self) -> Result<TunnelStatus, TunnelError> {
@@ -14940,6 +14949,16 @@ async fn nlm071_failed_compensation(redundant: bool, logout: bool) {
         }
     );
     assert!(state.connection.is_none());
+    if logout {
+        let resets = api.transport_resets.load(Ordering::SeqCst);
+        let journal = store.load().unwrap();
+        for _ in 0..2 {
+            assert_eq!(core.retry_pending_stop_cleanup().await.unwrap(), None);
+            assert_eq!(core.state().await.phase, Phase::SignedOut);
+            assert_eq!(api.transport_resets.load(Ordering::SeqCst), resets);
+            assert_eq!(store.load().unwrap(), journal);
+        }
+    }
 }
 
 #[tokio::test]
@@ -15621,6 +15640,59 @@ async fn foreground_cancel_epoch_rejects_a_late_native_stop() {
     tunnel.status_release.notify_one();
     assert_eq!(poll.await.unwrap().phase, Phase::Connected);
     assert_eq!(core.split_tunnel_warning().await, warning);
+}
+
+#[tokio::test]
+async fn logout_clears_runtimestop_warning_before_the_next_sign_in() {
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let core = support::core(
+        Arc::new(MockApi::new(0)),
+        Arc::new(MemoryStore::new(auth())),
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    );
+    core.start(options(), 1_700_000_000).await.unwrap();
+    *tunnel.status.lock().unwrap() = TunnelStatus::Stopped;
+    assert_eq!(core.state().await.phase, Phase::Stopping);
+    assert_eq!(
+        core.split_tunnel_warning().await.as_deref(),
+        Some("tunnel_runtime_stopped")
+    );
+    core.sign_out().await.unwrap();
+    assert_eq!(core.split_tunnel_warning().await, None);
+}
+
+#[tokio::test]
+async fn running_service_needs_a_ready_link_without_losing_stop_or_ownership() {
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let core = support::core(
+        Arc::new(MockApi::new(0)),
+        Arc::new(MemoryStore::new(auth())),
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    );
+    core.start(options(), 1_700_000_000).await.unwrap();
+    let running = core.state().await;
+    assert_eq!(running.phase, Phase::Connected);
+    for pending in [true, false, true, false, true] {
+        tunnel.link_pending.store(pending, Ordering::SeqCst);
+        assert_eq!(
+            core.state_with_confirmation().await,
+            (running.clone(), !pending)
+        );
+        let observation = core.begin_foreground_observation().await;
+        assert_eq!(
+            core.foreground_state_with_confirmation(observation, None, || true)
+                .await,
+            (running.clone(), !pending)
+        );
+        if pending {
+            assert_ne!(core.killswitch_path_health().await.unwrap(), Some(true));
+        }
+    }
+    assert_eq!(tunnel.starts.load(Ordering::SeqCst), 1);
+    core.stop().await.unwrap();
+    assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
 }
 
 #[tokio::test]

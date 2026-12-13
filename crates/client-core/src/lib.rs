@@ -560,6 +560,11 @@ fn inferred_pair_stop_matches(
 pub trait StartAdmission: Sync {
     fn allows_start(&self) -> bool;
 
+    #[cfg(not(target_os = "android"))]
+    fn desktop_probe_check(&self) -> Option<StartProbeRefresh<'_>> {
+        None
+    }
+
     #[cfg(target_os = "macos")]
     fn macos_wake(&self) -> Option<&MacosStartWake> {
         None
@@ -633,6 +638,9 @@ pub struct MeasuredRoute {
     // An unvalidated physical network still has a handoff cursor. It cannot
     // authorize cache reuse, even if it stays unknown throughout measurement.
     id: Option<NonZeroU64>,
+    // Only completed latency samples can survive a round trip through our VPN.
+    // Sockets and in-flight requests always use the stricter transport id.
+    probe_id: Option<NonZeroU64>,
     changes: watch::Receiver<()>,
     pub started: Instant,
 }
@@ -1987,6 +1995,7 @@ pub struct ClientCore<A, S, T, L> {
     start_retry_wake: Arc<Notify>,
     start_network_changes: Option<std::sync::Mutex<StartNetworkTransport>>,
     android_start_route: Option<Box<dyn Fn() -> Option<NonZeroU64> + Send + Sync>>,
+    android_probe_route: Option<Box<dyn Fn() -> Option<NonZeroU64> + Send + Sync>>,
     // The first validated route and recovery of the same handle can wake a
     // safe GET. Only the separate handoff observer can replay a mutation.
     android_start_network_available: Option<watch::Receiver<()>>,
@@ -2074,6 +2083,7 @@ where
             start_retry_wake: local.wake.clone(),
             start_network_changes: None,
             android_start_route: None,
+            android_probe_route: None,
             android_start_network_available: None,
             local_user_stop_pending: local.user_stop_pending.clone(),
             active_recovery_episode: Mutex::new(None),
@@ -2125,6 +2135,14 @@ where
         self
     }
 
+    pub fn with_android_probe_route(
+        mut self,
+        route: impl Fn() -> Option<NonZeroU64> + Send + Sync + 'static,
+    ) -> Self {
+        self.android_probe_route = Some(Box::new(route));
+        self
+    }
+
     pub fn runtime_writer_gates(&self) -> Arc<RuntimeWriterGates> {
         self.runtime_writers.clone()
     }
@@ -2155,8 +2173,10 @@ where
     }
 
     async fn killswitch_path_health_locked(&self) -> Result<Option<bool>, CoreError> {
-        match self.tunnel.status().await? {
+        let (status, ready) = self.tunnel.status_with_readiness().await?;
+        match status {
             TunnelStatus::Stopped | TunnelStatus::Failed => return Ok(Some(false)),
+            TunnelStatus::Running if !ready => return Ok(Some(false)),
             TunnelStatus::Running => (),
             _ => return Ok(None),
         }
@@ -2544,7 +2564,7 @@ where
         // The passive worker can hold lifecycle while observing Connected.
         // Retiring the service must not leave Logout waiting on its callback.
         let Ok(status) = self
-            .await_with_start_cancellation(pending_stop, self.tunnel.status())
+            .await_with_start_cancellation(pending_stop, self.tunnel.status_with_readiness())
             .await
         else {
             return (self.state.lock().await.clone(), false);
@@ -2565,7 +2585,7 @@ where
             return (state.clone(), false);
         }
         match status {
-            Ok(TunnelStatus::Stopped | TunnelStatus::Failed) => {
+            Ok((TunnelStatus::Stopped | TunnelStatus::Failed, _)) => {
                 state.phase = Phase::Stopping;
                 warnings.set(
                     SplitTunnelWarningKind::Runtime,
@@ -2573,7 +2593,7 @@ where
                 );
                 (state.clone(), false)
             }
-            Ok(status @ (TunnelStatus::Starting | TunnelStatus::Stopping)) => {
+            Ok((status @ (TunnelStatus::Starting | TunnelStatus::Stopping), _)) => {
                 // Project the native transition without starting another lifecycle
                 // operation or making this read overwrite a concurrent user Stop.
                 (
@@ -2588,9 +2608,9 @@ where
                     false,
                 )
             }
-            Ok(TunnelStatus::Running) => {
+            Ok((TunnelStatus::Running, ready)) => {
                 warnings.clear(SplitTunnelWarningKind::Runtime);
-                (current, true)
+                (current, ready)
             }
             Err(error) => {
                 self.record_status_unavailable(&mut warnings, &error);
@@ -2731,7 +2751,7 @@ where
         if self.runtime_channel_closed() {
             return (self.disconnected_presentation().await, false);
         }
-        let status = self.tunnel.status().await;
+        let status = self.tunnel.status_with_readiness().await;
         if self.runtime_channel_closed() {
             return (self.disconnected_presentation().await, false);
         }
@@ -2773,8 +2793,8 @@ where
             *previous_intent = Some((observation.epoch, intent));
         }
         let expected_stop = intent.is_some_and(|intent| !intent.desired_active);
-        let confirmed = !expected_stop && matches!(status, Ok(TunnelStatus::Running));
-        match status {
+        let confirmed = !expected_stop && matches!(status, Ok((TunnelStatus::Running, true)));
+        match status.map(|(status, _)| status) {
             Ok(TunnelStatus::Running) => {
                 state.phase = if expected_stop {
                     Phase::Stopping
@@ -2926,7 +2946,12 @@ where
         self.signal_start_cancellation();
         // The owner durably fences auth before its neutral local-stop callback;
         // it must not wait for Core's issuance, split or lifecycle gates.
-        self.auth.logout().await
+        self.auth.logout().await?;
+        let state = self.state.lock().await;
+        if state.phase == Phase::SignedOut {
+            self.clear_all_split_tunnel_warnings().await;
+        }
+        Ok(())
     }
 
     pub async fn access_snapshot(&self) -> Result<AccessSnapshot, CoreError> {
@@ -4028,6 +4053,29 @@ where
         }
         let access_token = self.access_snapshot().await?;
         let initial_killswitch = self.starting_killswitch().await?;
+        // Service preflight, cleanup and gate waits can outlive the network
+        // that supplied our samples. Never change an issued operation's body.
+        #[cfg(not(target_os = "android"))]
+        let options = {
+            let mut options = options;
+            if stored
+                .pending_start
+                .as_ref()
+                .is_none_or(|pending| pending.refresh_probes_on_retry)
+            {
+                if let Some(check) = admission.desktop_probe_check() {
+                    options.probes = self
+                        .await_with_start_cancellation(Some(cancel_epoch), check)
+                        .await??
+                        .0;
+                    self.ensure_start_not_cancelled(cancel_epoch)?;
+                    if !allowed() {
+                        return Err(CoreError::RecoveryDeferred);
+                    }
+                }
+            }
+            options
+        };
         let (
             contract,
             operation_id,
@@ -4537,6 +4585,15 @@ where
             .map(|()| None)
             .map_err(CoreError::from);
         if self.ensure_start_not_cancelled(cancel_epoch).is_err() {
+            self.logger.record_timed(
+                CoreLogEvent {
+                    kind: "connection.local_start_cancelled",
+                    operation_id: Some(operation_id.clone()),
+                    request_id: Some(response.request_id.clone()),
+                    code: None,
+                },
+                elapsed_millis(local_start_started),
+            );
             return Err(self
                 .compensate_cancelled_start(failed_start, FailedStartStage::Local)
                 .await);
@@ -5300,6 +5357,19 @@ where
             .await_with_start_cancellation(Some(epoch), self.intent_recovery_gate.lock())
             .await?;
         let stored = self.load_runtime()?;
+        // After the owner has stopped locally and signed out there is no
+        // authority to replay the remote Stop. Keep its exact journal for
+        // authenticated reconciliation without resetting transport each tick.
+        if stored.pending_compensation_stop.is_some()
+            && self.state.lock().await.phase == Phase::SignedOut
+            && matches!(
+                self.await_with_start_cancellation(Some(epoch), self.auth.state())
+                    .await??,
+                RuntimeAuthState::LoggedOut | RuntimeAuthState::LogoutPending
+            )
+        {
+            return Ok(None);
+        }
         #[cfg(target_os = "macos")]
         if stored.pending_compensation_stop.is_none()
             && stored
@@ -9901,6 +9971,21 @@ where
         Ok(access)
     }
 
+    /// Optional desktop cache validation. A slow or absent helper must
+    /// neither stall Start nor authorize reuse of measurements.
+    #[cfg(not(target_os = "android"))]
+    pub async fn desktop_probe_network(&self) -> Option<String> {
+        let read = self.tunnel.probe_network_reader()?;
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            tokio::task::spawn_blocking(read),
+        )
+        .await
+        .ok()?
+        .ok()?
+        .filter(|identity| !identity.is_empty())
+    }
+
     pub fn start_network_change_observer(&self) -> Option<watch::Receiver<()>> {
         self.start_network_changes.as_ref().map(|transport| {
             transport
@@ -9921,6 +10006,7 @@ where
             .refresh_start_transport(false)?
             .map(|transport| MeasuredRoute {
                 id: transport.route,
+                probe_id: self.android_probe_route.as_ref().and_then(|read| read()),
                 changes: transport.last_reset,
                 started: Instant::now(),
             }))
@@ -9934,17 +10020,35 @@ where
         changes.borrow_and_update();
         Some(MeasuredRoute {
             id: self.read_android_start_route(&changes),
+            probe_id: None,
             changes,
             started: Instant::now(),
         })
     }
 
     pub fn measured_start_route_is_current(&self, route: &MeasuredRoute) -> bool {
-        route.id.is_some() && self.measurement_network_unchanged(route)
+        route.id.is_some()
+            && (self.android_probe_route.is_none() || route.probe_id.is_some())
+            && self.measurement_network_unchanged(route)
+    }
+
+    /// Validate a private copy for this attempt. Preserve the measurement age
+    /// and original change cursor, including any intervening A -> B -> A.
+    pub fn reuse_measured_route(&self, route: &mut MeasuredRoute) -> bool {
+        if self.android_probe_route.is_some() && route.probe_id.is_some() {
+            route.id = self.read_android_start_route(&route.changes);
+        }
+        self.measured_start_route_is_current(route)
     }
 
     fn measurement_network_unchanged(&self, route: &MeasuredRoute) -> bool {
-        self.read_android_start_route(&route.changes) == route.id
+        // A fresh batch can also span an address or routing change on the
+        // same Android Network. An initially unknown link permits a cold
+        // measurement, never a cache hit.
+        route
+            .probe_id
+            .is_none_or(|id| self.android_probe_route.as_ref().and_then(|read| read()) == Some(id))
+            && self.read_android_start_route(&route.changes) == route.id
             && !route.changes.has_changed().unwrap_or(true)
     }
 

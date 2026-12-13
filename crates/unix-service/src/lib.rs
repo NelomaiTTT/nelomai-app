@@ -1712,6 +1712,10 @@ impl<T: ServiceTransport> TunnelController for UnixTunnelController<T> {
         }
     }
 
+    fn probe_network_reader(&self) -> Option<nelomai_client_tunnel::ProbeNetworkReader> {
+        Some(Box::new(routes::local_probe_network))
+    }
+
     async fn physical_network_fingerprint(&self) -> Result<Option<String>, TunnelError> {
         let response = self
             .transport

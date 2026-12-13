@@ -481,6 +481,220 @@ class BootstrapNetworkMonitorTest {
         assertEquals(0, changes)
     }
 
+    @Test fun ownVpnRoundTripPreservesOnlyProbeResultsOnAnUnchangedPhysicalNetwork() {
+        val lab = ProbeNetworks()
+        val first = lab.monitor.currentProbeRouteIdentity()
+        val http = lab.monitor.currentRouteIdentity()
+        assertTrue(first != 0L && http != 0L)
+        repeat(2) {
+            lab.select(lab.vpn, lab.vpnCaps())
+            lab.default.onCapabilitiesChanged(lab.vpn, lab.vpnCaps())
+            lab.drain()
+            assertEquals(0L, lab.monitor.currentRouteIdentity())
+            assertEquals(0L, lab.monitor.currentProbeRouteIdentity())
+            lab.physical.onCapabilitiesChanged(lab.mobile, lab.mobileCaps)
+            lab.physical.onLinkPropertiesChanged(lab.wifi, lab.link())
+            lab.select(lab.wifi, lab.wifiCaps)
+            assertEquals("return callbacks still queued", 0L, lab.monitor.currentProbeRouteIdentity())
+            lab.drain()
+            assertEquals(first, lab.monitor.currentProbeRouteIdentity())
+            assertNotEquals(http, lab.monitor.currentRouteIdentity())
+            assertEquals(0, lab.changes)
+        }
+        lab.monitor.stop()
+        assertEquals(0L, lab.monitor.currentProbeRouteIdentity())
+        assertTrue(lab.connectivity.networkCallbacks.isEmpty())
+        assertNull(lab.connectivity.defaultCallback)
+    }
+
+    @Test fun interruptedPhysicalObservationCannotBeHiddenByReturningToTheSameWifi() {
+        val lab = ProbeNetworks()
+        for (case in listOf("link", "blocked", "validation", "lost", "second_link", "new_network",
+            "foreign_vpn", "vpn_transport", "unknown_default", "other_default", "default_lost", "default_blocked")) {
+            val first = lab.monitor.currentProbeRouteIdentity()
+            assertNotEquals(case, 0L, first)
+            lab.select(lab.vpn, lab.vpnCaps())
+            lab.drain()
+            when (case) {
+                "link", "second_link" -> {
+                    val network = if (case == "link") lab.wifi else lab.mobile
+                    lab.physical.onLinkPropertiesChanged(network, lab.link("192.0.2.2"))
+                    lab.physical.onLinkPropertiesChanged(network, lab.link())
+                }
+                "blocked" -> {
+                    lab.physical.onBlockedStatusChanged(lab.wifi, true)
+                    lab.physical.onBlockedStatusChanged(lab.wifi, false)
+                }
+                "validation" -> {
+                    lab.physical.onCapabilitiesChanged(lab.wifi, NetworkCapabilities())
+                    lab.physical.onCapabilitiesChanged(lab.wifi, lab.wifiCaps)
+                }
+                "lost" -> {
+                    lab.physical.onLost(lab.wifi)
+                    lab.observe(lab.wifi, lab.wifiCaps)
+                }
+                "new_network" -> {
+                    val other = ShadowNetwork.newInstance(83)
+                    lab.observe(other, lab.mobileCaps)
+                    lab.physical.onLost(other)
+                }
+                "foreign_vpn" -> lab.default.onCapabilitiesChanged(lab.vpn, lab.vpnCaps(foreign = true))
+                "vpn_transport" -> {
+                    lab.default.onCapabilitiesChanged(lab.vpn, lab.vpnCaps(transport = NetworkCapabilities.TRANSPORT_CELLULAR))
+                    lab.default.onCapabilitiesChanged(lab.vpn, lab.vpnCaps())
+                }
+                "unknown_default" -> lab.default.onAvailable(ShadowNetwork.newInstance(84))
+                "other_default" -> lab.select(lab.mobile, lab.mobileCaps)
+                "default_lost" -> lab.default.onLost(lab.vpn)
+                "default_blocked" -> lab.default.onBlockedStatusChanged(lab.vpn, true)
+            }
+            lab.select(lab.wifi, lab.wifiCaps)
+            lab.drain()
+            val next = lab.monitor.currentProbeRouteIdentity()
+            assertTrue(case, next != 0L && first != next)
+        }
+        lab.monitor.stop()
+    }
+
+    @Test fun probeIdentityNeedsBothLiveAndUninterruptedCallbackEvidence() {
+        val lab = ProbeNetworks()
+        val first = lab.monitor.currentProbeRouteIdentity()
+        lab.connectivity.setLinkProperties(lab.wifi, lab.link("192.0.2.2"))
+        assertEquals(0L, lab.monitor.currentProbeRouteIdentity())
+        lab.connectivity.setLinkProperties(lab.wifi, lab.link())
+        assertNotEquals("a live mismatch retires the stamp before its callback", first,
+            lab.monitor.currentProbeRouteIdentity())
+        lab.drain()
+        val restored = lab.monitor.currentProbeRouteIdentity()
+        assertTrue(restored != 0L && restored != first)
+        val http = lab.monitor.currentRouteIdentity()
+        lab.physical.onBlockedStatusChanged(lab.wifi, true)
+        lab.physical.onBlockedStatusChanged(lab.wifi, false)
+        assertEquals(0L, lab.monitor.currentProbeRouteIdentity())
+        assertEquals(http, lab.monitor.currentRouteIdentity())
+        lab.drain()
+        val next = lab.monitor.currentProbeRouteIdentity()
+        assertTrue(next != 0L && restored != next)
+        lab.select(lab.mobile, lab.mobileCaps)
+        lab.select(lab.wifi, lab.wifiCaps)
+        assertEquals(0L, lab.monitor.currentProbeRouteIdentity())
+        lab.drain()
+        assertNotEquals(next, lab.monitor.currentProbeRouteIdentity())
+        lab.monitor.stop()
+        lab.connectivity.rejectRegistration = true
+        lab.monitor.start()
+        assertNotEquals(0L, lab.monitor.currentRouteIdentity())
+        assertEquals(0L, lab.monitor.currentProbeRouteIdentity())
+        lab.monitor.stop()
+    }
+
+    @Test fun aSelectedDefaultAloneDoesNotProvePhysicalContinuityAcrossObserverRestarts() {
+        val lab = ProbeNetworks()
+        val original = lab.monitor.currentProbeRouteIdentity()
+        val retired = lab.physical
+        lab.monitor.stop()
+        lab.monitor.start()
+        lab.select(lab.wifi, lab.wifiCaps)
+        lab.drain()
+        assertEquals(0L, lab.monitor.currentProbeRouteIdentity())
+        lab.observe(lab.wifi, lab.wifiCaps)
+        lab.drain()
+        val restarted = lab.monitor.currentProbeRouteIdentity()
+        assertTrue(restarted != 0L && restarted != original)
+        retired.onLost(lab.wifi)
+        lab.drain()
+        assertEquals(restarted, lab.monitor.currentProbeRouteIdentity())
+        lab.monitor.stop()
+    }
+
+    @Test @Config(sdk = [24, 28, 29])
+    fun oldAndroidRetainsTheHttpGenerationForProbes() {
+        val context = RuntimeEnvironment.getApplication()
+        val connectivity = shadowOf(context.getSystemService(ConnectivityManager::class.java)) as BootstrapConnectivityShadow
+        val wifi = ShadowNetwork.newInstance(80)
+        connectivity.legacyDefaultNetwork = wifi
+        val caps = validatedCaps(NetworkCapabilities.TRANSPORT_WIFI)
+        connectivity.setNetworkCapabilities(wifi, caps)
+        fun assign(address: String) = LinkProperties().apply {
+            val link = ReflectionHelpers.callConstructor(LinkAddress::class.java,
+                from(java.net.InetAddress::class.java, java.net.InetAddress.getByName(address)),
+                from(Int::class.javaPrimitiveType!!, 24))
+            ReflectionHelpers.callInstanceMethod<Boolean>(this, "addLinkAddress", from(LinkAddress::class.java, link))
+            connectivity.setLinkProperties(wifi, this)
+        }
+        assign("192.0.2.1")
+        val monitor = StartNetworkMonitor(context, trackProbes = true) {}
+        monitor.start()
+        val callback = checkNotNull(connectivity.defaultCallback)
+        callback.onAvailable(wifi)
+        callback.onCapabilitiesChanged(wifi, caps)
+        if (android.os.Build.VERSION.SDK_INT >= 29) callback.onBlockedStatusChanged(wifi, false)
+        shadowOf(Looper.getMainLooper()).idle()
+        val first = monitor.currentRouteIdentity()
+        assertNotEquals(0L, first)
+        assertEquals(first, monitor.currentProbeRouteIdentity())
+        val next = assign("192.0.2.2")
+        assertEquals(0L, monitor.currentProbeRouteIdentity())
+        callback.onLinkPropertiesChanged(wifi, next)
+        callback.onLinkPropertiesChanged(wifi, assign("192.0.2.1"))
+        assertEquals(0L, monitor.currentProbeRouteIdentity())
+        shadowOf(Looper.getMainLooper()).idle()
+        val restored = monitor.currentProbeRouteIdentity()
+        assertTrue(restored != 0L && restored != first)
+        assertEquals(restored, monitor.currentRouteIdentity())
+        assertTrue(connectivity.networkCallbacks.isEmpty())
+        monitor.stop()
+    }
+
+    private inner class ProbeNetworks {
+        val context = RuntimeEnvironment.getApplication()
+        val connectivity = shadowOf(context.getSystemService(ConnectivityManager::class.java)) as BootstrapConnectivityShadow
+        val wifi = ShadowNetwork.newInstance(80)
+        val mobile = ShadowNetwork.newInstance(81)
+        val vpn = ShadowNetwork.newInstance(82)
+        val wifiCaps = validatedCaps(NetworkCapabilities.TRANSPORT_WIFI)
+        val mobileCaps = validatedCaps(NetworkCapabilities.TRANSPORT_CELLULAR)
+        var changes = 0
+        val monitor = StartNetworkMonitor(context, trackProbes = true) { changes++ }
+        val default get() = checkNotNull(connectivity.defaultCallback)
+        val physical get() = connectivity.networkCallbacks.single()
+        init {
+            monitor.start()
+            observe(wifi, wifiCaps)
+            observe(mobile, mobileCaps)
+            select(wifi, wifiCaps)
+            drain()
+        }
+        fun drain() = shadowOf(Looper.getMainLooper()).idle()
+        fun link(ip: String = "192.0.2.1") = LinkProperties().apply {
+            interfaceName = "wlan0"
+            setLinkAddresses(listOf(ReflectionHelpers.callConstructor(LinkAddress::class.java,
+                from(String::class.java, "$ip/24"))))
+        }
+        fun vpnCaps(foreign: Boolean = false, transport: Int = NetworkCapabilities.TRANSPORT_WIFI) =
+            validatedCaps(NetworkCapabilities.TRANSPORT_VPN).also {
+                shadowOf(it).addTransportType(transport)
+                shadowOf(it).removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                ReflectionHelpers.callInstanceMethod<NetworkCapabilities>(it, "setOwnerUid",
+                    from(Int::class.javaPrimitiveType!!, android.os.Process.myUid() + if (foreign) 1 else 0))
+            }
+        fun observe(network: Network, caps: NetworkCapabilities) {
+            val properties = link()
+            connectivity.setLinkProperties(network, properties)
+            physical.onAvailable(network)
+            physical.onCapabilitiesChanged(network, caps)
+            physical.onLinkPropertiesChanged(network, properties)
+            physical.onBlockedStatusChanged(network, false)
+        }
+        fun select(network: Network, caps: NetworkCapabilities) {
+            connectivity.legacyDefaultNetwork = network
+            connectivity.setNetworkCapabilities(network, caps)
+            default.onAvailable(network)
+            default.onCapabilitiesChanged(network, caps)
+            default.onBlockedStatusChanged(network, false)
+        }
+    }
+
     private fun validatedCaps(transport: Int) = NetworkCapabilities().also {
         val capabilities = shadowOf(it)
         capabilities.addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)

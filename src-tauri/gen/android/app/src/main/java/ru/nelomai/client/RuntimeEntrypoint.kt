@@ -28,10 +28,14 @@ object RuntimeEntrypoint {
     @Keep
     private fun currentStartNetworkRoute(): Long = startNetworkMonitor?.currentRouteIdentity() ?: 0L
 
+    @Keep
+    private fun currentStartProbeRoute(): Long = startNetworkMonitor?.currentProbeRouteIdentity() ?: 0L
+
     @Synchronized internal fun observeStartNetworkChanges(context: Context) {
         if (!attached || !startNetworkChangeSupported) return
         val monitor = startNetworkMonitor ?: StartNetworkMonitor(
             context,
+            trackProbes = true,
             onUsable = ::notifyStartNetworkUsable,
             onChanged = ::notifyStartNetworkChange,
         )

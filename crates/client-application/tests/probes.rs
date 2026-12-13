@@ -23,6 +23,9 @@ use std::sync::{
 };
 
 struct ProbeApi {
+    desktop_network: Arc<AtomicUsize>,
+    change_on_service_check: Arc<AtomicBool>,
+    altered_probe_source: AtomicBool,
     bind_requests: Mutex<Vec<BindPeerRequest>>,
     binding_revision: AtomicUsize,
     candidate_calls: AtomicUsize,
@@ -72,7 +75,13 @@ impl CoreApi for ProbeApi {
         Err(self.acquire_error.lock().unwrap().clone())
     }
     async fn bootstrap(&self, _access_token: &AccessSnapshot) -> Result<Bootstrap, CoreApiError> {
-        unreachable!("bootstrap is not used by this test")
+        let mut bootstrap: Bootstrap = serde_json::from_str(include_str!(
+            "../../../contracts/fixtures/valid/bootstrap.json"
+        ))
+        .unwrap();
+        bootstrap.binding.as_mut().unwrap().preference_revision =
+            std::num::NonZeroU64::new(self.binding_revision.load(Ordering::SeqCst) as u64);
+        Ok(bootstrap)
     }
 
     async fn start_connection(
@@ -218,6 +227,26 @@ impl ApplicationApi for ProbeApi {
         })
     }
 
+    async fn probe_candidate_sample(
+        &self,
+        probe_url: &str,
+    ) -> Result<(f64, Option<nelomai_client_api::ProbePath>), nelomai_contracts::ProbeFailureCode>
+    {
+        let ms = self.probe_candidate_latency_ms(probe_url).await?;
+        let local = if self.altered_probe_source.swap(false, Ordering::SeqCst) {
+            "127.0.0.2"
+        } else {
+            "127.0.0.1"
+        };
+        Ok((
+            ms,
+            Some(nelomai_client_api::ProbePath {
+                local: local.parse().unwrap(),
+                remote: "127.0.0.1:443".parse().unwrap(),
+            }),
+        ))
+    }
+
     async fn probe_latency_ms(&self, probe_url: &str) -> Option<f64> {
         self.measured_generations
             .lock()
@@ -311,7 +340,7 @@ impl SecretStore for MemoryStore {
     }
 }
 
-struct StoppedTunnel;
+struct StoppedTunnel(Arc<AtomicUsize>, Arc<AtomicBool>);
 
 #[cfg(not(target_os = "android"))]
 #[tokio::test]
@@ -1164,6 +1193,26 @@ async fn desktop_personal_tic_remains_single_even_when_preference_is_on() {
 
 #[async_trait]
 impl TunnelController for StoppedTunnel {
+    async fn desktop_redundancy_supported(&self) -> Result<bool, TunnelError> {
+        if self.1.load(Ordering::SeqCst) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn probe_network_reader(&self) -> Option<nelomai_client_tunnel::ProbeNetworkReader> {
+        let network = self.0.clone();
+        Some(Box::new(move || {
+            let current = network.load(Ordering::SeqCst);
+            (current != 0).then(|| current.to_string())
+        }))
+    }
+
+    async fn physical_network_fingerprint(&self) -> Result<Option<String>, TunnelError> {
+        panic!("probe preflight must not occupy the Start/Stop IPC stream")
+    }
+
     async fn start(&self, _request: TunnelStartRequest) -> Result<(), TunnelError> {
         Ok(())
     }
@@ -1275,6 +1324,12 @@ async fn android_start_reuses_preflight_probes_only_on_the_same_confirmed_bindin
     use std::num::NonZeroU64;
     for (case, reuse) in [
         ("unchanged", true),
+        ("own_vpn_return", true),
+        ("lost_underlay", false),
+        ("unknown_underlay", false),
+        ("underlay_after_cache_read", false),
+        ("unavailable_probe_observer", false),
+        ("warmup_after_handoff", false),
         ("rejected", true),
         ("invalid_candidate", true),
         ("handoff_after_cache_read", false),
@@ -1292,6 +1347,14 @@ async fn android_start_reuses_preflight_probes_only_on_the_same_confirmed_bindin
         let (handoff, changes) = tokio::sync::watch::channel(());
         let (_usable, availability) = tokio::sync::watch::channel(());
         let route = Arc::new(AtomicUsize::new(1));
+        let underlay = Arc::new(AtomicUsize::new(if case == "unavailable_probe_observer" {
+            0
+        } else {
+            11
+        }));
+        let physical = underlay.clone();
+        let change_probe_after_read = Arc::new(AtomicBool::new(false));
+        let change_probe = change_probe_after_read.clone();
         let active = route.clone();
         let move_after_read = Arc::new(AtomicBool::new(false));
         let switch = move_after_read.clone();
@@ -1304,6 +1367,26 @@ async fn android_start_reuses_preflight_probes_only_on_the_same_confirmed_bindin
                 }
                 NonZeroU64::new(id as u64)
             });
+        let app = if matches!(
+            case,
+            "own_vpn_return"
+                | "lost_underlay"
+                | "unknown_underlay"
+                | "handoff_and_return"
+                | "warmup_after_handoff"
+                | "underlay_after_cache_read"
+                | "unavailable_probe_observer"
+        ) {
+            app.with_android_probe_route(move || {
+                let id = physical.load(Ordering::SeqCst);
+                if change_probe.swap(false, Ordering::SeqCst) {
+                    physical.store(12, Ordering::SeqCst);
+                }
+                NonZeroU64::new(id as u64)
+            })
+        } else {
+            app
+        };
         if case == "legacy_binding" {
             api.binding_revision.store(0, Ordering::SeqCst);
         }
@@ -1357,6 +1440,28 @@ async fn android_start_reuses_preflight_probes_only_on_the_same_confirmed_bindin
         route.store(1, Ordering::SeqCst);
         bind.expected_binding_id = Some(fresh.id.clone());
         match case {
+            "own_vpn_return" | "lost_underlay" | "unknown_underlay" => {
+                route.store(2, Ordering::SeqCst);
+                if case != "own_vpn_return" {
+                    underlay.store(
+                        if case == "lost_underlay" { 12 } else { 0 },
+                        Ordering::SeqCst,
+                    );
+                }
+                app.prepare_android_start_transport(std::time::Duration::ZERO)
+                    .unwrap();
+                assert!(api.transport_generation.load(Ordering::SeqCst) > 0);
+            }
+            "warmup_after_handoff" => {
+                handoff.send_replace(());
+                route.store(2, Ordering::SeqCst);
+                underlay.store(12, Ordering::SeqCst);
+                let refreshed = app
+                    .refresh_probes(options.layer, options.egress_mode, now + 5)
+                    .await
+                    .unwrap();
+                assert_ne!(refreshed.probes, initial_probes);
+            }
             "handoff_and_return" => {
                 handoff.send_replace(());
                 handoff.send_replace(());
@@ -1385,6 +1490,7 @@ async fn android_start_reuses_preflight_probes_only_on_the_same_confirmed_bindin
             .await
             .unwrap();
         move_after_read.store(case == "handoff_after_cache_read", Ordering::SeqCst);
+        change_probe_after_read.store(case == "underlay_after_cache_read", Ordering::SeqCst);
         let age = if case == "expired_measurement" {
             300
         } else {
@@ -1410,7 +1516,11 @@ async fn android_start_reuses_preflight_probes_only_on_the_same_confirmed_bindin
         }
         assert_eq!(
             api.candidate_calls.load(Ordering::SeqCst),
-            if case == "unchanged" { 1 } else { 2 },
+            if matches!(case, "unchanged" | "own_vpn_return") {
+                1
+            } else {
+                2
+            },
             "{case}"
         );
         if matches!(case, "rejected" | "invalid_candidate") {
@@ -1549,6 +1659,9 @@ async fn android_handoff_before_candidates_resets_the_pool_for_warmup_and_start(
 #[tokio::test]
 async fn android_start_checks_the_measured_route_before_the_first_post() {
     for case in [
+        "link_changed",
+        "link_during_measurement",
+        "link_changed_twice",
         "appeared",
         "lost_again",
         "new_route",
@@ -1559,7 +1672,10 @@ async fn android_start_checks_the_measured_route_before_the_first_post() {
         "cancel",
         "rejection",
     ] {
-        let during_measurement = matches!(case, "measurement" | "measurement_return");
+        let during_measurement = matches!(
+            case,
+            "measurement" | "measurement_return" | "link_during_measurement"
+        );
         let (app, api) = application();
         let (handoff, changes) = tokio::sync::watch::channel(());
         let (_usable, availability) = tokio::sync::watch::channel(());
@@ -1573,6 +1689,15 @@ async fn android_start_checks_the_measured_route_before_the_first_post() {
             .with_android_start_route(availability, move || {
                 std::num::NonZeroU64::new(active.load(Ordering::SeqCst) as u64)
             });
+        let link = Arc::new(AtomicUsize::new(11));
+        let active_link = link.clone();
+        let app = if case.starts_with("link_") {
+            app.with_android_probe_route(move || {
+                std::num::NonZeroU64::new(active_link.load(Ordering::SeqCst) as u64)
+            })
+        } else {
+            app
+        };
         api.pause_candidates.store(true, Ordering::SeqCst);
         api.pause_measurements
             .store(during_measurement, Ordering::SeqCst);
@@ -1589,10 +1714,15 @@ async fn android_start_checks_the_measured_route_before_the_first_post() {
                         api.candidates_release.notify_one();
                         api.measurement_entered.notified().await;
                     }
-                    route.store(2, Ordering::SeqCst);
-                    // The first usable route may be visible before the notification.
-                    if case != "appeared" {
-                        handoff.send_replace(());
+                    if case.starts_with("link_") {
+                        // Android kept the same default Network and changed its LinkProperties.
+                        link.store(12, Ordering::SeqCst);
+                    } else {
+                        route.store(2, Ordering::SeqCst);
+                        // The first usable route may be visible before the notification.
+                        if case != "appeared" {
+                            handoff.send_replace(());
+                        }
                     }
                     if case == "lost_again" {
                         // B was verified, then lost before GET returned. The current
@@ -1619,6 +1749,9 @@ async fn android_start_checks_the_measured_route_before_the_first_post() {
                         route.store(3, Ordering::SeqCst);
                         handoff.send_replace(());
                     }
+                    if case == "link_changed_twice" {
+                        link.store(13, Ordering::SeqCst);
+                    }
                     api.down_listed.store(true, Ordering::SeqCst);
                     api.all_probes_fail
                         .store(case == "rejection", Ordering::SeqCst);
@@ -1639,7 +1772,7 @@ async fn android_start_checks_the_measured_route_before_the_first_post() {
             api.candidate_calls.load(Ordering::SeqCst),
             2 + usize::from(case == "rejection")
         );
-        if case == "cancel" || case == "another_change" {
+        if matches!(case, "cancel" | "another_change" | "link_changed_twice") {
             assert!(sent.is_empty());
             if case == "cancel" {
                 assert!(matches!(
@@ -1667,6 +1800,39 @@ async fn android_start_checks_the_measured_route_before_the_first_post() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn failed_candidate_refresh_cannot_restore_an_old_android_route() {
+    let (app, api) = application();
+    let (handoff, changes) = tokio::sync::watch::channel(());
+    let (_usable, availability) = tokio::sync::watch::channel(());
+    let app = app
+        .with_start_network_changes(changes)
+        .with_android_start_route(availability, || std::num::NonZeroU64::new(1))
+        .with_android_probe_route(|| std::num::NonZeroU64::new(11));
+    let options = android_dynamic();
+    app.bind_peer(BindPeerRequest {
+        peer_id: "first".into(),
+        expected_binding_id: None,
+        expected_preference_revision: None,
+        preferred_layer: options.layer,
+        tic_connection_mode: options.tic_connection_mode,
+        route_mode: options.route_mode,
+        egress_mode: options.egress_mode,
+    })
+    .await
+    .unwrap();
+    let first = app
+        .refresh_probes(options.layer, options.egress_mode, 1_800_000_000)
+        .await
+        .unwrap();
+    assert!(first.probes.iter().any(|probe| probe.latency_ms.is_some()));
+    handoff.send_replace(());
+    api.candidate_failure.store(true, Ordering::SeqCst);
+    app.start(options, 1_800_000_010).await.unwrap();
+    assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 2);
+    assert!(api.start_requests.lock().unwrap()[0].probes.is_empty());
 }
 
 #[tokio::test]
@@ -1866,6 +2032,321 @@ async fn expired_candidate_tokens_are_refreshed_before_connection() {
         .unwrap();
 
     assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn desktop_same_before_and_after_snapshot_rejects_probes_from_another_source() {
+    let (app, api) = application();
+    app.bootstrap(1_800_000_000).await.unwrap();
+    api.altered_probe_source.store(true, Ordering::SeqCst);
+    let _ = app
+        .connection_intent_attempt(ConnectOptions::unix_desktop_default(), 1_800_000_001)
+        .await;
+    assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(api.start_requests.lock().unwrap().len(), 1);
+    assert!(!api.start_requests.lock().unwrap()[0].probes.is_empty());
+}
+
+#[tokio::test]
+async fn desktop_handoff_during_measurement_refreshes_before_the_first_post() {
+    // Missing route metadata disables caching. Only a confirmed change
+    // consumes the one remeasurement before dispatch.
+    for (after, expected) in [(0, 1), (2, 2)] {
+        let (app, api) = application();
+        app.bootstrap(1_800_000_000).await.unwrap();
+        api.pause_measurements.store(true, Ordering::SeqCst);
+        let attempt =
+            app.connection_intent_attempt(ConnectOptions::unix_desktop_default(), 1_800_000_001);
+        let (_, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(attempt, async {
+                api.measurement_entered.notified().await;
+                api.desktop_network.store(after, Ordering::SeqCst);
+                api.pause_measurements.store(false, Ordering::SeqCst);
+                api.measurement_release.notify_waiters();
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(api.candidate_calls.load(Ordering::SeqCst), expected);
+        assert_eq!(api.start_requests.lock().unwrap().len(), 1);
+        assert!(!api.start_requests.lock().unwrap()[0].probes.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn desktop_initial_intent_releases_probe_gate_for_stop_before_panel_start() {
+    let (app, api) = application();
+    api.pause_measurements.store(true, Ordering::SeqCst);
+    let mut start = Box::pin(
+        app.connection_intent_attempt(ConnectOptions::unix_desktop_default(), 1_800_000_000),
+    );
+    tokio::select! {
+        _ = api.measurement_entered.notified() => {}
+        result = &mut start => panic!("expected active probes, got {result:?}"),
+    }
+    let (result, _) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        tokio::join!(start, app.stop())
+    })
+    .await
+    .expect("Stop waited for uncancelled probes");
+    assert!(matches!(
+        result,
+        Err(ApplicationError::Core(CoreError::StartCancelled))
+    ));
+    assert!(api.start_requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn desktop_stop_cancels_the_late_remeasurement_and_releases_start_gates() {
+    let (app, api) = application();
+    let now = 1_800_000_000;
+    app.bootstrap(now).await.unwrap();
+    app.refresh_probes(Layer::Stray, EgressMode::Ipv4, now)
+        .await
+        .unwrap();
+    api.change_on_service_check.store(true, Ordering::SeqCst);
+    api.pause_measurements.store(true, Ordering::SeqCst);
+    let mut start = Box::pin(app.desktop_connection_intent_attempt_guarded(
+        ConnectOptions::unix_desktop_default(),
+        now + 1,
+        true,
+        || true,
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::select! {
+            _ = api.measurement_entered.notified() => {}
+            result = &mut start => panic!("late probe missing: {result:?}"),
+        }
+        let (result, _) = tokio::join!(start, app.stop());
+        assert!(matches!(
+            result,
+            Err(ApplicationError::Core(CoreError::StartCancelled))
+        ));
+        assert!(api.start_requests.lock().unwrap().is_empty());
+        api.pause_measurements.store(false, Ordering::SeqCst);
+        app.connection_intent_attempt(ConnectOptions::unix_desktop_default(), now + 2)
+            .await
+            .unwrap();
+        assert_eq!(api.start_requests.lock().unwrap().len(), 1);
+    })
+    .await
+    .expect("late refresh blocked Stop or the next Start");
+}
+
+#[tokio::test]
+async fn desktop_handoff_during_a_probe_keeps_the_retry_guard_through_preflight() {
+    let (app, api) = application();
+    let now = 1_800_000_000;
+    app.bootstrap(now).await.unwrap();
+    api.pause_measurements.store(true, Ordering::SeqCst);
+    api.change_on_service_check.store(true, Ordering::SeqCst);
+    *api.next_start_error.lock().unwrap() = Some(CoreApiError::Retryable);
+    let start = app.desktop_connection_intent_attempt_guarded(
+        ConnectOptions::unix_desktop_default(),
+        now,
+        true,
+        || true,
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let (result, ()) = tokio::join!(start, async {
+            api.measurement_entered.notified().await;
+            api.desktop_network.store(2, Ordering::SeqCst);
+            api.pause_measurements.store(false, Ordering::SeqCst);
+            api.measurement_release.notify_waiters();
+        });
+        assert!(result.is_err());
+    })
+    .await
+    .unwrap();
+    assert_eq!(api.desktop_network.load(Ordering::SeqCst), 3);
+    assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(api.start_requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn desktop_handoff_during_service_preflight_refreshes_only_before_first_dispatch() {
+    let (app, api) = application();
+    let now = 1_800_000_000;
+    app.bootstrap(now).await.unwrap();
+    let old = app
+        .refresh_probes(Layer::Stray, EgressMode::Ipv4, now)
+        .await
+        .unwrap();
+    api.change_on_service_check.store(true, Ordering::SeqCst);
+    *api.next_start_error.lock().unwrap() = Some(CoreApiError::Retryable);
+    let attempt = |at| {
+        app.desktop_connection_intent_attempt_guarded(
+            ConnectOptions::unix_desktop_default(),
+            at,
+            true,
+            || true,
+        )
+    };
+    assert!(attempt(now + 1).await.is_err());
+    assert_eq!(api.desktop_network.load(Ordering::SeqCst), 2);
+    assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 2);
+    let sent = api.start_requests.lock().unwrap()[0].clone();
+    assert_ne!(sent.probes[0].measured_at, old.probes[0].measured_at);
+    api.desktop_network.store(3, Ordering::SeqCst);
+    *api.next_start_error.lock().unwrap() = Some(CoreApiError::Retryable);
+    assert!(attempt(now + 2).await.is_err());
+    let requests = api.start_requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].operation_id, sent.operation_id);
+    assert_eq!(requests[1].probes, sent.probes);
+}
+
+#[tokio::test]
+async fn desktop_quick_start_rechecks_the_route_without_a_preference_revision() {
+    for (network, expected) in [(1, 1), (2, 2), (0, 2)] {
+        let (app, api) = application();
+        let now = 1_800_000_000;
+        api.binding_revision.store(0, Ordering::SeqCst);
+        assert!(app
+            .bootstrap(now)
+            .await
+            .unwrap()
+            .binding
+            .unwrap()
+            .preference_revision
+            .is_none());
+        app.refresh_probes(Layer::Stray, EgressMode::Ipv4, now)
+            .await
+            .unwrap();
+        api.desktop_network.store(network, Ordering::SeqCst);
+        app.bootstrap_guarded(now + 1, &|| true).await.unwrap();
+        let _ = app
+            .connection_intent_attempt(ConnectOptions::unix_desktop_default(), now + 2)
+            .await;
+        assert_eq!(
+            api.candidate_calls.load(Ordering::SeqCst),
+            expected,
+            "network {network}"
+        );
+        assert_eq!(api.start_requests.lock().unwrap().len(), 1);
+        assert!(!api.start_requests.lock().unwrap()[0].probes.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn desktop_rebind_keeps_the_new_scope_and_checks_its_network() {
+    let (app, api) = application();
+    let now = 1_800_000_000;
+    let old = app.bootstrap(now).await.unwrap().binding.unwrap();
+    app.refresh_probes(Layer::Stray, EgressMode::Ipv4, now)
+        .await
+        .unwrap();
+    api.binding_revision.store(2, Ordering::SeqCst);
+    let mut request = BindPeerRequest {
+        peer_id: "another".into(),
+        expected_binding_id: Some(old.id),
+        expected_preference_revision: old.preference_revision,
+        preferred_layer: Layer::Stray,
+        tic_connection_mode: old.tic_connection_mode,
+        route_mode: old.route_mode,
+        egress_mode: EgressMode::Ipv4,
+    };
+    let fresh = app
+        .bind_peer(request.clone())
+        .await
+        .unwrap()
+        .binding
+        .unwrap();
+    app.refresh_probes(Layer::Stray, EgressMode::Ipv4, now + 1)
+        .await
+        .unwrap();
+    assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 2);
+    request.expected_binding_id = Some(fresh.id.clone());
+    request.expected_preference_revision = fresh.preference_revision;
+    app.ensure_desktop_start_binding(request, Some(&fresh), &|| true)
+        .await
+        .unwrap();
+    app.refresh_probes(Layer::Stray, EgressMode::Ipv4, now + 2)
+        .await
+        .unwrap();
+    assert_eq!(api.bind_requests.lock().unwrap().len(), 1);
+    assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 2);
+    api.desktop_network.store(2, Ordering::SeqCst);
+    app.refresh_probes(Layer::Stray, EgressMode::Ipv4, now + 3)
+        .await
+        .unwrap();
+    assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn desktop_preflight_skips_only_a_fresh_unchanged_binding_and_reuses_its_probes() {
+    for case in [
+        "network_changed",
+        "network_unknown",
+        "unchanged",
+        "changed",
+        "different_id",
+        "stale",
+        "legacy",
+        "interrupted",
+        "expired",
+    ] {
+        let (app, api) = application();
+        let now = 1_800_000_000;
+        app.bootstrap(now).await.unwrap();
+        app.refresh_probes(Layer::Stray, EgressMode::Ipv4, now)
+            .await
+            .unwrap();
+        if case == "legacy" {
+            api.binding_revision.store(0, Ordering::SeqCst);
+        }
+        let fresh = app
+            .bootstrap_guarded(now + 1, &|| true)
+            .await
+            .unwrap()
+            .binding
+            .unwrap();
+        let mut request = BindPeerRequest {
+            peer_id: fresh.peer_id.clone(),
+            expected_binding_id: Some(fresh.id.clone()),
+            expected_preference_revision: None,
+            preferred_layer: fresh.preferred_layer,
+            tic_connection_mode: fresh.tic_connection_mode,
+            route_mode: fresh.route_mode,
+            egress_mode: fresh.egress_mode,
+        };
+        match case {
+            "network_changed" => api.desktop_network.store(2, Ordering::SeqCst),
+            "network_unknown" => api.desktop_network.store(0, Ordering::SeqCst),
+            "changed" => request.preferred_layer = Layer::Tic,
+            "different_id" => request.expected_binding_id = Some("old".into()),
+            "stale" => request.expected_preference_revision = std::num::NonZeroU64::new(4),
+            "interrupted" => {
+                api.binding_revision.store(2, Ordering::SeqCst);
+                app.bootstrap(now + 2).await.unwrap();
+            }
+            _ => {}
+        }
+        app.ensure_desktop_start_binding(request, Some(&fresh), &|| true)
+            .await
+            .unwrap();
+        assert_eq!(
+            api.bind_requests.lock().unwrap().len(),
+            usize::from(!matches!(
+                case,
+                "unchanged" | "expired" | "network_changed" | "network_unknown"
+            )),
+            "{case}"
+        );
+        let at = if case == "expired" {
+            now + 301
+        } else {
+            now + 3
+        };
+        app.refresh_probes(Layer::Stray, EgressMode::Ipv4, at)
+            .await
+            .unwrap();
+        assert_eq!(
+            api.candidate_calls.load(Ordering::SeqCst),
+            if case == "unchanged" { 1 } else { 2 },
+            "{case}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2144,6 +2625,9 @@ fn application_with_preflight(
     Arc<ProbeApi>,
 ) {
     let api = Arc::new(ProbeApi {
+        desktop_network: Arc::new(AtomicUsize::new(1)),
+        change_on_service_check: Arc::new(AtomicBool::new(false)),
+        altered_probe_source: AtomicBool::new(false),
         bind_requests: Mutex::new(Vec::new()),
         binding_revision: AtomicUsize::new(1),
         candidate_calls: AtomicUsize::new(0),
@@ -2181,7 +2665,10 @@ fn application_with_preflight(
         observed_at_unix: 1_800_000_000,
     });
     *store.0.lock().unwrap() = Some(auth);
-    let local = CoreLocalStop::new(Arc::new(StoppedTunnel));
+    let local = CoreLocalStop::new(Arc::new(StoppedTunnel(
+        api.desktop_network.clone(),
+        api.change_on_service_check.clone(),
+    )));
     let auth = Arc::new(support::TestOwner::new(
         api.clone(),
         store.clone(),

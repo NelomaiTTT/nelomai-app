@@ -9,11 +9,167 @@ import org.junit.Assert.fail
 import org.junit.Test
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class BackgroundConnectionClientTest {
+    @Test
+    fun stopDuringRecoveryClosesRequestsWithoutWaitingForTheTimerOrRetryingOnWifi() {
+        val template = AndroidIntentTemplate(DEVICE_ID, "account", "stray", "dynamic", "standalone", "ipv4", true)
+        val transaction = AndroidLeaseTransaction(1, 1, LeasePhase.START_PENDING, null, null,
+            AndroidStartReplay(OPERATION_ID, 1, FINGERPRINT))
+        val servers = JSONArray()
+        repeat(2) { i ->
+            servers.put(JSONObject().put("candidate_id", "candidate-$i").put("layer", "stray")
+                .put("region_label", "A").put("probe_url", "https://candidate$i.invalid/health")
+                .put("expires_at", "2030-01-01T00:00:00Z"))
+        }
+        val transport = RecordingBackgroundTransport(JSONObject().put("candidates", servers))
+        val stop = CompletableFuture<Unit>()
+        val entered = CountDownLatch(2)
+        val closed = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger()
+        val cache = BackgroundCandidateProbeCache(deadlineMillis = 10_000, probe = { item, _, close ->
+            calls.incrementAndGet()
+            close.thenRun { closed.countDown() }
+            entered.countDown()
+            release.await(12, TimeUnit.SECONDS)
+            BackgroundProbeResult(item.candidateId, 8.0, null, "1970-01-01T00:01:40Z")
+        })
+        val result = CompletableFuture.supplyAsync {
+            runCatching {
+                BackgroundOperationClient(transport).startExact(credential(), template, transaction,
+                    alreadyIssued = false, probeCache = cache, cancellation = stop,
+                    probeRoute = { BackgroundProbeRoute(if (stop.isDone) "wifi" else "mobile") })
+            }.exceptionOrNull()
+        }
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            stop.complete(Unit)
+            assertTrue(closed.await(2, TimeUnit.SECONDS))
+            assertEquals("tunnel_start_cancelled", (result.get(2, TimeUnit.SECONDS) as? BackgroundConnectionException)?.code)
+            assertEquals(2, calls.get())
+            assertEquals(listOf("GET"), transport.methods)
+        } finally {
+            release.countDown()
+            result.get(3, TimeUnit.SECONDS)
+        }
+    }
+
+    @Test
+    fun reorderedFreshTokensReuseOnlySuccessesWithoutExtendingExpiry() {
+        val owner = NativeOwnerScope(1, "test", DEVICE_ID, "latest", "0.5.3", "0.5.3", 1, 1)
+        val scope = BackgroundCandidateProbeCache.Scope(owner, "account", "panel", "standalone")
+        val calls = AtomicInteger()
+        var now = 100_000L
+        val cache = BackgroundCandidateProbeCache(nowMillis = { now }, probe = { item, _, _ ->
+            calls.incrementAndGet()
+            val failed = item.candidateId == "old2"
+            BackgroundProbeResult(item.candidateId, if (failed) null else 8.0,
+                if (failed) "timeout" else null, java.time.Instant.ofEpochMilli(now).toString())
+        })
+        fun measure(token: String, order: List<Int>) = cache.measure("stray", "ipv4", "wifi",
+            order.map { candidate(it, if (token == "old") 120 else 500).copy(candidateId = "$token$it") }, scope)
+        measure("old", listOf(1, 2))
+        now = 110_000L
+        val next = measure("next", listOf(2, 1))
+        assertEquals(3, calls.get())
+        assertEquals(listOf("next2", "next1"), next.map { it.candidateId })
+        assertEquals(listOf("1970-01-01T00:01:50Z", "1970-01-01T00:01:40Z"), next.map { it.measuredAt })
+        assertTrue(next.all { it.failureCode == null })
+        measure("more", listOf(1, 2))
+        assertEquals(3, calls.get())
+        now = 120_000L
+        measure("last", listOf(2, 1))
+        assertEquals(5, calls.get())
+    }
+
+    @Test
+    fun repeatedStartReusesOnlyTheTimingAndSendsTheFreshCandidateToken() {
+        val owner = NativeOwnerScope(1, "test", DEVICE_ID, "latest", "0.5.3", "0.5.3", 1, 1)
+        val template = AndroidIntentTemplate(DEVICE_ID, "account", "tic", "dynamic", "via_tak", "ipv4", true)
+        val calls = AtomicInteger()
+        var onProbe: () -> Unit = {}
+        var cache = BackgroundCandidateProbeCache(nowMillis = { 100_000L }, probe = { item, _, _ ->
+            onProbe()
+            BackgroundProbeResult(item.candidateId, calls.incrementAndGet().toDouble(), null, "1970-01-01T00:01:40Z")
+        })
+        fun start(index: Int, expected: Int, network: String = "wifi", endpoint: String = "a",
+            session: NativeOwnerScope? = owner, after: String = network) {
+            val token = "fresh-token-$index"
+            val candidate = JSONObject().put("candidate_id", token).put("layer", "tic")
+                .put("region_label", "A").put("probe_url", "https://$endpoint.invalid/health")
+                .put("expires_at", "2030-01-01T00:00:00Z")
+            val issued = JSONObject().put("configuration", "issued-config").put("connection", JSONObject()
+                .put("lease_id", "issued-lease").put("layer", "tic").put("tic_connection_mode", "dynamic")
+                .put("route_mode", "via_tak"))
+            val transport = RecordingBackgroundTransport(JSONObject().put("candidates", JSONArray().put(candidate)), issued)
+            val transaction = AndroidLeaseTransaction(index.toLong(), 1, LeasePhase.START_PENDING, null, null,
+                AndroidStartReplay(java.util.UUID.randomUUID().toString(), 1, FINGERPRINT))
+            var reads = 0
+            BackgroundOperationClient(transport).startExact(credential(), template, transaction,
+                alreadyIssued = false, probeCache = cache, probeOwner = session,
+                probeRoute = { BackgroundProbeRoute(if (reads++ == 0) network else after) })
+            assertEquals(listOf("GET", "POST"), transport.methods)
+            val sent = requireNotNull(transport.payloads.last()).getJSONArray("probes").getJSONObject(0)
+            assertEquals(token, sent.getString("candidate_id"))
+            assertEquals(expected, calls.get())
+            assertEquals(expected.toDouble(), sent.getDouble("latency_ms"), 0.0)
+            assertEquals("1970-01-01T00:01:40Z", sent.getString("measured_at"))
+        }
+        start(1, 1)
+        // Stop destroys the service even before Android recycles the VPN process.
+        val retired = cache
+        cache = retired.forNextService()
+        retired.invalidateNetwork()
+        repeat(2) { cache.invalidateNetwork(initialIdentity = "wifi") }
+        start(2, 1)
+        start(3, 2, network = "mobile")
+        start(4, 3, network = "mobile", endpoint = "b")
+        cache = cache.forNextService()
+        start(5, 4, network = "mobile", endpoint = "b", session = owner.copy(sessionGeneration = 2))
+        start(6, 5, network = "unavailable")
+        start(7, 6, network = "unavailable")
+        start(8, 7, session = null)
+        start(9, 8, session = null)
+        start(10, 9)
+        cache.invalidateNetwork()
+        start(11, 10)
+        cache.invalidateNetwork(initialIdentity = "mobile")
+        start(12, 11)
+        // A handoff during the batch invalidates the first measurements
+        // for the pending POST, not only for subsequent cache lookups.
+        start(13, 13, network = "mobile", after = "wifi")
+        start(14, 14, network = "mobile")
+        start(15, 16, network = "mobile", after = "wifi")
+        start(16, 17, network = "mobile")
+        // The default and its properties have returned to A before either
+        // snapshot can detect B. Only the callback has witnessed the change.
+        val changes = AtomicInteger()
+        onProbe = { if (changes.getAndIncrement() == 0) cache.invalidateNetwork() }
+        start(17, 19, network = "wifi")
+        assertEquals(2, changes.get())
+        onProbe = { cache.invalidateNetwork() }
+        val failure = runCatching { start(18, 21, network = "mobile") }.exceptionOrNull()
+        assertEquals("server_probes_unavailable", (failure as? BackgroundConnectionException)?.code)
+        assertEquals(21, calls.get())
+    }
+
+    @Test
+    fun lateMeasurementCannotRefillTheCacheAfterNetworkLoss() {
+        val calls = AtomicInteger()
+        lateinit var cache: BackgroundCandidateProbeCache
+        cache = BackgroundCandidateProbeCache(nowMillis = { 100_000L }, probe = { item, _, _ ->
+            if (calls.incrementAndGet() == 1) cache.invalidateNetwork()
+            BackgroundProbeResult(item.candidateId, 12.0, null, "1970-01-01T00:01:40Z")
+        })
+        repeat(3) { cache.measure("stray", "ipv4", "wifi", listOf(candidate(1, expiresAtUnix = 400))) }
+        assertEquals(2, calls.get())
+    }
+
     @Test
     fun issuedConfigurationReplaySkipsCandidateLookupAndKeepsTheRequestIdentity() {
         val template = AndroidIntentTemplate(DEVICE_ID, "account", "stray", "dynamic", "standalone", "ipv4", true)
@@ -25,7 +181,7 @@ class BackgroundConnectionClientTest {
         val transport = RecordingBackgroundTransport(issued)
         val response = BackgroundOperationClient(transport).startExact(credential(), template, transaction,
             alreadyIssued = true, probeCache = BackgroundCandidateProbeCache(),
-            networkIdentity = { error("candidate selection in an issued operation") })
+            probeRoute = { error("candidate selection in an issued operation") })
 
         assertEquals("issued-config", String(response.configuration))
         assertEquals(listOf("background/connections/start"), transport.endpoints)
@@ -46,14 +202,14 @@ class BackgroundConnectionClientTest {
             .put("expires_at", "2030-01-01T00:00:00Z")
         val transport = RecordingBackgroundTransport(JSONObject().put("candidates", JSONArray().put(candidate)))
         val probeCalls = AtomicInteger()
-        val probes = BackgroundCandidateProbeCache(probe = { server, _ ->
+        val probes = BackgroundCandidateProbeCache(probe = { server, _, _ ->
             probeCalls.incrementAndGet()
             BackgroundProbeResult(server.candidateId, null, "timeout", "2026-11-20T00:00:00Z")
         })
 
         val failure = runCatching {
             BackgroundOperationClient(transport).startExact(credential(), template, transaction,
-                alreadyIssued = false, probeCache = probes, networkIdentity = { "wifi" })
+                alreadyIssued = false, probeCache = probes, probeRoute = { BackgroundProbeRoute("wifi") })
         }.exceptionOrNull()
         assertEquals("server_probes_unavailable", (failure as? BackgroundConnectionException)?.code)
         assertEquals(1, probeCalls.get())
@@ -1358,15 +1514,15 @@ class BackgroundConnectionClientTest {
     }
 
     @Test
-    fun candidateProbesUseAtMostFourConcurrentThreeSecondRequests() {
+    fun allTwentyProbesStartBeforeAnyResponseAndEachGetsThreeSeconds() {
         val active = AtomicInteger(0)
         val maximum = AtomicInteger(0)
-        val entered = CountDownLatch(4)
+        val entered = CountDownLatch(20)
         val release = CountDownLatch(1)
         val timeoutValues = mutableListOf<Int>()
         val cache = BackgroundCandidateProbeCache(
             nowMillis = { 1_000L },
-            probe = { candidate, timeoutMillis ->
+            probe = { candidate, timeoutMillis, _ ->
                 synchronized(timeoutValues) { timeoutValues += timeoutMillis }
                 val current = active.incrementAndGet()
                 maximum.updateAndGet { previous -> maxOf(previous, current) }
@@ -1381,25 +1537,28 @@ class BackgroundConnectionClientTest {
                 )
             },
         )
-        val candidates = (1..6).map { index -> candidate(index, expiresAtUnix = 400) }
+        val candidates = (1..20).map { index -> candidate(index, expiresAtUnix = 400) }
         var results: List<BackgroundProbeResult>? = null
         val measurement = Thread {
             results = cache.measure("stray", "ipv4", "network-a", candidates)
         }.apply { start() }
 
-        assertTrue(entered.await(2, TimeUnit.SECONDS))
-        assertEquals(4, maximum.get())
-        release.countDown()
-        measurement.join(2_000L)
+        try {
+            assertTrue(entered.await(1, TimeUnit.SECONDS))
+            assertEquals(20, maximum.get())
+        } finally {
+            release.countDown()
+            measurement.join(2_000L)
+        }
 
         assertFalse(measurement.isAlive)
-        assertEquals(6, results?.size)
-        assertTrue(timeoutValues.all { it == 3_000 })
+        assertEquals(candidates.map { it.candidateId }, results?.map { it.candidateId })
+        assertEquals(List(20) { 3_000 }, timeoutValues)
     }
 
     @Test fun entirelyFailedProbesAreMeasuredAgainOnTheSameNetwork() {
         var calls = 0
-        val cache = BackgroundCandidateProbeCache(nowMillis = { 1_000L }, probe = { item, _ ->
+        val cache = BackgroundCandidateProbeCache(nowMillis = { 1_000L }, probe = { item, _, _ ->
             calls++
             BackgroundProbeResult(item.candidateId, if (calls == 1) null else 12.0,
                 if (calls == 1) "timeout" else null, "1970-01-01T00:00:01Z")
@@ -1417,7 +1576,7 @@ class BackgroundConnectionClientTest {
         var probeCalls = 0
         val cache = BackgroundCandidateProbeCache(
             nowMillis = { 1_000L },
-            probe = { candidate, _ ->
+            probe = { candidate, _, _ ->
                 probeCalls += 1
                 BackgroundProbeResult(
                     candidate.candidateId,
@@ -1447,7 +1606,7 @@ class BackgroundConnectionClientTest {
         val probeCalls = AtomicInteger(0)
         val cache = BackgroundCandidateProbeCache(
             nowMillis = { 1_000L },
-            probe = { candidate, _ ->
+            probe = { candidate, _, _ ->
                 probeCalls.incrementAndGet()
                 BackgroundProbeResult(
                     candidate.candidateId,
@@ -1470,15 +1629,120 @@ class BackgroundConnectionClientTest {
     }
 
     @Test
-    fun probeBatchEnforcesOneEndToEndDeadlineIncludingQueuedCandidates() {
+    fun lastProbeGetsItsOwnDeadlineEvenWhenTheFirstOneAlreadyTimedOut() {
+        val firstCancelled = CountDownLatch(1)
+        val first = candidate(1, expiresAtUnix = 400)
+        val last = candidate(2, expiresAtUnix = 400)
+        // Delay dispatch of the second endpoint until the first request has
+        // expired. No request should lose time waiting for another worker.
+        val candidates = object : AbstractList<BackgroundServerCandidate>() {
+            override val size = 2
+            override fun get(index: Int): BackgroundServerCandidate {
+                if (index == 0) return first
+                check(firstCancelled.await(2, TimeUnit.SECONDS))
+                return last
+            }
+        }
         val cache = BackgroundCandidateProbeCache(
             nowMillis = { 1_000L },
-            deadlineMillis = 40,
-            probe = { candidate, _ ->
-                Thread.sleep(250)
+            deadlineMillis = 200,
+            probe = { item, _, _ ->
+                if (item == first) {
+                    try {
+                        Thread.sleep(5_000)
+                    } catch (interrupted: InterruptedException) {
+                        firstCancelled.countDown()
+                        throw interrupted
+                    }
+                }
+                BackgroundProbeResult(item.candidateId, 10.0, null, "1970-01-01T00:00:01Z")
+            },
+        )
+        val results = cache.measure("stray", "ipv4", "network-a", candidates)
+        assertEquals("timeout", results.first().failureCode)
+        assertEquals(10.0, results.last().latencyMillis)
+    }
+
+    @Test
+    fun interruptingTheBatchClosesEveryActiveRequestAndDoesNotCacheIt() {
+        val candidates = (1..20).map { candidate(it, expiresAtUnix = 400) }
+        val entered = CountDownLatch(candidates.size)
+        val closed = CountDownLatch(candidates.size)
+        val stopped = CountDownLatch(1)
+        val attempts = AtomicInteger()
+        val cache = BackgroundCandidateProbeCache(
+            nowMillis = { 1_000L },
+            probe = { item, _, cancelled ->
+                if (attempts.incrementAndGet() <= candidates.size) {
+                    cancelled.thenRun { closed.countDown() }
+                    entered.countDown()
+                    Thread.sleep(5_000)
+                }
+                BackgroundProbeResult(item.candidateId, 10.0, null, "1970-01-01T00:00:01Z")
+            },
+        )
+        val caller = Thread {
+            try {
+                cache.measure("stray", "ipv4", "network-a", candidates)
+            } catch (_: InterruptedException) {
+                stopped.countDown()
+            }
+        }
+        caller.start()
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+        } finally {
+            caller.interrupt()
+            caller.join(1_000)
+        }
+        assertFalse(caller.isAlive)
+        assertEquals(0L, stopped.count)
+        assertTrue(closed.await(1, TimeUnit.SECONDS))
+        val retry = cache.measure("stray", "ipv4", "network-a", candidates)
+        assertEquals(40, attempts.get())
+        assertTrue(retry.all { it.latencyMillis == 10.0 })
+    }
+
+    @Test
+    fun blockingDisconnectDoesNotExtendAnotherRequestsDeadline() {
+        val release = CountDownLatch(1)
+        val closing = CountDownLatch(2)
+        val cache = BackgroundCandidateProbeCache(
+            nowMillis = { 1_000L },
+            deadlineMillis = 200,
+            probe = { item, _, cancelled ->
+                cancelled.thenRun {
+                    closing.countDown()
+                    release.await(2, TimeUnit.SECONDS)
+                }
+                Thread.sleep(500)
+                BackgroundProbeResult(item.candidateId, 500.0, null, "1970-01-01T00:00:01Z")
+            },
+        )
+        val results = try {
+            cache.measure("stray", "ipv4", "network-a", (1..2).map { candidate(it, expiresAtUnix = 400) })
+        } finally {
+            release.countDown()
+        }
+        assertEquals(listOf("timeout", "timeout"), results.map { it.failureCode })
+        assertTrue(closing.await(1, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun slowProbesTimeOutConcurrentlyAndCannotHideTheLastReachableServer() {
+        val candidates = (1..20).map { candidate(it, expiresAtUnix = 400) }
+        val startedProbes = AtomicInteger()
+        val closed = CountDownLatch(19)
+        val cache = BackgroundCandidateProbeCache(
+            nowMillis = { 1_000L },
+            deadlineMillis = 200,
+            probe = { candidate, _, cancelled ->
+                startedProbes.incrementAndGet()
+                cancelled.thenRun { closed.countDown() }
+                if (candidate != candidates.last()) Thread.sleep(2_000)
                 BackgroundProbeResult(
                     candidate.candidateId,
-                    latencyMillis = 250.0,
+                    latencyMillis = 10.0,
                     failureCode = null,
                     measuredAt = "1970-01-01T00:00:01Z",
                 )
@@ -1490,13 +1754,16 @@ class BackgroundConnectionClientTest {
             "stray",
             "ipv4",
             "network-deadline",
-            (1..8).map { candidate(it, expiresAtUnix = 400) },
+            candidates,
         )
 
         val elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
-        assertTrue("elapsed=$elapsedMillis", elapsedMillis < 180)
-        assertEquals(8, results.size)
-        assertTrue(results.all { it.failureCode == "timeout" })
+        assertTrue("elapsed=$elapsedMillis", elapsedMillis in 150L..1_200L)
+        assertEquals(20, startedProbes.get())
+        assertTrue(closed.await(1, TimeUnit.SECONDS))
+        assertEquals(candidates.map { it.candidateId }, results.map { it.candidateId })
+        assertTrue(results.dropLast(1).all { it.failureCode == "timeout" })
+        assertEquals(10.0, results.last().latencyMillis)
     }
 
     @Test
@@ -1505,7 +1772,7 @@ class BackgroundConnectionClientTest {
         var probeCalls = 0
         val cache = BackgroundCandidateProbeCache(
             nowMillis = { nowMillis },
-            probe = { candidate, _ ->
+            probe = { candidate, _, _ ->
                 probeCalls += 1
                 BackgroundProbeResult(
                     candidate.candidateId,

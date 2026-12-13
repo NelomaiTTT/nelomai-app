@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, net::Ipv4Addr, num::NonZeroU64};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
-const MAX_CANDIDATES_OR_PROBES: usize = 20;
+pub const MAX_CANDIDATES_OR_PROBES: usize = 20;
 
 mod bounded_connection_items {
     use super::MAX_CANDIDATES_OR_PROBES;

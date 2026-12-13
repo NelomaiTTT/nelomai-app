@@ -2131,7 +2131,16 @@ async fn current_connection_metrics(
     tracker: &ConnectionMetricsTracker,
     context: Option<&nelomai_client_core::ConnectionMetricsContext>,
 ) -> Option<ConnectionMetricsResponse> {
-    tracker.snapshot(&context?.session_id).await
+    let context = context?;
+    #[cfg(target_os = "android")]
+    {
+        let target = tracker.android_target(context).await;
+        tracker
+            .snapshot_for_probe(&context.session_id, true, target.as_deref())
+            .await
+    }
+    #[cfg(not(target_os = "android"))]
+    tracker.snapshot(&context.session_id).await
 }
 
 #[cfg(not(target_os = "android"))]
@@ -2678,6 +2687,15 @@ async fn android_app_state(
                 )
                 .await;
             let warning = application.split_tunnel_warning().await;
+            metrics
+                .confirm_probe_lease(
+                    owner
+                        .as_ref()
+                        .filter(|_| confirmed)
+                        .and_then(|owner| owner.probe_lease_sha256.as_deref()),
+                    || ANDROID_UI_START_STOP_COORDINATOR.projection_observation_is_current(ticket),
+                )
+                .await;
             metrics.mark_observed().await;
             let context = application.connection_metrics_context().await;
             // This reads the cached metrics only; it does not probe the network.
@@ -8295,6 +8313,7 @@ mod tests {
                         reserve_state: None,
                         redundant_session_owned: false,
                         local_stop_pending_cleanup: false,
+                        probe_lease_sha256: None,
                     },
                 )
             },
@@ -8557,6 +8576,7 @@ mod tests {
                             reserve_state: None,
                             redundant_session_owned: false,
                             local_stop_pending_cleanup: false,
+                            probe_lease_sha256: None,
                         },
                     )
                 },
@@ -8591,6 +8611,7 @@ mod tests {
                             reserve_state: None,
                             redundant_session_owned: false,
                             local_stop_pending_cleanup: false,
+                            probe_lease_sha256: None,
                         },
                     )
                 },
@@ -9104,6 +9125,7 @@ mod tests {
                                             reserve_state: None,
                                             redundant_session_owned: false,
                                             local_stop_pending_cleanup: false,
+                                            probe_lease_sha256: None,
                                         },
                                     )
                                 },
@@ -9145,6 +9167,7 @@ mod tests {
                                             reserve_state: None,
                                             redundant_session_owned: false,
                                             local_stop_pending_cleanup: false,
+                                            probe_lease_sha256: None,
                                         },
                                     )
                                 },
@@ -9184,6 +9207,7 @@ mod tests {
                                 reserve_state: None,
                                 redundant_session_owned: false,
                                 local_stop_pending_cleanup: false,
+                                probe_lease_sha256: None,
                             },
                         )
                     })
@@ -9360,6 +9384,7 @@ mod tests {
             reserve_state: None,
             redundant_session_owned: false,
             local_stop_pending_cleanup: false,
+            probe_lease_sha256: None,
         }
     }
 
@@ -9404,6 +9429,7 @@ mod tests {
                         reserve_state: None,
                         redundant_session_owned: false,
                         local_stop_pending_cleanup: false,
+                        probe_lease_sha256: None,
                     },
                 )
             },
@@ -9452,6 +9478,7 @@ mod tests {
                         reserve_state: None,
                         redundant_session_owned: false,
                         local_stop_pending_cleanup: false,
+                        probe_lease_sha256: None,
                     },
                 )
             },
@@ -9530,6 +9557,7 @@ mod tests {
                                 reserve_state: None,
                                 redundant_session_owned: false,
                                 local_stop_pending_cleanup: false,
+                                probe_lease_sha256: None,
                             },
                         )
                     },
@@ -9579,6 +9607,7 @@ mod tests {
                         reserve_state: None,
                         redundant_session_owned: false,
                         local_stop_pending_cleanup: false,
+                        probe_lease_sha256: None,
                     },
                 )
             },

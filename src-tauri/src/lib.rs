@@ -883,13 +883,24 @@ fn start_pending_stop_scheduler(
     #[cfg(not(target_os = "android"))] intent: Arc<connection_intent::DesktopConnectionIntent>,
 ) {
     tauri::async_runtime::spawn(async move {
+        #[cfg(not(target_os = "android"))]
+        let mut retry_step = 0;
+        #[cfg(not(target_os = "android"))]
+        let mut interval = PENDING_STOP_RETRY_INTERVAL;
+        #[cfg(target_os = "android")]
+        let interval = PENDING_STOP_RETRY_INTERVAL;
         loop {
             tokio::select! {
-                _ = tokio::time::sleep(PENDING_STOP_RETRY_INTERVAL) => {},
-                _ = application.wait_for_pending_stop() => {},
+                _ = tokio::time::sleep(interval) => {},
+                _ = application.wait_for_pending_stop() => {
+                    #[cfg(not(target_os = "android"))]
+                    { retry_step = 0; }
+                },
             }
             #[cfg(not(target_os = "android"))]
-            intent.retry_pending_stop().await;
+            {
+                interval = next_stop_interval(&mut retry_step, intent.retry_pending_stop().await);
+            }
             #[cfg(target_os = "android")]
             let _ = application.retry_pending_stop().await;
         }
@@ -897,15 +908,45 @@ fn start_pending_stop_scheduler(
 }
 
 #[cfg(not(target_os = "android"))]
-async fn retry_pending_stop_once<T, R, C, F>(retry: R, completed: C)
+fn next_stop_interval(step: &mut usize, pending: Option<Duration>) -> Duration {
+    // A nonterminal reply is not a receipt. Recheck the journal via the
+    // normal admission path, without keeping the lifecycle gate between tries.
+    // Keep the original ten-second check as well as earlier opportunities.
+    const RETRIES_MS: [u64; 4] = [500, 1500, 3000, 5000];
+    match pending {
+        Some(Duration::ZERO) if *step < RETRIES_MS.len() => {
+            let delay = RETRIES_MS[*step];
+            *step += 1;
+            Duration::from_millis(delay)
+        }
+        Some(delay) => PENDING_STOP_RETRY_INTERVAL.max(delay),
+        None => {
+            *step = 0;
+            PENDING_STOP_RETRY_INTERVAL
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+async fn retry_pending_stop_once<T, R, C, F>(retry: R, completed: C) -> Option<Duration>
 where
     R: std::future::Future<Output = Result<Option<T>, ApplicationError>>,
     C: FnOnce(T) -> F,
     F: std::future::Future<Output = ()>,
 {
-    if let Ok(Some(completion)) = retry.await {
-        completed(completion).await;
+    use nelomai_client_core::{CoreApiError, CoreError};
+    match retry.await {
+        Ok(Some(completion)) => completed(completion).await,
+        Err(ApplicationError::Core(CoreError::Api(CoreApiError::Rejected {
+            code,
+            retry_after_seconds,
+            ..
+        }))) if code == "connection_release_pending" => {
+            return Some(Duration::from_secs(retry_after_seconds.unwrap_or_default()));
+        }
+        _ => {}
     }
+    None
 }
 
 #[cfg(not(target_os = "android"))]
@@ -1130,6 +1171,27 @@ where
     }
 }
 
+fn metrics_probe_url(
+    android: bool,
+    node: Option<&str>,
+    request_id: Option<&str>,
+) -> Option<String> {
+    if android {
+        // Android excludes our UID from VpnService. Measure the assigned
+        // node directly, never substitute a successful panel or VPN check.
+        let endpoint = tauri::Url::parse(node?).ok()?;
+        return (endpoint.scheme() == "https"
+            && endpoint.has_host()
+            && endpoint.username().is_empty()
+            && endpoint.password().is_none())
+        .then(|| endpoint.to_string());
+    }
+    Some(match request_id {
+        Some(id) => format!("{PANEL_BASE}/health?probe_id={id}"),
+        None => format!("{PANEL_BASE}/health"),
+    })
+}
+
 fn start_connection_metrics_scheduler(
     _app: tauri::AppHandle,
     application: Arc<NativeApplication>,
@@ -1151,7 +1213,6 @@ fn start_connection_metrics_scheduler(
         let mut last_incident_probe_path: Option<nelomai_unix_service::MacosProbePath> = None;
         #[cfg(target_os = "macos")]
         let mut last_incident_scope = None;
-        let mut skipped_probe_session: Option<String> = None;
         let mut probe_diagnostics = connection_metrics::ProbeDiagnostics::default();
         #[cfg(not(target_os = "android"))]
         let mut desktop_coordination = DesktopCoordinationSchedule::default();
@@ -1165,6 +1226,8 @@ fn start_connection_metrics_scheduler(
         let mut windows_service_recovery = WindowsServiceRecoveryEpisode::default();
         loop {
             interval.tick().await;
+            #[cfg(target_os = "android")]
+            let measurement_epoch = application.start_cancellation_epoch();
             let Some(context) = application.connection_metrics_context().await else {
                 tracker.clear().await;
                 failure_recorded = false;
@@ -1177,7 +1240,6 @@ fn start_connection_metrics_scheduler(
                     last_incident_probe_path = None;
                     last_incident_scope = None;
                 }
-                skipped_probe_session = None;
                 probe_diagnostics = connection_metrics::ProbeDiagnostics::default();
                 #[cfg(not(target_os = "android"))]
                 {
@@ -1310,19 +1372,14 @@ fn start_connection_metrics_scheduler(
                 last_diagnostics_at = Some(diagnostics_now);
                 last_diagnostics_session = Some(context.session_id.clone());
             }
-            let probe = observed && tracker.should_probe(&context.session_id).await;
-            if probe
-                && cfg!(target_os = "android")
-                && skipped_probe_session.as_deref() != Some(context.session_id.as_str())
-            {
-                diagnostics.record_named(
-                    "tunnel.probe.skipped",
-                    Some(&context.session_id),
-                    None,
-                    Some("app_process_bypasses_vpn"),
-                );
-                skipped_probe_session = Some(context.session_id.clone());
-            }
+            #[cfg(target_os = "android")]
+            let direct_target = tracker.android_target(&context).await;
+            #[cfg(not(target_os = "android"))]
+            let direct_target: Option<String> = None;
+            let probe = observed
+                && tracker
+                    .should_probe(&context.session_id, direct_target.as_deref())
+                    .await;
             let collect_probe_target =
                 cfg!(target_os = "macos") && context.layer == nelomai_contracts::Layer::Stray;
             #[cfg(target_os = "macos")]
@@ -1459,22 +1516,23 @@ fn start_connection_metrics_scheduler(
                     } else {
                         macos_stall_recovery.reset();
                     }
-                    // Nelomai is deliberately excluded from Android's own VpnService, so an
-                    // HTTP request from the app process cannot validate the tunnel there.
-                    // Desktop probes use the panel rather than the VPN endpoint, whose host
-                    // route is intentionally kept outside the tunnel.
-                    let probe = probe && !cfg!(target_os = "android");
-                    let request_id = if probe {
+                    let request_id = if probe && !cfg!(target_os = "android") {
                         probe_diagnostics.request_id(diagnostics_due)
                     } else {
                         None
                     };
-                    let probe_result = if probe {
-                        // nginx records the query even without a custom header log format.
-                        let url = match &request_id {
-                            Some(id) => format!("{PANEL_BASE}/health?probe_id={id}"),
-                            None => format!("{PANEL_BASE}/health"),
-                        };
+                    let target = if probe && cfg!(target_os = "android") {
+                        direct_target.clone()
+                    } else if probe {
+                        metrics_probe_url(
+                            false,
+                            context.probe_url.as_deref(),
+                            request_id.as_deref(),
+                        )
+                    } else {
+                        None
+                    };
+                    let probe_result = if let Some(url) = target {
                         Some(
                             application
                                 .probe_connection_latency_ms(&url)
@@ -1484,6 +1542,27 @@ fn start_connection_metrics_scheduler(
                     } else {
                         None
                     };
+                    #[cfg(target_os = "android")]
+                    {
+                        let current = application.connection_metrics_context().await;
+                        if application
+                            .check_start_cancellation(measurement_epoch)
+                            .is_err()
+                            || current
+                                .as_ref()
+                                .is_none_or(|active| active.session_id != context.session_id)
+                        {
+                            tracker.clear().await;
+                            continue;
+                        }
+                        if current.as_ref() != Some(&context)
+                            || tracker.android_target(&context).await != direct_target
+                        {
+                            // The native counters still belong to this session.
+                            tracker.record(&context.session_id, sample, None).await;
+                            continue;
+                        }
+                    }
                     if probe_diagnostics.should_record(
                         diagnostics_due,
                         probe_result.as_ref().is_some_and(Result::is_err),
@@ -2628,6 +2707,72 @@ fn connection_metrics_poll_required(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_measures_only_the_configured_https_node_outside_the_vpn() {
+        let url = "https://node.example/health?pool=one";
+        assert_eq!(
+            metrics_probe_url(true, Some(url), Some("desktop-id")).as_deref(),
+            Some(url)
+        );
+        for missing in [
+            None,
+            Some("http://node.example"),
+            Some("https://user@node.example"),
+            Some("invalid"),
+        ] {
+            assert_eq!(metrics_probe_url(true, missing, None), None);
+        }
+        assert_eq!(
+            metrics_probe_url(false, Some(url), Some("id-1")).unwrap(),
+            format!("{PANEL_BASE}/health?probe_id=id-1")
+        );
+        assert_eq!(
+            metrics_probe_url(false, None, None).unwrap(),
+            format!("{PANEL_BASE}/health")
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn pending_stop_only_accelerates_explicit_cleanup_without_a_server_deadline() {
+        use nelomai_client_core::{CoreApiError, CoreError};
+        let mut step = 0;
+        for (retry_after_seconds, expected_ms) in [
+            (None, 500),
+            (None, 1500),
+            (None, 3000),
+            (None, 5000),
+            (None, 10000),
+            (Some(12), 12000),
+        ] {
+            let pending = ApplicationError::Core(CoreError::Api(CoreApiError::Rejected {
+                code: "connection_release_pending".into(),
+                message: String::new(),
+                retry_after_seconds,
+            }));
+            let retry = retry_pending_stop_once(async { Err(pending) }, |_: ()| async {
+                panic!("no completion before acknowledgment")
+            })
+            .await;
+            let interval = next_stop_interval(&mut step, retry);
+            assert_eq!(interval, Duration::from_millis(expected_ms));
+        }
+        let offline =
+            retry_pending_stop_once(async { Err(ApplicationError::Storage) }, |_: ()| async {
+                panic!("no completion on storage failure")
+            })
+            .await;
+        assert_eq!(
+            next_stop_interval(&mut step, offline),
+            PENDING_STOP_RETRY_INTERVAL
+        );
+        assert_eq!(step, 0);
+        assert_eq!(
+            next_stop_interval(&mut step, None),
+            PENDING_STOP_RETRY_INTERVAL
+        );
+    }
 
     #[cfg(not(target_os = "android"))]
     #[tokio::test]

@@ -3,6 +3,28 @@ import type { KillSwitchStatus as AndroidProtection } from "./kill-switch";
 
 export const connectionPollMs = 1_000;
 
+export function desktopStopNotice(
+  status: Pick<KillSwitchStatus, "enabled" | "state"> | null,
+  phase: Phase,
+  intent: ConnectionIntentStatus,
+  stopPending: boolean,
+): "blocked" | "recovering" | "off" | "stopping" | "unknown" | null {
+  // An actual block can outlive the tunnel. Keep its explicit release action.
+  if (status?.state === "blocked") return intent === "recovering" ? "recovering" : "blocked";
+  if (!status?.enabled) return null;
+  if (status.state === "unknown") return "unknown";
+  if (status.state !== "off" || stopPending) return null;
+  if (phase === "stopping" && intent === "none") return "stopping";
+  return phase === "connected" ? "off" : null;
+}
+
+export function visibleRuntimeWarning(
+  warning: string | null, phase: Phase, intent: ConnectionIntentStatus, localStopPendingCleanup: boolean,
+): string | null {
+  if (warning !== "tunnel_runtime_stopped") return warning;
+  return phase === "ready" && intent === "none" && !localStopPendingCleanup ? warning : null;
+}
+
 export function protectionCheckText(last: KillSwitchStatus["state"]): string {
   return last === "blocked"
     ? "При последней проверке интернет был заблокирован. Уточняем состояние"

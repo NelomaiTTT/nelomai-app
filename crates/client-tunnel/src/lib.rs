@@ -604,6 +604,10 @@ impl StallRebindGuard {
     }
 }
 
+/// Read-only local route lookup executed off the async runtime, without
+/// occupying the command channel used for Start and Stop.
+pub type ProbeNetworkReader = Box<dyn FnOnce() -> Option<String> + Send>;
+
 #[async_trait]
 pub trait TunnelController: Send + Sync {
     /// Capability negotiated with the authenticated, selected native owner.
@@ -762,6 +766,13 @@ pub trait TunnelController: Send + Sync {
         self.rebind_udp().await
     }
     async fn status(&self) -> Result<TunnelStatus, TunnelError>;
+
+    /// One observation. A running service still owns its tunnel while its
+    /// adapter is down or the source address is undergoing duplicate detection.
+    async fn status_with_readiness(&self) -> Result<(TunnelStatus, bool), TunnelError> {
+        let status = self.status().await?;
+        Ok((status, status == TunnelStatus::Running))
+    }
     /// A retained interface still has an effective policy even after transport
     /// loss. Saved preferences alone must never count as its successful apply.
     async fn retains_protection(&self) -> Result<bool, TunnelError> {
@@ -787,6 +798,9 @@ pub trait TunnelController: Send + Sync {
     }
     async fn physical_network_fingerprint(&self) -> Result<Option<String>, TunnelError> {
         Ok(None)
+    }
+    fn probe_network_reader(&self) -> Option<ProbeNetworkReader> {
+        None
     }
     async fn capabilities(&self) -> Result<TunnelCapabilities, TunnelError> {
         Ok(TunnelCapabilities::default())

@@ -2930,6 +2930,7 @@ dependencies = [
  "futures-util",
  "hickory-proto",
  "hyper",
+ "hyper-util",
  "libc",
  "nelomai-contracts",
  "reqwest 0.12.28",

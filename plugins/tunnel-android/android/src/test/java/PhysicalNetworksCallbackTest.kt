@@ -29,6 +29,88 @@ import org.robolectric.util.ReflectionHelpers.ClassParameter.from
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], manifest = Config.NONE)
 class PhysicalNetworksCallbackTest {
+    @Test fun probeHistorySurvivesServiceRecreationButNotAnInterveningHandoff() {
+        val context = RuntimeEnvironment.getApplication()
+        val manager = context.getSystemService(ConnectivityManager::class.java)
+        val connectivity = shadowOf(manager)
+        val scope = BackgroundCandidateProbeCache.Scope(
+            NativeOwnerScope(1, "test", "11111111-1111-4111-8111-111111111191", "latest", "0.5.3", "0.5.3", 1, 1),
+            "account", "panel", "standalone",
+        )
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val process = ProcessProbeCache(BackgroundCandidateProbeCache(nowMillis = { 100_000L }, probe = { item, _, _ ->
+            BackgroundProbeResult(item.candidateId, calls.incrementAndGet().toDouble(), null, "1970-01-01T00:01:40Z")
+        }))
+        fun start(token: String): Double? = process.forService(context).measure("stray", "ipv4", "same-wifi",
+            listOf(BackgroundServerCandidate(token, "stray", "A", "https://a.invalid/health", 400)), scope)
+            .single().latencyMillis
+        assertEquals(1.0, start("first"))
+        assertEquals(1.0, start("same"))
+        val callback = connectivity.networkCallbacks.single()
+        try {
+            val wifi = ShadowNetwork.newInstance(1)
+            val mobile = ShadowNetwork.newInstance(2)
+            callback.onAvailable(wifi)
+            val before = start("wifi")
+            callback.onAvailable(mobile)
+            callback.onAvailable(wifi)
+            assertNotEquals(before, start("roundtrip"))
+            val properties = LinkProperties().also { it.interfaceName = "wlan0" }
+            callback.onLinkPropertiesChanged(wifi, properties)
+            val fresh = start("newlink")
+            callback.onLinkPropertiesChanged(wifi, properties)
+            assertEquals(fresh, start("duplicate"))
+            callback.onLost(wifi)
+            callback.onAvailable(wifi)
+            val reconnected = start("reconnected")
+            assertNotEquals(fresh, reconnected)
+            // Unbind clears the process cache, even if the new peer's
+            // layer, device, route, region and HTTPS endpoint are identical.
+            process.forService(context).invalidateNetwork()
+            assertNotEquals(reconnected, start("new-peer"))
+            assertEquals(1, connectivity.networkCallbacks.size)
+        } finally {
+            manager.unregisterNetworkCallback(callback)
+        }
+    }
+
+    @Test fun probeIdentityFollowsTheSelectedValidatedNetworkEvenWhenBothStayAvailable() {
+        val context = RuntimeEnvironment.getApplication()
+        val connectivity = shadowOf(context.getSystemService(ConnectivityManager::class.java))
+        connectivity.clearAllNetworks()
+        fun add(id: Int, transport: Int, type: Int): NetworkInfo {
+            val network = ShadowNetwork.newInstance(id)
+            val info = ShadowNetworkInfo.newInstance(NetworkInfo.DetailedState.CONNECTED, type, 0, true, true)
+            connectivity.addNetwork(network, info)
+            val caps = NetworkCapabilities()
+            shadowOf(caps).addTransportType(transport)
+            shadowOf(caps).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            shadowOf(caps).addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            connectivity.setNetworkCapabilities(network, caps)
+            connectivity.setLinkProperties(network, LinkProperties().also { it.interfaceName = "net$id" })
+            return info
+        }
+        val wifi = add(1, NetworkCapabilities.TRANSPORT_WIFI, ConnectivityManager.TYPE_WIFI)
+        val mobile = add(0, NetworkCapabilities.TRANSPORT_CELLULAR, ConnectivityManager.TYPE_MOBILE)
+        val monitor = PhysicalNetworks(context)
+        connectivity.setActiveNetworkInfo(wifi)
+        val before = monitor.snapshotState()
+        val batch = monitor.probeRoute(before)
+        val original = monitor.probeNetworkIdentity()
+        assertEquals(ShadowNetwork.newInstance(1), batch.network)
+        assertNotEquals("unavailable", original)
+        assertEquals(original, monitor.probeNetworkIdentity(before))
+        assertEquals("unavailable", monitor.probeNetworkIdentity(before.copy(validated = false)))
+        assertEquals("unavailable", monitor.probeNetworkIdentity(before.copy(captivePortal = true)))
+        connectivity.setActiveNetworkInfo(mobile)
+        assertEquals(before.fingerprint, monitor.snapshotState().fingerprint)
+        assertNotEquals("unavailable", monitor.probeNetworkIdentity())
+        assertNotEquals(original, monitor.probeNetworkIdentity())
+        assertNotEquals(batch.network, monitor.probeRoute().network)
+        connectivity.setActiveNetworkInfo(wifi)
+        assertEquals(batch, monitor.probeRoute())
+    }
+
     @Test fun physicalAddressObserverSeesLossOfAnUnvalidatedNetworkWithoutARouteChange() {
         val context = RuntimeEnvironment.getApplication()
         val connectivity = shadowOf(context.getSystemService(ConnectivityManager::class.java))

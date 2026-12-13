@@ -35,6 +35,7 @@ pub(crate) struct WindowsServiceBackend {
     routes: WindowsRouteManager,
     endpoint: Option<IpAddr>,
     transport: Option<TunnelTransport>,
+    sources: Vec<IpAddr>,
     started_at_epoch_millis: Option<u64>,
     killswitch: Option<Images>,
     killswitch_policy: Option<(DesktopTunnelOptions, SocketAddr)>,
@@ -81,9 +82,20 @@ impl WindowsServiceBackend {
         let endpoint = tunnel_active
             .then(|| tunnel_config_path().ok().and_then(read_endpoint_from_file))
             .flatten();
-        let transport = tunnel_active
-            .then(|| tunnel_config_path().ok().and_then(read_transport_from_file))
+        let configuration = tunnel_active
+            .then(|| {
+                fs::read_to_string(tunnel_config_path().ok()?)
+                    .ok()
+                    .map(zeroize::Zeroizing::new)
+            })
             .flatten();
+        let transport = configuration
+            .as_ref()
+            .map(|config| detect_configuration_transport(config));
+        let sources = configuration
+            .as_ref()
+            .map(|config| crate::singleton_sources(config))
+            .unwrap_or_default();
         let started_at_epoch_millis = tunnel_active
             .then(|| {
                 tunnel_config_path()
@@ -95,6 +107,7 @@ impl WindowsServiceBackend {
             routes,
             endpoint,
             transport,
+            sources,
             started_at_epoch_millis,
             killswitch,
             killswitch_policy: None,
@@ -304,10 +317,15 @@ impl WindowsServiceBackend {
         result
     }
 
-    fn remember_live_split_owner(&mut self, transport: TunnelTransport) {
+    fn remember_live_split_owner(
+        &mut self,
+        transport: TunnelTransport,
+        started: std::time::Instant,
+    ) {
         if self.supports_live_split_refresh() {
-            if let Err(error) = query_live_route_owner(transport)
-                .and_then(|owner| self.routes.bind_live_owner(owner))
+            if let Err(error) =
+                crate::wait_for_start_owner(started, || query_live_route_owner(transport))
+                    .and_then(|owner| self.routes.bind_live_owner(owner))
             {
                 record_service_diagnostic("live split owner unavailable", &error);
             }
@@ -835,6 +853,7 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
         let result = (|| {
             let config_path = tunnel_config_path()?;
             write_configuration_atomically(&config_path, configuration)?;
+            let started = std::time::Instant::now();
             request_primitive(match transport {
                 TunnelTransport::WireGuard => EnginePrimitive::StartWireguard,
                 TunnelTransport::AmneziaWg3 => EnginePrimitive::StartAmneziawg,
@@ -850,7 +869,8 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
                         );
                     }
                 })?;
-            self.remember_live_split_owner(transport);
+            self.remember_live_split_owner(transport, started);
+            self.sources = crate::singleton_sources(configuration);
             self.configured_peer = configured_peer;
             if retain_killswitch {
                 publish_retained_start(
@@ -907,6 +927,7 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
     fn stop(&mut self) -> Result<ServiceTunnelState, ServiceError> {
         self.endpoint = None;
         self.transport = None;
+        self.sources.clear();
         self.started_at_epoch_millis = None;
         self.killswitch_policy = None;
         self.live_split_rollback = None;
@@ -963,6 +984,32 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
             }
         }
         Ok(state)
+    }
+
+    fn link_ready(&self) -> Option<bool> {
+        let Ok(owner) = self.live_route_owner() else {
+            return Some(false);
+        };
+        if self
+            .routes
+            .live_owner()
+            .is_some_and(|expected| expected != owner)
+        {
+            return Some(false);
+        }
+        Some(
+            !self.sources.is_empty()
+                && self.sources.iter().all(|&source| {
+                    matches!(
+                        super::member_pair::interface_source_readiness(
+                            owner.index,
+                            owner.luid,
+                            source
+                        ),
+                        Ok(crate::member_source::Readiness::Preferred)
+                    )
+                }),
+        )
     }
 
     fn physical_network_fingerprint(&self) -> Result<String, ServiceError> {
@@ -1057,11 +1104,20 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
         let result = (|| {
             let carry_pin = self.authorized_endpoint_pin(TunnelTransport::AmneziaWg3);
             let started_at_epoch_millis = unix_now_epoch_millis();
+            // Share the three-second SCM restart budget. SCM Running may
+            // precede the new adapter's Up event. Never acknowledge a
+            // successful rebind with the former process still on record.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             request_primitive(EnginePrimitive::RebindService)?;
             self.started_at_epoch_millis = Some(started_at_epoch_millis);
             self.routes
                 .verify_protected_endpoint(self.protected_endpoint())?;
-            self.remember_live_split_owner(TunnelTransport::AmneziaWg3);
+            if self.supports_live_split_refresh() || self.routes.live_owner().is_some() {
+                let owner = crate::wait_for_live_owner(deadline, || {
+                    query_live_route_owner(TunnelTransport::AmneziaWg3)
+                })?;
+                self.routes.bind_live_owner(owner)?;
+            }
             if self.killswitch.is_some()
                 && (carry_pin.is_some()
                     || killswitch::present_for(Operation::Publish)
@@ -1111,11 +1167,6 @@ fn tail_utf8(value: &str, maximum: usize) -> &str {
 fn read_endpoint_from_file(path: std::path::PathBuf) -> Option<IpAddr> {
     let configuration = zeroize::Zeroizing::new(fs::read_to_string(path).ok()?);
     resolve_endpoint(&configuration)
-}
-
-fn read_transport_from_file(path: std::path::PathBuf) -> Option<TunnelTransport> {
-    let configuration = zeroize::Zeroizing::new(fs::read_to_string(path).ok()?);
-    Some(detect_configuration_transport(&configuration))
 }
 
 fn configuration_modified_epoch_millis(path: std::path::PathBuf) -> Option<u64> {

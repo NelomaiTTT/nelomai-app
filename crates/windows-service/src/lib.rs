@@ -591,6 +591,74 @@ mod selected_transport_tests {
     }
 
     #[test]
+    fn initial_start_recovers_a_delayed_owner_without_resetting_the_scm_deadline() {
+        use std::time::{Duration, Instant};
+        let mut reads = 0;
+        let owner = super::wait_for_start_owner(Instant::now(), || {
+            reads += 1;
+            if reads < 2 {
+                Err(super::ServiceError::InvalidRequest)
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(owner.unwrap(), 42);
+        assert_eq!(reads, 2);
+        let mut expired = 0;
+        let result = super::wait_for_start_owner(Instant::now() - Duration::from_secs(16), || {
+            expired += 1;
+            if expired < 2 {
+                Err(super::ServiceError::InvalidRequest)
+            } else {
+                Ok(42)
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(expired, 1);
+    }
+
+    #[test]
+    fn rebound_adapter_requires_a_new_owner_even_when_scm_already_reports_running() {
+        use std::time::{Duration, Instant};
+        let mut reads = 0;
+        let owner = super::wait_for_live_owner(Instant::now() + Duration::from_secs(1), || {
+            reads += 1;
+            if reads < 2 {
+                Err(super::ServiceError::InvalidRequest)
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(owner.unwrap(), 42);
+        assert_eq!(reads, 2);
+        let mut expired = 0;
+        let result = super::wait_for_live_owner(Instant::now(), || {
+            expired += 1;
+            Err::<u32, _>(super::ServiceError::InvalidRequest)
+        });
+        assert!(result.is_err());
+        assert_eq!(expired, 1);
+    }
+
+    #[test]
+    fn singleton_source_comes_only_from_the_interface() {
+        let ipv4 = std::net::IpAddr::from([10, 1, 2, 3]);
+        let ipv6 = "fd00::4".parse::<std::net::IpAddr>().unwrap();
+        assert_eq!(
+            super::singleton_sources("[Interface]\nAddress=fd00::4/128"),
+            [ipv6]
+        );
+        let config =
+            "[Interface]\nAddress = fd00::4/128, 10.1.2.3/32 # local\n[Peer]\nAddress=1.2.3.4";
+        assert_eq!(super::singleton_sources(config), [ipv6, ipv4]);
+        assert!(super::singleton_sources("[Peer]\nAddress=10.1.2.3").is_empty());
+        assert_eq!(
+            super::singleton_sources("[interface]\naddress=10.1.2.3"),
+            [ipv4]
+        );
+    }
+
+    #[test]
     fn wireguard_handshake_expects_only_the_configured_single_peer() {
         let public_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
         let original = format!(
@@ -1215,6 +1283,8 @@ pub struct Response {
     pub protocol_version: u16,
     pub ok: bool,
     pub state: Option<ServiceTunnelState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_ready: Option<bool>,
     pub service_version: Option<String>,
     #[serde(default)]
     pub physical_network_fingerprint: Option<String>,
@@ -1245,6 +1315,7 @@ impl Response {
             protocol_version: PROTOCOL_VERSION,
             ok: true,
             state,
+            link_ready: None,
             service_version: None,
             physical_network_fingerprint: None,
             metrics: None,
@@ -1265,6 +1336,7 @@ impl Response {
             protocol_version: PROTOCOL_VERSION,
             ok: false,
             state: None,
+            link_ready: None,
             service_version: None,
             physical_network_fingerprint: None,
             metrics: None,
@@ -2452,6 +2524,9 @@ pub trait ServiceTunnelBackend {
     ) -> Result<ServiceTunnelState, ServiceError>;
     fn stop(&mut self) -> Result<ServiceTunnelState, ServiceError>;
     fn status(&mut self) -> Result<ServiceTunnelState, ServiceError>;
+    fn link_ready(&self) -> Option<bool> {
+        None
+    }
     fn physical_network_fingerprint(&self) -> Result<String, ServiceError> {
         Err(ServiceError::Backend(
             "physical_network_fingerprint_unavailable".to_string(),
@@ -2569,6 +2644,9 @@ impl<B: ServiceTunnelBackend> TunnelRequestHandler<B> {
             Request::Status { .. } => self.backend.status().map(|state| {
                 let mut response = Response::success(Some(state));
                 response.redundancy = self.backend.current_redundancy_snapshot();
+                if state == ServiceTunnelState::Running && response.redundancy.is_none() {
+                    response.link_ready = self.backend.link_ready();
+                }
                 response.desktop_live_split_v1 = self.backend.supports_live_split_refresh();
                 response
             }),
@@ -2630,6 +2708,62 @@ fn tunnel_configuration_value<'a>(
     let start = key.len() + 1 + value.len() - value.trim_start().len();
     let value = value.trim();
     Some((&line[..start], value, &line[start + value.len()..]))
+}
+
+#[cfg(any(windows, test))]
+const SCM_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[cfg(any(windows, test))]
+fn wait_for_start_owner<T>(
+    started: std::time::Instant,
+    query: impl FnMut() -> Result<T, ServiceError>,
+) -> Result<T, ServiceError> {
+    // Running can precede the adapter's Up event. Bound retries within
+    // the original service start window, even after a slow SCM response.
+    let deadline = (started + SCM_START_TIMEOUT)
+        .min(std::time::Instant::now() + std::time::Duration::from_secs(3));
+    wait_for_live_owner(deadline, query)
+}
+
+#[cfg(any(windows, test))]
+fn wait_for_live_owner<T>(
+    deadline: std::time::Instant,
+    mut query: impl FnMut() -> Result<T, ServiceError>,
+) -> Result<T, ServiceError> {
+    loop {
+        let error = match query() {
+            Ok(owner) => return Ok(owner),
+            Err(error) => error,
+        };
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(error);
+        }
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(40)));
+    }
+}
+
+#[cfg(any(windows, test))]
+fn singleton_sources(configuration: &str) -> Vec<std::net::IpAddr> {
+    let mut interface = false;
+    let mut sources = Vec::new();
+    for line in configuration.lines() {
+        let content = tunnel_configuration_content(line).trim();
+        if content.starts_with('[') {
+            interface = content.eq_ignore_ascii_case("[Interface]");
+        } else if interface {
+            if let Some((_, values, _)) = tunnel_configuration_value(line, "Address") {
+                sources.extend(values.split(',').filter_map(|cidr| {
+                    cidr.split('/')
+                        .next()?
+                        .trim()
+                        .parse::<std::net::IpAddr>()
+                        .ok()
+                }));
+            }
+        }
+    }
+    sources
 }
 
 #[cfg(any(windows, test))]
@@ -3070,22 +3204,37 @@ impl<T: ServiceTransport> TunnelController for WindowsTunnelController<T> {
     }
 
     async fn status(&self) -> Result<TunnelStatus, TunnelError> {
+        self.status_with_readiness().await.map(|(status, _)| status)
+    }
+
+    async fn status_with_readiness(&self) -> Result<(TunnelStatus, bool), TunnelError> {
         let response = self
             .transport
             .exchange(Request::status())
             .await
             .map_err(to_tunnel_error)?;
         validate_response(&response)?;
-        match response.state {
-            Some(ServiceTunnelState::Stopped) => Ok(TunnelStatus::Stopped),
-            Some(ServiceTunnelState::Starting) => Ok(TunnelStatus::Starting),
-            Some(ServiceTunnelState::Running) => Ok(TunnelStatus::Running),
-            Some(ServiceTunnelState::Stopping) => Ok(TunnelStatus::Stopping),
-            Some(ServiceTunnelState::Failed) => Ok(TunnelStatus::Failed),
-            None => Err(TunnelError::Backend(
-                "missing_tunnel_service_state".to_string(),
-            )),
-        }
+        let status = match response.state {
+            Some(ServiceTunnelState::Stopped) => TunnelStatus::Stopped,
+            Some(ServiceTunnelState::Starting) => TunnelStatus::Starting,
+            Some(ServiceTunnelState::Running) => TunnelStatus::Running,
+            Some(ServiceTunnelState::Stopping) => TunnelStatus::Stopping,
+            Some(ServiceTunnelState::Failed) => TunnelStatus::Failed,
+            None => {
+                return Err(TunnelError::Backend(
+                    "missing_tunnel_service_state".to_string(),
+                ))
+            }
+        };
+        Ok((
+            status,
+            status == TunnelStatus::Running && response.link_ready.unwrap_or(true),
+        ))
+    }
+
+    #[cfg(windows)]
+    fn probe_network_reader(&self) -> Option<nelomai_client_tunnel::ProbeNetworkReader> {
+        Some(Box::new(windows::local_probe_network))
     }
 
     async fn physical_network_fingerprint(&self) -> Result<Option<String>, TunnelError> {

@@ -20,10 +20,18 @@ pub(crate) static START_NETWORK_AVAILABLE: LazyLock<watch::Sender<()>> =
     LazyLock::new(|| watch::channel(()).0);
 
 pub(crate) fn current_start_network_route() -> Option<NonZeroU64> {
+    route_identity("currentStartNetworkRoute")
+}
+
+pub(crate) fn current_start_probe_route() -> Option<NonZeroU64> {
+    route_identity("currentStartProbeRoute")
+}
+
+fn route_identity(method: &str) -> Option<NonZeroU64> {
     let (vm, runtime) = START_NETWORK_ENTRYPOINT.get()?;
     let mut env = vm.attach_current_thread().ok()?;
     let route = env
-        .call_method(runtime.as_obj(), "currentStartNetworkRoute", "()J", &[])
+        .call_method(runtime.as_obj(), method, "()J", &[])
         .and_then(|value| value.j());
     if route.is_err() {
         let _ = env.exception_clear();

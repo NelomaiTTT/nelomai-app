@@ -43,6 +43,63 @@ internal data class PhysicalNetworkState(
     val available: Boolean get() = networks.isNotEmpty()
 }
 
+internal class ProcessProbeCache(private var cache: BackgroundCandidateProbeCache = BackgroundCandidateProbeCache()) {
+    private var observing = false
+
+    @Synchronized fun forService(context: Context): BackgroundCandidateProbeCache {
+        if (!observing) {
+            // A previous service without a continuous observer cannot pass on samples.
+            cache.invalidateNetwork()
+            observing = runCatching {
+                val manager = context.applicationContext.getSystemService(ConnectivityManager::class.java)
+                manager.registerDefaultNetworkCallback(Observer(manager))
+            }.isSuccess
+        }
+        cache = cache.forNextService()
+        return cache
+    }
+
+    // Android delivers callbacks serially. Keep one observer in the VPN
+    // process across Stop/start, even between two service instances. It
+    // owns neither a service nor an Activity and never schedules VPN work.
+    private inner class Observer(manager: ConnectivityManager) : ConnectivityManager.NetworkCallback() {
+        private var selected = manager.activeNetwork
+        private var link = selected?.let(manager::getLinkProperties)
+
+        private fun invalidate() = synchronized(this@ProcessProbeCache) { cache.invalidateNetwork() }
+
+        override fun onAvailable(network: Network) {
+            if (selected == network) return
+            selected = network
+            link = null
+            invalidate()
+        }
+
+        override fun onLost(network: Network) {
+            if (selected != network) return
+            selected = null
+            link = null
+            invalidate()
+        }
+
+        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+            if (selected != network || link == properties) return
+            link = properties
+            invalidate()
+        }
+
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            if (selected == network && !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                invalidate()
+            }
+        }
+
+        override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
+            if (blocked && selected == network) invalidate()
+        }
+    }
+}
+
 internal class PhysicalNetworks(context: Context, private val observePhysicalAddresses: Boolean = false) {
     private val connectivityManager =
         context.applicationContext.getSystemService(ConnectivityManager::class.java)
@@ -84,6 +141,18 @@ internal class PhysicalNetworks(context: Context, private val observePhysicalAdd
     @Suppress("DEPRECATION")
     fun snapshot(): List<Ipv4Prefix> {
         return snapshotState().localRoutes
+    }
+
+    fun probeNetworkIdentity(snapshot: PhysicalNetworkState? = null): String =
+        probeRoute(snapshot).identity
+
+    fun probeRoute(snapshot: PhysicalNetworkState? = null): BackgroundProbeRoute {
+        val selected = connectivityManager.activeNetwork ?: return BackgroundProbeRoute.Unavailable
+        val state = snapshot ?: snapshotState()
+        if (!state.validated || state.captivePortal || selected !in state.networks ||
+            connectivityManager.activeNetwork != selected
+        ) return BackgroundProbeRoute.Unavailable
+        return BackgroundProbeRoute("$selected:${state.fingerprint}", selected)
     }
 
     @Suppress("DEPRECATION")

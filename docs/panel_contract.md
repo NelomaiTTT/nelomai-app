@@ -25,8 +25,10 @@ selection.
 
 After an authenticated bootstrap, the native layer requests candidates for the
 selected layer and measures their HTTPS probe endpoints without an
-authorization header. At most four probes run concurrently and each request
-has a three-second timeout. Results are cached independently for Tic and Stray
+authorization header. All eligible candidates in the response (up to 20)
+are probed concurrently. Each request has its own three-second timeout.
+Successful measurements survive other endpoints timing out.
+Results are cached independently for Tic and Stray
 for no longer than five minutes or the earliest candidate expiry, whichever
 comes first. The cache is cleared on login, logout, and peer rebinding.
 Personal Tic mode uses the already bound user peer and therefore performs no

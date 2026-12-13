@@ -4,7 +4,7 @@ import { parse } from "svelte/compiler";
 import { describe, expect, it, vi } from "vitest";
 import { shouldObserveConnection, beginConnectionStart, beginConnectionStop, initialConnectionActionState, isCurrentConnectionAction,
   beginRuntimeStateSync, initialRuntimeStateSync, canBeginConnectionAction, finishConnectionStart, needsProtectionReadback,
-  finishConnectionStop, prepareConnectionStartForPlatform, connectionTransition } from "./connection-action";
+  finishConnectionStop, prepareConnectionStartForPlatform, connectionTransition, desktopStopNotice } from "./connection-action";
 import { clearOwnedConnectionIntentNotice, connectionIntentNoticeForPhase } from "./connection-intent-notice";
 import { KillSwitchControls, unknownProtection } from "./kill-switch";
 import { commandCode, commandMessage, waitForSettlement,
@@ -24,12 +24,14 @@ const sharedFunctions = ast.statements.filter((node) => ts.isFunctionDeclaration
     "updateViewFromRuntimeState", "refreshProtection", "resetProtection", "reportPeerRefusal"].includes(node.name?.text ?? ""))
   .map((node) => node.getText(ast)).join("\n");
 const executable = ts.transpile(sharedFunctions + callback.getText(ast), { target: ts.ScriptTarget.ES2022 });
-const stopCondition = ast.statements.flatMap((statement) => ts.isVariableStatement(statement)
+const derivedExpression = (name: string) => (ast.statements.flatMap((statement) => ts.isVariableStatement(statement)
   ? [...statement.declarationList.declarations] : [])
-  .find((declaration) => declaration.name.getText(ast) === "killSwitchNeedsStop")!
-  .initializer as ts.CallExpression;
-const showKillSwitchStop = new Function("killSwitch", "phase",
-  `return ${stopCondition.arguments[0].getText(ast)};`);
+  .find((declaration) => declaration.name.getText(ast) === name)!
+  .initializer as ts.CallExpression).arguments[0].getText(ast);
+const showKillSwitchStop = new Function("desktopStopNotice", "killSwitch", "phase",
+  "localStopPendingCleanup = false", "visibleConnectionIntent = 'none'", "connectionActionState = { cancelBusy: false }",
+  `const stopNotice = ${derivedExpression("stopNotice")}; return ${derivedExpression("killSwitchNeedsStop")};`
+).bind(null, desktopStopNotice);
 const synchronize = new Function("context", "foreground = true", `with (context) { ${executable}; return synchronizeRuntimeState(foreground); }`);
 const toggleCallback = ast.statements.find((node) => ts.isFunctionDeclaration(node)
   && node.name?.text === "toggleConnection")!;
@@ -584,6 +586,8 @@ describe("confirmed Kill Switch disable", () => {
 
   it.each(["connected", "stopping"])("keeps Stop available when the enabled guard is off in %s", (phase) => {
     expect(showKillSwitchStop({ enabled: true, state: "off" }, phase)).toBe(true);
+    expect(showKillSwitchStop({ enabled: true, state: "off" }, phase, true)).toBe(false);
+    expect(showKillSwitchStop({ enabled: true, state: "off" }, phase, false, "none", { cancelBusy: true })).toBe(false);
     expect(showKillSwitchStop({ enabled: false, state: "off" }, phase)).toBe(false);
     expect(showKillSwitchStop({ enabled: true, state: "off" }, "ready")).toBe(false);
   });
@@ -862,6 +866,29 @@ describe("retired Start cancellation", () => {
     expect(context.phase).toBe("connected");
     expect(context.snapshotStale).toBe(false);
     expect(context.error).toBeNull();
+  });
+
+  it("keeps Windows Start unconfirmed until the first native readback", async () => {
+    const { context, current } = startFixture();
+    Object.assign(context, { supportAvailable: true,
+      bootstrap: { device: { id: "own-device", platform: "windows" }, binding: {} } });
+    let finish!: (value: unknown) => void;
+    let entered!: () => void;
+    const reading = new Promise<void>(resolve => { entered = resolve; });
+    Object.assign(context.nativeClient, {
+      start: async () => ({ status: "connected", connection: current.connection }),
+      state: () => new Promise(resolve => { finish = resolve; entered(); }),
+    });
+    const pending = toggle(context);
+    await reading;
+    const stale = context.snapshotStale;
+    finish({ ...current, connectionCheckPending: true });
+    await pending;
+    expect(stale).toBe(true);
+    expect(context.snapshotStale).toBe(true);
+    context.nativeClient.state = async () => current;
+    await synchronize(context, false);
+    expect(context.snapshotStale).toBe(false);
   });
 
   it("expires a desktop Start readback even while the periodic state poll is suppressed", async () => {

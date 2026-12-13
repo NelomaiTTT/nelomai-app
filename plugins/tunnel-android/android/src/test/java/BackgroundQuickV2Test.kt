@@ -84,7 +84,7 @@ class BackgroundQuickV2Test {
         val credential = BackgroundCredential(selected.deviceId, "https://panel.invalid", "synthetic", 1_900_000_000)
         val result = BackgroundOperationClient(transport).startExact(credential, selected, pending,
             alreadyIssued = true, probeCache = BackgroundCandidateProbeCache(),
-            networkIdentity = { error("unexpected candidate selection") })
+            probeRoute = { error("unexpected candidate selection") })
 
         assertEquals(listOf("background/connections/start"), transport.endpoints)
         val request = requireNotNull(transport.payloads.single())

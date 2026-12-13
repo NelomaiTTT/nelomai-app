@@ -347,6 +347,8 @@ struct TunnelMetricsLogRecord<'a> {
     latest_handshake_epoch_millis: Option<u64>,
     handshake_age_seconds: Option<u64>,
     probe_succeeded: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe_path: Option<&'static str>,
     latency_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     probe_failure_code: Option<&'a ProbeFailureCode>,
@@ -603,6 +605,13 @@ impl AppDiagnostics {
                 .latest_handshake_epoch_millis
                 .map(|handshake| now_millis.saturating_sub(handshake) / 1_000),
             probe_succeeded: probe_result.map(Result::is_ok),
+            probe_path: probe_result.map(|_| {
+                if cfg!(target_os = "android") {
+                    "direct_node_https"
+                } else {
+                    "panel_https"
+                }
+            }),
             latency_ms: probe_result.and_then(|result| result.as_ref().ok().copied()),
             probe_failure_code: probe_result.and_then(|result| result.as_ref().err()),
             request_id,
@@ -2482,6 +2491,14 @@ mod tests {
         assert_eq!(record["sent_delta_bytes"], 15);
         assert_eq!(record["latest_handshake_epoch_millis"], 1);
         assert_eq!(record["probe_succeeded"], true);
+        assert_eq!(
+            record["probe_path"],
+            if cfg!(target_os = "android") {
+                "direct_node_https"
+            } else {
+                "panel_https"
+            }
+        );
         assert_eq!(record["latency_ms"], 42);
         assert!(record.get("probe_failure_code").is_none());
         assert_eq!(record["request_id"], "probe-success");

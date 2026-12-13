@@ -73,6 +73,7 @@ mod member_worker_factory_native_tests;
 mod member_worker_guard;
 mod ringlogger;
 mod routes;
+pub(crate) use routes::local_probe_network;
 mod service;
 
 pub use defender::configure_exclusion;

@@ -881,25 +881,24 @@ fn verify_source(m: &MemberRecord) -> io::Result<()> {
 }
 fn source_readiness(m: &MemberRecord) -> io::Result<crate::member_source::Readiness> {
     let p = m.owner.proof.ok_or_else(failed)?;
+    interface_source_readiness(p.interface.index, p.interface.luid, m.source.into())
+}
+
+pub(super) fn interface_source_readiness(
+    index: u32,
+    luid: u64,
+    source: std::net::IpAddr,
+) -> io::Result<crate::member_source::Readiness> {
     let mut row = MIB_UNICASTIPADDRESS_ROW::default();
     unsafe { InitializeUnicastIpAddressEntry(&mut row) };
-    row.InterfaceIndex = p.interface.index;
-    row.InterfaceLuid.Value = p.interface.luid;
-    row.Address.Ipv4 = SOCKADDR_IN {
-        sin_family: AF_INET,
-        sin_port: 0,
-        sin_addr: IN_ADDR {
-            S_un: IN_ADDR_0 {
-                S_addr: u32::from_ne_bytes(m.source.octets()),
-            },
-        },
-        sin_zero: [0; 8],
-    };
+    row.InterfaceIndex = index;
+    row.InterfaceLuid.Value = luid;
+    row.Address = super::member_routes::encode_address(source, index);
     if unsafe { GetUnicastIpAddressEntry(&mut row) } != 0 {
         return Err(failed());
     }
     crate::member_source::classify(
-        (p.interface.index, p.interface.luid),
+        (index, luid),
         (row.InterfaceIndex, unsafe { row.InterfaceLuid.Value }),
         row.DadState,
     )

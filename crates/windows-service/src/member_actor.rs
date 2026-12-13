@@ -462,6 +462,9 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
         }
         self.single.status()
     }
+    fn link_ready(&self) -> Option<bool> {
+        self.single.link_ready()
+    }
     fn metrics(&mut self, probe: bool) -> Result<TunnelMetrics, ServiceError> {
         if let Some(pair) = &self.pair {
             // Pair probes are exclusively driven by helper tick, never UI polls.

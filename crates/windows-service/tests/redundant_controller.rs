@@ -304,6 +304,33 @@ async fn stop_and_rebind_capture_fresh_scope_on_every_call() {
 }
 
 #[tokio::test]
+async fn down_link_cannot_confirm_running_or_prevent_stop() {
+    use nelomai_client_tunnel::TunnelStatus;
+    let mut running = Response::success(Some(ServiceTunnelState::Running));
+    let mut replies = Vec::new();
+    for ready in [None, Some(false), Some(true), Some(false)] {
+        running.link_ready = ready;
+        replies.push(Ok(serde_json::from_value(
+            serde_json::to_value(&running).unwrap(),
+        )
+        .unwrap()));
+    }
+    replies.push(Ok(response(None)));
+    let client = controller(replies);
+    for ready in [true, false, true] {
+        assert_eq!(
+            client.status_with_readiness().await.unwrap(),
+            (TunnelStatus::Running, ready)
+        );
+    }
+    client.stop().await.unwrap();
+    assert!(matches!(
+        client.transport().requests.lock().unwrap().last(),
+        Some(Request::Stop { .. })
+    ));
+}
+
+#[tokio::test]
 async fn legacy_stop_and_rebind_require_successful_status_without_snapshot() {
     for rebind in [false, true] {
         let controller = controller([

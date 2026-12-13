@@ -30,6 +30,8 @@
     beginConnectionStop,
     canBeginConnectionAction,
     connectionPollMs,
+    desktopStopNotice,
+    visibleRuntimeWarning,
     protectionCheckText,
     connectionTransition,
     needsProtectionReadback,
@@ -342,16 +344,17 @@
       ? "VPN подключён"
       : "Интернет защищён",
   );
-  let killSwitchNeedsStop = $derived(
-    killSwitch?.state === "blocked" ||
-      (killSwitch?.enabled === true &&
-        (killSwitch.state === "unknown" ||
-          (killSwitch.state === "off" && (phase === "connected" || phase === "stopping")))),
-  );
+  const stopNotice = $derived(desktopStopNotice(
+    killSwitch, phase, visibleConnectionIntent, localStopPendingCleanup || connectionActionState.cancelBusy,
+  ));
+  const killSwitchNeedsStop = $derived(stopNotice !== null);
+  const shownWarning = $derived(visibleRuntimeWarning(
+    runtimeWarning, phase, connectionIntentStatus, localStopPendingCleanup || connectionActionState.cancelBusy,
+  ));
   const killSwitchMessages: Record<KillSwitchStatus["state"], string> = {
     off: "Защита включится после подключения к VPN",
     armed: "Защита действует",
-    blocked: "Доступ в интернет заблокирован. Нажмите «Отключить VPN», чтобы восстановить доступ.",
+    blocked: "Доступ в интернет заблокирован",
     unknown: "Состояние защиты не подтверждено",
     unavailable: "Системная защита недоступна",
   };
@@ -1460,6 +1463,9 @@
         antivirusStartFailure = false;
         shouldReportStartFailure = false;
         phase = startResult.status === "connected" ? "connected" : "connecting";
+        // The Windows service may own a running adapter before Windows
+        // allows traffic from its address. Wait for the first native readback.
+        if (phase === "connected" && startPlatform === "windows") snapshotStale = true;
         const clearedNotice = clearOwnedConnectionIntentNotice(
           error,
           ownedConnectionIntentNotice,
@@ -2310,6 +2316,8 @@
       <div>
         <strong>Kill Switch</strong>
         <span>{desktopProtectionChecking ? protectionCheckText(killSwitch.state)
+          : stopNotice === "recovering" ? "Интернет заблокирован до восстановления VPN. Отключение VPN отменит повторы и снимет блокировку."
+          : stopNotice === "stopping" ? "Проверяем завершение остановки VPN."
           : killSwitch.state === "off"
           ? "Защита не действует. Нажмите «Отключить VPN»."
           : killSwitchMessages[killSwitch.state]}</span>
@@ -2317,7 +2325,7 @@
       </div>
       <button class="secondary-button defender-action" type="button"
         onclick={() => toggleConnection(true)} disabled={connectionActionState.cancelBusy}>
-        Отключить VPN
+        {stopNotice === "stopping" ? "Повторить остановку" : "Отключить VPN"}
       </button>
     </section>
   {:else if killSwitch?.enabled && killSwitch.state === "unavailable" && view !== "connection"}
@@ -2608,7 +2616,7 @@
                 </dd>
               </div>
               <div>
-                <dt>Пинг</dt>
+                <dt>{isAndroidRuntime() ? "До узла" : "Пинг"}</dt>
                 <dd>
                   {connectionMetrics?.latencyMs == null
                     ? "—"
@@ -2616,7 +2624,7 @@
                 </dd>
               </div>
               <div>
-                <dt>Потери</dt>
+                <dt>{isAndroidRuntime() ? "Сбои проб" : "Потери"}</dt>
                 <dd>
                   {connectionMetrics?.packetLossPercent == null
                     ? "—"
@@ -2624,13 +2632,16 @@
                 </dd>
               </div>
             </dl>
+            {#if isAndroidRuntime()}
+              <small class="probe-note">Задержка и доля неудачных HTTPS-запросов до узла вне VPN.</small>
+            {/if}
           {/if}
 
           {#if !startupConnection && error}<p class="error-message">{error}</p>{/if}
           {#if !startupConnection && peerActionError && peerActionError !== error}<p class="error-message">{peerActionError}</p>{/if}
-          {#if !startupConnection && runtimeWarning}
+          {#if !startupConnection && shownWarning}
             <p class="warning-message">
-              {splitTunnelWarningMessage(runtimeWarning)}
+              {splitTunnelWarningMessage(shownWarning)}
             </p>
           {/if}
           {#if !startupConnection && splitTunnelBlocksStart &&
@@ -2793,7 +2804,7 @@
                 <small id="kill-switch-status" aria-live="polite">
                   {desktopProtectionChecking || (transitionText && killSwitch.state === "armed") ? protectionCheckText(killSwitch.state)
                     : killSwitch.enabled || killSwitch.state !== "off"
-                    ? killSwitch.state === "off" && (phase === "connected" || phase === "stopping")
+                    ? stopNotice === "off"
                       ? "Защита не действует"
                       : killSwitchMessages[killSwitch.state]
                     : "Блокирует прямой доступ в интернет при потере VPN"}
@@ -3603,6 +3614,11 @@
 
   .connection-metrics dt {
     color: #929da6;
+    font-size: 11px;
+  }
+
+  .probe-note {
+    color: #aeb9c0;
     font-size: 11px;
   }
 

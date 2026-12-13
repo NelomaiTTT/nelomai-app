@@ -1277,7 +1277,13 @@ class NelomaiVpnService(
     private val connectionIntentRuntimeFence = AndroidRuntimeStartDispatchFence()
     private val serviceCallbackGate = AndroidServiceCallbackGate()
     private val backgroundCredentialProvisionInFlight = AtomicBoolean(false)
-    private val candidateProbeCache = BackgroundCandidateProbeCache()
+    private val candidateProbeCache by lazy {
+        synchronized(VPN_PROCESS_SERVICE_GENERATION) {
+            if (serviceGeneration == VPN_PROCESS_SERVICE_GENERATION.get()) {
+                processProbeCache.forService(applicationContext)
+            } else BackgroundCandidateProbeCache()
+        }
+    }
     private val logoutRetry = Runnable { scheduleLogoutAttempt() }
     private val unreadableRecoveryRetry = Runnable { retryUnreadableRecoveryStore() }
     private var unreadableRecoveryRetryAttempt = 0
@@ -2806,6 +2812,7 @@ class NelomaiVpnService(
 
     private fun applyPluginPhysicalNetworks(
         networks: List<Network>,
+        initialProbeIdentity: String? = null,
     ) {
         legacyTunOwner?.let(tunRetention::unavailable)
         runCatching { PhysicalNetworks(applicationContext).snapshotState() }.getOrNull()?.let { physical ->
@@ -2822,7 +2829,7 @@ class NelomaiVpnService(
             ) {
                 false
             } else {
-                if (!applyOnWorker) applyUnderlyingNetworksToVpn(networks)
+                if (!applyOnWorker) applyUnderlyingNetworksToVpn(networks, initialProbeIdentity)
                 redundantWork.network(networks.isNotEmpty(), installedStartOperationId) { latestAvailable ->
                     val recovery = recoveryStore.read()
                     if (blocked || redundantStartBlocked() || recovery is RecoveryStoreResult.Failure) {
@@ -2869,8 +2876,8 @@ class NelomaiVpnService(
         redundantMutationFence.runSerializedIfActive(installedStartOperationId, apply)
     }
 
-    private fun applyUnderlyingNetworksToVpn(networks: List<Network>) {
-        candidateProbeCache.invalidateNetwork()
+    private fun applyUnderlyingNetworksToVpn(networks: List<Network>, initialProbeIdentity: String? = null) {
+        candidateProbeCache.invalidateNetwork(initialProbeIdentity)
         // Android's VPN metadata update can fail independently of the socket rebind.
         runCatching { setUnderlyingNetworks(networks.toTypedArray().takeIf { it.isNotEmpty() }) }
             .onFailure { runCatching { TunnelLog.warning("vpn.underlying_networks_update_failed", error = it) } }
@@ -4339,6 +4346,7 @@ class NelomaiVpnService(
                         localClosedStartOperationId = pendingRedundantStop
                             ?.takeIf { it.localClosed && it.serviceGeneration == serviceGeneration }
                             ?.startOperationId,
+                        runtimeLeaseId = TunnelRuntime.activeLeaseId(),
                     ).toBundle(),
                 )
             }
@@ -4418,6 +4426,7 @@ class NelomaiVpnService(
             is CredentialStoreResult.Failure -> { intent.resultReceiver().sendError(fenced.code); return }
             is CredentialStoreResult.Success -> Unit
         }
+        candidateProbeCache.invalidateNetwork()
         discardPendingQuickStart()
         (runtimeHost as? ru.nelomai.runtime.v1.RuntimeVpnAuthorityV1)?.retireVpnAuthority()
         connectionIntentAdmission.invalidate()
@@ -4852,6 +4861,7 @@ class NelomaiVpnService(
     }
 
     private fun handleClearBackground(intent: Intent) {
+        candidateProbeCache.invalidateNetwork()
         discardPendingQuickStart()
         if (TunnelRuntime.clearBackgroundCredential(applicationContext)) {
             intent.resultReceiver().sendSuccess()
@@ -4868,6 +4878,9 @@ class NelomaiVpnService(
             stopIfIdle()
             return
         }
+        // app_unbind_peer clears this plan in the VPN process after the
+        // panel accepts unbind. A new peer can have the same endpoints.
+        candidateProbeCache.invalidateNetwork()
         val planCleared = TunnelRuntime.clearQuickPlan(applicationContext)
         val stateCleared = QuickTunnelController.clearStateChange(applicationContext)
         if (planCleared && stateCleared) {
@@ -6383,7 +6396,8 @@ class NelomaiVpnService(
             cancellation: CompletableFuture<Unit>,
         ): BackgroundStartResult {
             val credential = serviceActiveCredential(template.deviceId)
-            val capability = (AndroidBackgroundCredentialStores.open(applicationContext).read() as? CredentialStoreResult.Success)?.value?.capability
+            val envelope = (AndroidBackgroundCredentialStores.open(applicationContext).read() as? CredentialStoreResult.Success)?.value
+            val capability = envelope?.capability
             val prepared = if (capability != null) template.copy(options = template.options.copy(
                 dns46DotHostname = capability.dns46Dot?.hostname,
                 dns46DotEndpointIpv4s = capability.dns46Dot?.endpointIpv4s ?: emptyList(),
@@ -6391,9 +6405,11 @@ class NelomaiVpnService(
             )) else template
             return BackgroundOperationClient(BackgroundHttpApiTransport(cancellation)).startExact(
                 credential, prepared, transaction, alreadyIssued, candidateProbeCache,
+                probeOwner = envelope?.takeIf { it.active == credential && it.logoutState == null }?.ownerScope,
+                cancellation = cancellation,
             ) {
-                runCatching { PhysicalNetworks(applicationContext).snapshotState().fingerprint }
-                    .getOrDefault("unavailable")
+                runCatching { PhysicalNetworks(applicationContext).probeRoute() }
+                    .getOrDefault(BackgroundProbeRoute.Unavailable)
             }
         }
 
@@ -6911,6 +6927,7 @@ class NelomaiVpnService(
         private const val IDLE_PROCESS_RECYCLE_DELAY_MILLIS = 10_000L
         private val VPN_PROCESS_SERVICE_GENERATION =
             java.util.concurrent.atomic.AtomicLong(0)
+        private val processProbeCache = ProcessProbeCache()
         private val VPN_PROCESS_CLEANUP_EXECUTOR = Executors.newSingleThreadExecutor { task ->
             Thread(task, "nelomai-vpn-process-cleanup").apply { isDaemon = true }
         }
@@ -7049,8 +7066,8 @@ class NelomaiVpnService(
             activeService?.scheduleConnectionIntentAttempt()
         }
 
-        fun setPhysicalNetworks(networks: List<Network>) {
-            activeService?.applyPluginPhysicalNetworks(networks)
+        fun setPhysicalNetworks(networks: List<Network>, initialProbeIdentity: String? = null) {
+            activeService?.applyPluginPhysicalNetworks(networks, initialProbeIdentity)
         }
 
         private fun quickActionError(code: String): String = when (code) {
@@ -7922,6 +7939,7 @@ internal data class ConnectionIntentServiceStatus(
     val reserveState: String? = null,
     val redundantSessionOwned: Boolean = false,
     val localStopPendingCleanup: Boolean = false,
+    val probeLeaseSha256: String? = null,
 )
 
 internal enum class AndroidStaleConnectionIntentAction {
@@ -8174,6 +8192,7 @@ internal fun connectionIntentServiceStatus(
     envelope: AndroidRecoveryEnvelope,
     reserveState: String? = null,
     localClosedStartOperationId: String? = null,
+    runtimeLeaseId: String? = null,
 ): ConnectionIntentServiceStatus {
     // The UI must not fall back to a per-lease stop while the service owns
     // cleanup of a whole redundant session (which has no v1 leaseTransaction).
@@ -8200,6 +8219,20 @@ internal fun connectionIntentServiceStatus(
             transaction?.phase != LeasePhase.ACTIVE_CHECKPOINT -> "recovering"
         else -> "none"
     }
+    // The local member can differ from the last role reported by the panel.
+    // Never use a pending operation, a standby or a stale saved lease.
+    val pair = envelope.redundantTransaction
+    val activeLease = when {
+        envelope.pendingQuickStart != null -> null
+        pair != null -> pair.localActiveLeaseId?.takeIf {
+            pair.desiredActive && pair.stopOperationId == null && pair.retry.pendingNativeActiveLeaseId == null
+        }
+        transaction != null -> runtimeLeaseId?.takeIf {
+            envelope.intent.desiredActive && transaction.phase == LeasePhase.ACTIVE_CHECKPOINT &&
+                !transaction.localStopPending && transaction.leaseId == it
+        }
+        else -> runtimeLeaseId
+    }
     return ConnectionIntentServiceStatus(
         generation = envelope.intent.generation,
         desiredActive = envelope.intent.desiredActive,
@@ -8210,6 +8243,10 @@ internal fun connectionIntentServiceStatus(
         reserveState = reserveState,
         redundantSessionOwned = envelope.redundantTransaction != null ||
             transaction?.replay?.contractVersion == 2,
+        probeLeaseSha256 = activeLease?.takeIf(String::isNotBlank)?.let {
+            MessageDigest.getInstance("SHA-256").digest(it.toByteArray(Charsets.UTF_8))
+                .joinToString("") { byte -> (byte.toInt() and 0xff).toString(16).padStart(2, '0') }
+        },
     )
 }
 

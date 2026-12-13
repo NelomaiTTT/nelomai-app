@@ -775,6 +775,7 @@ internal fun ConnectionIntentServiceStatus.toBundle(): Bundle = Bundle().apply {
     reserveState?.let { putString(EXTRA_RESERVE_STATE, it) }
     putBoolean(EXTRA_REDUNDANT_SESSION_OWNED, redundantSessionOwned)
     putBoolean("local_stop_pending_cleanup", localStopPendingCleanup)
+    probeLeaseSha256?.let { putString("probe_lease_sha256", it) }
 }
 
 internal fun Bundle.toConnectionIntentServiceStatus() = ConnectionIntentServiceStatus(
@@ -789,6 +790,7 @@ internal fun Bundle.toConnectionIntentServiceStatus() = ConnectionIntentServiceS
     reserveState = getString(EXTRA_RESERVE_STATE),
     redundantSessionOwned = getBoolean(EXTRA_REDUNDANT_SESSION_OWNED),
     localStopPendingCleanup = getBoolean("local_stop_pending_cleanup", false),
+    probeLeaseSha256 = getString("probe_lease_sha256"),
 )
 
 internal fun TunnelOptionsArgs.toBundle(): Bundle = Bundle().apply {

@@ -78,6 +78,11 @@ struct RecordingTunnel {
 
 #[async_trait]
 impl TunnelController for RecordingTunnel {
+    fn probe_network_reader(&self) -> Option<nelomai_client_tunnel::ProbeNetworkReader> {
+        // The panel and probe listener stay on loopback across all reconnects.
+        Some(Box::new(|| Some("loopback".to_owned())))
+    }
+
     async fn start(&self, request: TunnelStartRequest) -> Result<(), TunnelError> {
         self.configurations
             .lock()
@@ -252,6 +257,97 @@ async fn bootstrap_socket_fixture() -> BootstrapSocketFixture {
         _availability: availability,
         route,
         server,
+    }
+}
+
+#[tokio::test]
+async fn twenty_candidates_start_together_and_keep_the_only_reachable_server() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let candidates: Vec<_> = (1..=20)
+        .map(|id| {
+            json!({
+                "candidate_id": format!("candidate-{id}"), "layer": "tic",
+                "region_label": "Test", "probe_url": format!("{base}/probe/{id}"),
+                "expires_at": "2030-01-01T00:00:00Z"
+            })
+        })
+        .collect();
+    let entered = Arc::new(tokio::sync::Barrier::new(21));
+    let handlers = entered.clone();
+    let router = Router::new()
+        .route("/api/client/v1/auth/login", post(login))
+        .route("/api/client/v1/bootstrap", get(bootstrap))
+        .route(
+            "/api/client/v1/server-candidates",
+            get(move |headers: HeaderMap| async move {
+                assert_authenticated(&headers);
+                Json(json!({"api_version":"1", "request_id":"batch", "candidates": candidates}))
+            }),
+        )
+        .route(
+            "/probe/{id}",
+            get(move |Path(id): Path<u8>, headers: HeaderMap| async move {
+                assert!(headers.get(AUTHORIZATION).is_none());
+                // The last endpoint can reply only if no earlier timeout is needed
+                // to give it a slot. The others never send response headers.
+                handlers.wait().await;
+                if id != 20 {
+                    std::future::pending::<()>().await;
+                }
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .with_state(Arc::new(MockPanelState::default()));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let app = support::application(
+        Arc::new(ClientApi::new(&base).unwrap()),
+        Arc::new(MemoryStore::default()),
+        Arc::new(RecordingTunnel::default()),
+        Arc::new(NoopLogger),
+    );
+    app.login(
+        LoginParameters {
+            login: "test".into(),
+            password: "password".into(),
+            device_name: "Test Mac".into(),
+        },
+        NOW,
+    )
+    .await
+    .unwrap();
+    let started = tokio::time::Instant::now();
+    let (batch, ready) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            app.refresh_probes(Layer::Tic, EgressMode::Ipv4, NOW),
+        ),
+        tokio::time::timeout(Duration::from_secs(2), entered.wait()),
+    );
+    server.abort();
+    ready.expect("all 20 endpoints must be reached before any timeout frees a slot");
+    let batch = batch
+        .expect("probes must not wait for a second wave")
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    assert_eq!(batch.probes.len(), 20);
+    assert_eq!(
+        batch
+            .probes
+            .iter()
+            .filter(|probe| probe.latency_ms.is_some())
+            .count(),
+        1
+    );
+    for result in batch.probes {
+        if result.candidate_id == "candidate-20" {
+            assert!(result.latency_ms.is_some());
+        } else {
+            assert_eq!(
+                result.failure_code,
+                Some(nelomai_contracts::ProbeFailureCode::Timeout)
+            );
+        }
     }
 }
 

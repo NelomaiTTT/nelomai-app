@@ -279,7 +279,7 @@ fn set_route_key(raw: &mut MIB_IPFORWARD_ROW2, route: &RouteValue, luid: u64) {
     raw.NextHop = encode_address(route.gateway.unwrap_or(unspecified), route.interface);
 }
 
-fn encode_address(address: IpAddr, index: u32) -> SOCKADDR_INET {
+pub(super) fn encode_address(address: IpAddr, index: u32) -> SOCKADDR_INET {
     match address {
         IpAddr::V4(ip) => SOCKADDR_INET {
             Ipv4: SOCKADDR_IN {

@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   beginConnectionStart,
   connectionTransition,
+  desktopStopNotice,
+  visibleRuntimeWarning,
   needsProtectionReadback,
   shouldObserveConnection,
   beginConnectionStop,
@@ -15,6 +17,30 @@ import {
 } from "./connection-action";
 
 describe("connection action coordination", () => {
+  it("does not ask for another Stop after local closure or during automatic recovery", () => {
+    const off = { enabled: true, state: "off" } as const;
+    expect(desktopStopNotice(off, "stopping", "none", true)).toBeNull();
+    expect(desktopStopNotice(off, "stopping", "none", false)).toBe("stopping");
+    expect(desktopStopNotice(off, "stopping", "recovering", false)).toBeNull();
+    expect(desktopStopNotice(off, "connecting", "recovering", false)).toBeNull();
+    expect(desktopStopNotice(off, "connected", "none", false)).toBe("off");
+    expect(desktopStopNotice({ enabled: false, state: "off" }, "connected", "none", false)).toBeNull();
+    const blocked = { enabled: true, state: "blocked" } as const;
+    expect(desktopStopNotice(blocked, "stopping", "recovering", false)).toBe("recovering");
+    expect(desktopStopNotice(blocked, "ready", "none", true)).toBe("blocked");
+    expect(desktopStopNotice({ enabled: true, state: "unknown" }, "ready", "none", true)).toBe("unknown");
+  });
+
+  it("offers a manual restart only when Start can be used after a system stop", () => {
+    const stopped = "tunnel_runtime_stopped";
+    expect(visibleRuntimeWarning(stopped, "stopping", "none", false)).toBeNull();
+    expect(visibleRuntimeWarning(stopped, "ready", "none", true)).toBeNull();
+    expect(visibleRuntimeWarning(stopped, "ready", "recovering", false)).toBeNull();
+    expect(visibleRuntimeWarning(stopped, "ready", "blocked_terminal", false)).toBeNull();
+    expect(visibleRuntimeWarning(stopped, "ready", "none", false)).toBe(stopped);
+    expect(visibleRuntimeWarning("tunnel_status_unavailable", "connected", "none", false))
+      .toBe("tunnel_status_unavailable");
+  });
   it("keeps Start actionable throughout a passive state poll", () => {
     const poll = beginRuntimeStateSync(initialRuntimeStateSync(), false);
     expect(poll.started).toBe(true);

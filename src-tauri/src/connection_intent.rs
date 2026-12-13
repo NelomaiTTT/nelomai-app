@@ -24,7 +24,7 @@ use nelomai_client_tunnel::redundancy::{
 };
 use nelomai_contracts::{
     allows_new_connection_intent_operation, BindPeerRequest, Connection,
-    ConnectionIntentCapability, LeaseStatus,
+    ConnectionIntentCapability, LeaseStatus, PeerBinding,
 };
 use serde::Serialize;
 use std::{
@@ -402,7 +402,7 @@ impl DesktopConnectionIntent {
         cancelled
     }
 
-    pub(crate) async fn retry_pending_stop(&self) {
+    pub(crate) async fn retry_pending_stop(&self) -> Option<Duration> {
         #[cfg(target_os = "macos")]
         let panel_epoch = crate::macos_power::panel_work_epoch();
         #[cfg(target_os = "macos")]
@@ -427,7 +427,7 @@ impl DesktopConnectionIntent {
             ),
             |(generation, completion)| self.pending_stop_completed(completion, generation),
         )
-        .await;
+        .await
     }
 
     async fn pending_stop_completed(
@@ -947,7 +947,7 @@ impl DesktopConnectionIntent {
                     .complete_error(generation, ApplicationError::RecoveryDeferred)
                     .await;
             }
-            let (start_mode, resolved_options) = match resolved {
+            let (start_mode, resolved_options, fresh_binding) = match resolved {
                 Ok(resolved) => resolved,
                 Err(error) => return self.complete_error(generation, error).await,
             };
@@ -978,6 +978,7 @@ impl DesktopConnectionIntent {
                 .run_initial_desktop_preflight(
                     &options,
                     &initial_preflight,
+                    fresh_binding.as_ref(),
                     reserve_requested,
                     start_admission,
                 )
@@ -1242,7 +1243,14 @@ impl DesktopConnectionIntent {
         &self,
         preflight: &InitialDesktopPreflight,
         allowed: &(impl Fn() -> bool + Sync),
-    ) -> Result<(InitialDesktopStartMode, Option<ConnectOptions>), ApplicationError> {
+    ) -> Result<
+        (
+            InitialDesktopStartMode,
+            Option<ConnectOptions>,
+            Option<PeerBinding>,
+        ),
+        ApplicationError,
+    > {
         let now_unix = crate::current_unix_time();
         let bootstrap = self
             .application
@@ -1294,6 +1302,7 @@ impl DesktopConnectionIntent {
         Ok((
             initial_desktop_start_mode(bootstrap.capabilities.as_ref(), now_unix),
             resolved_options,
+            bootstrap.binding,
         ))
     }
 
@@ -1301,6 +1310,7 @@ impl DesktopConnectionIntent {
         &self,
         options: &ConnectOptions,
         preflight: &InitialDesktopPreflight,
+        fresh_binding: Option<&PeerBinding>,
         reserve_requested: bool,
         admission: &dyn nelomai_client_core::StartAdmission,
     ) -> Result<(), ApplicationError> {
@@ -1312,7 +1322,7 @@ impl DesktopConnectionIntent {
         }
         if let Some(binding_request) = preflight.binding_request.as_ref() {
             self.application
-                .bind_peer_guarded(binding_request.clone(), admission)
+                .ensure_desktop_start_binding(binding_request.clone(), fresh_binding, admission)
                 .await?;
         }
         if !allowed() {

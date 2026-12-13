@@ -1188,7 +1188,7 @@ pub(crate) fn wait_until_stopped_until(
 }
 
 pub(crate) fn wait_until_running(service: &Service) -> Result<(), ServiceError> {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + crate::SCM_START_TIMEOUT;
     wait_until_running_until(service, deadline)
 }
 

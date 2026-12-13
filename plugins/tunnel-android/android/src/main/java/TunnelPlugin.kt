@@ -939,6 +939,7 @@ internal object TunnelRuntime {
                 }
                 val monitor = PhysicalNetworks(context)
                 val physicalState = monitor.snapshotState()
+                val initialProbeIdentity = runCatching { monitor.probeNetworkIdentity(physicalState) }.getOrNull()
                 val localRoutes = if (options.excludeLocalNetworks) {
                     physicalState.localRoutes
                 } else {
@@ -946,6 +947,7 @@ internal object TunnelRuntime {
                 }
                 NelomaiVpnService.setPhysicalNetworks(
                     physicalState.networks,
+                    initialProbeIdentity,
                 )
                 AndroidSplitTunnel.replaceVpnRoutes(
                     AndroidSplitTunnel.mergeExcludedRoutes(
@@ -1062,6 +1064,7 @@ internal object TunnelRuntime {
                     requireCurrentStart()
                     NelomaiVpnService.setPhysicalNetworks(
                         physicalState.networks,
+                        initialProbeIdentity,
                     )
                 }
                 logStage("start.backend_state_up", backendStartedAt)
@@ -3723,5 +3726,6 @@ class TunnelPlugin(private val activity: Activity) : Plugin(activity) {
         put("reserveState", reserveState)
         put("redundantSessionOwned", redundantSessionOwned)
         put("localStopPendingCleanup", localStopPendingCleanup)
+        probeLeaseSha256?.let { put("probeLeaseSha256", it) }
     }
 }

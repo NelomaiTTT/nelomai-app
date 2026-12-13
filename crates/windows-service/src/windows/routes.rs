@@ -1212,28 +1212,9 @@ impl WindowsRouteManager {
     }
 
     pub(crate) fn physical_network_fingerprint(&self) -> Result<String, ServiceError> {
-        let egress = self.discover_egress()?;
-        let mut networks = local_networks(egress.interface_index, |row| {
+        network_fingerprint(|row| {
             self.local_delete_acks.observe(row);
-        })?;
-        routes_dedup(&mut networks);
-        let networks = networks
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let material = format!(
-            "windows\0{}\0{}\0{}\0{}",
-            egress.interface_index,
-            egress.gateway,
-            egress
-                .source
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
-            networks
-        );
-        let digest = Sha256::digest(material.as_bytes());
-        Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+        })
     }
 
     fn persist(&self) -> Result<(), ServiceError> {
@@ -1533,6 +1514,35 @@ fn protected_endpoint_route(endpoint: Ipv4Addr, egress: WindowsEgress) -> OwnedR
         gateway: egress.gateway.to_string(),
         metric: ENDPOINT_ROUTE_METRIC,
     }
+}
+
+pub(crate) fn local_probe_network() -> Option<String> {
+    network_fingerprint(|_| {}).ok()
+}
+
+fn network_fingerprint(
+    mut observe: impl FnMut(&MIB_IPFORWARD_ROW2),
+) -> Result<String, ServiceError> {
+    let egress = discover_egress(&mut observe)?;
+    let mut networks = local_networks(egress.interface_index, observe)?;
+    routes_dedup(&mut networks);
+    let networks = networks
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let material = format!(
+        "windows\0{}\0{}\0{}\0{}",
+        egress.interface_index,
+        egress.gateway,
+        egress
+            .source
+            .map(|value| value.to_string())
+            .unwrap_or_default(),
+        networks
+    );
+    let digest = Sha256::digest(material.as_bytes());
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn discover_egress(

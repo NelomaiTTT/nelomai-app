@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use futures_util::{stream, StreamExt};
 use nelomai_client_api::{
     AccessSnapshot, BackgroundTokenResponse, ClientApi, ClientApiError, DiagnosticUploadRequest,
-    DiagnosticUploadResponse, RuntimeLogin,
+    DiagnosticUploadResponse, ProbePath, RuntimeLogin,
 };
 use nelomai_client_core::{
     AllowRuntimeStart, ClientCore, ConnectOptions, ConnectionMetricsContext, CoreApi, CoreApiError,
@@ -33,7 +33,6 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 const PROBE_REFRESH_SECONDS: i64 = 300;
 const START_PROBE_EXPIRY_MARGIN_SECONDS: i64 = 30;
-const MAX_CONCURRENT_PROBES: usize = 4;
 
 // Diagnostic uploads retry every failure through their own persistent queue.
 // Preserve a bounded reason here before the general CoreApiError conversion
@@ -122,6 +121,14 @@ pub trait ApplicationApi: CoreApi {
         self.probe_latency_ms(probe_url)
             .await
             .ok_or(ProbeFailureCode::Unknown)
+    }
+    async fn probe_candidate_sample(
+        &self,
+        probe_url: &str,
+    ) -> Result<(f64, Option<ProbePath>), ProbeFailureCode> {
+        self.probe_candidate_latency_ms(probe_url)
+            .await
+            .map(|ms| (ms, None))
     }
     async fn background_token(
         &self,
@@ -306,6 +313,12 @@ impl ApplicationApi for ClientApi {
     async fn probe_candidate_latency_ms(&self, probe_url: &str) -> Result<f64, ProbeFailureCode> {
         ClientApi::probe_candidate_latency_ms(self, probe_url).await
     }
+    async fn probe_candidate_sample(
+        &self,
+        probe_url: &str,
+    ) -> Result<(f64, Option<ProbePath>), ProbeFailureCode> {
+        ClientApi::probe_candidate_sample(self, probe_url).await
+    }
 
     async fn background_token(
         &self,
@@ -459,10 +472,33 @@ impl From<CoreError> for ApplicationError {
 
 #[derive(Clone)]
 struct CachedProbes {
+    desktop_network: Option<String>,
+    #[cfg(not(target_os = "android"))]
+    desktop_paths: Vec<ProbePath>,
     measured_at_unix: i64,
     valid_until_unix: i64,
     results: ProbeResults,
     android_route: Option<MeasuredRoute>,
+}
+
+/// Ask the kernel which local address it would select for the actual peer.
+/// A datagram connect does not send data. The IPv4 default route alone cannot
+/// identify an IPv6 path or a transient handoff during the parallel batch.
+#[cfg(not(target_os = "android"))]
+fn probe_paths_current(paths: &[ProbePath]) -> Option<bool> {
+    for path in paths {
+        let bind = if path.remote.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let socket = std::net::UdpSocket::bind(bind).ok()?;
+        socket.connect(path.remote).ok()?;
+        if socket.local_addr().ok()?.ip() != path.local {
+            return Some(false);
+        }
+    }
+    Some(true)
 }
 
 impl CachedProbes {
@@ -484,6 +520,10 @@ impl CachedProbes {
                 self.measured_at_unix,
                 self.valid_until_unix,
             ));
+            #[cfg(not(target_os = "android"))]
+            if self.desktop_network.is_some() {
+                out.desktop = Some(self.clone());
+            }
             out.route = self.android_route;
         }
         self.results
@@ -492,6 +532,8 @@ impl CachedProbes {
 
 #[derive(Default)]
 struct StartMeasurement {
+    #[cfg(not(target_os = "android"))]
+    desktop: Option<CachedProbes>,
     route: Option<MeasuredRoute>,
     valid_until: Option<tokio::time::Instant>,
 }
@@ -510,21 +552,32 @@ fn start_probe_deadline(
 
 enum ProbeRefresh<'a> {
     Normal,
+    Start(StartCancellationEpoch, &'a mut StartMeasurement),
     AndroidStart {
         epoch: StartCancellationEpoch,
         retry: bool,
         measurement: &'a mut StartMeasurement,
     },
     #[cfg(not(target_os = "android"))]
-    Forced(StartCancellationEpoch),
+    Forced(StartCancellationEpoch, Option<&'a mut StartMeasurement>),
 }
 
 #[derive(Default)]
 struct ProbeCache {
-    android_binding: Option<Arc<PeerBinding>>,
+    binding: Option<Arc<PeerBinding>>,
     tic_ipv4: Option<CachedProbes>,
     tic_ipv6: Option<CachedProbes>,
     stray: Option<CachedProbes>,
+}
+
+fn requested_binding_matches(request: &BindPeerRequest, binding: &PeerBinding) -> bool {
+    binding.preference_revision.is_some()
+        && request.expected_binding_id.as_deref() == Some(binding.id.as_str())
+        && request.peer_id == binding.peer_id
+        && request.preferred_layer == binding.preferred_layer
+        && request.tic_connection_mode == binding.tic_connection_mode
+        && request.route_mode == binding.route_mode
+        && request.egress_mode == binding.egress_mode
 }
 
 impl ProbeCache {
@@ -570,6 +623,28 @@ pub struct ClientApplication<A, S, T, L> {
     probe_gate: AsyncMutex<()>,
     pending_stop_wake: Notify,
     probe_cache: StdMutex<ProbeCache>,
+}
+
+#[cfg(not(target_os = "android"))]
+struct DesktopProbeAdmission<'a> {
+    owner: &'a dyn nelomai_client_core::StartAdmission,
+    check: Option<Box<dyn Fn() -> StartProbeRefresh<'a> + Send + Sync + 'a>>,
+}
+
+#[cfg(not(target_os = "android"))]
+impl nelomai_client_core::StartAdmission for DesktopProbeAdmission<'_> {
+    fn allows_start(&self) -> bool {
+        self.owner.allows_start()
+    }
+
+    fn desktop_probe_check(&self) -> Option<StartProbeRefresh<'_>> {
+        self.check.as_ref().map(|check| check())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_wake(&self) -> Option<&nelomai_client_core::MacosStartWake> {
+        self.owner.macos_wake()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -671,6 +746,14 @@ where
         route: impl Fn() -> Option<std::num::NonZeroU64> + Send + Sync + 'static,
     ) -> Self {
         self.core = self.core.with_android_start_route(network_available, route);
+        self
+    }
+
+    pub fn with_android_probe_route(
+        mut self,
+        route: impl Fn() -> Option<std::num::NonZeroU64> + Send + Sync + 'static,
+    ) -> Self {
+        self.core = self.core.with_android_probe_route(route);
         self
     }
 
@@ -989,6 +1072,41 @@ where
         result
     }
 
+    #[cfg(not(target_os = "android"))]
+    pub async fn ensure_desktop_start_binding(
+        &self,
+        request: BindPeerRequest,
+        fresh_binding: Option<&PeerBinding>,
+        admission: &dyn nelomai_client_core::StartAdmission,
+    ) -> Result<(), ApplicationError> {
+        let _lifecycle = self.lifecycle_gate.lock().await;
+        if !admission.allows_start() {
+            return Err(ApplicationError::RecoveryDeferred);
+        }
+        self.core.prepare_binding_change_guarded(admission).await?;
+        // The native Bootstrap of this attempt is authoritative, never a UI
+        // snapshot. A concurrent binding change invalidates this observation.
+        if let Some(binding) = fresh_binding {
+            if requested_binding_matches(&request, binding)
+                && request
+                    .expected_preference_revision
+                    .is_none_or(|revision| Some(revision) == binding.preference_revision)
+                && self
+                    .probe_cache
+                    .lock()
+                    .map_err(|_| ApplicationError::Storage)?
+                    .binding
+                    .as_deref()
+                    == Some(binding)
+            {
+                return Ok(());
+            }
+        }
+        self.bind_peer_locked(request, admission, None, false)
+            .await
+            .map(drop)
+    }
+
     async fn bind_peer_with_cancellation(
         &self,
         request: BindPeerRequest,
@@ -1005,6 +1123,23 @@ where
             return Err(ApplicationError::RecoveryDeferred);
         }
         self.core.prepare_binding_change_guarded(admission).await?;
+        self.bind_peer_locked(
+            request,
+            admission,
+            cancel_epoch,
+            refresh_legacy_start_transport,
+        )
+        .await
+    }
+
+    async fn bind_peer_locked(
+        &self,
+        request: BindPeerRequest,
+        admission: &dyn nelomai_client_core::StartAdmission,
+        cancel_epoch: Option<StartCancellationEpoch>,
+        refresh_legacy_start_transport: bool,
+    ) -> Result<PeerBindingResponse, ApplicationError> {
+        let allowed = || admission.allows_start();
         let mut access_token = self.access_token().await?;
         let _probe_guard = self
             .core
@@ -1067,17 +1202,14 @@ where
         // only after the panel confirms the same revision and exact binding.
         let unchanged = cancel_epoch.is_some()
             && response.binding.as_ref().is_some_and(|binding| {
-                binding.preference_revision.is_some()
+                requested_binding_matches(&request, binding)
                     && request.expected_preference_revision == binding.preference_revision
-                    && request.expected_binding_id.as_deref() == Some(binding.id.as_str())
-                    && request.peer_id == binding.peer_id
-                    && request.preferred_layer == binding.preferred_layer
-                    && request.tic_connection_mode == binding.tic_connection_mode
-                    && request.route_mode == binding.route_mode
-                    && request.egress_mode == binding.egress_mode
             });
-        if self.core.start_network_change_observer().is_some() {
-            self.observe_probe_binding(response.binding.as_ref(), unchanged)?;
+        let observes_network = self.core.start_network_change_observer().is_some();
+        if observes_network || cfg!(not(target_os = "android")) {
+            // A desktop rebind discards the old results but the next batch
+            // already belongs to this response and needs its network check.
+            self.observe_probe_binding(response.binding.as_ref(), observes_network && unchanged)?;
         } else {
             self.clear_probe_cache()?;
         }
@@ -1617,7 +1749,7 @@ where
         &self,
         bootstrap: Bootstrap,
     ) -> Result<Bootstrap, ApplicationError> {
-        if self.core.start_network_change_observer().is_some() {
+        if cfg!(not(target_os = "android")) || self.core.start_network_change_observer().is_some() {
             self.observe_probe_binding(bootstrap.binding.as_ref(), true)?;
         }
         Ok(bootstrap)
@@ -1632,10 +1764,16 @@ where
             .probe_cache
             .lock()
             .map_err(|_| ApplicationError::Storage)?;
-        let binding = binding.filter(|binding| binding.preference_revision.is_some());
-        if !allow_reuse || binding.is_none() || cache.android_binding.as_deref() != binding {
+        // Legacy desktop panels still identify the binding. Keep their warm
+        // measurements between reads, but never skip the explicit bind on Start.
+        let binding = binding.filter(|binding| {
+            binding.preference_revision.is_some()
+                || (cfg!(not(target_os = "android"))
+                    && self.core.start_network_change_observer().is_none())
+        });
+        if !allow_reuse || binding.is_none() || cache.binding.as_deref() != binding {
             *cache = ProbeCache {
-                android_binding: binding.cloned().map(Arc::new),
+                binding: binding.cloned().map(Arc::new),
                 ..ProbeCache::default()
             };
         }
@@ -1735,6 +1873,54 @@ where
         .await
     }
 
+    #[cfg(not(target_os = "android"))]
+    fn desktop_probe_admission<'a>(
+        &'a self,
+        owner: &'a dyn nelomai_client_core::StartAdmission,
+        measurement: StartMeasurement,
+        now_unix: i64,
+        started: Instant,
+        epoch: StartCancellationEpoch,
+    ) -> DesktopProbeAdmission<'a> {
+        let mut admission = DesktopProbeAdmission { owner, check: None };
+        let Some(cached) = measurement.desktop else {
+            return admission;
+        };
+        let (layer, egress) = (cached.results.layer, cached.results.egress_mode);
+        admission.check = Some(Box::new(move || {
+            let cached = cached.clone();
+            Box::pin(async move {
+                let network = self.core.desktop_probe_network().await;
+                let now = now_unix.saturating_add(started.elapsed().as_secs() as i64);
+                if network == cached.desktop_network
+                    && probe_paths_current(&cached.desktop_paths) == Some(true)
+                    && now < cached.valid_until_unix
+                    && now.saturating_sub(cached.measured_at_unix) < PROBE_REFRESH_SECONDS
+                {
+                    return Ok((cached.results.probes, None));
+                }
+                let results = self
+                    .refresh_probes_guarded(
+                        layer,
+                        egress,
+                        now,
+                        &|| owner.allows_start(),
+                        ProbeRefresh::Forced(epoch, None),
+                    )
+                    .await;
+                match results {
+                    Ok(fresh) => Ok((fresh.probes, None)),
+                    Err(ApplicationError::Core(error)) => Err(error),
+                    Err(ApplicationError::Api(error)) => Err(error.into()),
+                    Err(ApplicationError::RecoveryDeferred) => Err(CoreError::RecoveryDeferred),
+                    Err(ApplicationError::Storage) => Err(CoreError::Storage),
+                    Err(ApplicationError::Clock) => Err(CoreApiError::Retryable.into()),
+                }
+            })
+        }));
+        admission
+    }
+
     async fn start_with_contract(
         &self,
         mut options: ConnectOptions,
@@ -1789,14 +1975,18 @@ where
                             measurement: &mut measurement,
                         }
                     } else {
-                        ProbeRefresh::Normal
+                        ProbeRefresh::Start(cancel_epoch, &mut measurement)
                     },
                 )
                 .await
             {
                 Ok(results) => results.probes,
                 // A failed refresh must not bypass the route or expiry checks.
-                Err(_) if android_reserve => Vec::new(),
+                Err(_)
+                    if android_reserve || self.core.start_network_change_observer().is_some() =>
+                {
+                    Vec::new()
+                }
                 Err(_) => self
                     .cached_probes(options.layer, options.egress_mode, now_unix)
                     .map(|results| results.probes)
@@ -1870,6 +2060,14 @@ where
                 result
             }
             None => {
+                #[cfg(not(target_os = "android"))]
+                let admission = &self.desktop_probe_admission(
+                    admission,
+                    measurement,
+                    now_unix,
+                    started,
+                    cancel_epoch,
+                );
                 self.core
                     .start_with_cancellation_epoch_guarded(
                         options,
@@ -2001,6 +2199,7 @@ where
         cancel_epoch: StartCancellationEpoch,
         admission: &dyn nelomai_client_core::StartAdmission,
     ) -> Result<nelomai_client_core::ConnectionIntentAttemptResult, ApplicationError> {
+        let started = Instant::now();
         let allowed = || admission.allows_start();
         self.core.check_start_cancellation(cancel_epoch)?;
         self.start_preflight.before_tunnel_start().await?;
@@ -2013,6 +2212,7 @@ where
         }
         self.core.begin_start_attempt();
         options = options.normalized_for_layer();
+        let mut measurement = StartMeasurement::default();
         let refresh_pending_probes = self.core.pending_start_requires_probe_refresh(&options);
         options.probes = if options.layer == Layer::Tic
             && options.tic_connection_mode == TicConnectionMode::Personal
@@ -2026,15 +2226,18 @@ where
                     now_unix,
                     &allowed,
                     if refresh_pending_probes {
-                        ProbeRefresh::Forced(cancel_epoch)
+                        ProbeRefresh::Forced(cancel_epoch, Some(&mut measurement))
                     } else {
-                        ProbeRefresh::Normal
+                        ProbeRefresh::Start(cancel_epoch, &mut measurement)
                     },
                 )
                 .await
             {
                 Ok(results) => results.probes,
-                Err(error) if refresh_pending_probes => {
+                Err(error)
+                    if refresh_pending_probes
+                        || matches!(error, ApplicationError::Core(CoreError::StartCancelled)) =>
+                {
                     self.core.finish_start_attempt();
                     return Err(error);
                 }
@@ -2045,6 +2248,13 @@ where
             }
         };
         let result = if allowed() {
+            let admission = &self.desktop_probe_admission(
+                admission,
+                measurement,
+                now_unix,
+                started,
+                cancel_epoch,
+            );
             self.core
                 .desktop_connection_intent_attempt_guarded_with_compensation(
                     options.clone(),
@@ -2122,6 +2332,7 @@ where
         cancel_epoch: StartCancellationEpoch,
         admission: &dyn nelomai_client_core::StartAdmission,
     ) -> Result<nelomai_client_core::ConnectionIntentAttemptResult, ApplicationError> {
+        let started = Instant::now();
         let allowed = || admission.allows_start();
         self.core.check_start_cancellation(cancel_epoch)?;
         self.start_preflight.before_tunnel_start().await?;
@@ -2133,6 +2344,7 @@ where
         }
         self.core.begin_start_attempt();
         let result = async {
+            let mut measurement = StartMeasurement::default();
             options = options.normalized_for_layer();
             options.probes = if options.layer == Layer::Tic
                 && options.tic_connection_mode == TicConnectionMode::Personal
@@ -2145,7 +2357,7 @@ where
                         options.egress_mode,
                         now_unix,
                         &allowed,
-                        ProbeRefresh::Normal,
+                        ProbeRefresh::Start(cancel_epoch, &mut measurement),
                     )
                     .await;
                 if !allowed() {
@@ -2156,6 +2368,13 @@ where
             if !allowed() {
                 return Err(ApplicationError::RecoveryDeferred);
             }
+            let admission = &self.desktop_probe_admission(
+                admission,
+                measurement,
+                now_unix,
+                started,
+                cancel_epoch,
+            );
             self.core
                 .replace_stalled_connection_guarded_with_compensation(
                     options,
@@ -2206,19 +2425,22 @@ where
         let measurement_start = tokio::time::Instant::now();
         let (cancel_epoch, use_cache, mut measurement) = match refresh {
             ProbeRefresh::Normal => (None, true, None),
+            ProbeRefresh::Start(epoch, measurement) => (Some(epoch), true, Some(measurement)),
             ProbeRefresh::AndroidStart {
                 epoch,
                 retry,
                 measurement,
             } => (Some(epoch), !retry, Some(measurement)),
             #[cfg(not(target_os = "android"))]
-            ProbeRefresh::Forced(epoch) => (Some(epoch), false, None),
+            ProbeRefresh::Forced(epoch, measurement) => (Some(epoch), false, measurement),
         };
         if !allowed() {
             return Err(ApplicationError::RecoveryDeferred);
         }
         if use_cache {
-            if let Some(cached) = self.fresh_probes(layer, egress_mode, now_unix, android_start) {
+            if let Some(cached) =
+                self.fresh_probes(layer, egress_mode, now_unix, android_start, None)
+            {
                 return Ok(cached.for_start(measurement, measurement_start, now_unix));
             }
         }
@@ -2234,8 +2456,33 @@ where
         if !allowed() {
             return Err(ApplicationError::RecoveryDeferred);
         }
+        let binding = self
+            .probe_cache
+            .lock()
+            .map_err(|_| ApplicationError::Storage)?
+            .binding
+            .clone();
+        // A tray Start can use the current binding without an explicit bind,
+        // including on legacy panels. Validate either kind under the probe gate.
+        #[cfg(not(target_os = "android"))]
+        let check_network =
+            binding.is_some() && self.core.start_network_change_observer().is_none();
+        #[cfg(not(target_os = "android"))]
+        let desktop_network = if check_network {
+            self.core.desktop_probe_network().await
+        } else {
+            None
+        };
+        #[cfg(target_os = "android")]
+        let desktop_network: Option<String> = None;
         if use_cache {
-            if let Some(cached) = self.fresh_probes(layer, egress_mode, now_unix, android_start) {
+            if let Some(cached) = self.fresh_probes(
+                layer,
+                egress_mode,
+                now_unix,
+                android_start,
+                desktop_network.as_deref(),
+            ) {
                 return Ok(cached.for_start(measurement, measurement_start, now_unix));
             }
         } else if android_start {
@@ -2246,16 +2493,10 @@ where
                 .set(layer, egress_mode, None);
         }
 
-        let binding = self
-            .probe_cache
-            .lock()
-            .map_err(|_| ApplicationError::Storage)?
-            .android_binding
-            .clone();
         let cacheable_binding = binding.as_ref().is_some_and(|binding| {
             binding.preferred_layer == layer && binding.egress_mode == egress_mode
         });
-        let route = if cacheable_binding || measurement.is_some() {
+        let route = if cacheable_binding || android_start {
             self.core.prepare_probe_route()?
         } else {
             // A background read also holds probe_gate ahead of a possible Start.
@@ -2301,15 +2542,15 @@ where
                 if !allowed() {
                     return None;
                 }
-                let outcome = api.probe_candidate_latency_ms(&candidate.probe_url).await;
-                let (latency_ms, failure_code) = match outcome {
-                    Ok(latency_ms)
+                let outcome = api.probe_candidate_sample(&candidate.probe_url).await;
+                let (latency_ms, failure_code, path) = match outcome {
+                    Ok((latency_ms, path))
                         if latency_ms.is_finite() && latency_ms > 0.0 && latency_ms <= 10_000.0 =>
                     {
-                        (Some(latency_ms), None)
+                        (Some(latency_ms), None, path)
                     }
-                    Ok(_) => (None, Some(ProbeFailureCode::Unknown)),
-                    Err(code) => (None, Some(code)),
+                    Ok(_) => (None, Some(ProbeFailureCode::Unknown), None),
+                    Err(code) => (None, Some(code), None),
                 };
                 Some((
                     ProbeResult {
@@ -2319,10 +2560,12 @@ where
                         measured_at,
                     },
                     expires_at,
+                    path,
                 ))
             }
         }))
-        .buffer_unordered(MAX_CONCURRENT_PROBES)
+        // Start every permitted endpoint before waiting for a slow probe to expire.
+        .buffer_unordered(nelomai_contracts::MAX_CANDIDATES_OR_PROBES)
         .filter_map(std::future::ready)
         .collect::<Vec<_>>();
         let started = Instant::now();
@@ -2346,10 +2589,10 @@ where
         }
         let valid_until_unix = measured
             .iter()
-            .map(|(_, expires_at)| *expires_at)
+            .map(|(_, expires_at, _)| *expires_at)
             .min()
             .unwrap_or_else(|| now_unix.saturating_add(PROBE_REFRESH_SECONDS));
-        if let Some(out) = measurement {
+        if let Some(out) = measurement.as_deref_mut() {
             out.valid_until = Some(start_probe_deadline(
                 measurement_start,
                 now_unix,
@@ -2357,9 +2600,15 @@ where
                 valid_until_unix,
             ));
         }
+        #[cfg(not(target_os = "android"))]
+        let paths = measured
+            .iter()
+            .filter(|(result, _, _)| result.latency_ms.is_some())
+            .map(|(_, _, path)| *path)
+            .collect::<Option<Vec<_>>>();
         let probes = measured
             .into_iter()
-            .map(|(result, _)| result)
+            .map(|(result, _, _)| result)
             .collect::<Vec<_>>();
         let results = ProbeResults {
             layer,
@@ -2368,27 +2617,69 @@ where
         };
         let android_route = route
             .filter(|route| cacheable_binding && self.core.measured_start_route_is_current(route));
+        #[cfg(not(target_os = "android"))]
+        let desktop_paths = if check_network {
+            if desktop_network.is_none() {
+                return Ok(results);
+            }
+            let observed = self.core.desktop_probe_network().await;
+            let changed = observed.is_some() && observed != desktop_network;
+            let same_source = paths.as_deref().and_then(probe_paths_current);
+            if changed || same_source == Some(false) {
+                // Remeasure once on a handoff. Neither a rejected forced
+                // refresh nor continued network churn can recurse again.
+                if let Some(epoch) = cancel_epoch.filter(|_| use_cache) {
+                    self.core.check_start_cancellation(epoch)?;
+                    drop(_guard);
+                    return Box::pin(self.refresh_probes_guarded(
+                        layer,
+                        egress_mode,
+                        now_unix.saturating_add(measurement_start.elapsed().as_secs() as i64),
+                        allowed,
+                        ProbeRefresh::Forced(epoch, measurement),
+                    ))
+                    .await;
+                }
+                if changed {
+                    return Err(ApplicationError::Core(CoreError::Api(
+                        CoreApiError::Retryable,
+                    )));
+                }
+            }
+            // Policy routing may legitimately differ between TCP and UDP.
+            // Keep the new measurement usable but do not cache it in that case.
+            if observed.is_none() || same_source != Some(true) {
+                return Ok(results);
+            }
+            paths.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut cache = self
             .probe_cache
             .lock()
             .map_err(|_| ApplicationError::Storage)?;
         // Login, Logout or a newer bootstrap can invalidate this in-flight read.
-        let same_binding = match (&binding, &cache.android_binding) {
+        let same_binding = match (&binding, &cache.binding) {
             (Some(before), Some(after)) => Arc::ptr_eq(before, after),
             (None, None) => true,
             _ => false,
         };
+        let entry = CachedProbes {
+            desktop_network,
+            #[cfg(not(target_os = "android"))]
+            desktop_paths,
+            measured_at_unix: now_unix,
+            valid_until_unix,
+            results: results.clone(),
+            android_route,
+        };
+        #[cfg(not(target_os = "android"))]
+        if let Some(out) = measurement.filter(|_| entry.desktop_network.is_some()) {
+            out.desktop = Some(entry.clone());
+        }
         if same_binding {
-            cache.set(
-                layer,
-                egress_mode,
-                Some(CachedProbes {
-                    measured_at_unix: now_unix,
-                    valid_until_unix,
-                    results: results.clone(),
-                    android_route,
-                }),
-            );
+            cache.set(layer, egress_mode, Some(entry));
         }
         Ok(results)
     }
@@ -2412,6 +2703,7 @@ where
         #[cfg(not(target_os = "android"))]
         {
             use futures_util::future::Either;
+            let waiting = Instant::now();
             // Subscribe before checking the writer: Unbind may itself be
             // queued ahead of Stop when we first wait for lifecycle.
             let mut unbind = self.unbind_lifecycle.subscribe();
@@ -2429,7 +2721,10 @@ where
                 writer = self.lifecycle_gate.lock() => Either::Left(writer),
                 joined = join_unbind => Either::Right(joined),
             };
+            self.record_start_stage("connection.stop_wait_for_lifecycle", waiting);
+            let local = Instant::now();
             let result = Box::pin(self.core.stop_locally()).await;
+            self.record_start_stage("connection.stop_local", local);
             if result.is_ok() || self.core.has_pending_stop_cleanup().unwrap_or(false) {
                 // Retain one permit if the scheduler is busy or has not started yet.
                 self.pending_stop_wake.notify_one();
@@ -2732,14 +3027,17 @@ where
         egress_mode: EgressMode,
         now_unix: i64,
         android_start: bool,
+        desktop_network: Option<&str>,
     ) -> Option<CachedProbes> {
-        let cached = self
+        let mut cached = self
             .probe_cache
             .lock()
             .ok()?
             .get(layer, egress_mode)
             .filter(|cached| {
-                now_unix.saturating_sub(cached.measured_at_unix) < PROBE_REFRESH_SECONDS
+                cached.desktop_network.as_deref() == desktop_network
+                    && now_unix >= cached.measured_at_unix
+                    && now_unix.saturating_sub(cached.measured_at_unix) < PROBE_REFRESH_SECONDS
                     && now_unix < cached.valid_until_unix
                     && cached
                         .results
@@ -2748,20 +3046,25 @@ where
                         .any(|probe| probe.latency_ms.is_some())
             })
             .cloned()?;
-        if android_start && self.core.start_network_change_observer().is_some() {
-            let route = cached.android_route.as_ref()?;
+        #[cfg(not(target_os = "android"))]
+        if probe_paths_current(&cached.desktop_paths) != Some(true) {
+            return None;
+        }
+        if self.core.start_network_change_observer().is_some() {
+            let route = cached.android_route.as_mut()?;
             // The pool may have consumed the handoff signal in bootstrap.
             // The measurement's own cursor also rejects A -> B -> A.
             let age = route.started.elapsed().as_secs() as i64;
             let now = now_unix.max(cached.measured_at_unix.saturating_add(age));
-            if now_unix < cached.measured_at_unix
-                || age >= PROBE_REFRESH_SECONDS
+            if age >= PROBE_REFRESH_SECONDS
                 || now.saturating_add(START_PROBE_EXPIRY_MARGIN_SECONDS) >= cached.valid_until_unix
-                || !self.core.measured_start_route_is_current(route)
+                || !self.core.reuse_measured_route(route)
             {
                 return None;
             }
-            self.record_start_stage("connection.start_probe_cache_age", route.started);
+            if android_start {
+                self.record_start_stage("connection.start_probe_cache_age", route.started);
+            }
         }
         Some(cached)
     }
@@ -2777,7 +3080,9 @@ where
             .ok()?
             .get(layer, egress_mode)
             .filter(|cached| {
-                now_unix < cached.valid_until_unix
+                // This error fallback has no fresh physical route observation.
+                cached.desktop_network.is_none()
+                    && now_unix < cached.valid_until_unix
                     && cached
                         .results
                         .probes
