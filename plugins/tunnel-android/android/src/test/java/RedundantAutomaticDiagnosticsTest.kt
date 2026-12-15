@@ -1002,6 +1002,11 @@ class RedundantAutomaticDiagnosticsTest {
             override fun execute(command: Runnable) = Unit
         }
         val old = ReflectionHelpers.getField<Any>(AutomaticDiagnostics, "executor")
+        // The fake executor discards runScheduledUpload's task, including its
+        // finally block. Restore its process-wide flag with the real executor.
+        val systemJob = ReflectionHelpers.getField<java.util.concurrent.atomic.AtomicBoolean>(
+            AutomaticDiagnostics, "systemJobRunning")
+        val wasRunning = systemJob.get()
         replaceExecutor(timers)
         val f = Fixture(host.applicationContext, service, store,
             memorySample = { requireNotNull(memoryWatch).run() },
@@ -1018,6 +1023,7 @@ class RedundantAutomaticDiagnosticsTest {
             (ReflectionHelpers.getField<android.os.Handler>(service, "restoreHandler")).removeCallbacksAndMessages(null)
             AutomaticDiagnostics.onTunnelStopped(f.context)
             timers.shutdownNow()
+            systemJob.set(wasRunning)
             replaceExecutor(old)
             ReflectionHelpers.setStaticField(NelomaiVpnService::class.java, "activeService", previousService)
             controller.destroy()

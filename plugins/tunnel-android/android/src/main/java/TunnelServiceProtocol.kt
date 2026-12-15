@@ -337,6 +337,8 @@ internal object TunnelServiceClient {
         onError(code)
     }
 
+    // Keep the six-argument JVM entry point for callers without a seal receiver.
+    @JvmOverloads
     fun stop(
         context: Context,
         apiVersion: Int,
