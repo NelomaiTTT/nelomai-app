@@ -552,7 +552,14 @@ def refresh_guest(case, folder, row):
 
 
 def main(argv=None):
-    os.umask(0o077)
+    previous_mask = os.umask(0o077)
+    try:
+        return _main(argv)
+    finally:
+        os.umask(previous_mask)
+
+
+def _main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("run", "verify"))
     parser.add_argument("plan", type=Path)
