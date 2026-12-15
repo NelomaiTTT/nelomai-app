@@ -403,36 +403,35 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn short_commands_do_not_accumulate_a_polling_interval_per_exit() {
-        let mut blocking_elapsed = Duration::ZERO;
-        let mut bounded_elapsed = Duration::ZERO;
-        for _ in 0..16 {
-            for capture_output in [true, false] {
-                // Include the same spawn/guardian cost in the baseline. Compare
-                // paired calls so a busy VM does not impose a per-exit deadline.
-                let started = Instant::now();
-                let mut command = Command::new("/bin/sh");
-                command
-                    .args(["-c", "sleep 0.005; printf ready; exit 7"])
-                    .process_group(0)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                let tree_owner =
-                    nelomai_contracts::dispatcher::own_process_group(&mut command).unwrap();
-                let child = command.spawn().unwrap();
-                let process_id = child.id();
-                let output = child.wait_with_output().unwrap();
-                terminate_process_group_members(process_id);
-                drop(tree_owner);
-                blocking_elapsed += started.elapsed();
-                assert_eq!(output.status.code(), Some(7));
-                assert_eq!(output.stdout, b"ready");
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
 
-                let started = Instant::now();
+        for capture_output in [true, false] {
+            let mut delays = Vec::new();
+            for _ in 0..9 {
+                // Use a duplex stdin so both runners can signal readiness without
+                // changing how they handle stdout. Exclude spawn and guardian setup.
+                let (mut control, input) = UnixStream::pair().unwrap();
+                control
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let release = thread::spawn(move || {
+                    let mut ready = [0];
+                    control.read_exact(&mut ready).unwrap();
+                    assert_eq!(ready, [b'R']);
+                    // Let the runner enter its wait before allowing the shell to exit.
+                    thread::sleep(Duration::from_millis(5));
+                    let released = Instant::now();
+                    control.write_all(b"go\n").unwrap();
+                    released
+                });
                 let mut command = Command::new("/bin/sh");
                 command
-                    .args(["-c", "sleep 0.005; printf ready; exit 7"])
-                    .stdin(Stdio::null())
+                    .args([
+                        "-c",
+                        "printf R >&0 && read -r line && printf ready && exit 7",
+                    ])
+                    .stdin(Stdio::from(OwnedFd::from(input)))
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
                 let status = if capture_output {
@@ -442,15 +441,18 @@ mod tests {
                 } else {
                     status_with_timeout(&mut command, Duration::from_secs(1)).unwrap()
                 };
-                bounded_elapsed += started.elapsed();
+                let finished = Instant::now();
+                delays.push(finished.duration_since(release.join().unwrap()));
                 assert_eq!(status.code(), Some(7));
             }
+            // Keep the original 256 ms / 32 exits budget for each runner.
+            // A 20 ms polling loop pays the delay repeatedly, unlike a scheduler hiccup.
+            delays.sort_unstable();
+            assert!(
+                delays[delays.len() / 2] < Duration::from_millis(8),
+                "slow exit notification (capture_output={capture_output}): {delays:?}"
+            );
         }
-        eprintln!("32 short commands: blocking={blocking_elapsed:?}, bounded={bounded_elapsed:?}");
-        assert!(
-            bounded_elapsed < blocking_elapsed + Duration::from_millis(256),
-            "short commands accumulated polling latency: blocking={blocking_elapsed:?}, bounded={bounded_elapsed:?}"
-        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
