@@ -24,12 +24,14 @@ const names = ["applyConnectionActionSnapshot", "readConnectionSnapshot", "readA
   "confirmProtectionUpdate", "refreshProtection", "resetProtection", "installUpdate"];
 const functions = ast.statements.filter((node) => ts.isFunctionDeclaration(node)
   && names.includes(node.name?.text ?? "")).map((node) => node.getText(ast)).join("\n");
-const startupPresentation = ast.statements.filter(ts.isVariableStatement)
+const derivedExpression = (name: string) => (ast.statements.filter(ts.isVariableStatement)
   .flatMap((node) => [...node.declarationList.declarations])
-  .find((node) => node.name.getText(ast) === "startupConnection")!.initializer as ts.CallExpression;
+  .find((node) => node.name.getText(ast) === name)!.initializer as ts.CallExpression)
+  .arguments[0].getText(ast);
 const callbacks = new Function("context", `with (context) { ${ts.transpile(functions,
   { target: ts.ScriptTarget.ES2022 })};
-  return { ${names.join(",")}, startupConnection: () => (${startupPresentation.arguments[0].getText(ast)}) }; }`);
+  return { ${names.join(",")}, startupConnection: () => (${derivedExpression("startupConnection")}),
+    panelUnavailable: () => (${derivedExpression("panelUnavailable")}) }; }`);
 
 // Evaluate the page's real presentation while native replies are still pending.
 function elementsWithClass(node: any, className: string): any[] {
@@ -115,6 +117,7 @@ function fixture(bootstrap: () => Promise<unknown>) {
   };
   const page = callbacks(context);
   Object.defineProperty(context, "startupConnection", { get: page.startupConnection });
+  Object.defineProperty(context, "panelUnavailable", { get: page.panelUnavailable });
   return { context, page };
 }
 
