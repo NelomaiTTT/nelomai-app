@@ -125,6 +125,7 @@ class RuntimeBootstrapActivity : Activity() {
                             "runtime_recovery_process_conflict"
                         }
                         startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        android.util.Log.i("NelomaiExit", "runtime.relaunch")
                         android.os.Process.killProcess(android.os.Process.myPid())
                         return@runCatching
                     }

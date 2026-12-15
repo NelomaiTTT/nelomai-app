@@ -5,8 +5,10 @@ use async_trait::async_trait;
 use nelomai_client_api::{LoginRequest, RuntimeTarget};
 use nelomai_client_core::{CoreError, RuntimeAuthProvider};
 use nelomai_client_storage::BrokerRequestV1;
-use nelomai_contracts::Platform;
+use nelomai_contracts::{Bootstrap, ConnectionIntentCapability, Platform};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, Semaphore};
 
@@ -25,6 +27,23 @@ pub trait PrivateBackgroundDispatcher: Send + Sync {
         _request: crate::NativeAuthRequest,
     ) -> Result<(), crate::NativeAuthFailure> {
         Err(crate::NativeAuthFailure::NotIssued)
+    }
+    async fn start_route(&self) -> Option<NonZeroU64> {
+        None
+    }
+    async fn read_start_bootstrap(
+        &self,
+        _access: &AccessSnapshot,
+        _deadline: Instant,
+    ) -> Option<Bootstrap> {
+        None
+    }
+    async fn dispatch_observed_provision(
+        &self,
+        request: crate::NativeAuthRequest,
+        _observed: Option<ConnectionIntentCapability>,
+    ) -> Result<Option<nelomai_client_api::TokenResponse>, crate::NativeAuthFailure> {
+        self.dispatch(request, BackgroundAction::Provision).await
     }
     async fn dispatch(
         &self,
@@ -56,7 +75,19 @@ impl LaunchBinding {
     }
 }
 
+// Single-use evidence on this admitted channel only. Do not retain the bearer
+// or a full bootstrap. Only Common's own authenticated read populates this.
+struct StartObservation {
+    stamp: ScopeStamp,
+    token: [u8; 32],
+    route: NonZeroU64,
+    request: [u8; 32],
+    device: String,
+    capability: Option<ConnectionIntentCapability>,
+    expires: Instant,
+}
 pub struct RemoteOwner {
+    start_observation: Mutex<Option<StartObservation>>,
     binding: LaunchBinding,
     profile: RuntimeClientProfile,
     pub(super) outbox: Arc<Outbox>,
@@ -235,6 +266,7 @@ impl RemoteOwner {
             acks: Arc::new(Pending::default()),
             incoming: Mutex::new(Some(incoming)),
             logins: Mutex::new(HashMap::new()),
+            start_observation: Mutex::new(None),
             background,
             commands,
         }))
@@ -1208,6 +1240,80 @@ impl RemoteOwner {
                     .background
                     .as_ref()
                     .ok_or(PrivateError::RecoveryRequired)?;
+                let previous = self
+                    .start_observation
+                    .lock()
+                    .map_err(|_| PrivateError::Closed)?
+                    .take();
+                if matches!(action, BackgroundAction::ReadStartBootstrap) {
+                    let access = observation.access.as_ref().ok_or(PrivateError::Cancelled)?;
+                    let until = (Instant::now() + Duration::from_millis(1500))
+                        .min(deadline - AUTH_REPLY_MARGIN);
+                    let read = timeout_at(until, async {
+                        let route = native.start_route().await?;
+                        let response = native.read_start_bootstrap(access, until).await?;
+                        (native.start_route().await == Some(route)
+                            && !response.request_id.is_empty())
+                        .then_some((route, response))
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    let empty = || {
+                        FrameV1::new(
+                            id,
+                            MessageV1::Response(AuthResponseV1::StartBootstrap { bootstrap: None }),
+                        )
+                    };
+                    let (frame, receipt) = if let Some((route, value)) = read {
+                        let receipt = StartObservation {
+                            stamp,
+                            token: Sha256::digest(access.access_token()).into(),
+                            route,
+                            request: Sha256::digest(&value.request_id).into(),
+                            device: value.device.id.clone(),
+                            capability: value.capabilities.clone(),
+                            expires: Instant::now() + Duration::from_secs(2),
+                        };
+                        let frame = FrameV1::new(
+                            id,
+                            MessageV1::Response(AuthResponseV1::StartBootstrap {
+                                bootstrap: Some(Box::new(value)),
+                            }),
+                        );
+                        if validate_frame_size(&frame).is_ok() {
+                            (frame, Some(receipt))
+                        } else {
+                            (empty(), None)
+                        }
+                    } else {
+                        (empty(), None)
+                    };
+                    let sent = broker
+                        .with_current_access(access, || {
+                            self.live(deadline).map_err(|_| BrokerError::Cancelled)?;
+                            *self
+                                .start_observation
+                                .lock()
+                                .map_err(|_| BrokerError::RecoveryRequired)? = receipt;
+                            Ok(self.outbox.enqueue(frame, deadline))
+                        })
+                        .await;
+                    return match sent {
+                        Ok(result) => result,
+                        // The optional read lost a race with token refresh. Only
+                        // the empty reply may cross that change, and only while
+                        // the same owner scope and IPC channel are still live.
+                        Err(BrokerError::Cancelled) => broker
+                            .with_current_access_scope(access, || {
+                                self.live(deadline).map_err(|_| BrokerError::Cancelled)?;
+                                Ok(self.outbox.enqueue(empty(), deadline))
+                            })
+                            .await
+                            .map_err(broker_error)?,
+                        Err(error) => Err(broker_error(error)),
+                    };
+                }
                 let recovered = broker
                     .native_auth_until(
                         |access| {
@@ -1217,7 +1323,11 @@ impl RemoteOwner {
                             self.live(deadline).map_err(|_| BrokerError::Cancelled)
                         },
                         |mut request| async move {
-                            if matches!(action, BackgroundAction::Provision) {
+                            if matches!(
+                                action,
+                                BackgroundAction::Provision
+                                    | BackgroundAction::ProvisionStart { .. }
+                            ) {
                                 // Provision cannot rotate owner auth. Bound its network/native
                                 // work BEFORE the IPC deadline so the broker can clear this
                                 // ticket and return an error without killing the runtime channel.
@@ -1231,9 +1341,42 @@ impl RemoteOwner {
                                 request.expires_at_unix_ms = request
                                     .expires_at_unix_ms
                                     .saturating_sub(margin.as_millis() as u64);
-                                timeout_at(dispatch_deadline, native.dispatch(request, action))
-                                    .await
-                                    .unwrap_or(Err(crate::NativeAuthFailure::OutcomeUnknown))
+                                timeout_at(dispatch_deadline, async {
+                                    if let (
+                                        BackgroundAction::ProvisionStart { request: id },
+                                        Some(old),
+                                    ) = (action, previous)
+                                    {
+                                        let route = tokio::time::timeout(
+                                            Duration::from_millis(50),
+                                            native.start_route(),
+                                        )
+                                        .await
+                                        .ok()
+                                        .flatten();
+                                        if old.request == id
+                                            && Some(old.route) == route
+                                            && old.stamp == ScopeStamp::from_access(&request.access)
+                                            && old.token
+                                                == <[u8; 32]>::from(Sha256::digest(
+                                                    request.access.access_token(),
+                                                ))
+                                            && request.ticket.device_id.as_deref()
+                                                == Some(old.device.as_str())
+                                            && Instant::now() < old.expires
+                                        {
+                                            return native
+                                                .dispatch_observed_provision(
+                                                    request,
+                                                    old.capability,
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                    native.dispatch(request, BackgroundAction::Provision).await
+                                })
+                                .await
+                                .unwrap_or(Err(crate::NativeAuthFailure::OutcomeUnknown))
                             } else {
                                 // A recovery may rotate refresh credentials; its unknown
                                 // outcome must retain the original durable recovery fence.
@@ -1934,6 +2077,27 @@ impl nelomai_client_core::RuntimeStartPreflight for PrivateRuntimeAuthClient {
 
 #[async_trait]
 impl RuntimeAuthProvider for PrivateRuntimeAuthClient {
+    async fn start_bootstrap(
+        &self,
+        access: &AccessSnapshot,
+    ) -> Result<Option<Bootstrap>, CoreError> {
+        self.child.check(&scope(access)).map_err(core_error)?;
+        let reply = self
+            .request(
+                AuthRequestV1::BackgroundCredential {
+                    stamp: Some(ScopeStamp::from_access(access)),
+                    action: BackgroundAction::ReadStartBootstrap,
+                },
+                Instant::now() + REQUEST_BUDGET,
+            )
+            .await
+            .map_err(core_error)?;
+        self.child.check(&scope(access)).map_err(core_error)?;
+        match reply {
+            AuthResponseV1::StartBootstrap { bootstrap } => Ok(bootstrap.map(|v| *v)),
+            _ => Err(core_error(PrivateError::Protocol)),
+        }
+    }
     #[cfg(any(target_os = "android", test))]
     fn logout_recovery_pending(&self) -> bool {
         self.android_logout

@@ -23,6 +23,9 @@ internal interface RedundantConnectionNative {
         configuration: ByteArray,
         healthProbe: BackgroundRedundantHealthProbe?,
     ): Boolean
+    fun hasHealthProbe(leaseId: String): Boolean = false
+    fun primaryProbeDeadline(leaseId: String): Long? = null
+    fun pollPrimaryProbe(leaseId: String): SlotObservation? = null
     fun activate(leaseId: String): Boolean
     fun stopSlot(leaseId: String): Boolean
     fun stop(): Boolean
@@ -165,6 +168,8 @@ private data class PendingPrimaryReadiness(
     val onUnavailable: () -> Unit,
     val onCancelled: () -> Unit,
 ) {
+    var overduePollScheduled = false
+
     fun switchAttempts(retry: AndroidRedundantRetryState): Int =
         maxOf(failedSwitchAttempts, retry.pendingNativeSwitchAttempt)
 }
@@ -895,7 +900,9 @@ internal class RedundantConnectionCoordinator(
         onCancelled: () -> Unit,
         onUnavailable: () -> Unit = onFailed,
     ): Boolean {
-        if (healthProbe == null && transaction.retry.pendingNativeSwitchReason != STARTUP_SWITCH_REASON) {
+        if (healthProbe == null && !native.hasHealthProbe(activeLeaseId) &&
+            transaction.retry.pendingNativeSwitchReason != STARTUP_SWITCH_REASON
+        ) {
             return completePrimaryReadinessLocked(
                 transaction,
                 drainPendingWork,
@@ -927,6 +934,7 @@ internal class RedundantConnectionCoordinator(
 
     private fun advancePrimaryReadinessLocked(
         observations: List<SlotObservation>,
+        firstProbeOnly: Boolean = false,
     ): Boolean {
         val pending = pendingPrimaryReadiness ?: return false
         if (pending.shouldCancel()) return cancelPrimaryReadinessLocked(pending)
@@ -938,6 +946,7 @@ internal class RedundantConnectionCoordinator(
         }
         if (startupNetworkUpdatePending()) return waitForStartupNetworkLocked(pending)
         val pendingSwitch = transaction.retry.hasPendingNativeSwitch()
+        if (firstProbeOnly && pendingSwitch) return true
         val switchAttemptAvailable = pendingSwitch &&
             pending.switchAttempts(transaction.retry) < MAX_PENDING_NATIVE_SWITCH_ATTEMPTS
         if (!pendingSwitch && transaction.localActiveLeaseId != pending.activeLeaseId) {
@@ -1010,6 +1019,7 @@ internal class RedundantConnectionCoordinator(
                 pending.onFailed,
             )
         }
+        if (firstProbeOnly) return true
         if (switchAttemptAvailable && !pending.standbySwitchRebindPending && standbyReadyForStart(switchTarget, now)) {
             if (!drainPendingNativeSwitchLocked(transaction, startupStandby = switchTarget)) {
                 if (startupNetworkUpdatePending()) return waitForStartupNetworkLocked(pending)
@@ -1428,6 +1438,42 @@ internal class RedundantConnectionCoordinator(
         if (pending.shouldCancel()) return cancelPrimaryReadinessLocked(pending)
         if (elapsedNow() >= pending.deadlineElapsedMs) return failPrimaryReadinessLocked(pending)
         return true
+    }
+
+    private fun pollablePrimary(now: Long): PendingPrimaryReadiness? {
+        val pending = pendingPrimaryReadiness ?: return null
+        if (!pending.freshStart || totalLossCommandEmitted || pending.shouldCancel() ||
+            startupNetworkUpdatePending() || pending.physicalRebindPending ||
+            !healthMonitor.networkReady(now) || now >= pending.deadlineElapsedMs
+        ) return null
+        return pending
+    }
+
+    /** A regular tick can fall a few milliseconds short of the DNS deadline. */
+    fun primaryPollDelayMs(): Long? = synchronized(gate) {
+        val now = elapsedNow()
+        val pending = pollablePrimary(now) ?: return@synchronized null
+        val deadline = native.primaryProbeDeadline(pending.activeLeaseId) ?: return@synchronized null
+        // The regular tick may have crossed the deadline while reading metrics.
+        if (deadline <= now && !pending.overduePollScheduled) {
+            pending.overduePollScheduled = true
+            return@synchronized 0L
+        }
+        // A missing metrics snapshot must not spin on an expired deadline.
+        if (deadline > now) pending.overduePollScheduled = false
+        (deadline - now).takeIf { it > 0L }?.coerceAtMost(250L) ?: 250L
+    }
+
+    /** Only advance the active startup probe. Regular ticks own failover and recovery. */
+    fun pollPrimaryProbe(): Boolean = synchronized(gate) {
+        val pending = pollablePrimary(elapsedNow()) ?: return@synchronized false
+        val transaction = status() ?: return@synchronized false
+        if (!transaction.desiredActive || transaction.localActiveLeaseId != pending.activeLeaseId ||
+            transaction.retry.stopState != RedundantStopState.NONE || transaction.retry.hasPendingNativeSwitch()
+        ) return@synchronized false
+        val proof = native.pollPrimaryProbe(pending.activeLeaseId) ?: return@synchronized true
+        if (proof.active) advancePrimaryReadinessLocked(listOf(proof), firstProbeOnly = true)
+        pendingPrimaryReadiness === pending
     }
 
     override fun tick(): Boolean = synchronized(gate) {

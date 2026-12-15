@@ -442,47 +442,86 @@ impl PrivateBackgroundDispatcher for Native {
         request: NativeAuthRequest,
         action: BackgroundAction,
     ) -> Result<Option<nelomai_client_api::TokenResponse>, NativeAuthFailure> {
+        self.dispatch_background(request, action, None).await
+    }
+
+    async fn start_route(&self) -> Option<NonZeroU64> {
+        let callbacks = self.0.clone();
+        tokio::task::spawn_blocking(move || callbacks.provision_route())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn read_start_bootstrap(
+        &self,
+        access: &nelomai_client_api::AccessSnapshot,
+        deadline: tokio::time::Instant,
+    ) -> Option<nelomai_contracts::Bootstrap> {
+        self.0
+            .bootstrap
+            .fetch(access, deadline, None, || self.start_route())
+            .await
+            .ok()
+    }
+
+    async fn dispatch_observed_provision(
+        &self,
+        request: NativeAuthRequest,
+        observed: Option<nelomai_contracts::ConnectionIntentCapability>,
+    ) -> Result<Option<nelomai_client_api::TokenResponse>, NativeAuthFailure> {
+        self.dispatch_background(request, BackgroundAction::Provision, Some(observed))
+            .await
+    }
+}
+
+impl Native {
+    async fn dispatch_background(
+        &self,
+        request: NativeAuthRequest,
+        action: BackgroundAction,
+        observed: Option<Option<nelomai_contracts::ConnectionIntentCapability>>,
+    ) -> Result<Option<nelomai_client_api::TokenResponse>, NativeAuthFailure> {
         let operation = request
             .operation_json()
             .map_err(|_| NativeAuthFailure::NotIssued)?;
         let capability = if matches!(action, BackgroundAction::Provision) {
-            // Owner-owned authenticated observation; the child cannot supply a
-            // stale capability or another device's bootstrap to the native owner.
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|_| NativeAuthFailure::NotIssued)?
-                .as_millis()
-                .try_into()
-                .map_err(|_| NativeAuthFailure::NotIssued)?;
-            let remaining =
-                Duration::from_millis(request.expires_at_unix_ms.saturating_sub(now_ms))
-                    .min(Duration::from_secs(10));
-            let deadline = tokio::time::Instant::now()
-                + remaining.saturating_sub(OWNER_BOOTSTRAP_REPLY_MARGIN);
-            let bootstrap = self
-                .0
-                .bootstrap
-                .fetch(
-                    &request.access,
-                    deadline,
-                    OWNER_BOOTSTRAP_HEDGE_DELAY,
-                    || async {
-                        let callbacks = self.0.clone();
-                        tokio::task::spawn_blocking(move || callbacks.provision_route())
-                            .await
-                            .ok()
-                            .flatten()
-                    },
-                )
-                .await?;
-            if Some(bootstrap.device.id.as_str()) != request.ticket.device_id.as_deref() {
-                return Err(NativeAuthFailure::NotIssued);
-            }
+            let capability = if let Some(value) = observed {
+                value
+            } else {
+                // Owner-owned authenticated observation; the child cannot supply a
+                // stale capability or another device's bootstrap to the native owner.
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| NativeAuthFailure::NotIssued)?
+                    .as_millis()
+                    .try_into()
+                    .map_err(|_| NativeAuthFailure::NotIssued)?;
+                let remaining =
+                    Duration::from_millis(request.expires_at_unix_ms.saturating_sub(now_ms))
+                        .min(Duration::from_secs(10));
+                let deadline = tokio::time::Instant::now()
+                    + remaining.saturating_sub(OWNER_BOOTSTRAP_REPLY_MARGIN);
+                let bootstrap = self
+                    .0
+                    .bootstrap
+                    .fetch(
+                        &request.access,
+                        deadline,
+                        OWNER_BOOTSTRAP_HEDGE_DELAY,
+                        || self.start_route(),
+                    )
+                    .await?;
+                if Some(bootstrap.device.id.as_str()) != request.ticket.device_id.as_deref() {
+                    return Err(NativeAuthFailure::NotIssued);
+                }
+                bootstrap.capabilities
+            };
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(|_| NativeAuthFailure::NotIssued)?
                 .as_secs() as i64;
-            let value = bootstrap.capabilities.as_ref();
+            let value = capability.as_ref();
             let enabled = value.is_some_and(|v| v.is_recovery_enabled_at(now));
             let revision = value.filter(|v| v.revision > 0).map_or(0, |v| v.revision);
             let expiry = if enabled {
@@ -506,6 +545,9 @@ impl PrivateBackgroundDispatcher for Native {
             BackgroundAction::Provision => "provision",
             BackgroundAction::Recover => "recover",
             BackgroundAction::Status => "status",
+            BackgroundAction::ReadStartBootstrap | BackgroundAction::ProvisionStart { .. } => {
+                return Err(NativeAuthFailure::NotIssued)
+            }
         };
         let payload = serde_json::json!({"owner_operation":operation, "install_secret":request.install_secret,
             "access_token":request.access.access_token(), "device_id":request.ticket.device_id,

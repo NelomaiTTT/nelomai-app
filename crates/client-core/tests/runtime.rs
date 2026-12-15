@@ -53,6 +53,15 @@ impl Drop for CancelAccessOnDrop<'_> {
 }
 #[async_trait]
 impl nelomai_client_core::RuntimeAuthProvider for DropSensitiveAuth {
+    async fn start_bootstrap(&self, _: &AccessSnapshot) -> Result<Option<Bootstrap>, CoreError> {
+        let guard = CancelAccessOnDrop(&self.closed);
+        tokio::task::yield_now().await;
+        std::mem::forget(guard);
+        let mut value = bootstrap();
+        value.request_id = "from-common".into();
+        Ok(Some(value))
+    }
+
     async fn state(&self) -> Result<nelomai_client_api::RuntimeAuthState, CoreError> {
         self.inner.state().await
     }
@@ -1251,6 +1260,13 @@ impl CoreApi for MockApi {
                 "../../../contracts/fixtures/valid/connection-start-redundant-response.json"
             ))
             .unwrap();
+            if request.reserve_enabled == Some(false) {
+                let single = response.redundancy.as_mut().unwrap();
+                single.state = nelomai_contracts::RedundancyState::Disabled;
+                single.standby = None;
+                single.standby_desired = false;
+                response.health_probe = None;
+            }
             response.redundancy.as_mut().unwrap().async_stop_v1 =
                 self.async_stop_start.load(Ordering::SeqCst);
             response.redundancy.as_mut().unwrap().invalidated_lease_ids =
@@ -5770,6 +5786,58 @@ async fn desktop_helper_restart_unknown_or_foreign_status_cannot_authorize_stop(
     }
 }
 
+#[tokio::test]
+async fn android_start_bootstrap_uses_common_only_on_an_unchanged_route() {
+    for case in ["unchanged", "handoff", "cancel", "unknown"] {
+        let api = Arc::new(MockApi::new(0));
+        let store = Arc::new(MemoryStore::new(auth()));
+        let local = nelomai_client_core::CoreLocalStop::new(Arc::new(MemoryTunnel::default()));
+        let owner = Arc::new(DropSensitiveAuth {
+            inner: Arc::new(support::TestOwner::new(
+                api.clone(),
+                store.clone(),
+                local.clone(),
+            )),
+            blocked: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        });
+        let (handoff, changes) = tokio::sync::watch::channel(());
+        let (_usable, availability) = tokio::sync::watch::channel(());
+        let core = nelomai_client_core::ClientCore::new(
+            api.clone(),
+            Arc::new(support::LegacyRuntime::new(store)),
+            owner.clone(),
+            local,
+            Arc::new(MemoryLogger::default()),
+        )
+        .with_start_network_changes(changes)
+        .with_android_start_route(availability, move || {
+            std::num::NonZeroU64::new(u64::from(case != "unknown"))
+        });
+        if case == "unchanged" {
+            api.bootstrap_fails.store(true, Ordering::SeqCst);
+        }
+        let epoch = core.begin_start_attempt();
+        let (result, _) = tokio::join!(biased; core.bootstrap_for_android_start(1_700_000_000,epoch), async {
+            if case=="handoff" { handoff.send_replace(()); }
+            if case=="cancel" { core.signal_start_cancellation(); }
+        });
+        assert!(!owner.closed.load(Ordering::SeqCst));
+        if case == "cancel" {
+            assert!(matches!(result, Err(CoreError::StartCancelled)));
+        } else {
+            assert_eq!(
+                result.unwrap().request_id,
+                if case == "unchanged" {
+                    "from-common"
+                } else {
+                    "req-bootstrap"
+                }
+            );
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn android_probe_refresh_waits_for_a_usable_route_without_spending_another_post() {
     for case in ["available", "changed", "cancel", "timeout", "rejected"] {
@@ -6197,6 +6265,12 @@ async fn assert_android_start_replacement_after_handoff(code: &str) {
 
 #[tokio::test(start_paused = true)]
 async fn restart_during_android_probe_retry_never_replays_an_unsent_or_rejected_start() {
+    for reserve in [false, true] {
+        check_interrupted_android_probe_retry(reserve).await;
+    }
+}
+
+async fn check_interrupted_android_probe_retry(reserve: bool) {
     for stage in ["handoff", "retry_after", "remeasure"] {
         let before_dispatch = stage == "handoff";
         let during_retry_after = stage == "retry_after";
@@ -6240,7 +6314,7 @@ async fn restart_during_android_probe_retry_never_replays_an_unsent_or_rejected_
             _ = core.start_recovery_v2_with_probe_retry(
                 initial,
                 1_700_000_000,
-                true,
+                reserve,
                 epoch,
                 Some(StartProbeRetries {
                     valid_until: None,
@@ -6263,6 +6337,7 @@ async fn restart_during_android_probe_retry_never_replays_an_unsent_or_rejected_
         }
         drop(core);
         let interrupted = store.load().unwrap().unwrap().pending_start.unwrap();
+        assert_eq!(interrupted.reserve_enabled, Some(reserve));
         assert!(interrupted.refresh_probes_on_retry, "{stage}");
         let prior_sends = usize::from(!before_dispatch);
         assert_eq!(
@@ -6278,7 +6353,7 @@ async fn restart_during_android_probe_retry_never_replays_an_unsent_or_rejected_
         next.start_recovery_v2_with_probe_retry(
             fresh,
             1_700_000_010,
-            true,
+            reserve,
             epoch,
             Some(StartProbeRetries {
                 valid_until: None,
@@ -6295,6 +6370,7 @@ async fn restart_during_android_probe_retry_never_replays_an_unsent_or_rejected_
         if !before_dispatch {
             assert_eq!(sent[0].operation_id, interrupted.operation_id);
         }
+        assert_eq!(sent[prior_sends].reserve_enabled, Some(reserve));
         assert_ne!(sent[prior_sends].operation_id, interrupted.operation_id);
         assert_eq!(sent[prior_sends].probes, reserve_probe("fresh"));
         assert!(store.load().unwrap().unwrap().pending_start.is_none());

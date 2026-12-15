@@ -845,6 +845,7 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
             beginRetirement()
             onDestroy()
         }
+        android.util.Log.i("NelomaiExit", "vpn.retired")
         Process.killProcess(Process.myPid())
     }
 }

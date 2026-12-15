@@ -23,6 +23,7 @@ use std::sync::{
 };
 
 struct ProbeApi {
+    owner_reads: Arc<AtomicUsize>,
     desktop_network: Arc<AtomicUsize>,
     change_on_service_check: Arc<AtomicBool>,
     altered_probe_source: AtomicBool,
@@ -326,10 +327,11 @@ async fn automatic_attempts_defer_when_power_changes_during_probes() {
 }
 
 #[derive(Default)]
-struct MemoryStore(Mutex<Option<StoredAuth>>);
+struct MemoryStore(Mutex<Option<StoredAuth>>, Arc<AtomicUsize>);
 
 impl SecretStore for MemoryStore {
     fn load(&self) -> Result<Option<StoredAuth>, StorageError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
         Ok(self.0.lock().unwrap().clone())
     }
 
@@ -545,7 +547,7 @@ mod desktop_reserve_probes {
         let mut auth = StoredAuth::new_install();
         auth.access_token = Some("access-token".into());
         auth.refresh_token = Some("refresh-token".into());
-        let auth_store = Arc::new(MemoryStore(Mutex::new(Some(auth))));
+        let auth_store = Arc::new(MemoryStore(Mutex::new(Some(auth)), Default::default()));
         let local = CoreLocalStop::new(tunnel.clone());
         let auth = Arc::new(support::TestOwner::new(
             api.clone(),
@@ -1708,7 +1710,103 @@ async fn android_handoff_before_candidates_resets_the_pool_for_warmup_and_start(
 }
 
 #[tokio::test]
+async fn android_provision_overlaps_only_reads_and_rechecks_route_before_dispatch() {
+    for case in ["success", "failed_provision", "handoff", "cancel"] {
+        let (app, api) = application();
+        let (handoff, changes) = tokio::sync::watch::channel(());
+        let (_usable, availability) = tokio::sync::watch::channel(());
+        let app = app
+            .with_start_network_changes(changes)
+            .with_android_start_route(availability, || std::num::NonZeroU64::new(1));
+        let options = android_dynamic();
+        app.bind_peer(BindPeerRequest {
+            peer_id: "first".into(),
+            expected_binding_id: None,
+            expected_preference_revision: None,
+            preferred_layer: options.layer,
+            tic_connection_mode: options.tic_connection_mode,
+            route_mode: options.route_mode,
+            egress_mode: options.egress_mode,
+        })
+        .await
+        .unwrap();
+        api.pause_measurements.store(true, Ordering::SeqCst);
+        let epoch = app.begin_start_attempt();
+        let before = api.owner_reads.load(Ordering::SeqCst);
+        let provision = async {
+            // Dropping a pending owner IPC on a failed provision closes the
+            // runtime channel. The cancellable half must contain only HTTP.
+            let admitted = api.owner_reads.load(Ordering::SeqCst);
+            assert!(
+                admitted > before,
+                "owner read still pending when provision began"
+            );
+            api.measurement_entered.notified().await;
+            assert_eq!(api.owner_reads.load(Ordering::SeqCst), admitted);
+            assert!(api.start_requests.lock().unwrap().is_empty());
+            api.pause_measurements.store(false, Ordering::SeqCst);
+            match case {
+                "failed_provision" => return Err("denied"),
+                "handoff" => {
+                    handoff.send_replace(());
+                    handoff.send_replace(());
+                }
+                "cancel" => assert!(app.signal_start_cancellation()),
+                _ => api.measurement_release.notify_waiters(),
+            }
+            Ok(())
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            app.provision_with_android_probes(&options, 1_800_000_000, epoch, provision),
+        )
+        .await
+        .expect("blocked provision or its read survived cancellation");
+        assert!(api.start_requests.lock().unwrap().is_empty());
+        if case == "failed_provision" {
+            assert_eq!(result, Err("denied"));
+            app.finish_start_attempt();
+            // The abandoned read cannot hold the probe gate across a new tap.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                app.start_recovery_v2(options, 1_800_000_001, false),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        } else {
+            result.unwrap();
+            let start = app
+                .start_recovery_v2_with_cancellation_epoch(options, 1_800_000_001, false, epoch)
+                .await;
+            app.finish_start_attempt();
+            if case == "cancel" {
+                assert!(matches!(
+                    start,
+                    Err(ApplicationError::Core(CoreError::StartCancelled))
+                ));
+                assert!(api.start_requests.lock().unwrap().is_empty());
+                continue;
+            }
+            start.unwrap();
+        }
+        assert_eq!(api.start_requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            api.candidate_calls.load(Ordering::SeqCst),
+            if case == "success" { 1 } else { 2 },
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn android_start_checks_the_measured_route_before_the_first_post() {
+    for reserve in [true, false] {
+        check_android_measured_route(reserve).await;
+    }
+}
+
+async fn check_android_measured_route(reserve: bool) {
     for case in [
         "link_changed",
         "link_during_measurement",
@@ -1758,7 +1856,7 @@ async fn android_start_checks_the_measured_route_before_the_first_post() {
         }
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
             tokio::join!(
-                app.start_recovery_v2(android_dynamic(), 1_800_000_000, true),
+                app.start_recovery_v2(android_dynamic(), 1_800_000_000, reserve),
                 async {
                     api.candidates_entered.notified().await;
                     if during_measurement {
@@ -1841,6 +1939,9 @@ async fn android_start_checks_the_measured_route_before_the_first_post() {
         } else {
             result.unwrap();
             assert_eq!(sent.len(), 1 + usize::from(case == "rejection"));
+            assert!(sent
+                .iter()
+                .all(|request| request.reserve_enabled == Some(reserve)));
             assert_eq!(
                 sent[0].probes.len(),
                 2,
@@ -2735,7 +2836,9 @@ fn application_with_preflight(
     ClientApplication<ProbeApi, support::LegacyRuntime<MemoryStore>, StoppedTunnel, NoopLogger>,
     Arc<ProbeApi>,
 ) {
+    let store = Arc::new(MemoryStore::default());
     let api = Arc::new(ProbeApi {
+        owner_reads: store.1.clone(),
         desktop_network: Arc::new(AtomicUsize::new(1)),
         change_on_service_check: Arc::new(AtomicBool::new(false)),
         altered_probe_source: AtomicBool::new(false),
@@ -2768,7 +2871,6 @@ fn application_with_preflight(
         measurement_entered: tokio::sync::Notify::new(),
         measurement_release: tokio::sync::Notify::new(),
     });
-    let store = Arc::new(MemoryStore::default());
     let mut auth = StoredAuth::new_install();
     auth.access_token = Some("access-token".to_string());
     auth.refresh_token = Some("refresh-token".to_string());

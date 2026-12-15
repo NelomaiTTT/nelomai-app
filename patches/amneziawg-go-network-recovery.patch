@@ -324,13 +324,28 @@ index 0000000000000000000000000000000000000000..7db9eeac3a8d1dbbc3dae9bd3da26ff3
 +	}
 +}
 diff --git a/device/peer.go b/device/peer.go
-index e9ef5ee..7292bbf 100644
+index e9ef5ee..e0fb628 100644
 --- a/device/peer.go
 +++ b/device/peer.go
-@@ -25,6 +25,12 @@ type Peer struct {
+@@ -8,6 +8,7 @@ package device
+ import (
+ 	"container/list"
+ 	"errors"
++	"runtime"
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
+@@ -25,6 +26,19 @@ type Peer struct {
  	rxBytes           atomic.Uint64  // bytes received from peer
  	lastHandshakeNano atomic.Int64   // nano seconds since epoch
  
++	// Protected by handshake.mutex. Only one initiation per Start can arm
++	// an early retransmission, even under continuous outbound traffic.
++	startupRetry struct {
++		available bool
++		pending   bool
++	}
++
 +	controlProbe struct {
 +		generation      atomic.Uint64
 +		retryGeneration atomic.Uint64
@@ -340,7 +355,7 @@ index e9ef5ee..7292bbf 100644
  	endpoint struct {
  		sync.Mutex
  		val            conn.Endpoint
-@@ -59,6 +65,32 @@ type Peer struct {
+@@ -59,6 +73,32 @@ type Peer struct {
  	persistentKeepaliveInterval AtomicUintRange
  }
  
@@ -373,7 +388,7 @@ index e9ef5ee..7292bbf 100644
  func (device *Device) NewPeer(pk NoisePublicKey) (*Peer, error) {
  	if device.isClosed() {
  		return nil, errors.New("device closed")
-@@ -115,6 +147,10 @@ func (device *Device) NewPeer(pk NoisePublicKey) (*Peer, error) {
+@@ -115,6 +155,10 @@ func (device *Device) NewPeer(pk NoisePublicKey) (*Peer, error) {
  }
  
  func (peer *Peer) SendBuffers(buffers [][]byte) error {
@@ -384,7 +399,7 @@ index e9ef5ee..7292bbf 100644
  	peer.device.net.RLock()
  	defer peer.device.net.RUnlock()
  
-@@ -134,7 +170,18 @@ func (peer *Peer) SendBuffers(buffers [][]byte) error {
+@@ -134,7 +178,18 @@ func (peer *Peer) SendBuffers(buffers [][]byte) error {
  	}
  	peer.endpoint.Unlock()
  
@@ -404,6 +419,15 @@ index e9ef5ee..7292bbf 100644
  	if err == nil {
  		var totalLen uint64
  		for _, b := range buffers {
+@@ -193,6 +248,8 @@ func (peer *Peer) Start() {
+ 	peer.stopping.Add(2)
+ 
+ 	peer.handshake.mutex.Lock()
++	peer.startupRetry.available = runtime.GOOS == "android"
++	peer.startupRetry.pending = false
+ 	peer.handshake.lastSentHandshake = time.Now().Add(-(peer.device.rekeyMinTimeout() + time.Second))
+ 	peer.handshake.mutex.Unlock()
+ 
 diff --git a/device/receive.go b/device/receive.go
 index fc2e2da303d2c264423ba4a47990f28dbf03169f..d6bc92cce65e08b73d7ef144211b5da3af87ad3d 100644
 --- a/device/receive.go
@@ -417,10 +441,10 @@ index fc2e2da303d2c264423ba4a47990f28dbf03169f..d6bc92cce65e08b73d7ef144211b5da3
  			peer.SendKeepalive()
  		}
 diff --git a/device/send.go b/device/send.go
-index 5c22d97..86b57fb 100644
+index 5c22d97..91b0eef 100644
 --- a/device/send.go
 +++ b/device/send.go
-@@ -104,6 +104,21 @@ func (peer *Peer) SendKeepalive() {
+@@ -104,25 +104,41 @@ func (peer *Peer) SendKeepalive() {
  }
  
  func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
@@ -442,7 +466,35 @@ index 5c22d97..86b57fb 100644
  	if !isRetry {
  		peer.timers.handshakeAttempts.Store(0)
  		peer.timers.maxHandshakeAttempts.Store(peer.device.maxHandshakeAttemps())
-@@ -133,6 +148,9 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
+ 	}
+ 
+ 	timeout := peer.device.rekeyMinTimeout()
+-
+-	peer.handshake.mutex.RLock()
+-	if time.Since(peer.handshake.lastSentHandshake) < timeout {
+-		peer.handshake.mutex.RUnlock()
+-		return nil
+-	}
+-	peer.handshake.mutex.RUnlock()
+-
+ 	peer.handshake.mutex.Lock()
++	// Only the timer retry of this initial handshake may shorten the normal
++	// send interval. Queued packets still take the regular rate limit.
++	if isRetry && peer.startupRetry.pending && peer.lastHandshakeNano.Load() == 0 {
++		timeout = time.Second
++	}
+ 	if time.Since(peer.handshake.lastSentHandshake) < timeout {
+ 		peer.handshake.mutex.Unlock()
+ 		return nil
+ 	}
++	fast := peer.startupRetry.available && !isRetry && probeGeneration == 0 &&
++		peer.lastHandshakeNano.Load() == 0 && peer.device.timings.rekeyTimeoutSec.Load().IsZero()
++	peer.startupRetry.available = false
++	peer.startupRetry.pending = fast
+ 	peer.handshake.lastSentHandshake = time.Now()
+ 	peer.handshake.mutex.Unlock()
+ 
+@@ -133,6 +149,9 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
  		peer.device.log.Errorf("%v - Failed to create initiation message: %v", peer, err)
  		return err
  	}
@@ -452,7 +504,7 @@ index 5c22d97..86b57fb 100644
  
  	var sendBuffer [][]byte
  
-@@ -144,6 +162,7 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
+@@ -144,6 +163,7 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
  		}
  	}
  
@@ -460,7 +512,7 @@ index 5c22d97..86b57fb 100644
  	sendBuffer = append(sendBuffer, peer.device.JunkPackets()...)
  
  	padding := peer.device.paddings.init.Load()
-@@ -169,7 +188,7 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
+@@ -169,11 +189,11 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
  	}
  
  	sendBuffer = append(sendBuffer, buf)
@@ -469,7 +521,12 @@ index 5c22d97..86b57fb 100644
  	if err != nil {
  		peer.device.log.Errorf("%v - Failed to send handshake initiation: %v", peer, err)
  	}
-@@ -318,13 +337,22 @@ func (device *Device) RoutineReadFromTUN() {
+-	peer.timersHandshakeInitiated()
++	peer.timersHandshakeInitiated(fast)
+ 
+ 	return err
+ }
+@@ -318,13 +338,22 @@ func (device *Device) RoutineReadFromTUN() {
  
  		// read packets
  		count, readErr = device.tun.device.Read(bufs, sizes, offset)
@@ -494,6 +551,157 @@ index 5c22d97..86b57fb 100644
  			elem.padding = padding
  
  			// lookup peer
+diff --git a/device/startup_retry_test.go b/device/startup_retry_test.go
+new file mode 100644
+index 0000000..5cab508
+--- /dev/null
++++ b/device/startup_retry_test.go
+@@ -0,0 +1,117 @@
++package device
++
++import (
++	"runtime"
++	"testing"
++	"time"
++)
++
++func startupTestPeer(t *testing.T) *Peer {
++	t.Helper()
++	pair := genTestPair(t, false)
++	// Down can race the initial TUN EventUp. Close makes packet loss deterministic.
++	pair[1].dev.Close()
++	peer := pair[0].dev.runningPeersSnapshot()[0]
++	peer.handshake.mutex.Lock()
++	defer peer.handshake.mutex.Unlock()
++	if peer.startupRetry.available != (runtime.GOOS == "android") {
++		t.Fatal("unexpected platform default")
++	}
++	peer.startupRetry.available = true
++	return peer
++}
++
++func retryDelay(peer *Peer) time.Duration {
++	timer := peer.timers.retransmitHandshake
++	timer.modifyingLock.RLock()
++	defer timer.modifyingLock.RUnlock()
++	return timer.duration
++}
++
++func TestAndroidFirstRetry(t *testing.T) {
++	peer := startupTestPeer(t)
++	if err := peer.SendHandshakeInitiation(false); err != nil {
++		t.Fatal(err)
++	}
++	if d := retryDelay(peer); d != time.Second {
++		t.Fatalf("first retry after %v", d)
++	}
++	// Repeated TUN traffic must not consume or restart the early retry.
++	for i := 0; i < 8; i++ {
++		if err := peer.SendHandshakeInitiation(false); err != nil {
++			t.Fatal(err)
++		}
++	}
++	until := time.Now().Add(3 * time.Second)
++	for peer.txBytes.Load() < 2*MessageInitiationSize || retryDelay(peer) < RekeyTimeout {
++		if time.Now().After(until) {
++			t.Fatalf("retry was suppressed: sent=%d timer=%v", peer.txBytes.Load(), retryDelay(peer))
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++	if d := retryDelay(peer); d >= RekeyTimeout+RekeyTimeoutJitterMaxMs*time.Millisecond {
++		t.Fatalf("bad second delay %v", d)
++	}
++	if err := peer.SendHandshakeInitiation(true); err != nil {
++		t.Fatal(err)
++	}
++	if peer.txBytes.Load() != 2*MessageInitiationSize {
++		t.Fatal("unexpected extra initiation")
++	}
++}
++
++func TestAndroidFirstRetryExceptions(t *testing.T) {
++	for _, tc := range []string{"probe", "configured", "rekey", "other-platform"} {
++		t.Run(tc, func(t *testing.T) {
++			peer := startupTestPeer(t)
++			want := RekeyTimeout
++			switch tc {
++			case "configured":
++				var configured UintRange
++				configured.FromUint32(3, 3)
++				peer.device.timings.rekeyTimeoutSec.Store(configured)
++				want = 3 * time.Second
++			case "rekey":
++				peer.lastHandshakeNano.Store(time.Now().UnixNano())
++			case "other-platform":
++				peer.handshake.mutex.Lock()
++				peer.startupRetry.available = false
++				peer.handshake.mutex.Unlock()
++			}
++			if tc == "probe" {
++				if peer.device.StartHandshakeProbe() == 0 {
++					t.Fatal("probe not sent")
++				}
++			} else if err := peer.SendHandshakeInitiation(false); err != nil {
++				t.Fatal(err)
++			}
++			if d := retryDelay(peer); d < want || d >= want+RekeyTimeoutJitterMaxMs*time.Millisecond {
++				t.Fatalf("unexpected delay %v", d)
++			}
++		})
++	}
++}
++
++func TestAndroidRetryCancelledByStopAndRearmedOnStart(t *testing.T) {
++	peer := startupTestPeer(t)
++	dev := peer.device
++	if err := peer.SendHandshakeInitiation(false); err != nil {
++		t.Fatal(err)
++	}
++	if err := dev.Down(); err != nil {
++		t.Fatal(err)
++	}
++	if d := retryDelay(peer); d != 0 {
++		t.Fatalf("timer after Stop: %v", d)
++	}
++	if err := dev.Up(); err != nil {
++		t.Fatal(err)
++	}
++	if err := peer.SendHandshakeInitiation(false); err != nil {
++		t.Fatal(err)
++	}
++	d := retryDelay(peer)
++	if runtime.GOOS == "android" && d != time.Second || runtime.GOOS != "android" && d < RekeyTimeout {
++		t.Fatalf("timer after restart: %v", d)
++	}
++}
+diff --git a/device/timers.go b/device/timers.go
+index 4a5499d..a31df58 100644
+--- a/device/timers.go
++++ b/device/timers.go
+@@ -37,8 +37,8 @@ func (peer *Peer) NewTimer(expirationFunction func(*Peer, time.Duration)) *Timer
+ 			return
+ 		}
+ 		duration := timer.duration
+-		timer.modifyingLock.Unlock()
+ 		timer.duration = 0
++		timer.modifyingLock.Unlock()
+ 
+ 		expirationFunction(peer, duration)
+ 	})
+@@ -170,8 +170,12 @@ func (peer *Peer) timersAnyAuthenticatedPacketReceived() {
+ }
+ 
+ /* Should be called after a handshake initiation message is sent. */
+-func (peer *Peer) timersHandshakeInitiated() {
++func (peer *Peer) timersHandshakeInitiated(fast bool) {
+ 	if peer.timersActive() {
++		if fast {
++			peer.timers.retransmitHandshake.Mod(time.Second)
++			return
++		}
+ 		peer.timers.retransmitHandshake.Mod(peer.retransmitHandshakeTimeout() + time.Millisecond*time.Duration(fastrandn(RekeyTimeoutJitterMaxMs)))
+ 	}
+ }
 diff --git a/device/uapi.go b/device/uapi.go
 index f28994ccb7faff2b50062e3bc63641856c199215..453ecbbfa12ce9d0f25542aa5811c940b00b8269 100644
 --- a/device/uapi.go

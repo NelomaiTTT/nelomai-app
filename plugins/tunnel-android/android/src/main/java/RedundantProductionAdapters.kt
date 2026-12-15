@@ -144,6 +144,24 @@ internal data class PreparedRedundantConfiguration(
     val baseConfiguration: ByteArray? = null,
 )
 
+// Disabled redundancy has no panel-issued slot probe. Check the same path
+// using the effective VPN resolver (including DNS46), never the system DNS.
+// The native backend sends this DNS request inside the selected encrypted slot.
+// A matching reply proves a round trip, independent of domain filtering
+// or the returned records. A silent name must not strand a working tunnel.
+private fun Config.singlePathProbes(): List<BackgroundRedundantHealthProbe> {
+    val resolvers = getInterface().getDnsServers().filterIsInstance<java.net.Inet4Address>()
+        .mapNotNull { it.hostAddress }
+    // Rotate both name and resolver on the first failure. On a second pass
+    // cover the other name on each resolver without extra concurrent probes.
+    return listOf(0, 1).flatMap { pass ->
+        resolvers.mapIndexed { index, resolver ->
+            val name = if ((index + pass) % 2 == 0) "nelomai.ru" else "nelomai.top"
+            validatedRedundantHealthProbe("dns_a", resolver, name, 4_000L)
+        }
+    }
+}
+
 /** Fixed-slot adapter over the sole dispatcher/native session. */
 internal class ServiceRedundantConnectionNative(
     private val backend: RedundantSessionBackend,
@@ -161,15 +179,18 @@ internal class ServiceRedundantConnectionNative(
     private val onTunClosed: () -> Unit = {},
     private val onTunReady: () -> Boolean = { true },
     private val prepareLiveTunToggle: Boolean = false,
+    private val monitorSinglePath: Boolean = false,
 ) : RedundantConnectionNative {
     private data class SlotRuntime(
         val leaseId: String,
         val slot: RedundantSlot,
-        val probe: BackgroundRedundantHealthProbe?,
+        val panelProbe: BackgroundRedundantHealthProbe?,
+        val probes: List<BackgroundRedundantHealthProbe>,
         val probeTarget: String?,
         val configuration: ByteArray,
         var startedAtElapsedMs: Long,
         var probeToken: Long? = null,
+        var pendingProbeResult: NativeProbeStatus? = null,
         var probeDeadlineElapsedMs: Long? = null,
         var lastProbeAtElapsedMs: Long = Long.MIN_VALUE,
         var lastProbeFinishedAtElapsedMs: Long = Long.MIN_VALUE,
@@ -189,7 +210,15 @@ internal class ServiceRedundantConnectionNative(
         var urgentCorroboratedFailures: Int = 0,
         var urgentEvidence: Boolean = false,
         var invalidMetricsSnapshots: Int = 0,
-    )
+    ) {
+        var probeIndex = 0
+        val probe get() = probes.getOrNull(probeIndex)
+        val requiredProbeRetries = if (panelProbe == null && probe != null) {
+            // The first failed round trip precedes the corroborating retries.
+            // Auto DNS can have four resolvers and two names per resolver.
+            maxOf(SINGLE_PATH_PROBE_RETRIES, probes.size - 1)
+        } else FAILOVER_PROBE_RETRIES
+    }
 
     private data class NativeSlotHealthMetrics(
         val admitted: Boolean,
@@ -281,6 +310,9 @@ internal class ServiceRedundantConnectionNative(
                 if (closedForStop) return@synchronized false
                 val existing = slots[slot]
                 if (existing?.leaseId == leaseId) return@synchronized true
+                val probes = if (healthProbe == null && monitorSinglePath) {
+                    prepared.config.singlePathProbes().ifEmpty { return@synchronized false }
+                } else listOfNotNull(healthProbe)
                 val hadSession = session != null
                 val nativeSession = session ?: run {
                     val tunFd = establishTun(prepared.config) ?: return@synchronized false
@@ -308,6 +340,7 @@ internal class ServiceRedundantConnectionNative(
                     leaseId,
                     slot,
                     healthProbe,
+                    probes,
                     probeTarget,
                     (prepared.baseConfiguration ?: retained).copyOf(),
                     elapsedNowMs(),
@@ -323,6 +356,10 @@ internal class ServiceRedundantConnectionNative(
             retained.fill(0)
             synchronized(gate) { if (session == null) { closeTransportTun(); onTunClosed() } }
         }
+    }
+
+    override fun hasHealthProbe(leaseId: String): Boolean = synchronized(gate) {
+        slots.values.any { it.leaseId == leaseId && it.probe != null }
     }
 
     override fun activate(leaseId: String): Boolean = synchronized(gate) {
@@ -431,8 +468,11 @@ internal class ServiceRedundantConnectionNative(
             if (closedForStop || shouldCancel() || !backend.switchActive(newSession, active.index)) {
                 return@synchronized RedundantPolicyReplacement.FAILED
             }
-            members.forEach { member ->
-                slots[member.slot] = SlotRuntime(member.leaseId, member.slot, member.probe,
+            prepared.forEach { (member, config) ->
+                slots[member.slot] = SlotRuntime(member.leaseId, member.slot, member.panelProbe,
+                    if (member.panelProbe == null && monitorSinglePath) {
+                        config.config.singlePathProbes().ifEmpty { return@synchronized RedundantPolicyReplacement.FAILED }
+                    } else member.probes,
                     member.probeTarget, member.configuration.copyOf(), elapsedNowMs())
                 member.configuration.fill(0)
             }
@@ -498,6 +538,7 @@ internal class ServiceRedundantConnectionNative(
                 runtime.probeFailed = false
                 runtime.hardFailure = false
                 runtime.probeToken = null
+                runtime.pendingProbeResult = null
                 runtime.probeDeadlineElapsedMs = null
                 runtime.lastProbeAtElapsedMs = Long.MIN_VALUE
                 runtime.lastProbeFinishedAtElapsedMs = Long.MIN_VALUE
@@ -538,6 +579,46 @@ internal class ServiceRedundantConnectionNative(
     override fun diagnosticMetrics(): String? = synchronized(gate) {
         val nativeSession = session ?: return@synchronized null
         runCatching { backend.metrics(nativeSession) }.getOrNull()
+    }
+
+    private fun startupSlot(leaseId: String): SlotRuntime? =
+        slots[activeSlot]?.takeIf {
+            !closedForStop && networkAvailable && it.leaseId == leaseId && !it.hardFailure && it.probe != null
+        }
+
+    override fun primaryProbeDeadline(leaseId: String): Long? = synchronized(gate) {
+        val runtime = startupSlot(leaseId) ?: return@synchronized null
+        runtime.probeDeadlineElapsedMs ?: runtime.lastProbeAtElapsedMs
+            .takeIf { runtime.probeFailed && it != Long.MIN_VALUE }
+            ?.let { saturatingAdd(it, ACTIVE_PROBE_INTERVAL_MILLIS) }
+    }
+
+    override fun pollPrimaryProbe(leaseId: String): SlotObservation? = synchronized(gate) {
+        val nativeSession = session ?: return@synchronized null
+        val runtime = startupSlot(leaseId) ?: return@synchronized null
+        val deadline = primaryProbeDeadline(leaseId) ?: return@synchronized null
+        // JNI consumes terminal results. Retain them until the normal tick or
+        // this poll has both a valid metrics snapshot and a matching lease.
+        val result = runtime.pendingProbeResult ?: runtime.probeToken?.let { token ->
+            backend.probeStatus(nativeSession, token).also {
+                if (it != NativeProbeStatus.PENDING) runtime.pendingProbeResult = it
+            }
+        }
+        if (result != NativeProbeStatus.SUCCEEDED && elapsedNowMs() < deadline) return@synchronized null
+        val metrics = parseHealthMetricsLocked(backend.metrics(nativeSession)) ?: return@synchronized null
+        val active = metrics.getValue(runtime.slot.index)
+        val epochNow = epochNowMs()
+        val elapsedNow = elapsedNowMs()
+        if (!active.admitted || active.closed) return@synchronized null
+        if (result != NativeProbeStatus.SUCCEEDED) {
+            advanceProbeLocked(nativeSession, runtime, elapsedNow,
+                active.txPackets, active.rxPackets, active.sendErrors, polledStatus = result)
+            return@synchronized null
+        }
+        if (!handshakeFresh(active, epochNow)) return@synchronized null
+        finishProbe(runtime, elapsedNow, succeeded = true, active.txPackets, active.rxPackets, active.sendErrors)
+        observationsLocked(listOf(runtime), metrics, epochNow, elapsedNow, initialReadiness = true,
+            initialWarmup = true, committedStandbyLeaseId = null).single()
     }
 
     override fun healthObservations(
@@ -599,7 +680,7 @@ internal class ServiceRedundantConnectionNative(
             }
         } else clearStandbyCheckLocked()
         val activeConfirmed = activeHardFailure || (active?.urgentEvidence == true &&
-            active.urgentCorroboratedFailures >= REQUIRED_URGENT_FAILURES)
+            active.urgentCorroboratedFailures >= active.requiredProbeRetries)
         // An established session can retry a failed reserve probe in the same check window.
         val retryFailedStandbyProbe = !initialReadiness
         slots.values.filter { it.slot != activeSlot }.forEach { runtime ->
@@ -610,7 +691,20 @@ internal class ServiceRedundantConnectionNative(
                 retryFailedStandbyProbe = retryFailedStandbyProbe,
                 initialWarmup = initialWarmup)
         }
-        slots.values.sortedBy { it.slot.index }.map { runtime ->
+        observationsLocked(slots.values, metricsBySlot, epochNow, elapsedNow,
+            initialReadiness, initialWarmup, committedStandbyLeaseId)
+    }
+
+    private fun observationsLocked(
+        members: Collection<SlotRuntime>,
+        metricsBySlot: Map<Int, NativeSlotHealthMetrics>,
+        epochNow: Long,
+        elapsedNow: Long,
+        initialReadiness: Boolean,
+        initialWarmup: Boolean,
+        committedStandbyLeaseId: String?,
+    ): List<SlotObservation> =
+        members.sortedBy { it.slot.index }.map { runtime ->
             val nativeMetrics = requireNotNull(metricsBySlot[runtime.slot.index])
             val txPackets = nativeMetrics.txPackets
             val rxPackets = nativeMetrics.rxPackets
@@ -634,6 +728,7 @@ internal class ServiceRedundantConnectionNative(
                 independentFailureSignal = runtime.urgentEvidence,
                 softFailureStartedAtMs = runtime.urgentStartedAtElapsedMs,
                 corroboratedProbeFailures = runtime.urgentCorroboratedFailures,
+                requiredProbeRetries = runtime.requiredProbeRetries,
                 handshakeFresh = handshakeFresh,
                 consecutiveProbeSuccesses = runtime.consecutiveProbeSuccesses,
                 stableSinceMs = runtime.startedAtElapsedMs,
@@ -641,7 +736,7 @@ internal class ServiceRedundantConnectionNative(
                 // evidence. The next tick starts the confirmed member's fresh check.
                 standbyProbeState = if (initialReadiness && runtime.slot != activeSlot &&
                     runtime.leaseId != committedStandbyLeaseId
-                ) StandbyProbeState.PENDING else standbyProbeStateLocked(runtime, elapsedNow, retryFailedStandbyProbe),
+                ) StandbyProbeState.PENDING else standbyProbeStateLocked(runtime, elapsedNow, !initialReadiness),
                 successfulProbeValidThroughElapsedMs = if (runtime.consecutiveProbeSuccesses > 0) {
                     probeResultValidThroughElapsedMs(runtime, elapsedNow)
                 } else null,
@@ -649,7 +744,6 @@ internal class ServiceRedundantConnectionNative(
                 rebindFailureRetryable = runtime.hardFailure && admitted && !closed,
             )
         }
-    }
 
     private fun handshakeFresh(metrics: NativeSlotHealthMetrics, epochNow: Long): Boolean =
         metrics.latestHandshakeUnixMs > 0L && epochNow >= metrics.latestHandshakeUnixMs &&
@@ -720,6 +814,7 @@ internal class ServiceRedundantConnectionNative(
                 independentFailureSignal = runtime.urgentEvidence,
                 softFailureStartedAtMs = runtime.urgentStartedAtElapsedMs,
                 corroboratedProbeFailures = runtime.urgentCorroboratedFailures,
+                requiredProbeRetries = runtime.requiredProbeRetries,
                 consecutiveProbeSuccesses = runtime.consecutiveProbeSuccesses,
                 stableSinceMs = runtime.startedAtElapsedMs,
                 standbyProbeState = StandbyProbeState.FAILED,
@@ -746,6 +841,7 @@ internal class ServiceRedundantConnectionNative(
         holdCompletedStandby: Boolean = false,
         retryFailedStandbyProbe: Boolean = false,
         initialWarmup: Boolean = false,
+        polledStatus: NativeProbeStatus? = null,
     ) {
         if (!networkAvailable) return
         val checkStarted = standbyCheckStartedAtMs.takeIf { runtime.slot != activeSlot }
@@ -759,21 +855,22 @@ internal class ServiceRedundantConnectionNative(
             clearUrgentFailureLocked(runtime)
         }
         val urgentRxPacketsAtStart = runtime.urgentRxPacketsAtStart
-        // The reserve's own DNS reply advances the native receive counter.
-        // During a reserve check only its probe status can prove that reply.
+        // Decrypted traffic clears suspicion, but only the probe can prove DNS.
+        // Its own reply may advance RX before JNI publishes the result.
         if (checkStarted == null && runtime.urgentEvidence && urgentRxPacketsAtStart != null &&
             currentRxPackets > urgentRxPacketsAtStart
         ) {
-            cancelProbeLocked(runtime)
             clearUrgentFailureLocked(runtime)
             runtime.probeFailed = false
-            runtime.lastProbeFinishedAtElapsedMs = elapsedNow
-            return
+            if (runtime.probeToken == null) {
+                runtime.lastProbeFinishedAtElapsedMs = elapsedNow
+                return
+            }
         }
         val urgentDeadline = runtime.urgentDeadlineElapsedMs
         if (urgentDeadline != null && elapsedNow >= urgentDeadline) {
             cancelProbeLocked(runtime)
-            if (runtime.urgentCorroboratedFailures < REQUIRED_URGENT_FAILURES) {
+            if (runtime.urgentCorroboratedFailures < runtime.requiredProbeRetries) {
                 clearUrgentFailureLocked(runtime)
                 runtime.probeFailed = false
             }
@@ -781,7 +878,7 @@ internal class ServiceRedundantConnectionNative(
         }
         val token = runtime.probeToken
         if (token != null) {
-            when (backend.probeStatus(nativeSession, token)) {
+            when (polledStatus ?: runtime.pendingProbeResult ?: backend.probeStatus(nativeSession, token)) {
                 NativeProbeStatus.PENDING -> if (
                     elapsedNow >= (runtime.probeDeadlineElapsedMs ?: Long.MAX_VALUE)
                 ) {
@@ -891,10 +988,16 @@ internal class ServiceRedundantConnectionNative(
             baselineRx != null && currentRxPackets <= baselineRx &&
             (currentTxPackets > baselineTx || currentSendErrors > baselineErrors)
         runtime.probeToken = null
+        runtime.pendingProbeResult = null
         runtime.probeDeadlineElapsedMs = null
         runtime.lastProbeFinishedAtElapsedMs = elapsedNow
         runtime.lastCompletedProbeStartedAtMs = runtime.lastProbeAtElapsedMs
         runtime.urgentProbe = false
+        // Retry the next configured resolver on the same slot and deadline.
+        // Keep a working resolver until it fails. Panel probes have one target.
+        if (!succeeded && runtime.probes.size > 1) {
+            runtime.probeIndex = (runtime.probeIndex + 1) % runtime.probes.size
+        }
         runtime.probeFailed = !succeeded
         runtime.consecutiveProbeSuccesses = if (succeeded) {
             (runtime.consecutiveProbeSuccesses + 1).coerceAtMost(READY_PROBE_SUCCESSES)
@@ -906,7 +1009,7 @@ internal class ServiceRedundantConnectionNative(
         } else if (wasUrgent) {
             if (sendAttemptWithoutReceive) {
                 runtime.urgentCorroboratedFailures =
-                    (runtime.urgentCorroboratedFailures + 1).coerceAtMost(REQUIRED_URGENT_FAILURES)
+                    (runtime.urgentCorroboratedFailures + 1).coerceAtMost(runtime.requiredProbeRetries)
             } else {
                 clearUrgentFailureLocked(runtime)
             }
@@ -914,7 +1017,7 @@ internal class ServiceRedundantConnectionNative(
             runtime.urgentStartedAtElapsedMs = elapsedNow
             runtime.urgentDeadlineElapsedMs = saturatingAdd(
                 elapsedNow,
-                URGENT_SEQUENCE_DEADLINE_MILLIS,
+                URGENT_SEQUENCE_DEADLINE_MILLIS * runtime.requiredProbeRetries / FAILOVER_PROBE_RETRIES,
             )
             runtime.urgentRxPacketsAtStart = currentRxPackets
             runtime.urgentCorroboratedFailures = 0
@@ -928,6 +1031,7 @@ internal class ServiceRedundantConnectionNative(
         val nativeSession = session ?: return
         runtime.probeToken?.let { backend.cancelProbe(nativeSession, it) }
         runtime.probeToken = null
+        runtime.pendingProbeResult = null
         runtime.probeDeadlineElapsedMs = null
         runtime.urgentProbe = false
         runtime.probeBaselineTxPackets = null
@@ -1003,7 +1107,6 @@ internal class ServiceRedundantConnectionNative(
         const val STANDBY_CHECK_BUDGET_MILLIS = 8_000L
         const val URGENT_PROBE_TIMEOUT_MILLIS = 2_000L
         const val URGENT_SEQUENCE_DEADLINE_MILLIS = 8_000L
-        const val REQUIRED_URGENT_FAILURES = 2
         const val INVALID_METRICS_FAILURE_BUDGET = 3
         const val HANDSHAKE_FRESH_MILLIS = 180_000L
     }

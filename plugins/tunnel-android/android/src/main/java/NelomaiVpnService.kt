@@ -1233,6 +1233,7 @@ class NelomaiVpnService(
                     nextRetiredReconcileAtMillis = now + 60_000L
                     reconcileRetiredStops()
                 }
+                val generation = primaryPollGeneration.incrementAndGet()
                 redundantWork.tick {
                     val installed = redundantVpnOwnerSlot.snapshot() ?: return@tick
                     val recovery = recoveryStore.read()
@@ -1243,7 +1244,11 @@ class NelomaiVpnService(
                     val owner = installed.owner
                     runCatching {
                         if (transaction != null) {
-                            owner.tick()
+                            owner.tick().also {
+                                if (owner is RedundantConnectionCoordinator) {
+                                    schedulePrimaryPoll(owner, installed.startOperationId, generation)
+                                }
+                            }
                         } else if (recovery is RecoveryStoreResult.Failure &&
                             owner is RedundantConnectionCoordinator && !redundantStartBlocked() &&
                             redundantVpnOwnerSlot.snapshot()?.owner === owner
@@ -1257,6 +1262,29 @@ class NelomaiVpnService(
             }
         }
     }
+
+    // Invalidate queued polls when the handler posts the next regular tick,
+    // even if the worker has not started processing that tick yet.
+    private val primaryPollGeneration = AtomicLong()
+
+    private fun schedulePrimaryPoll(owner: RedundantConnectionCoordinator, operationId: String, generation: Long) {
+        val delay = owner.primaryPollDelayMs() ?: return
+        fun current() = generation == primaryPollGeneration.get() &&
+            !serviceDestroyed && !redundantStartBlocked() && redundantVpnOwner === owner
+        restoreHandler.postDelayed({
+            if (!current()) return@postDelayed
+            redundantWork.execute {
+                if (!current()) return@execute
+                runCatching {
+                    val transaction = activeRedundantTransactionForCurrentWork(recoveryStore.read(), operationId)
+                    if (transaction != null && current() && owner.pollPrimaryProbe()) {
+                        schedulePrimaryPoll(owner, operationId, generation)
+                    }
+                }.onFailure { TunnelLog.warning("redundant.health_tick_failed", error = it) }
+            }
+        }, delay)
+    }
+
     private val restoreRetry = Runnable { connectionIntentLifecycle.onRetryTimer() }
     private lateinit var connectionIntentCoordinator: AndroidConnectionIntentCoordinator
     private lateinit var connectionIntentLifecycle: ConnectionIntentServiceLifecycle
@@ -2309,6 +2337,7 @@ class NelomaiVpnService(
             probeSourceIpv4 = probeSourceIpv4,
             initialNetworkAvailable = physicalState.available,
             prepareLiveTunToggle = true,
+            monitorSinglePath = !transaction.standbyDesired,
             onTunClosed = { tunRetention.transportClosed(tunOwner) },
             onTunReady = {
                 tunRetention.registerSource(tunOwner, tunTicket, native::duplicateTun)

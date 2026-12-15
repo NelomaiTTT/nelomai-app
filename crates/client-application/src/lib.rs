@@ -553,6 +553,7 @@ fn start_probe_deadline(
 enum ProbeRefresh<'a> {
     Normal,
     Start(StartCancellationEpoch, &'a mut StartMeasurement),
+    AndroidWarmup(StartCancellationEpoch, AccessSnapshot),
     AndroidStart {
         epoch: StartCancellationEpoch,
         retry: bool,
@@ -1468,6 +1469,19 @@ where
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub async fn android_metrics_context(
+        &self,
+        hash: Option<&str>,
+    ) -> Option<ConnectionMetricsContext> {
+        self.core.metrics_context_for_lease(hash).await
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn refresh_android_probe_member(&self, hash: &str, epoch: StartCancellationEpoch) {
+        self.core.refresh_android_probe_member(hash, epoch).await;
+    }
+
     pub async fn connection_metrics_context(&self) -> Option<ConnectionMetricsContext> {
         self.core.connection_metrics_context().await
     }
@@ -1713,6 +1727,63 @@ where
             },
             started.elapsed().as_millis().min(u64::MAX as u128) as u64,
         );
+    }
+
+    /// Run only the read-only measurements in parallel with Common. Allocation
+    /// stays behind provisioning, the Start barrier and normal cache validation.
+    pub async fn provision_with_android_probes<E>(
+        &self,
+        options: &ConnectOptions,
+        now_unix: i64,
+        epoch: StartCancellationEpoch,
+        provision: impl std::future::Future<Output = Result<(), E>>,
+    ) -> Result<(), E> {
+        let options = options.clone().normalized_for_layer();
+        let eligible = self.probe_cache.lock().is_ok_and(|cache| {
+            cache.binding.as_ref().is_some_and(|binding| {
+                binding.preference_revision.is_some()
+                    && binding.preferred_layer == options.layer
+                    && binding.egress_mode == options.egress_mode
+                    && binding.tic_connection_mode == TicConnectionMode::Dynamic
+            })
+        });
+        if !eligible
+            || options.tic_connection_mode != TicConnectionMode::Dynamic
+            || self.core.check_start_cancellation(epoch).is_err()
+            || self.start_preflight.check_start_barrier().is_err()
+            || self
+                .fresh_probes(options.layer, options.egress_mode, now_unix, false, None)
+                .is_some()
+            || !self
+                .core
+                .prepare_probe_route()
+                .ok()
+                .flatten()
+                .is_some_and(|route| self.core.measured_start_route_is_current(&route))
+        {
+            return provision.await;
+        }
+        // Dropping an outstanding private IPC closes the owner channel. Finish
+        // access before the cancellable HTTP work and never refresh on its 401.
+        let Ok(access) = self.access_token().await else {
+            return provision.await;
+        };
+        let warm = async {
+            let _ = self
+                .refresh_probes_guarded(
+                    options.layer,
+                    options.egress_mode,
+                    now_unix,
+                    &|| self.core.check_start_cancellation(epoch).is_ok(),
+                    ProbeRefresh::AndroidWarmup(epoch, access),
+                )
+                .await;
+            Ok::<_, E>(())
+        };
+        // Failure of the mandatory provision drops any in-flight read. A
+        // failed read cannot cancel provision or authorize a Start.
+        futures_util::future::try_join(provision, warm).await?;
+        Ok(())
     }
 
     pub fn prepare_android_start_transport(
@@ -1961,9 +2032,9 @@ where
         self.core
             .prepare_explicit_start_guarded(&options, cancel_epoch, &allowed)
             .await?;
-        let android_reserve = reserve_enabled == Some(true)
-            && options.tic_connection_mode == TicConnectionMode::Dynamic;
-        if android_reserve {
+        let android_v2 =
+            reserve_enabled.is_some() && options.tic_connection_mode == TicConnectionMode::Dynamic;
+        if android_v2 {
             self.record_start_stage("connection.start_preflight", started);
         }
         let mut measurement = StartMeasurement::default();
@@ -1976,13 +2047,13 @@ where
                 .refresh_probes_guarded(
                     options.layer,
                     options.egress_mode,
-                    if android_reserve {
+                    if android_v2 {
                         now_unix.saturating_add(started.elapsed().as_secs() as i64)
                     } else {
                         now_unix
                     },
                     &allowed,
-                    if android_reserve {
+                    if android_v2 {
                         ProbeRefresh::AndroidStart {
                             epoch: cancel_epoch,
                             retry: false,
@@ -1996,9 +2067,7 @@ where
             {
                 Ok(results) => results.probes,
                 // A failed refresh must not bypass the route or expiry checks.
-                Err(_)
-                    if android_reserve || self.core.start_network_change_observer().is_some() =>
-                {
+                Err(_) if android_v2 || self.core.start_network_change_observer().is_some() => {
                     Vec::new()
                 }
                 Err(_) => self
@@ -2011,7 +2080,7 @@ where
             Some(reserve) => {
                 let layer = options.layer;
                 let egress = options.egress_mode;
-                let refresh = if android_reserve {
+                let refresh = if android_v2 {
                     let measure = || -> StartProbeRefresh<'_> {
                         Box::pin(async move {
                             self.start_preflight.check_start_barrier()?;
@@ -2062,7 +2131,7 @@ where
                         refresh,
                     )
                     .await;
-                if android_reserve
+                if android_v2
                     && matches!(&result,
                     Err(CoreError::Api(CoreApiError::Rejected { code, .. }))
                         if nelomai_client_core::android_start_requires_remeasurement(code))
@@ -2435,10 +2504,18 @@ where
         allowed: &(impl Fn() -> bool + Sync),
         refresh: ProbeRefresh<'_>,
     ) -> Result<ProbeResults, ApplicationError> {
-        let android_start = matches!(&refresh, ProbeRefresh::AndroidStart { .. });
+        let mut warm_access = None;
+        let android_start = matches!(
+            &refresh,
+            ProbeRefresh::AndroidWarmup(..) | ProbeRefresh::AndroidStart { .. }
+        );
         let measurement_start = tokio::time::Instant::now();
         let (cancel_epoch, use_cache, mut measurement) = match refresh {
             ProbeRefresh::Normal => (None, true, None),
+            ProbeRefresh::AndroidWarmup(epoch, access) => {
+                warm_access = Some(access);
+                (Some(epoch), true, None)
+            }
             ProbeRefresh::Start(epoch, measurement) => (Some(epoch), true, Some(measurement)),
             ProbeRefresh::AndroidStart {
                 epoch,
@@ -2523,7 +2600,14 @@ where
         }
         let started = Instant::now();
         let candidates = self
-            .load_server_candidates(layer, egress_mode, allowed, cancel_epoch, route.as_ref())
+            .load_server_candidates(
+                layer,
+                egress_mode,
+                allowed,
+                cancel_epoch,
+                route.as_ref(),
+                warm_access,
+            )
             .await;
         if android_start {
             self.record_start_stage("connection.start_candidates", started);
@@ -3004,8 +3088,13 @@ where
         allowed: &(impl Fn() -> bool + Sync),
         cancel_epoch: Option<StartCancellationEpoch>,
         route: Option<&MeasuredRoute>,
+        warm_access: Option<AccessSnapshot>,
     ) -> Result<ServerCandidatesResponse, ApplicationError> {
-        let access_token = self.access_token().await?;
+        let allow_refresh = warm_access.is_none();
+        let access_token = match warm_access {
+            Some(access) => access,
+            None => self.access_token().await?,
+        };
         if !allowed() {
             return Err(ApplicationError::RecoveryDeferred);
         }
@@ -3018,7 +3107,7 @@ where
             .await?
         {
             Ok(response) => Ok(response),
-            Err(CoreApiError::Unauthorized) if allowed() => {
+            Err(CoreApiError::Unauthorized) if allow_refresh && allowed() => {
                 let access_token = self.core.refresh_access_token(&access_token).await?;
                 if !allowed() {
                     return Err(ApplicationError::RecoveryDeferred);

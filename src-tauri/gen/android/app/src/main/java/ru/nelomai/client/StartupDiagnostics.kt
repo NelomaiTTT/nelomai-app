@@ -112,9 +112,7 @@ internal object StartupDiagnostics {
         record(
           context,
           "startup.android.previous_process_exit",
-          mapOf(
-            "exit_timestamp_unix" to exit.timestamp / 1_000L,
-            "process" to if (exit.processName.endsWith(":vpn")) "vpn" else "ui",
+          startupExitIdentity(context.packageName, exit.processName, exit.pid, exit.timestamp) + mapOf(
             "exit_reason" to startupExitReason(exit.reason),
             "exit_status" to exit.status,
             "importance" to exit.importance,
@@ -135,6 +133,23 @@ internal fun diagnosticToken(value: String?): String =
 
 internal fun startupActivityLifecycleKind(stage: String): String =
   "startup.android.activity_$stage"
+
+internal fun startupExitIdentity(
+  packageName: String,
+  processName: String?,
+  pid: Int,
+  timestamp: Long,
+): Map<String, Any> = mapOf(
+  "process" to when (processName) {
+    packageName -> "ui"
+    "$packageName:runtime" -> "runtime"
+    "$packageName:vpn" -> "vpn"
+    else -> "unknown"
+  },
+  "pid" to pid,
+  "exit_timestamp_unix" to timestamp / 1_000L,
+  "exit_timestamp_unix_ms" to timestamp,
+)
 
 internal fun startupExitReason(reason: Int): String = when (reason) {
   ApplicationExitInfo.REASON_EXIT_SELF -> "exit_self"

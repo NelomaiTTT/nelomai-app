@@ -1243,7 +1243,11 @@ fn start_connection_metrics_scheduler(
             interval.tick().await;
             #[cfg(target_os = "android")]
             let measurement_epoch = application.start_cancellation_epoch();
-            let Some(context) = application.connection_metrics_context().await else {
+            #[cfg(target_os = "android")]
+            let context = tracker.android_context(&application).await;
+            #[cfg(not(target_os = "android"))]
+            let context = application.connection_metrics_context().await;
+            let Some(context) = context else {
                 tracker.clear().await;
                 failure_recorded = false;
                 last_diagnostics_at = None;
@@ -1391,10 +1395,14 @@ fn start_connection_metrics_scheduler(
             let direct_target = tracker.android_target(&context).await;
             #[cfg(not(target_os = "android"))]
             let direct_target: Option<String> = None;
+            #[cfg(target_os = "android")]
+            let counter_key = context.android_traffic_key();
+            #[cfg(not(target_os = "android"))]
+            let counter_key = &context.session_id;
             let probe = observed
                 && (!cfg!(target_os = "android") || direct_target.is_some())
                 && tracker
-                    .should_probe(&context.session_id, direct_target.as_deref())
+                    .should_probe(counter_key, direct_target.as_deref())
                     .await;
             let collect_probe_target =
                 cfg!(target_os = "macos") && context.layer == nelomai_contracts::Layer::Stray;
@@ -1443,17 +1451,23 @@ fn start_connection_metrics_scheduler(
             #[cfg(target_os = "android")]
             let (metrics, probe_result) = {
                 let target = direct_target.as_deref().filter(|_| probe);
-                let (metrics, result) = tokio::join!(
-                    tunnel.metrics(collect_probe_target),
-                    measure_connection_probe(&application, target),
-                );
-                let current = application.connection_metrics_context().await;
+                let (metrics, result) = tokio::join!(tunnel.metrics(collect_probe_target), async {
+                    if observed && direct_target.is_none() && context.traffic_session_id.is_some() {
+                        if let Some(hash) = tracker.active_probe_hash().await {
+                            application
+                                .refresh_android_probe_member(&hash, measurement_epoch)
+                                .await;
+                        }
+                    }
+                    measure_connection_probe(&application, target).await
+                },);
+                let current = tracker.android_context(&application).await;
                 if application
                     .check_start_cancellation(measurement_epoch)
                     .is_err()
                     || current
                         .as_ref()
-                        .is_none_or(|active| active.session_id != context.session_id)
+                        .is_none_or(|active| active.android_traffic_key() != counter_key)
                 {
                     tracker.clear().await;
                     continue;
@@ -1462,13 +1476,14 @@ fn start_connection_metrics_scheduler(
                     || tracker.android_target(&context).await != direct_target
                 {
                     if let Ok(Some(sample)) = metrics {
-                        tracker.record(&context.session_id, sample, None).await;
+                        tracker.record(counter_key, sample, None).await;
                     }
                     continue;
                 }
                 if let (Some(url), Some(sample)) = (target, result.as_ref()) {
                     tracker
                         .record_android_probe(
+                            counter_key,
                             &context.session_id,
                             url,
                             sample.as_ref().ok().copied(),
@@ -1613,7 +1628,7 @@ fn start_connection_metrics_scheduler(
                         .record(&context.session_id, sample, probe_result.map(Result::ok))
                         .await;
                     #[cfg(target_os = "android")]
-                    tracker.record(&context.session_id, sample, None).await;
+                    tracker.record(counter_key, sample, None).await;
                 }
                 Ok(None) => {
                     if !failure_recorded {

@@ -51,6 +51,69 @@ class OwnedRedundantPolicyServiceTest {
     private enum class StartFailureReply { INITIAL_FENCE, RETRIED_FENCE, CANCELLED_DURING_RETRY }
 
     @Test
+    fun firstPrimaryReplyCanFinishStartBeforeTheSecondHealthTick() = firstPrimaryReply(busy = false)
+
+    @Test
+    fun delayedPrimaryPollCannotCoalesceAwayTheRegularTick() = firstPrimaryReply(busy = true)
+
+    private fun firstPrimaryReply(busy: Boolean) {
+        val host = Robolectric.buildService(VpnService::class.java).create()
+        val service = NelomaiVpnService(object : RuntimeVpnHostV1 {
+            override val service = host.get()
+            override fun builder(beforeEstablish: (VpnService.Builder) -> Unit) =
+                service.Builder().also(beforeEstablish)
+        })
+        val probe = BackgroundRedundantHealthProbe("dns_a", "192.0.2.1", "example.test", 4000)
+        val f = OwnedRedundantPolicyTest.Fixture(active = "lease-b",
+            initialHealthProbes = mapOf("lease-a" to probe, "lease-b" to probe))
+        val jobs = ArrayDeque<Runnable>()
+        val looper = shadowOf(Looper.getMainLooper())
+        fun advance(ms: Long) {
+            looper.idleFor(Duration.ofMillis(ms))
+            while (jobs.isNotEmpty()) jobs.removeFirst().run()
+        }
+        try {
+            ReflectionHelpers.setField(service, "recoveryStore", f.store)
+            ReflectionHelpers.setField(service, "nextRetiredReconcileAtMillis", Long.MAX_VALUE)
+            ReflectionHelpers.setField(service, "redundantWork", RedundantVpnWorkDispatcher(Executor(jobs::addLast)))
+            f.backend.metricsOverride = {
+                val handshake = System.currentTimeMillis() - 1L
+                (0..1).joinToString(prefix = "{\"slots\":[", postfix = "]}") { slot ->
+                    """{"slot":$slot,"admitted":true,"closed":false,"latest_handshake_at_unix_ms":$handshake,"telemetry":{"tun_write_packets":0,"udp_send_packets":0,"udp_send_errors":0}}"""
+                }
+            }
+            service.installRedundantVpnOwner(f.coordinator, "operation")
+            advance(0)
+            assertFalse(f.coordinator.isRunning())
+            val primary = f.backend.probeDetails.entries.single { it.value.second == 1 }.key
+            f.backend.probeStatuses[primary] = NativeProbeStatus.SUCCEEDED
+            if (busy) {
+                looper.idleFor(Duration.ofMillis(999))
+                assertEquals("one early poll at most", 1, jobs.size)
+                looper.idleFor(Duration.ofMillis(1))
+                assertEquals("regular tick queued independently", 2, jobs.size)
+                jobs.removeFirst().run()
+                assertFalse("a late early poll is obsolete", f.coordinator.isRunning())
+                jobs.removeFirst().run()
+                assertTrue(f.coordinator.isRunning())
+            } else {
+                advance(250)
+                assertTrue("completed DNS and handshake should publish readiness at 250 ms", f.coordinator.isRunning())
+                advance(749)
+            }
+            assertEquals("lease-b", f.coordinator.status()?.retry?.pendingRoleLeaseId)
+            assertEquals(0, f.panelCalls)
+            assertEquals(listOf(1, 0), f.backend.probeLaunches.map { it.second })
+        } finally {
+            f.native.closeForStop()
+            ReflectionHelpers.getField<android.os.Handler>(service, "restoreHandler").removeCallbacksAndMessages(null)
+            ReflectionHelpers.getField<ExecutorService>(service, "redundantExecutor").shutdownNow()
+            ReflectionHelpers.getField<ExecutorService>(service, "credentialExecutor").shutdownNow()
+            host.destroy()
+        }
+    }
+
+    @Test
     fun queuedStartupTickCannotUseOldNetworkProofAfterPhysicalCallback() =
         queuedStartupTickWaitsForNetworkUpdate(pluginCallback = false)
 

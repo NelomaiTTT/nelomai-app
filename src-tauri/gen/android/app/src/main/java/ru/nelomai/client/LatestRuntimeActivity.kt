@@ -164,6 +164,9 @@ class LatestRuntimeActivity : TauriActivity() {
     if (runtimeLifecycleEnabled) ownerConnection.close()
     startupHandler.removeCallbacks(frontendTimeout)
     super.onDestroy()
-    if (runtimeLifecycleEnabled && isFinishing) android.os.Process.killProcess(android.os.Process.myPid())
+    if (runtimeLifecycleEnabled && isFinishing) {
+      android.util.Log.i("NelomaiExit", "runtime.finished")
+      android.os.Process.killProcess(android.os.Process.myPid())
+    }
   }
 }

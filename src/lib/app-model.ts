@@ -287,6 +287,7 @@ export interface ConnectionMetrics {
   sentBytes: number;
   latencyMs: number | null;
   packetLossPercent: number | null;
+  panelUnavailable?: boolean;
 }
 
 export interface AppPreferences {

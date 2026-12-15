@@ -86,13 +86,27 @@ pub enum AuthRequestV1 {
 #[serde(rename_all = "snake_case")]
 pub enum BackgroundAction {
     Provision,
+    ReadStartBootstrap,
+    ProvisionStart { request: [u8; 32] },
     Recover,
     Status,
+}
+
+impl BackgroundAction {
+    pub fn provision_start(request_id: &str) -> Self {
+        use sha2::Digest;
+        Self::ProvisionStart {
+            request: sha2::Sha256::digest(request_id).into(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, tag = "kind", rename_all = "snake_case")]
 pub enum AuthResponseV1 {
+    StartBootstrap {
+        bootstrap: Option<Box<nelomai_contracts::Bootstrap>>,
+    },
     Owner {
         response: crate::host::HostResponseV1,
     },

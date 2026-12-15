@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "android", all(test, unix)))]
+mod android_probe;
 mod blocking;
 mod panel_dns;
 pub use panel_dns::{
@@ -2012,20 +2014,14 @@ impl ClientApi {
         }
 
         let started = Instant::now();
-        let response = self
-            .http
-            .get(endpoint)
-            .header(reqwest::header::CACHE_CONTROL, "no-cache")
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    ProbeFailureCode::Timeout
-                } else {
-                    ProbeFailureCode::NetworkError
-                }
-            })?;
+        #[cfg(target_os = "android")]
+        let response = if let Some(host) = android_probe::split_dns_host(&endpoint) {
+            android_probe::probe(&endpoint, host).await?
+        } else {
+            self.send_candidate_probe(endpoint).await?
+        };
+        #[cfg(not(target_os = "android"))]
+        let response = self.send_candidate_probe(endpoint).await?;
         if !response.status().is_success() {
             return Err(ProbeFailureCode::HttpError);
         }
@@ -2041,6 +2037,22 @@ impl ClientApi {
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         let path = None;
         Ok((latency, path))
+    }
+
+    async fn send_candidate_probe(&self, endpoint: Url) -> Result<Response, ProbeFailureCode> {
+        self.http
+            .get(endpoint)
+            .header(reqwest::header::CACHE_CONTROL, "no-cache")
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_timeout() {
+                    ProbeFailureCode::Timeout
+                } else {
+                    ProbeFailureCode::NetworkError
+                }
+            })
     }
 
     fn fresh_probe_request(

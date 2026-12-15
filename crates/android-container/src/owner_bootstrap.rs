@@ -23,15 +23,16 @@ impl OwnerBootstrap {
         &self,
         access: &AccessSnapshot,
         deadline: Instant,
-        hedge_delay: Duration,
+        hedge_delay: impl Into<Option<Duration>>,
         route: impl Fn() -> F,
     ) -> Result<Bootstrap, NativeAuthFailure> {
+        let hedge_delay = hedge_delay.into();
         // A slow or unavailable Android service must only disable reuse.
         // Skip the optional observation when the reply budget is nearly spent.
         let sample = || async {
             let until = Instant::now() + Duration::from_millis(50);
             // Preserve a full first-attempt window for the fresh connection.
-            if deadline.saturating_duration_since(until) <= hedge_delay {
+            if deadline.saturating_duration_since(until) <= hedge_delay.unwrap_or_default() {
                 return None;
             }
             timeout_at(until, route()).await.ok().flatten()
@@ -45,7 +46,7 @@ impl OwnerBootstrap {
             .ok()
             .and_then(|mut slot| slot.take())
             .filter(|(id, _)| Some(*id) == current);
-        let (response, api) = owner_bootstrap_until(deadline, hedge_delay, |primary| {
+        let fetch = |primary| {
             let idle = idle.as_ref().filter(|_| primary);
             async move {
                 let api = match idle {
@@ -64,8 +65,15 @@ impl OwnerBootstrap {
                     .map_err(classify_owner_bootstrap_error)?;
                 Ok((response, api))
             }
-        })
-        .await?;
+        };
+        // A Start read has a separate, cancellable runtime fallback. Do not
+        // hedge it or wait for another attempt after an explicit HTTP error.
+        let (response, api) = match hedge_delay {
+            Some(delay) => owner_bootstrap_until(deadline, delay, fetch).await?,
+            None => timeout_at(deadline, fetch(true))
+                .await
+                .map_err(|_| NativeAuthFailure::TemporarilyUnavailable)??,
+        };
         let confirmed = current.is_some() && current == sample().await;
         if Instant::now() >= deadline {
             return Err(NativeAuthFailure::TemporarilyUnavailable);
@@ -275,7 +283,7 @@ mod tests {
                 .fetch(
                     &snapshot(token, generation),
                     Instant::now() + Duration::from_secs(2),
-                    HEDGE,
+                    (id == "startup").then_some(HEDGE),
                     || std::future::ready(NonZeroU64::new(next_route.replace(at_start[1]))),
                 )
                 .await

@@ -149,6 +149,13 @@ pub trait RuntimeAuthProvider: Send + Sync {
     }
     async fn login(&self, request: RuntimeLogin) -> Result<AccessSnapshot, CoreError>;
     async fn access(&self, stale: Option<&AccessSnapshot>) -> Result<AccessSnapshot, CoreError>;
+    /// Optional read by the admitted Common owner, scoped to this Start only.
+    async fn start_bootstrap(
+        &self,
+        _access: &AccessSnapshot,
+    ) -> Result<Option<Bootstrap>, CoreError> {
+        Ok(None)
+    }
     async fn logout(&self) -> Result<(), CoreError>;
 }
 
@@ -430,9 +437,123 @@ pub struct CoreState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionMetricsContext {
+    /// Native dispatcher lifetime shared by the members of a redundant connection.
+    pub traffic_session_id: Option<String>,
     pub session_id: String,
     pub layer: Layer,
     pub probe_url: Option<String>,
+}
+
+impl ConnectionMetricsContext {
+    pub fn android_traffic_key(&self) -> &str {
+        self.traffic_session_id
+            .as_deref()
+            .unwrap_or(&self.session_id)
+    }
+}
+
+// Only retain probe metadata, never configurations. A bootstrap from an older
+// panel can name the standby even while the local VPN still routes through A.
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+struct AndroidProbeMembers {
+    session: String,
+    members: Vec<ConnectionMetricsContext>,
+    last_lookup: Option<Instant>,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl AndroidProbeMembers {
+    fn new(primary: &Connection, pair: &nelomai_contracts::RedundancySession) -> Self {
+        let members = std::iter::once(primary)
+            .chain(pair.standby.iter().map(|member| &member.connection))
+            .filter(|c| {
+                c.layer == primary.layer
+                    && c.session_id
+                        .as_ref()
+                        .is_none_or(|id| id == &pair.session_id)
+                    && c.stopped_at.is_none()
+            })
+            .map(|c| ConnectionMetricsContext {
+                traffic_session_id: Some(pair.session_id.clone()),
+                session_id: c.lease_id.clone(),
+                layer: c.layer,
+                probe_url: c.probe_url.clone(),
+            })
+            .collect();
+        Self {
+            session: pair.session_id.clone(),
+            members,
+            last_lookup: None,
+        }
+    }
+
+    fn begin_lookup(&mut self, reported: &Connection, hash: &str, now: Instant) -> bool {
+        use sha2::{Digest, Sha256};
+        let Some(session) = reported.session_id.as_ref() else {
+            return false;
+        };
+        if reported.stopped_at.is_some()
+            || format!("{:x}", Sha256::digest(reported.lease_id.as_bytes())) == hash
+            || self.resolve(reported, hash).is_some()
+        {
+            return false;
+        }
+        if session != &self.session {
+            self.session.clone_from(session);
+            self.members.clear();
+            self.last_lookup = None;
+        }
+        if self
+            .last_lookup
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(10))
+        {
+            return false;
+        }
+        self.last_lookup = Some(now);
+        true
+    }
+
+    fn remember(&mut self, reported: &Connection, hash: &str, active: &Connection) {
+        use sha2::{Digest, Sha256};
+        if reported.session_id.as_deref() != Some(self.session.as_str())
+            || reported.stopped_at.is_some()
+            || active.session_id != reported.session_id
+            || active.layer != reported.layer
+            || active.stopped_at.is_some()
+            || active.probe_url.is_none()
+            || format!("{:x}", Sha256::digest(active.lease_id.as_bytes())) != hash
+        {
+            return;
+        }
+        self.members = [reported, active]
+            .into_iter()
+            .map(|member| ConnectionMetricsContext {
+                traffic_session_id: member.session_id.clone(),
+                session_id: member.lease_id.clone(),
+                layer: member.layer,
+                probe_url: member.probe_url.clone(),
+            })
+            .collect();
+    }
+
+    fn resolve(&self, reported: &Connection, hash: &str) -> Option<ConnectionMetricsContext> {
+        use sha2::{Digest, Sha256};
+        if reported.session_id.as_deref()? != self.session || reported.stopped_at.is_some() {
+            return None;
+        }
+        // Prefer a fresh URL from the panel for the confirmed member.
+        if format!("{:x}", Sha256::digest(reported.lease_id.as_bytes())) == hash {
+            return None;
+        }
+        self.members
+            .iter()
+            .find(|c| {
+                c.layer == reported.layer
+                    && format!("{:x}", Sha256::digest(c.session_id.as_bytes())) == hash
+            })
+            .cloned()
+    }
 }
 
 #[derive(Debug)]
@@ -2005,6 +2126,8 @@ pub struct ClientCore<A, S, T, L> {
     android_start_network_available: Option<watch::Receiver<()>>,
     local_user_stop_pending: Arc<AtomicBool>,
     active_recovery_episode: Mutex<Option<ActiveRecoveryEpisode>>,
+    #[cfg(target_os = "android")]
+    android_probe_members: std::sync::Mutex<AndroidProbeMembers>,
     connection_gate: Arc<Mutex<()>>,
     stray_pin_gate: Mutex<()>,
     split_tunnel_store: Arc<dyn SplitTunnelStore>,
@@ -2091,6 +2214,8 @@ where
             android_start_network_available: None,
             local_user_stop_pending: local.user_stop_pending.clone(),
             active_recovery_episode: Mutex::new(None),
+            #[cfg(target_os = "android")]
+            android_probe_members: std::sync::Mutex::default(),
             connection_gate: local.writers.connection.clone(),
             stray_pin_gate: Mutex::new(()),
             split_tunnel_store,
@@ -2721,10 +2846,63 @@ where
     }
 
     pub async fn connection_metrics_context(&self) -> Option<ConnectionMetricsContext> {
+        self.metrics_context_for_lease(None).await
+    }
+
+    // Kotlin may attach a reserve after Start. Learn its probe address only
+    // after a local switch, without applying a bootstrap to the running tunnel.
+    #[cfg(target_os = "android")]
+    pub async fn refresh_android_probe_member(&self, hash: &str, epoch: StartCancellationEpoch) {
+        let reported = {
+            let state = self.state.lock().await;
+            let Some(reported) = state.connection.as_ref() else {
+                return;
+            };
+            if state.phase != Phase::Connected
+                || self.ensure_start_not_cancelled(epoch).is_err()
+                || !self
+                    .android_probe_members
+                    .lock()
+                    .is_ok_and(|mut members| members.begin_lookup(reported, hash, Instant::now()))
+            {
+                return;
+            }
+            reported.clone()
+        };
+        // Owner IPC must finish. Only the subsequent HTTP GET can be cancelled.
+        let Ok(access) = self.access_snapshot().await else {
+            return;
+        };
+        let read = tokio::time::timeout(Duration::from_secs(3), self.api.bootstrap(&access));
+        let Ok(Ok(Ok(response))) = self.await_with_start_cancellation(Some(epoch), read).await
+        else {
+            return;
+        };
+        if let Some(active) = response.connection {
+            if let Ok(mut members) = self.android_probe_members.lock() {
+                members.remember(&reported, hash, &active);
+            }
+        }
+    }
+
+    pub async fn metrics_context_for_lease(
+        &self,
+        _lease_hash: Option<&str>,
+    ) -> Option<ConnectionMetricsContext> {
         let state = self.state.lock().await.clone();
         if state.phase == Phase::Connected {
             if let Some(connection) = state.connection {
+                #[cfg(target_os = "android")]
+                if let Some(context) = _lease_hash.and_then(|hash| {
+                    self.android_probe_members
+                        .lock()
+                        .ok()?
+                        .resolve(&connection, hash)
+                }) {
+                    return Some(context);
+                }
                 return Some(ConnectionMetricsContext {
+                    traffic_session_id: connection.session_id.clone(),
                     session_id: connection.lease_id,
                     layer: connection.layer,
                     probe_url: connection.probe_url,
@@ -2733,6 +2911,7 @@ where
             let stored = self.load_runtime().ok()?;
             let connection = stored.saved_connection.or(stored.pinned_connection)?;
             return Some(ConnectionMetricsContext {
+                traffic_session_id: None,
                 session_id: connection.lease_id,
                 layer: connection.layer,
                 probe_url: connection.probe_url,
@@ -3099,6 +3278,27 @@ where
         let access_token = self.access_snapshot().await?;
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
+        }
+        // Finish the admitted owner read even when Stop races Start. Dropping
+        // a private IPC request would tear down the runtime channel.
+        if start.is_some() {
+            self.ensure_start_not_cancelled(cancel_epoch)?;
+            if let Some(route) = self.measured_start_route().filter(|r| r.id.is_some()) {
+                let fresh = self.auth.start_bootstrap(&access_token).await?;
+                self.ensure_start_not_cancelled(cancel_epoch)?;
+                if let Some(response) = fresh.filter(|_| self.measurement_network_unchanged(&route))
+                {
+                    self.logger.record(CoreLogEvent {
+                        kind: "connection.start_bootstrap_owner",
+                        operation_id: None,
+                        request_id: None,
+                        code: None,
+                    });
+                    return self
+                        .complete_bootstrap(response, now_unix, cancel_epoch, allowed)
+                        .await;
+                }
+            }
         }
         let response = self
             .bootstrap_request_for_access(&access_token, cancel_epoch, start.as_mut())
@@ -4318,7 +4518,7 @@ where
         let retries = match retries {
             StartRetries::Android(_)
                 if contract != ConnectionStartContract::RecoveryV2
-                    || reserve_enabled != Some(true)
+                    || reserve_enabled.is_none()
                     || !require_measured_selection =>
             {
                 StartRetries::Standard
@@ -4868,6 +5068,14 @@ where
             session_id: response.connection.session_id.clone(),
             stop: StaleStartStop::Undispatched,
         };
+        #[cfg(target_os = "android")]
+        if let Ok(mut targets) = self.android_probe_members.lock() {
+            *targets = response
+                .redundancy
+                .as_ref()
+                .map(|pair| AndroidProbeMembers::new(&response.connection, pair))
+                .unwrap_or_default();
+        }
         *state = CoreState {
             phase: Phase::Connected,
             connection: Some(response.connection.clone()),
@@ -8447,7 +8655,7 @@ where
                     && pending.native_start_attempted != Some(true)
                     && matches!(
                         pending_start_contract(pending),
-                        Ok((ConnectionStartContract::RecoveryV2, _, _, Some(true), _))
+                        Ok((ConnectionStartContract::RecoveryV2, _, _, Some(_), _))
                     )
             })
         {
@@ -9145,6 +9353,7 @@ where
         }
         *active = Some(ActiveRecoveryEpisode {
             metrics: ConnectionMetricsContext {
+                traffic_session_id: connection.session_id.clone(),
                 session_id: connection.lease_id.clone(),
                 layer: connection.layer,
                 probe_url: connection.probe_url.clone(),
@@ -11800,6 +12009,89 @@ mod tests {
             .expose()
             .contains("standby-delivered-only-to-core"));
         assert!(!format!("{start:?}").contains("standby-delivered-only-to-core"));
+    }
+
+    #[test]
+    fn android_deferred_member_lookup_follows_only_the_confirmed_lease() {
+        use sha2::{Digest, Sha256};
+        let response: ConnectionStartResponse = serde_json::from_str(include_str!(
+            "../../../contracts/fixtures/valid/connection-start-redundant-response.json"
+        ))
+        .unwrap();
+        let mut pair = response.redundancy.unwrap();
+        let mut a = response.connection;
+        let mut b = pair.standby.take().unwrap().connection;
+        a.session_id = Some(pair.session_id.clone());
+        b.session_id = a.session_id.clone();
+        a.probe_url = Some("https://a.example/health".into());
+        b.probe_url = Some("https://b.example/health".into());
+        let hash = |c: &Connection| format!("{:x}", Sha256::digest(c.lease_id.as_bytes()));
+        let mut targets = AndroidProbeMembers::new(&a, &pair);
+        let now = Instant::now();
+        assert!(!targets.begin_lookup(&a, &hash(&a), now));
+        assert!(targets.resolve(&a, &hash(&b)).is_none());
+        assert!(targets.begin_lookup(&a, &hash(&b), now));
+        targets.remember(&a, &hash(&b), &a); // The panel has not received the role change yet.
+        assert!(targets.resolve(&a, &hash(&b)).is_none());
+        assert!(!targets.begin_lookup(&a, &hash(&b), now + Duration::from_secs(1)));
+        assert!(targets.begin_lookup(&a, &hash(&b), now + Duration::from_secs(10)));
+        let mut stale = b.clone();
+        stale.session_id = Some("old-session".into());
+        targets.remember(&a, &hash(&b), &stale);
+        assert!(targets.resolve(&a, &hash(&b)).is_none());
+        targets.remember(&a, &hash(&b), &b);
+        let active = targets.resolve(&a, &hash(&b)).unwrap();
+        assert_eq!(active.probe_url, b.probe_url);
+        assert_eq!(active.android_traffic_key(), pair.session_id);
+        assert!(!targets.begin_lookup(&a, &hash(&b), now + Duration::from_secs(30)));
+        assert_eq!(
+            targets.resolve(&b, &hash(&a)).unwrap().probe_url,
+            a.probe_url
+        );
+        let mut c = b.clone();
+        c.lease_id = "replacement".into();
+        c.probe_url = Some("https://c.example/health".into());
+        assert!(targets.begin_lookup(&b, &hash(&c), now + Duration::from_secs(31)));
+        targets.remember(&b, &hash(&c), &c);
+        assert_eq!(
+            targets.resolve(&b, &hash(&c)).unwrap().probe_url,
+            c.probe_url
+        );
+        assert_eq!(
+            targets.resolve(&c, &hash(&b)).unwrap().probe_url,
+            b.probe_url
+        );
+    }
+
+    #[test]
+    fn android_probe_follows_native_member_even_when_bootstrap_points_at_standby() {
+        use sha2::{Digest, Sha256};
+        let response: ConnectionStartResponse = serde_json::from_str(include_str!(
+            "../../../contracts/fixtures/valid/connection-start-redundant-response.json"
+        ))
+        .unwrap();
+        let mut pair = response.redundancy.unwrap();
+        let mut a = response.connection;
+        a.session_id = Some(pair.session_id.clone());
+        a.probe_url = Some("https://a.example/health".into());
+        let b = &mut pair.standby.as_mut().unwrap().connection;
+        b.session_id = a.session_id.clone();
+        b.probe_url = Some("https://b.example/health".into());
+        let mut b = b.clone();
+        let targets = AndroidProbeMembers::new(&a, &pair);
+        let hash = |c: &Connection| format!("{:x}", Sha256::digest(c.lease_id.as_bytes()));
+        for (active, reported) in [(&a, &b), (&b, &a), (&a, &b)] {
+            let selected = targets.resolve(reported, &hash(active)).unwrap();
+            assert_eq!(selected.session_id, active.lease_id);
+            assert_eq!(selected.android_traffic_key(), pair.session_id);
+            assert_eq!(selected.probe_url, active.probe_url);
+            assert!(targets.resolve(reported, "unknown").is_none());
+            assert!(targets.resolve(active, &hash(active)).is_none());
+        }
+        b.session_id = Some("next-session".to_string());
+        assert!(targets.resolve(&b, &hash(&a)).is_none());
+        b.session_id = None;
+        assert!(targets.resolve(&b, &hash(&a)).is_none());
     }
 
     #[test]

@@ -10,6 +10,11 @@ internal enum class BackendHealth {
 
 internal enum class StandbyProbeState { NOT_REQUIRED, PENDING, SUCCEEDED, FAILED }
 
+// A failed path is blocked at once. Replacing the sole session, unlike
+// switching to a warm peer, needs a second pair of corroborated retries.
+internal const val FAILOVER_PROBE_RETRIES = 2
+internal const val SINGLE_PATH_PROBE_RETRIES = 4
+
 internal data class SlotObservation(
     val index: Int,
     val active: Boolean,
@@ -26,6 +31,7 @@ internal data class SlotObservation(
     val successfulProbeValidThroughElapsedMs: Long? = null,
     val standbyCheckDeadlineElapsedMs: Long? = null,
     val rebindFailureRetryable: Boolean = false,
+    val requiredProbeRetries: Int = FAILOVER_PROBE_RETRIES,
 ) {
     fun hasFreshSuccessfulProbe(nowMs: Long): Boolean =
         successfulProbeValidThroughElapsedMs?.let { nowMs <= it } == true
@@ -126,11 +132,10 @@ internal class RedundantHealthMonitor(
     private fun softFailureConfirmed(nowMs: Long, active: SlotObservation): Boolean {
         val startedAt = active.softFailureStartedAtMs
         if (!active.probeFailed || !active.independentFailureSignal ||
-            active.corroboratedProbeFailures < REQUIRED_CORROBORATED_PROBE_FAILURES ||
+            active.corroboratedProbeFailures < active.requiredProbeRetries ||
             startedAt == null
         ) return false
-        // Active traffic switches after the initial failed probe and two corroborated
-        // retries. Keep the existing dwell for background standby replacement only.
+        // Standby replacement also requires a minimum dwell time.
         return nowMs >= startedAt &&
             (active.active || nowMs - startedAt >= softFailureConfirmationMs)
     }
@@ -168,7 +173,6 @@ internal class RedundantHealthMonitor(
         const val DEFAULT_REBIND_STABILIZATION_MS = 4_000L
         const val READY_STABILITY_MS = 15_000L
         const val READY_PROBE_SUCCESSES = 3
-        const val REQUIRED_CORROBORATED_PROBE_FAILURES = 2
         val NONE = FailoverDecision(switchTo = null, sessionStalled = false)
     }
 }

@@ -8,6 +8,8 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 const INITIAL_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const INITIAL_PROBE_SAMPLES: usize = 3;
 const PROBE_WINDOW: usize = 12;
+const PANEL_FAILURE_THRESHOLD: usize = 3;
+const PANEL_PROBE_TTL: Duration = PROBE_INTERVAL.saturating_mul(PANEL_FAILURE_THRESHOLD as u32);
 const OBSERVATION_TTL: Duration = Duration::from_secs(15);
 #[cfg(any(target_os = "macos", windows, test))]
 const STALL_RECOVERY_WINDOW_SECONDS: i64 = 600;
@@ -21,6 +23,8 @@ pub struct ConnectionMetricsResponse {
     pub sent_bytes: u64,
     pub latency_ms: Option<u32>,
     pub packet_loss_percent: Option<u8>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub panel_unavailable: bool,
 }
 
 #[derive(Default)]
@@ -39,6 +43,11 @@ impl ProbeDiagnostics {
     }
 }
 
+struct ProbeSample {
+    completed_at: Instant,
+    latency_ms: Option<u32>,
+}
+
 #[derive(Default)]
 struct SessionMetrics {
     lease_id: String,
@@ -49,17 +58,8 @@ struct SessionMetrics {
     previous_sent: u64,
     received_bytes: u64,
     sent_bytes: u64,
-    probes: VecDeque<Option<u32>>,
+    probes: VecDeque<ProbeSample>,
     last_probe_at: Option<Instant>,
-}
-
-impl SessionMetrics {
-    fn push_probe(&mut self, latency: Option<u32>) {
-        if self.probes.len() == PROBE_WINDOW {
-            self.probes.pop_front();
-        }
-        self.probes.push_back(latency);
-    }
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -129,6 +129,24 @@ impl StallRecoveryLimiter {
 }
 
 impl ConnectionMetricsTracker {
+    #[cfg(target_os = "android")]
+    pub(crate) async fn android_context(
+        &self,
+        app: &crate::NativeApplication,
+    ) -> Option<nelomai_client_core::ConnectionMetricsContext> {
+        let hash = self.confirmed_probe_lease.lock().await.hash.clone();
+        app.android_metrics_context(hash.as_deref()).await
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) async fn active_probe_hash(&self) -> Option<String> {
+        let confirmed = self.confirmed_probe_lease.lock().await;
+        if confirmed.suspended_at.is_some() {
+            return None;
+        }
+        confirmed.hash.clone()
+    }
+
     #[cfg(any(target_os = "android", test))]
     pub(crate) async fn confirm_probe_lease(
         &self,
@@ -237,18 +255,21 @@ impl ConnectionMetricsTracker {
     #[cfg(any(target_os = "android", test))]
     pub(crate) async fn record_android_probe(
         &self,
+        counter_key: &str,
         lease: &str,
         target: &str,
         latency: Option<u32>,
     ) {
         let confirmed = self.confirmed_probe_lease.lock().await;
-        if confirmed.suspended_at.is_some() || confirmed.hash.is_none() {
+        use sha2::{Digest, Sha256};
+        let expected = format!("{:x}", Sha256::digest(lease.as_bytes()));
+        if confirmed.suspended_at.is_some() || confirmed.hash.as_deref() != Some(&expected) {
             return;
         }
         let mut session = self.session.lock().await;
         if let Some(current) = session
             .as_mut()
-            .filter(|s| s.lease_id == lease && s.probe_target.as_deref() == Some(target))
+            .filter(|s| s.lease_id == counter_key && s.probe_target.as_deref() == Some(target))
         {
             current.push_probe(latency);
         }
@@ -308,9 +329,54 @@ impl ConnectionMetricsTracker {
         let current = session
             .as_ref()
             .filter(|session| session.lease_id == lease_id)?;
-        let mut successful = current.probes.iter().flatten().copied().collect::<Vec<_>>();
-        let initial_sample_ready = current.probes.len() >= INITIAL_PROBE_SAMPLES
-            && (!direct_https || (target.is_some() && current.probe_target.as_deref() == target));
+        Some(current.snapshot(direct_https, target, Instant::now()))
+    }
+
+    pub async fn clear(&self) {
+        *self.session.lock().await = None;
+    }
+}
+
+impl SessionMetrics {
+    fn push_probe(&mut self, latency_ms: Option<u32>) {
+        if self.probes.len() == PROBE_WINDOW {
+            self.probes.pop_front();
+        }
+        self.probes.push_back(ProbeSample {
+            completed_at: Instant::now(),
+            latency_ms,
+        });
+    }
+
+    fn snapshot(
+        &self,
+        direct_https: bool,
+        target: Option<&str>,
+        now: Instant,
+    ) -> ConnectionMetricsResponse {
+        // Keep the full loss window, but never mix pre-outage panel latencies
+        // into the first fresh result. Android measures a different endpoint.
+        let fresh = |probe: &ProbeSample| now.duration_since(probe.completed_at) < PANEL_PROBE_TTL;
+        let mut successful = self
+            .probes
+            .iter()
+            .filter(|probe| direct_https || fresh(probe))
+            .filter_map(|probe| probe.latency_ms)
+            .collect::<Vec<_>>();
+        let initial_sample_ready = self.probes.len() >= INITIAL_PROBE_SAMPLES
+            && (!direct_https || (target.is_some() && self.probe_target.as_deref() == target));
+        // The three fast startup probes must not immediately downgrade status.
+        // Skipped measurements never enter the window and cannot count as failures.
+        let panel_unavailable = !direct_https
+            && successful.is_empty()
+            && self.probes.front().is_some_and(|first| !fresh(first))
+            && self
+                .probes
+                .iter()
+                .rev()
+                .take_while(|probe| probe.latency_ms.is_none())
+                .count()
+                >= PANEL_FAILURE_THRESHOLD;
         let latency_ms = (initial_sample_ready && !successful.is_empty()).then(|| {
             successful.sort_unstable();
             let middle = successful.len() / 2;
@@ -322,25 +388,23 @@ impl ConnectionMetricsTracker {
                 successful[middle]
             }
         });
-        let packet_loss_percent =
-            (initial_sample_ready && (direct_https || !successful.is_empty())).then(|| {
-                let lost = current
-                    .probes
-                    .iter()
-                    .filter(|probe| probe.is_none())
-                    .count();
-                ((lost * 100 + current.probes.len() / 2) / current.probes.len()).min(100) as u8
-            });
-        Some(ConnectionMetricsResponse {
-            received_bytes: current.received_bytes,
-            sent_bytes: current.sent_bytes,
+        let packet_loss_percent = (initial_sample_ready
+            && (direct_https || panel_unavailable || !successful.is_empty()))
+        .then(|| {
+            let lost = self
+                .probes
+                .iter()
+                .filter(|probe| probe.latency_ms.is_none())
+                .count();
+            ((lost * 100 + self.probes.len() / 2) / self.probes.len()).min(100) as u8
+        });
+        ConnectionMetricsResponse {
+            received_bytes: self.received_bytes,
+            sent_bytes: self.sent_bytes,
             latency_ms,
             packet_loss_percent,
-        })
-    }
-
-    pub async fn clear(&self) {
-        *self.session.lock().await = None;
+            panel_unavailable,
+        }
     }
 }
 
@@ -443,9 +507,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn android_switch_keeps_counters_but_discards_the_previous_members_probe() {
+        use sha2::{Digest, Sha256};
+        let tracker = ConnectionMetricsTracker::new();
+        let target = "https://node.example/health";
+        let mut context = nelomai_client_core::ConnectionMetricsContext {
+            traffic_session_id: Some("pair".into()),
+            session_id: "lease-a".into(),
+            layer: nelomai_contracts::Layer::Tic,
+            probe_url: Some(target.into()),
+        };
+        let hash = |lease: &str| format!("{:x}", Sha256::digest(lease.as_bytes()));
+        tracker
+            .confirm_probe_lease(Some(&hash("lease-a")), || true)
+            .await;
+        tracker
+            .should_probe(context.android_traffic_key(), Some(target))
+            .await;
+        for bytes in [500, 60] {
+            tracker
+                .record(
+                    context.android_traffic_key(),
+                    TunnelMetrics {
+                        received_bytes: bytes,
+                        sent_bytes: bytes / 2,
+                        ..Default::default()
+                    },
+                    Some(Some(25)),
+                )
+                .await;
+        }
+        context.session_id = "lease-b".into();
+        tracker
+            .confirm_probe_lease(Some(&hash("lease-b")), || true)
+            .await;
+        let key = context.android_traffic_key();
+        let snap = tracker
+            .snapshot_for_probe(key, true, Some(target))
+            .await
+            .unwrap();
+        assert_eq!((snap.received_bytes, snap.sent_bytes), (560, 280));
+        assert_eq!(snap.latency_ms, None);
+        tracker.should_probe(key, Some(target)).await;
+        for _ in 0..3 {
+            tracker
+                .record_android_probe(key, "lease-a", target, Some(99))
+                .await;
+        }
+        assert_eq!(
+            tracker
+                .snapshot_for_probe(key, true, Some(target))
+                .await
+                .unwrap()
+                .latency_ms,
+            None
+        );
+        for _ in 0..3 {
+            tracker
+                .record_android_probe(key, "lease-b", target, Some(11))
+                .await;
+        }
+        tracker
+            .record(
+                key,
+                TunnelMetrics {
+                    received_bytes: 90,
+                    sent_bytes: 40,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
+        let snap = tracker
+            .snapshot_for_probe(key, true, Some(target))
+            .await
+            .unwrap();
+        assert_eq!(
+            (snap.received_bytes, snap.sent_bytes, snap.latency_ms),
+            (590, 290, Some(11))
+        );
+        context.traffic_session_id = Some("next".into());
+        assert!(tracker
+            .snapshot_for_probe(context.android_traffic_key(), true, Some(target))
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn kotlin_owner_must_confirm_the_context_before_exposing_a_target() {
         let tracker = ConnectionMetricsTracker::new();
         let mut context = nelomai_client_core::ConnectionMetricsContext {
+            traffic_session_id: None,
             session_id: "lease-a".into(),
             layer: nelomai_contracts::Layer::Stray,
             probe_url: Some("https://node.example/health".into()),
@@ -487,6 +639,9 @@ mod tests {
         );
         context.session_id = "lease-b".into();
         assert_eq!(tracker.android_target(&context).await, None);
+        assert!(tracker.active_probe_hash().await.is_some());
+        tracker.suspend_probe_lease(|| true).await;
+        assert!(tracker.active_probe_hash().await.is_none());
         tracker.confirm_probe_lease(None, || true).await;
         context.session_id = "lease-a".into();
         assert_eq!(tracker.android_target(&context).await, None);
@@ -512,6 +667,7 @@ mod tests {
     async fn transient_android_owner_read_suspends_but_does_not_starve_the_same_lease() {
         let tracker = ConnectionMetricsTracker::new();
         let context = nelomai_client_core::ConnectionMetricsContext {
+            traffic_session_id: None,
             session_id: "lease-a".into(),
             layer: nelomai_contracts::Layer::Tic,
             probe_url: Some("https://node.example/health".into()),
@@ -563,7 +719,7 @@ mod tests {
         let snapshot = || tracker.snapshot_for_probe("lease-a", true, Some(target));
         for sample in [Some(80), None, Some(40)] {
             tracker
-                .record_android_probe("lease-a", target, sample)
+                .record_android_probe("lease-a", "lease-a", target, sample)
                 .await;
         }
         let visible = snapshot().await.unwrap();
@@ -572,14 +728,14 @@ mod tests {
         assert_eq!(visible.packet_loss_percent, Some(33));
         tracker.suspend_probe_lease(|| true).await;
         tracker
-            .record_android_probe("lease-a", target, Some(5))
+            .record_android_probe("lease-a", "lease-a", target, Some(5))
             .await;
         tracker.confirm_probe_lease(Some(hash), || true).await;
         tracker
-            .record_android_probe("lease-b", target, Some(5))
+            .record_android_probe("lease-a", "lease-b", target, Some(5))
             .await;
         tracker
-            .record_android_probe("lease-a", "https://other.example/", Some(5))
+            .record_android_probe("lease-a", "lease-a", "https://other.example/", Some(5))
             .await;
         assert_eq!(snapshot().await.unwrap().latency_ms, Some(60));
         tracker.suspend_probe_lease(|| true).await;
@@ -589,7 +745,7 @@ mod tests {
         assert_eq!(snapshot().await.unwrap().latency_ms, None);
         tracker.clear().await;
         tracker
-            .record_android_probe("lease-a", target, Some(5))
+            .record_android_probe("lease-a", "lease-a", target, Some(5))
             .await;
         assert!(snapshot().await.is_none());
     }
@@ -684,6 +840,98 @@ mod tests {
                 .packet_loss_percent,
             None
         );
+    }
+
+    #[tokio::test]
+    async fn desktop_panel_loss_hides_old_ping_until_the_first_fresh_reply() {
+        let tracker = ConnectionMetricsTracker::new();
+        let sample = TunnelMetrics {
+            received_bytes: 555,
+            ..Default::default()
+        };
+        let record = |probe| tracker.record("lease", sample.clone(), probe);
+        for ms in [230, 69, 68] {
+            record(Some(Some(ms))).await;
+        }
+        assert_eq!(
+            tracker.snapshot("lease").await.unwrap().latency_ms,
+            Some(69)
+        );
+        for probe in &mut tracker.session.lock().await.as_mut().unwrap().probes {
+            probe.completed_at -= Duration::from_secs(55);
+        }
+        // A counter read without a probe, even after expiry, is not a failure.
+        for result in [None, Some(None), None, Some(None), None] {
+            record(result).await;
+            let metrics = tracker.snapshot("lease").await.unwrap();
+            assert!(!metrics.panel_unavailable);
+            assert_eq!(metrics.latency_ms, None);
+        }
+        for _ in 0..3 {
+            record(Some(None)).await;
+            assert!(tracker.snapshot("lease").await.unwrap().panel_unavailable);
+        }
+        let outage = tracker.snapshot("lease").await.unwrap();
+        assert_eq!(outage.latency_ms, None);
+        assert_eq!(outage.packet_loss_percent, Some(63));
+        assert_eq!(outage.received_bytes, 555);
+        assert_eq!(
+            serde_json::to_value(outage).unwrap()["panelUnavailable"],
+            true
+        );
+
+        record(Some(Some(149))).await;
+        let recovered = tracker.snapshot("lease").await.unwrap();
+        assert!(!recovered.panel_unavailable);
+        assert_eq!(recovered.latency_ms, Some(149));
+        assert_eq!(recovered.packet_loss_percent, Some(56));
+        assert!(serde_json::to_value(recovered)
+            .unwrap()
+            .get("panelUnavailable")
+            .is_none());
+
+        // A second outage must require its own failure streak. Starting over
+        // after Stop must not inherit that streak, even with the same lease.
+        for probe in &mut tracker.session.lock().await.as_mut().unwrap().probes {
+            probe.completed_at -= Duration::from_secs(30);
+        }
+        for expected in [false, false, true] {
+            record(Some(None)).await;
+            assert_eq!(
+                tracker.snapshot("lease").await.unwrap().panel_unavailable,
+                expected
+            );
+        }
+        tracker.clear().await;
+        record(Some(None)).await;
+        assert!(!tracker.snapshot("lease").await.unwrap().panel_unavailable);
+    }
+
+    #[test]
+    fn desktop_panel_failures_require_thirty_seconds_without_a_reply() {
+        let start = Instant::now();
+        let mut session = SessionMetrics {
+            probe_target: Some("https://node.example/health".into()),
+            ..Default::default()
+        };
+        for (seconds, latency_ms) in [(0, Some(42)), (9, None), (19, None), (29, None)] {
+            session.probes.push_back(ProbeSample {
+                completed_at: start + Duration::from_secs(seconds),
+                latency_ms,
+            });
+        }
+        let boundary = start + Duration::from_secs(30);
+        let before = session.snapshot(false, None, boundary - Duration::from_nanos(1));
+        assert_eq!(before.latency_ms, Some(42));
+        assert!(!before.panel_unavailable);
+        let expired = session.snapshot(false, None, boundary);
+        assert_eq!(expired.latency_ms, None);
+        assert!(expired.panel_unavailable);
+        // The separate Android direct-node window does not describe the panel.
+        let direct = session.snapshot(true, session.probe_target.as_deref(), boundary);
+        assert!(!direct.panel_unavailable);
+        assert_eq!(direct.latency_ms, Some(42));
+        assert_eq!(direct.packet_loss_percent, Some(75));
     }
 
     #[tokio::test]

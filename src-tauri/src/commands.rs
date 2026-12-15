@@ -124,7 +124,16 @@ struct AndroidProjectionObservationTicket {
 }
 
 #[cfg(any(target_os = "android", test))]
+struct AndroidStartProvision {
+    projection: AndroidProjectionTicket,
+    device_id: String,
+    lease_hash: String,
+    completed: Instant,
+}
+
+#[cfg(any(target_os = "android", test))]
 struct AndroidUiStartStopCoordinator {
+    ui_provision: std::sync::Mutex<Option<AndroidStartProvision>>,
     epoch: std::sync::atomic::AtomicU64,
     projection_epoch: std::sync::atomic::AtomicU64,
     observation_sequence: std::sync::atomic::AtomicU64,
@@ -138,6 +147,7 @@ struct AndroidUiStartStopCoordinator {
 impl AndroidUiStartStopCoordinator {
     const fn new() -> Self {
         Self {
+            ui_provision: std::sync::Mutex::new(None),
             epoch: std::sync::atomic::AtomicU64::new(0),
             projection_epoch: std::sync::atomic::AtomicU64::new(0),
             observation_sequence: std::sync::atomic::AtomicU64::new(0),
@@ -152,6 +162,46 @@ impl AndroidUiStartStopCoordinator {
     const PROJECTION_STOPPING: u8 = 1;
     const PROJECTION_STARTING: u8 = 2;
     const PROJECTION_TOGGLING: u8 = 3;
+
+    // Common has already provisioned this UI Start. Its own native ready
+    // notification must not reopen the credential transaction while the
+    // foreground is confirming Running. Only the first matching notification
+    // is eligible. A tile Start, a replacement lease or a restart is not.
+    fn remember_ui_provision(
+        &self,
+        projection: AndroidProjectionTicket,
+        device_id: String,
+        lease_id: &str,
+    ) {
+        use sha2::{Digest, Sha256};
+        if let Ok(mut recent) = self.ui_provision.lock() {
+            if self.projection_is_current(projection) && !lease_id.is_empty() {
+                *recent = Some(AndroidStartProvision {
+                    projection,
+                    device_id,
+                    lease_hash: format!("{:x}", Sha256::digest(lease_id.as_bytes())),
+                    completed: Instant::now(),
+                });
+            }
+        }
+    }
+
+    fn consume_ui_provision(&self, fence: &AndroidEnrichmentFence, device_id: &str) -> bool {
+        let Ok(mut recent) = self.ui_provision.lock() else {
+            return false;
+        };
+        if !self.projection_is_current(fence.projection) {
+            return false;
+        }
+        recent.take().is_some_and(|start| {
+            fence.desired_active
+                && fence.quick_revision > 0
+                && fence.projection.0 == start.projection.0
+                && start.device_id == device_id
+                && fence.lease_hash.as_ref() == Some(&start.lease_hash)
+                && start.completed.elapsed() < STARTUP_BOOTSTRAP_TIMEOUT
+        })
+    }
 
     fn start_ticket(&self) -> AndroidUiStartTicket {
         AndroidUiStartTicket(self.epoch.load(std::sync::atomic::Ordering::SeqCst))
@@ -1936,19 +1986,16 @@ where
 }
 
 #[cfg(any(target_os = "android", test))]
-fn android_recovery_v2_connection_eligible(tic_connection_mode: TicConnectionMode) -> bool {
-    tic_connection_mode == TicConnectionMode::Dynamic
-}
-
-#[cfg(any(target_os = "android", test))]
 fn should_use_android_recovery_v2(
+    mode: TicConnectionMode,
     lease_phase: Option<&str>,
     capability: Option<&ConnectionIntentCapability>,
     now_unix: i64,
-    reserve_enabled: bool,
 ) -> bool {
-    lease_phase.is_none()
-        && reserve_enabled
+    // The preference selects the member count. Never change the owner of an
+    // existing operation or move a personal binding onto the pool contract.
+    mode == TicConnectionMode::Dynamic
+        && lease_phase.is_none()
         && nelomai_contracts::allows_new_connection_intent_operation(capability, now_unix)
 }
 
@@ -2136,7 +2183,7 @@ async fn current_connection_metrics(
     {
         let target = tracker.android_target(context).await;
         tracker
-            .snapshot_for_probe(&context.session_id, true, target.as_deref())
+            .snapshot_for_probe(context.android_traffic_key(), true, target.as_deref())
             .await
     }
     #[cfg(not(target_os = "android"))]
@@ -2667,6 +2714,7 @@ async fn android_app_state(
     let enrichment_fence = owner.as_ref().map(|owner| AndroidEnrichmentFence {
         projection: AndroidProjectionTicket(ticket.projection_epoch),
         quick_revision: quick.revision,
+        lease_hash: owner.probe_lease_sha256.clone(),
         generation: owner.generation,
         desired_active: owner.desired_active,
     });
@@ -2702,7 +2750,7 @@ async fn android_app_state(
                     .await;
             }
             metrics.mark_observed().await;
-            let context = application.connection_metrics_context().await;
+            let context = metrics.android_context(&application).await;
             // This reads the cached metrics only; it does not probe the network.
             let current_metrics = current_connection_metrics(&metrics, context.as_ref()).await;
             let local_cleanup = owner.as_ref().is_some_and(|owner| {
@@ -2747,7 +2795,7 @@ async fn android_app_state(
             {
                 return;
             }
-            let Some(fence) = enrichment_fence else {
+            let Some(fence) = enrichment_fence.as_ref() else {
                 return;
             };
             defer_quick_reconcile(now_unix());
@@ -2781,19 +2829,23 @@ async fn android_app_state(
                     if !current() {
                         return Ok(());
                     }
-                    // The authenticated owner uses its existing bounded, durable IPC
-                    // transaction. Do not cancel it with an extra provisioning timer
-                    // or spawn retries carrying an obsolete bootstrap/epoch.
-                    provision_app
-                        .state::<Arc<nelomai_client_container::ipc::PrivateRuntimeAuthClient>>()
-                        .background(nelomai_client_container::ipc::BackgroundAction::Provision)
-                        .await
-                        .map_err(|error| {
-                            CommandError::new(
-                                private_error_code(error),
-                                "Не удалось подготовить фоновое подключение",
-                            )
-                        })?;
+                    if !ANDROID_UI_START_STOP_COORDINATOR
+                        .consume_ui_provision(fence, &response.device.id)
+                    {
+                        // The authenticated owner uses its existing bounded, durable IPC
+                        // transaction. Do not cancel it with an extra provisioning timer
+                        // or spawn retries carrying an obsolete bootstrap/epoch.
+                        provision_app
+                            .state::<Arc<nelomai_client_container::ipc::PrivateRuntimeAuthClient>>()
+                            .background(nelomai_client_container::ipc::BackgroundAction::Provision)
+                            .await
+                            .map_err(|error| {
+                                CommandError::new(
+                                    private_error_code(error),
+                                    "Не удалось подготовить фоновое подключение",
+                                )
+                            })?;
+                    }
                     prepare_android_quick_plan_guarded(
                         provision_app,
                         provision_application,
@@ -2835,6 +2887,7 @@ async fn android_app_state(
 struct AndroidEnrichmentFence {
     projection: AndroidProjectionTicket,
     quick_revision: u64,
+    lease_hash: Option<String>,
     generation: u64,
     desired_active: bool,
 }
@@ -2850,7 +2903,9 @@ impl AndroidEnrichmentFence {
         coordinator.projection_is_current(self.projection)
             && quick.is_some_and(|quick| quick.revision == self.quick_revision)
             && owner.is_some_and(|owner| {
-                owner.generation == self.generation && owner.desired_active == self.desired_active
+                owner.generation == self.generation
+                    && owner.desired_active == self.desired_active
+                    && owner.probe_lease_sha256 == self.lease_hash
             })
     }
 }
@@ -3509,14 +3564,21 @@ async fn provision_android_background(
     app: &AppHandle,
     application: &NativeApplication,
     bootstrap: &Bootstrap,
+    for_start: bool,
 ) -> Result<(), CommandError> {
     #[cfg(target_os = "android")]
     {
-        // The common owner obtains device/capability from its own admitted
-        // bootstrap, never from UI-provided install-secret or refresh material.
+        use nelomai_client_container::ipc::BackgroundAction;
+        // Only identify the request. Common validates and consumes its own
+        // evidence, or obtains a new authenticated bootstrap on any mismatch.
+        let action = if for_start {
+            BackgroundAction::provision_start(&bootstrap.request_id)
+        } else {
+            BackgroundAction::Provision
+        };
         observe_private_auth_result(
             app.state::<Arc<nelomai_client_container::ipc::PrivateRuntimeAuthClient>>()
-                .background(nelomai_client_container::ipc::BackgroundAction::Provision)
+                .background(action)
                 .await,
             &app.state::<Arc<AppDiagnostics>>(),
             SupportAuthStage::Provision,
@@ -3530,7 +3592,7 @@ async fn provision_android_background(
         prepare_android_quick_plan(app, application, bootstrap).await?;
     }
     #[cfg(not(target_os = "android"))]
-    let _ = (app, application, bootstrap);
+    let _ = (app, application, bootstrap, for_start);
     Ok(())
 }
 
@@ -3593,7 +3655,8 @@ async fn provision_android_background_resilient(
     diagnostics: Arc<AppDiagnostics>,
     bootstrap: Bootstrap,
 ) {
-    let Err(error) = provision_android_background_serialized(&app, &application, &bootstrap).await
+    let Err(error) =
+        provision_android_background_serialized(&app, &application, &bootstrap, false).await
     else {
         return;
     };
@@ -3608,7 +3671,9 @@ async fn provision_android_background_resilient(
     tauri::async_runtime::spawn(async move {
         for delay_seconds in [5, 30, 120] {
             tokio::time::sleep(std::time::Duration::from_secs(delay_seconds)).await;
-            match provision_android_background_serialized(&app, &application, &bootstrap).await {
+            match provision_android_background_serialized(&app, &application, &bootstrap, false)
+                .await
+            {
                 Ok(()) => {
                     diagnostics.record_named("background.provision_recovered", None, None, None);
                     return;
@@ -3642,10 +3707,11 @@ async fn provision_android_background_serialized(
     app: &AppHandle,
     application: &NativeApplication,
     bootstrap: &Bootstrap,
+    for_start: bool,
 ) -> Result<(), CommandError> {
     #[cfg(target_os = "android")]
     let _guard = ANDROID_BACKGROUND_PROVISION_GATE.lock().await;
-    provision_android_background(app, application, bootstrap).await
+    provision_android_background(app, application, bootstrap, for_start).await
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -3757,8 +3823,7 @@ pub async fn app_refresh_probes(
     layer: Layer,
     egress_mode: EgressMode,
 ) -> Result<ProbeResults, CommandError> {
-    application
-        .refresh_probes(layer, egress_mode, now_unix())
+    Box::pin(application.refresh_probes(layer, egress_mode, now_unix()))
         .await
         .map_err(Into::into)
 }
@@ -4070,53 +4135,15 @@ pub async fn app_start(
                     } else {
                         None
                     };
-                    if let Some(bootstrap) = &current_bootstrap {
-                        // Resume after a cancelled installer rotates the panel session.
-                        // Provision its background authority before either Start route can
-                        // allocate a lease; an existing durable operation keeps its scope.
-                        let provision_started = Instant::now();
-                        ANDROID_UI_START_STOP_COORDINATOR
-                            .run_start_side_effect(android_start_ticket, async {
-                                provision_android_background_serialized(
-                                    &service_app,
-                                    &rust_application,
-                                    bootstrap,
-                                )
-                                .await?;
-                                ANDROID_UI_START_STOP_COORDINATOR
-                                    .ensure_current(android_start_ticket)?;
-                                rust_application
-                                    .prepare_android_start_transport(provision_started.elapsed())
-                                    .map_err(CommandError::from)
-                            })
-                            .await
-                            .map_err(|error| {
-                                record_start_preflight_failure(
-                                    &start_diagnostics,
-                                    "background_provision",
-                                    &error,
-                                );
-                                error
-                            })?;
-                        start_diagnostics.record_timed_named(
-                            "connection.start_background_provision",
-                            None,
-                            None,
-                            None,
-                            provision_started.elapsed(),
-                        );
-                    }
                     let recovery_capability = current_bootstrap
                         .as_ref()
                         .and_then(|bootstrap| bootstrap.capabilities.as_ref());
-                    let use_recovery_v2 =
-                        android_recovery_v2_connection_eligible(request.tic_connection_mode)
-                            && should_use_android_recovery_v2(
-                                current_intent.lease_phase.as_deref(),
-                                recovery_capability,
-                                now,
-                                reserve_enabled,
-                            );
+                    let use_recovery_v2 = should_use_android_recovery_v2(
+                        request.tic_connection_mode,
+                        current_intent.lease_phase.as_deref(),
+                        recovery_capability,
+                        now,
+                    );
                     let fresh_binding = current_bootstrap.as_ref().and_then(|b| b.binding.as_ref());
                     let sync_preferences = match &binding_request {
                         Some(request) => !rust_application
@@ -4124,6 +4151,60 @@ pub async fn app_start(
                             .map_err(CommandError::from)?,
                         None => false,
                     };
+                    if let (Some(bootstrap), Some(epoch)) = (&current_bootstrap, start_epoch) {
+                        let provision = async {
+                            // Resume after a cancelled installer rotates the panel session.
+                            // Provision its background authority before either Start route can
+                            // allocate a lease; an existing durable operation keeps its scope.
+                            let provision_started = Instant::now();
+                            ANDROID_UI_START_STOP_COORDINATOR
+                                .run_start_side_effect(android_start_ticket, async {
+                                    provision_android_background_serialized(
+                                        &service_app,
+                                        &rust_application,
+                                        bootstrap,
+                                        true,
+                                    )
+                                    .await?;
+                                    ANDROID_UI_START_STOP_COORDINATOR
+                                        .ensure_current(android_start_ticket)?;
+                                    rust_application
+                                        .prepare_android_start_transport(
+                                            provision_started.elapsed(),
+                                        )
+                                        .map_err(CommandError::from)
+                                })
+                                .await
+                                .map_err(|error| {
+                                    record_start_preflight_failure(
+                                        &start_diagnostics,
+                                        "background_provision",
+                                        &error,
+                                    );
+                                    error
+                                })?;
+                            start_diagnostics.record_timed_named(
+                                "connection.start_background_provision",
+                                None,
+                                None,
+                                None,
+                                provision_started.elapsed(),
+                            );
+                            Ok::<(), CommandError>(())
+                        };
+                        if use_recovery_v2 && !sync_preferences {
+                            rust_application
+                                .provision_with_android_probes(
+                                    &options,
+                                    now_unix(),
+                                    epoch,
+                                    provision,
+                                )
+                                .await?;
+                        } else {
+                            provision.await?;
+                        }
+                    }
                     if let Some(start_epoch) = start_epoch.filter(|_| use_recovery_v2) {
                         return ANDROID_UI_START_STOP_COORDINATOR
                             .run_start_side_effect(android_start_ticket, async move {
@@ -4142,16 +4223,21 @@ pub async fn app_start(
                                         .await
                                         .map_err(CommandError::from)?;
                                 }
-                                rust_application
+                                let connection = rust_application
                                     .start_recovery_v2_with_cancellation_epoch(
                                         options,
                                         now_unix(),
-                                        true,
+                                        reserve_enabled,
                                         start_epoch,
                                     )
                                     .await
-                                    .map(StartCommandResponse::connected)
-                                    .map_err(CommandError::from)
+                                    .map_err(CommandError::from)?;
+                                ANDROID_UI_START_STOP_COORDINATOR.remember_ui_provision(
+                                    AndroidProjectionTicket(projection_ticket.projection_epoch),
+                                    device_id,
+                                    &connection.lease_id,
+                                );
+                                Ok(StartCommandResponse::connected(connection))
                             })
                             .await;
                     }
@@ -7517,6 +7603,58 @@ mod tests {
         assert!(!response.local_stop_pending_cleanup);
     }
 
+    #[test]
+    fn android_ready_reuses_only_its_own_ui_provision_once() {
+        use sha2::{Digest, Sha256};
+        for case in [
+            "matching",
+            "device",
+            "lease",
+            "stop",
+            "new_action",
+            "expired",
+            "no_change",
+        ] {
+            let coordinator = AndroidUiStartStopCoordinator::new();
+            let projection =
+                AndroidProjectionTicket(coordinator.projection_ticket().projection_epoch);
+            let fence = AndroidEnrichmentFence {
+                projection,
+                quick_revision: if case == "no_change" { 0 } else { 4 },
+                lease_hash: Some(format!("{:x}", Sha256::digest(b"active"))),
+                generation: 1,
+                desired_active: case != "stop",
+            };
+            assert!(!coordinator.consume_ui_provision(&fence, "device"));
+            coordinator.remember_ui_provision(
+                projection,
+                "device".into(),
+                if case == "lease" { "old" } else { "active" },
+            );
+            if case == "expired" {
+                coordinator
+                    .ui_provision
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .completed -= STARTUP_BOOTSTRAP_TIMEOUT;
+            }
+            if case == "new_action" {
+                coordinator.next_projection_ticket();
+            }
+            assert_eq!(
+                coordinator.consume_ui_provision(
+                    &fence,
+                    if case == "device" { "other" } else { "device" }
+                ),
+                case == "matching",
+                "{case}"
+            );
+            assert!(!coordinator.consume_ui_provision(&fence, "device"));
+        }
+    }
+
     #[tokio::test]
     async fn android_foreground_returns_local_state_while_network_enrichment_is_stalled() {
         let (release, waiting) = tokio::sync::oneshot::channel::<()>();
@@ -7667,6 +7805,7 @@ mod tests {
                     coordinator.projection_ticket().projection_epoch,
                 ),
                 quick_revision: 10,
+                lease_hash: None,
                 generation: 7,
                 desired_active: true,
             };
@@ -8401,7 +8540,7 @@ mod tests {
     }
 
     #[test]
-    fn android_reserve_preference_selects_v2_only_for_a_new_supported_session() {
+    fn android_selects_v2_only_for_a_new_supported_dynamic_session() {
         let capability = ConnectionIntentCapability {
             dns46_dot: None,
             revision: 1,
@@ -8410,31 +8549,27 @@ mod tests {
         };
         let now = 1_700_000_000;
 
-        assert!(should_use_android_recovery_v2(
-            None,
-            Some(&capability),
-            now,
-            true,
-        ));
-        assert!(!should_use_android_recovery_v2(
-            None,
-            Some(&capability),
-            now,
-            false,
-        ));
-        assert!(!should_use_android_recovery_v2(
-            Some("start_pending"),
-            Some(&capability),
-            now,
-            true,
-        ));
-        assert!(!should_use_android_recovery_v2(None, None, now, true));
-        assert!(android_recovery_v2_connection_eligible(
-            TicConnectionMode::Dynamic,
-        ));
-        assert!(!android_recovery_v2_connection_eligible(
+        let use_v2 =
+            |mode, phase, capability| should_use_android_recovery_v2(mode, phase, capability, now);
+        assert!(use_v2(TicConnectionMode::Dynamic, None, Some(&capability)));
+        assert!(!use_v2(
             TicConnectionMode::Personal,
+            None,
+            Some(&capability)
         ));
+        for phase in [
+            "start_pending",
+            "lease_acquired",
+            "active_checkpoint",
+            "cleanup_pending",
+        ] {
+            assert!(!use_v2(
+                TicConnectionMode::Dynamic,
+                Some(phase),
+                Some(&capability)
+            ));
+        }
+        assert!(!use_v2(TicConnectionMode::Dynamic, None, None));
     }
 
     #[tokio::test]

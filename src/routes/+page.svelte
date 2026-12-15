@@ -339,8 +339,9 @@
     androidProtection: visibleConnectionIntent === "none" ? protectionStatus : null,
     desktopProtection: killSwitch, desktopProtectionChecking,
   }));
+  const panelUnavailable = $derived(phase === "connected" && connectionMetrics?.panelUnavailable === true);
   let connectedHeading = $derived(
-    protectionStatus?.state === "blocked" || (protectionStatus?.enabled && protectionStatus.state !== "armed")
+    panelUnavailable || protectionStatus?.state === "blocked" || (protectionStatus?.enabled && protectionStatus.state !== "armed")
       ? "VPN подключён"
       : "Интернет защищён",
   );
@@ -2260,12 +2261,13 @@
       <span>Nelomai</span>
     </a>
     <div class="header-actions">
-      <span class="status" data-phase={transitionText || startupConnection || (!runtimeChannelClosed && (startupPending || (bootstrapPending && view === "unavailable"))) ? "preparing" : phase}>
+      <span class="status" data-phase={transitionText || panelUnavailable || startupConnection || (!runtimeChannelClosed && (startupPending || (bootstrapPending && view === "unavailable"))) ? "preparing" : phase}>
         <span aria-hidden="true"></span>
         {runtimeChannelClosed ? "Статус защиты неизвестен" : startupConnection ? "Проверяем сессию"
           : !runtimeChannelClosed && (startupPending || (bootstrapPending && view === "unavailable"))
           ? (refreshPending ? "Восстановление соединения" : "Подготовка приложения")
-          : transitionText ?? (phase === "connected" ? connectionPresentation.statusText : phaseLabels[phase])}
+          : transitionText ?? (panelUnavailable ? "Панель недоступна"
+            : phase === "connected" ? connectionPresentation.statusText : phaseLabels[phase])}
       </span>
       {#if bootstrap}
         <button class="quiet-button" type="button" onclick={openChangelog}>

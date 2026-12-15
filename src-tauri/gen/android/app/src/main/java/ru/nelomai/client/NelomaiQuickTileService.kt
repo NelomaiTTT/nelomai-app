@@ -223,7 +223,10 @@ class NelomaiQuickTileService : TileService() {
     private fun rejectWrongRuntime(selected: RuntimeSelectionV1): Boolean {
         if (!RuntimeProcessSelection.needsExit(selected)) return false
         // The running dispatcher owns tunnel teardown and durable cancellation.
-        if (!RuntimeProcessSelection.hasVpnOwner()) android.os.Process.killProcess(android.os.Process.myPid())
+        if (!RuntimeProcessSelection.hasVpnOwner()) {
+            android.util.Log.i("NelomaiExit", "vpn.tile_retired")
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }
         return true
     }
 

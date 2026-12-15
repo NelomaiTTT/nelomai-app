@@ -2244,6 +2244,34 @@ describe("foreground native state callback", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it("distinguishes failed desktop panel probes from a stopped tunnel, then restores the same session", async () => {
+    const { context, state } = fixture();
+    const status = page.match(/<span class="status" data-phase=\{([^}]+)\}>\s*<span[^>]*><\/span>\s*\{([^}]+)\}/)!;
+    const declarations = ast.statements.filter(node => ts.isVariableStatement(node)
+      && node.declarationList.declarations.some(decl =>
+        ["panelUnavailable", "connectedHeading"].includes(decl.name.getText(ast))));
+    const read = new Function("context", `with(context) {
+      const $derived = (value) => value;
+      ${declarations.map(declaration => declaration.getText(ast)).join("\n")}
+      return [${status[1]}, ${status[2]}, connectedHeading];
+    }`);
+    Object.assign(context, {
+      bootstrap: { device: { platform: "linux" }, binding: {} },
+      startupPending: false, protectionStatus: null, connectionPresentation: { statusText: "Подключено" },
+    });
+    const metrics = { latencyMs: null, packetLossPercent: 63, panelUnavailable: true };
+    context.nativeClient.state = async () => ({ ...state, metrics });
+    await synchronize(context, false);
+    expect(read(context)).toEqual(["preparing", "Панель недоступна", "VPN подключён"]);
+    expect(context.connectionMetrics).toEqual(metrics);
+    expect(primaryAction({ phase: context.phase as Phase, connectionIntentStatus: "none" })).toBe("stop");
+    expect(read({ ...context, transitionText: "Интернет заблокирован" })[1]).toBe("Интернет заблокирован");
+    context.nativeClient.state = async () => ({ ...state, metrics: { latencyMs: 149, packetLossPercent: 56 } });
+    await synchronize(context, false);
+    expect(read(context)).toEqual(["connected", "Подключено", "Интернет защищён"]);
+    expect(context.connectionMetrics).toMatchObject({ latencyMs: 149 });
+  });
+
   it("keeps Stop but hides unverified protection and metrics until native Status recovers", async () => {
     const { context, state } = fixture();
     context.phase = "connected";

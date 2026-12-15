@@ -2176,6 +2176,288 @@ class RedundantProductionAdaptersTest {
 
     // Real coordinator + native adapter; only JNI/transport, clock and encrypted
     // bytes storage are replaced. No fabricated SlotObservation confirmations.
+    private fun singlePathFixture(resolvers: String = "9.9.9.9") =
+        StartupFixture(0, { bytes ->
+            prepared(bytes).copy(config = Config.parse(ByteArrayInputStream(
+                TEST_CONFIG.replace("[Interface]", "[Interface]\nDNS = $resolvers").toByteArray(),
+            )))
+        }, initialStandby = false, single = true)
+
+    @Test
+    fun singlePathAutoTriesEveryDnsAndNameBeforeDeclaringLoss() {
+        for (respond in listOf(true, false)) {
+            val f = singlePathFixture("8.8.8.8, 77.88.8.8, 9.9.9.9, 8.8.4.4")
+            f.dnsBlockedSlots = setOf(0)
+            f.receiveFrozenAtMs = 0L
+            val attempts = mutableSetOf<Pair<String, String>>()
+            for (at in 0L..14_000L step 2_000L) {
+                f.tick(at)
+                val request = requireNotNull(f.backend.lastTemplate)
+                attempts += request.targetIpv4 to request.queryName
+                assertEquals("failed early at $at", 0, f.failed + f.stalled)
+                assertEquals(0, f.ready)
+            }
+            assertEquals(8, attempts.size)
+            if (respond) {
+                f.dnsBlockedSlots = emptySet()
+                f.receiveFrozenAtMs = 1_000L // The reply itself advances tun_write_packets.
+                f.tick(14_250)
+                assertEquals(1, f.ready)
+            } else {
+                f.tick(16_000)
+                assertEquals(1, f.failed + f.stalled)
+            }
+        }
+    }
+
+    @Test
+    fun singlePathCanProveTheSlotWhenOnlyThePrimaryNameIsSilent() {
+        val f = singlePathFixture()
+        f.dnsBlockedSlots = setOf(0)
+        f.tick(0)
+        assertEquals("nelomai.ru", f.backend.lastTemplate?.queryName)
+        f.tick(2_000)
+        assertEquals(0, f.ready)
+        assertEquals("9.9.9.9", f.backend.lastTemplate?.targetIpv4)
+        assertEquals("nelomai.top", f.backend.lastTemplate?.queryName)
+        f.dnsBlockedSlots = emptySet()
+        f.tick(2_250)
+        assertEquals(1, f.ready)
+        f.tick(4_000)
+        assertEquals("nelomai.top", f.backend.lastTemplate?.queryName)
+        assertTrue(f.backend.additionalSlots.isEmpty())
+    }
+
+    @Test
+    fun singlePathRetriesOtherConfiguredDnsAndKeepsWorkingResolver() {
+        val f = singlePathFixture("8.8.8.8, 9.9.9.9")
+        f.dnsBlockedSlots = setOf(0)
+        f.tick(0)
+        assertEquals("8.8.8.8", f.backend.lastTemplate?.targetIpv4)
+        f.now = 2_000
+        assertTrue(f.coordinator.pollPrimaryProbe())
+        assertEquals(0, f.ready)
+        assertEquals("9.9.9.9", f.backend.lastTemplate?.targetIpv4)
+        f.dnsBlockedSlots = emptySet()
+        f.tick(2_250)
+        assertEquals(1, f.ready)
+        f.tick(4_000)
+        assertEquals("9.9.9.9", f.backend.lastTemplate?.targetIpv4)
+        f.dnsBlockedSlots = setOf(0)
+        f.tick(6_000)
+        assertEquals("8.8.8.8", f.backend.lastTemplate?.targetIpv4)
+        assertEquals(1, f.ready)
+        assertTrue(f.backend.additionalSlots.isEmpty())
+    }
+
+    @Test
+    fun regularTickAcceptsRetryReplyWithReceiveProgressEvenAfterJniConsumedIt() {
+        for (single in listOf(true, false)) for (cached in listOf(false, true)) {
+            val f = if (single) singlePathFixture() else StartupFixture(0, ::prepared)
+            f.dnsBlockedSlots = setOf(0, 1)
+            f.receiveFrozenAtMs = 0L
+            f.tick(0)
+            f.tick(2_000)
+            val token = f.backend.probeDetails.entries.single { it.value == (2_000L to 0) }.key
+            f.backend.probeStatuses[token] = NativeProbeStatus.SUCCEEDED
+            f.receiveFrozenAtMs = 1_000L
+            if (cached) {
+                val metrics = f.backend.metricsOverride
+                f.backend.metricsOverride = { null }
+                f.now = 2_750L
+                assertTrue(f.coordinator.pollPrimaryProbe())
+                f.backend.probeStatuses.remove(token)
+                f.backend.metricsOverride = metrics
+            }
+            assertEquals(0, f.ready)
+            f.tick(3_000)
+            assertEquals("single=$single cached=$cached", 1, f.ready)
+            assertEquals(null, f.coordinator.primaryPollDelayMs())
+            f.tick(4_000)
+            assertEquals(1, f.ready)
+        }
+    }
+
+    @Test
+    fun receiveProgressAloneNeitherProvesReadinessNorCancelsPendingRetry() {
+        for (single in listOf(true, false)) {
+            val f = if (single) singlePathFixture() else StartupFixture(0, ::prepared)
+            f.dnsBlockedSlots = setOf(0, 1)
+            f.receiveFrozenAtMs = 0L
+            f.tick(0)
+            f.tick(2_000)
+            // The TUN counter can advance before JNI publishes the DNS result.
+            f.receiveFrozenAtMs = 1_000L
+            f.tick(3_000)
+            assertEquals(0, f.ready)
+            assertEquals(250L, f.coordinator.primaryPollDelayMs())
+            val token = f.backend.probeDetails.entries.single { it.value == (2_000L to 0) }.key
+            f.backend.probeStatuses[token] = NativeProbeStatus.SUCCEEDED
+            f.now = 3_250L
+            assertFalse(f.coordinator.pollPrimaryProbe())
+            assertEquals(1, f.ready)
+        }
+    }
+
+    @Test
+    fun retryAtExactDeadlineKeepsFastPollAndBothReadinessChecks() {
+        for (single in listOf(true, false)) {
+            val f = if (single) singlePathFixture() else StartupFixture(0, ::prepared)
+            f.dnsBlockedSlots = setOf(0, 1)
+            f.tick(0)
+            f.tick(1_991)
+            assertEquals(9L, f.coordinator.primaryPollDelayMs())
+            f.now = 1_999
+            assertTrue(f.coordinator.pollPrimaryProbe())
+            assertEquals(1L, f.coordinator.primaryPollDelayMs())
+            assertEquals(1, f.backend.probeLaunches.count { it.second == 0 })
+            f.now = 2_000
+            assertTrue(f.coordinator.pollPrimaryProbe())
+            assertEquals(listOf(0L, 2_000L), f.backend.probeLaunches.filter { it.second == 0 }.map { it.first })
+            assertEquals(250L, f.coordinator.primaryPollDelayMs())
+            assertEquals(0, f.ready)
+            val token = f.backend.probeDetails.entries.single { it.value == (2_000L to 0) }.key
+            f.backend.probeStatuses[token] = NativeProbeStatus.SUCCEEDED
+            f.healthySlots = emptySet()
+            f.now = 2_250
+            assertTrue(f.coordinator.pollPrimaryProbe())
+            assertEquals(0, f.ready)
+            f.backend.probeStatuses.remove(token)
+            f.healthySlots = setOf(0)
+            f.now = 2_500
+            assertFalse(f.coordinator.pollPrimaryProbe())
+            assertEquals(1, f.ready)
+            assertEquals(null, f.coordinator.primaryPollDelayMs())
+            f.tick(3_000)
+            assertEquals(2, f.backend.probeLaunches.count { it.second == 0 })
+            assertEquals(1, f.ready)
+        }
+    }
+
+    @Test
+    fun deadlinePollDoesNotRaceStopOrNetworkChange() {
+        for (cancel in listOf(true, false)) {
+            val f = singlePathFixture()
+            f.tick(0)
+            f.now = 2_000
+            f.cancel = cancel
+            f.startupNetworkUpdatePending = !cancel
+            assertEquals(null, f.coordinator.primaryPollDelayMs())
+            assertFalse(f.coordinator.pollPrimaryProbe())
+            assertEquals(listOf(0L to 0), f.backend.probeLaunches)
+            assertEquals(0, f.ready)
+        }
+    }
+
+    @Test
+    fun earlyPollNeedsDnsAndFreshHandshakeAndDoesNotLaunchExtraProbes() {
+        val f = singlePathFixture()
+        f.tick(0)
+        assertEquals(250L, f.coordinator.primaryPollDelayMs())
+        f.now = 250
+        assertTrue(f.coordinator.pollPrimaryProbe())
+        assertEquals(0, f.ready)
+        val token = f.backend.probeDetails.keys.single()
+        f.backend.probeStatuses[token] = NativeProbeStatus.SUCCEEDED
+        f.healthySlots = emptySet()
+        f.now = 500
+        assertTrue(f.coordinator.pollPrimaryProbe())
+        assertEquals(0, f.ready)
+        f.backend.probeStatuses.remove(token) // JNI consumes a terminal result once.
+        f.healthySlots = setOf(0)
+        f.now = 750
+        assertFalse(f.coordinator.pollPrimaryProbe())
+        assertEquals(1, f.ready)
+        assertEquals("primary_ready", f.coordinator.status()?.retry?.pendingRoleReason)
+        assertEquals(null, f.coordinator.primaryPollDelayMs())
+        assertFalse(f.coordinator.pollPrimaryProbe())
+        f.tick(1_000)
+        assertEquals(listOf(0L to 0), f.backend.probeLaunches)
+        f.tick(2_000)
+        assertEquals(listOf(0L to 0, 2_000L to 0), f.backend.probeLaunches)
+        assertEquals(1, f.ready)
+    }
+
+    @Test
+    fun earlyPollCannotSpendInvalidMetricsBudgetOrAcceptProofFromAnOldNetwork() {
+        val f = singlePathFixture()
+        f.tick(0)
+        assertEquals(250L, f.coordinator.primaryPollDelayMs())
+        val token = f.backend.probeDetails.keys.single()
+        f.backend.probeStatuses[token] = NativeProbeStatus.SUCCEEDED
+        val metrics = f.backend.metricsOverride
+        f.backend.metricsOverride = { null }
+        for (elapsed in 250L..750L step 250L) {
+            f.now = elapsed
+            assertTrue(f.coordinator.pollPrimaryProbe())
+            assertEquals(0, f.ready)
+        }
+        f.tick(1_000)
+        assertEquals("only the regular sample counts", 0, f.failed)
+        assertEquals(250L, f.coordinator.primaryPollDelayMs())
+        f.backend.metricsOverride = metrics
+        f.startupNetworkUpdatePending = true
+        assertFalse(f.coordinator.pollPrimaryProbe())
+        assertEquals(0, f.ready)
+        f.coordinator.onUnderlyingNetworkChanged(false)
+        f.coordinator.onUnderlyingNetworkChanged(true)
+        f.startupNetworkUpdatePending = false
+        f.tick(5_000)
+        assertEquals("the old result must be discarded on rebind", 0, f.ready)
+        f.tick(6_000)
+        assertEquals(1, f.ready)
+    }
+
+    @Test
+    fun earlyPollLeavesFailedPrimaryAndReserveForTheRegularTick() {
+        val f = StartupFixture(0, ::prepared)
+        f.tick(0)
+        val primary = f.backend.probeDetails.entries.single { it.value.second == 0 }.key
+        f.backend.probeStatuses[primary] = NativeProbeStatus.FAILED
+        f.now = 250
+        f.coordinator.pollPrimaryProbe()
+        assertEquals(0, f.ready)
+        assertEquals(null, f.standbyCheckStartedAt())
+        assertEquals(2, f.backend.probeLaunches.size)
+        f.cancel = true
+        assertFalse(f.coordinator.pollPrimaryProbe())
+        f.tick(1_000)
+        assertEquals(0, f.ready)
+        assertEquals(1, f.cancelled)
+        assertEquals(0, f.stalled)
+    }
+
+    @Test
+    fun singlePathRequiresRealProofAndKeepsCheckingAfterStart() {
+        val fixture = singlePathFixture()
+        assertEquals("no readiness before the first reply", 0, fixture.ready)
+        fixture.tick(0)
+        assertEquals("9.9.9.9", fixture.backend.lastTemplate?.targetIpv4)
+        assertEquals("10.241.0.1/32", fixture.backend.lastTemplate?.sourceIpv4)
+        fixture.tick(1_000)
+        assertEquals(1, fixture.ready)
+        fixture.tick(2_000)
+        assertEquals(true, fixture.pathUsable)
+        fixture.dnsBlockedSlots = setOf(0)
+        fixture.receiveFrozenAtMs = 2_000L
+        for (now in 3_000L..10_000L step 1_000L) {
+            fixture.tick(now)
+            if (now >= 4_000L) assertEquals("protection at $now", false, fixture.pathUsable)
+            assertEquals("must not recycle the sole path at $now", 0, fixture.stalled)
+        }
+        fixture.dnsBlockedSlots = emptySet()
+        fixture.receiveFrozenAtMs = null
+        for (now in 11_000L..15_000L step 1_000L) fixture.tick(now)
+        assertEquals(true, fixture.pathUsable)
+        assertEquals(1, fixture.ready)
+        fixture.dnsBlockedSlots = setOf(0)
+        fixture.receiveFrozenAtMs = 15_000L
+        for (now in 16_000L..33_000L step 1_000L) fixture.tick(now)
+        assertEquals("persistent loss must still trigger recovery", 1, fixture.stalled)
+        assertEquals(listOf(0), fixture.backend.primarySlots)
+        assertTrue(fixture.backend.additionalSlots.isEmpty())
+    }
+
     private class StartupFixture(
         private val primary: Int,
         prepare: (ByteArray) -> PreparedRedundantConfiguration,
@@ -2186,6 +2468,7 @@ class RedundantProductionAdaptersTest {
         private val replay: AndroidRedundantTransaction? = null,
         initialElapsed: Long = 0L,
         recoverOnCreation: Boolean = true,
+        single: Boolean = false,
     ) {
         @Volatile var now = initialElapsed
         var healthySlots = setOf(0, 1)
@@ -2194,6 +2477,7 @@ class RedundantProductionAdaptersTest {
         var reserveProbeAnswerDelayMs = 0L
         var startupNetworkUpdatePending = false
         var cancel = false
+        var pathUsable: Boolean? = null
         var ready = 0
         var failed = 0
         var cancelled = 0
@@ -2208,7 +2492,7 @@ class RedundantProductionAdaptersTest {
         val backend = RecordingSessionBackend { 1_800_000_000_000L }
         private val healthProbe = BackgroundRedundantHealthProbe("dns_a", "77.88.8.8", "nelomai.ru", 4000)
         private val adapter = ServiceRedundantConnectionNative(backend, { 41 }, prepare,
-            probeSourceIpv4 = "10.241.0.1/32",
+            probeSourceIpv4 = "10.241.0.1/32", monitorSinglePath = single,
             epochNowMs = { 1_800_000_000_000L }, elapsedNowMs = { now })
         private val native = object : RedundantConnectionNative by adapter {
             override fun healthObservations(
@@ -2255,7 +2539,7 @@ class RedundantProductionAdaptersTest {
             slotALeaseId = "lease-a".takeIf { primary == 0 || initialStandby },
             slotBLeaseId = "lease-b".takeIf { primary == 1 || initialStandby },
             localActiveLeaseId = if (primary == 0) "lease-a" else "lease-b",
-            standbyDesired = true, roleGeneration = 1, membershipGeneration = 1,
+            standbyDesired = !single, startReserveEnabled = !single, roleGeneration = 1, membershipGeneration = 1,
             startOperationId = "start", startRequestFingerprint = "f".repeat(64),
         )
         private val panel = object : RedundantConnectionPanel {
@@ -2303,6 +2587,7 @@ class RedundantProductionAdaptersTest {
         }
         val coordinator = RedundantConnectionCoordinator(store, panel, native,
             epochNowMs = { now }, monotonicMs = { now }, onAllSlotsStalled = { stalled++ },
+            onPathUsable = { pathUsable = it },
             standbyExecutor = standbyExecutor, startupNetworkUpdatePending = { startupNetworkUpdatePending })
 
         init {
@@ -2323,7 +2608,7 @@ class RedundantProductionAdaptersTest {
             } else {
                 val leases = listOfNotNull(transaction.slotALeaseId, transaction.slotBLeaseId)
                 assertTrue(coordinator.start(transaction,
-                    leases.associateWith { byteArrayOf(1) }, leases.associateWith { healthProbe },
+                    leases.associateWith { byteArrayOf(1) }, if (single) emptyMap() else leases.associateWith { healthProbe },
                     shouldCancel = { cancel }, onPrimaryStarted = { ready += 1 },
                     onPrimaryFailed = { failed += 1 }, onPrimaryCancelled = { cancelled += 1 }))
             }
@@ -2515,6 +2800,7 @@ internal class RecordingSessionBackend(
     var afterClose: () -> Unit = {}
     var failedActivationSlot: Int? = null
     val reboundSlots = mutableListOf<Int>()
+    var lastTemplate: NativeDnsProbeTemplate? = null
     var latestProbeToken: Long? = null
     var countProbeSend = true
     var decryptedReceivePackets = 0L
@@ -2569,6 +2855,7 @@ internal class RecordingSessionBackend(
         slot: Int,
         template: NativeDnsProbeTemplate,
     ): Long = nextToken++.also {
+        lastTemplate = template
         if (slot in failedProbeSendSlots) {
             sendErrorsBySlot[slot] = (sendErrorsBySlot[slot] ?: 0L) + 1L
         } else if (countProbeSend) {

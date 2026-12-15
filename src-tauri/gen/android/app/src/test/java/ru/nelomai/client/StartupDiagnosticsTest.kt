@@ -62,6 +62,30 @@ class StartupDiagnosticsTest {
   }
 
   @Test
+  fun previousExitPreservesExactProcessPidAndMilliseconds() {
+    val app = "ru.nelomai.client"
+    val timestamp = 1_789_154_420_467L
+    for ((name, role) in listOf(
+      app to "ui",
+      "$app:runtime" to "runtime",
+      "$app:vpn" to "vpn",
+      "$app:other" to "unknown",
+      "foreign:vpn" to "unknown",
+      null to "unknown",
+    )) {
+      assertEquals(
+        mapOf(
+          "process" to role,
+          "pid" to 123,
+          "exit_timestamp_unix" to 1_789_154_420L,
+          "exit_timestamp_unix_ms" to timestamp,
+        ),
+        startupExitIdentity(app, name, 123, timestamp),
+      )
+    }
+  }
+
+  @Test
   fun exitReasonsKeepNativeCrashesAndMemoryPressureDistinct() {
     assertEquals(
       "native_crash",

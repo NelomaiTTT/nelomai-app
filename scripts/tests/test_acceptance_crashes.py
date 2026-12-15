@@ -1,0 +1,2255 @@
+"""Run with python3 -B -m unittest discover -s scripts/tests -p test_acceptance_crashes.py."""
+
+import datetime as dt
+import hashlib
+import json
+import shlex
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+from typing import ClassVar
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "acceptance"))
+import audit
+import collect
+import events
+import panel
+
+T = int(dt.datetime(2026, 12, 11, 18, 13, 13, tzinfo=dt.timezone.utc).timestamp())
+PACKAGE = "ru.nelomai.client"
+
+
+def fatal(process, at="12-11 21:13:13.243", pid=27757):
+    tag = f"{at} {pid} 1246 E AndroidRuntime: "
+    return (
+        tag
+        + "FATAL EXCEPTION: nelomai-tunnel\n"
+        + tag
+        + f"Process: {process}, PID: {pid}\n"
+        + tag
+        + "w3.c6\n"
+        + tag
+        + "at w3.I2.a(SourceFile:67)\n"
+    )
+
+
+class Android(unittest.TestCase):
+    def scan(self, body):
+        return events.report(body, "android", T - 5, T + 10, 10800)
+
+    def test_signed_out_and_stopped_do_not_hide_vpn_crash(self):
+        found = self.scan({"trigger": "tunnel_stopped", "logcat_log": fatal(PACKAGE + ":vpn")})
+        self.assertEqual([(e["process"], e["kind"]) for e in found], [(PACKAGE + ":vpn", "crash")])
+        self.assertAlmostEqual(found[0]["at"], T + 0.243, places=3)
+
+    def test_embedded_logcat_survives_missing_attachment_and_deduplicates(self):
+        raw = fatal(PACKAGE + ":vpn")
+        body = {"helper_log": "[persistent.previous]\n[persistent.current]\n[logcat]\n" + raw}
+        for attachment in (None, raw):
+            body["logcat_log"] = attachment
+            hits = audit.distinct(self.scan(body))
+            self.assertEqual(
+                [(e["process"], e["kind"]) for e in hits], [(PACKAGE + ":vpn", "crash")]
+            )
+
+    def test_package_and_any_child_not_foreign_or_old_events(self):
+        logs = fatal("ru.nelomai.client2:vpn") + fatal(PACKAGE, "12-10 21:13:13.243")
+        self.assertFalse(self.scan({"logcat_log": logs}))
+        for suffix in ("", ":runtime", ":vpn", ":new_worker"):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(
+                    self.scan({"logcat_log": fatal(PACKAGE + suffix)})[0]["process"],
+                    PACKAGE + suffix,
+                )
+
+    def test_rapid_restarts_do_not_merge_two_crashed_processes(self):
+        proc = PACKAGE + ":vpn"
+        raw = f"{T}.090 8 9 F DEBUG : >>> {proc} <<<\n"
+        for pid in (42, 43):
+            raw += fatal(proc, f"{T}.1{pid}", pid)
+            raw += f"{T}.2{pid} 12 12 I am_crash: [0,{pid},{proc},0]\n"
+            raw += f"{T}.3{pid} 12 12 I am_anr: [0,{pid},{proc},0]\n"
+            raw += f"{T}.4{pid} 12 12 F DEBUG: pid: {pid}, tid: 4 >>> {proc} <<<\n"
+        found = audit.distinct(self.scan({"logcat_log": raw}))
+        self.assertCountEqual(
+            [(e["kind"], e.get("pid")) for e in found],
+            [(kind, pid) for kind in ("crash", "anr") for pid in (42, 43)],
+        )
+
+    def test_native_anr_and_other_process_interleaved(self):
+        text = (
+            f"{T}.130 3 4 E AndroidRuntime: FATAL EXCEPTION: main\n"
+            f"{T}.131 6 7 E AndroidRuntime: Process: {PACKAGE}, PID: 6\n"
+            f"{T}.140 8 9 F DEBUG : pid: 3, tid: 4 >>> {PACKAGE}:runtime <<<\n"
+            f"{T}.160 3 4 E ActivityManager: ANR in {PACKAGE}:vpn (a)\n"
+        )
+        found = self.scan({"logcat_log": text})
+        self.assertEqual(
+            {(e["kind"], e["process"]) for e in found},
+            {("crash", PACKAGE + ":runtime"), ("anr", PACKAGE + ":vpn")},
+        )
+
+    def test_exit_info_uses_exit_time_not_next_boot_and_keeps_real_reason(self):
+        def event(reason, when):
+            return {
+                "event": "tunnel.previous_process_exit",
+                "timestamp_unix": T + 1,
+                "exit_timestamp_unix_ms": when * 1000,
+                "process": "vpn",
+                "exit_reason": reason,
+            }
+
+        data = {
+            "helper_log": "\n".join(
+                json.dumps(event(r, t))
+                for r, t in [
+                    ("crash", T - 6),
+                    ("exit_self", T),
+                    ("user_requested", T),
+                    ("permission_change", T),
+                ]
+            )
+        }
+        self.assertFalse(self.scan(data))
+        data["helper_log"] += "\n" + json.dumps(event("native_crash", T))
+        self.assertEqual(self.scan(data)[0]["at"], T)
+        data = {
+            "application_log": json.dumps(
+                {
+                    "kind": "startup.android.previous_process_exit",
+                    "process": "ui",
+                    "exit_reason": "anr",
+                    "exit_timestamp_unix": T,
+                    "timestamp_unix": T + 500,
+                }
+            )
+        }
+        self.assertEqual(self.scan(data)[0]["kind"], "anr")
+
+    def test_exit_history_with_pid_reuse(self):
+        raw = (
+            "ApplicationExitInfo #0:\n  timestamp=2026-12-11 21:13:13.243 pid=37 "
+            "process=ru.nelomai.client:vpn reason=4 (CRASH) status=0\n"
+            "ApplicationExitInfo #1:\n  timestamp=2026-12-11 21:13:15.001 pid=37 "
+            "process=ru.nelomai.client reason=10 (USER REQUESTED) status=0\n"
+        )
+        hits = events.exit_history(raw, T - 2, T + 6, 10800)
+        self.assertEqual([x["process"] for x in hits], [PACKAGE + ":vpn"])
+
+    def test_previous_december_in_january(self):
+        new_year = dt.datetime(2027, 1, 1, tzinfo=dt.timezone.utc).timestamp()
+        rows = events.android_log(
+            fatal(PACKAGE, "12-31 23:59:59.600"), new_year - 2, new_year + 2, 0
+        )
+        self.assertEqual(len(rows), 1)
+
+
+class AndroidTermination(unittest.TestCase):
+    marker = f"{T}.000 1 1 I NelomaiQA: start\n"
+    ui = f"{T}.001 1 1 I am_proc_start: [0,42,10001,{PACKAGE},activity]\n"
+    child = f"{T}.020 1 1 I am_proc_start: [0,51,10001,{PACKAGE}:vpn,service]\n"
+    recycle = f"{T}.090 51 51 I NelomaiTunnel: service.process_recycled\n"
+    signal = f"{T}.100 42 53 I Process : Sending signal. PID: 51 SIG: 9\n"
+    death = f"{T}.115 1 1 I am_proc_died: [0,51,{PACKAGE}:vpn,0,0]\n"
+    log = marker + ui + child + signal + death
+    raw = (
+        f"ApplicationExitInfo #0:\n  timestamp={T}120 pid=51 "
+        f"process={PACKAGE}:vpn reason=2 (SIGNALED) status=9\n"
+    )
+    payload: ClassVar[dict] = {
+        "kind": "startup.android.previous_process_exit",
+        "process": "vpn",
+        "pid": 51,
+        "exit_timestamp_unix_ms": T * 1000 + 120,
+        "exit_timestamp_unix": T,
+        "exit_reason": "signaled",
+        "exit_status": 9,
+    }
+
+    def verdict(self, log, raw, panel=(), **options):
+        errors = []
+        found = collect.android_events(log, raw, "start", T, T + 5, 0, errors, **options)
+        report = {"id": "1234abcd", "sha256": "c" * 64, "trigger": "tunnel_stopped"}
+        report["events"] = events.report(
+            {"application_log": "\n".join(map(json.dumps, panel))}, "android", T, T + 5, 0
+        )
+        return audit.compare(
+            {"platform": "android", "events": found, "errors": errors, "driver_exit": 0},
+            {"receipt": True, "reports": [report]},
+        )
+
+    def test_exact_signal_and_repeated_startup_records(self):
+        for role in ("vpn", "runtime"):
+            with self.subTest(role=role):
+                payload = dict(self.payload, process=role)
+                out = self.verdict(
+                    self.log.replace(":vpn", ":" + role),
+                    self.raw.replace(":vpn", ":" + role),
+                    [payload, payload],
+                )
+                self.assertEqual(out["status"], "PASS")
+                self.assertEqual(len(out["matched"]), 1)
+                evidence = out["matched"][0]["local"]
+                self.assertEqual(evidence["kind"], "expected_exit")
+                self.assertEqual((evidence["sender_pid"], evidence["pid"]), (42, 51))
+                self.assertEqual(evidence["sender"], PACKAGE)
+
+    def test_pid_reuse_wrong_target_signal_or_sender_are_not_explained(self):
+        for original, replacement in (
+            (self.ui, ""),
+            (self.child, ""),
+            (self.death, ""),
+            ("PID: 51", "PID: 52"),
+            ("SIG: 9", "SIG: 15"),
+            (",51,10001,", ",51,20002,"),
+            (":vpn,0,0", ":runtime,0,0"),
+            (self.ui, self.ui.replace(PACKAGE, PACKAGE + "2")),
+            (self.signal, self.signal + self.signal),
+            (self.signal, self.ui.replace(PACKAGE, "other") + self.signal),
+            (self.signal, self.signal + self.child.replace(".020", ".105")),
+            (self.signal, f"{T}.070 1 1 I am_proc_died: [0,42,{PACKAGE}]\n" + self.signal),
+        ):
+            with self.subTest(replacement=replacement):
+                out = self.verdict(self.log.replace(original, replacement), self.raw)
+                self.assertEqual(out["status"], "INCOMPLETE")
+        for at in (T * 1000 + 99, T * 1000 + 2100):
+            with self.subTest(at=at):
+                raw = self.raw.replace(str(T * 1000 + 120), str(at))
+                self.assertEqual(self.verdict(self.log, raw)["status"], "INCOMPLETE")
+
+    def test_vpn_self_kill_requires_fresh_recycle_in_that_process(self):
+        signal = self.signal.replace("42 53", "51 51")
+        for marker in (
+            "",
+            self.recycle.replace("51 51", "52 52"),
+            self.recycle.replace(".090", ".101"),
+        ):
+            log = self.log.replace(self.signal, marker + signal)
+            self.assertEqual(self.verdict(log, self.raw)["status"], "INCOMPLETE")
+        log = self.log.replace(self.signal, self.recycle + signal)
+        self.assertEqual(self.verdict(log, self.raw)["status"], "PASS")
+        stale = log.replace(f"{T}.1", f"{T + 1}.1").replace(".090", ".100")
+        raw = self.raw.replace(f"{T}120", f"{T + 1}120")
+        self.assertEqual(self.verdict(stale, raw)["status"], "INCOMPLETE")
+        log = log.replace(":vpn", ":runtime")
+        raw = self.raw.replace(":vpn", ":runtime")
+        self.assertEqual(self.verdict(log, raw)["status"], "INCOMPLETE")
+
+    def test_orderly_self_exit_requires_correct_lifetime_reason_and_thread(self):
+        for role, code in (
+            ("runtime", "runtime.finished"),
+            ("runtime", "runtime.relaunch"),
+            ("vpn", "vpn.retired"),
+            ("vpn", "vpn.tile_retired"),
+        ):
+            marker = f"{T}.090 51 51 I NelomaiExit: {code}\n"
+            signal = self.signal.replace("42 53", "51 51")
+            raw = self.raw.replace(":vpn", ":" + role)
+            log = self.log.replace(":vpn", ":" + role).replace(self.signal, marker + signal)
+            self.assertEqual(self.verdict(log, raw)["status"], "PASS")
+            for bad in (
+                log.replace(marker, ""),
+                log.replace("51 51 I Process", "51 93 I Process"),
+                log.replace(code, "vpn.retired" if role == "runtime" else "runtime.finished"),
+            ):
+                self.assertEqual(self.verdict(bad, raw)["status"], "INCOMPLETE")
+
+    def test_panel_must_identify_the_same_exit_even_with_another_exact_match(self):
+        for change in (
+            {"exit_reason": "other"},
+            {"exit_status": 1},
+            {"pid": 52},
+            {"pid": None},
+            {"process": "ui"},
+            {"exit_timestamp_unix_ms": None},
+            {"exit_timestamp_unix_ms": T * 1000 + 121},
+        ):
+            with self.subTest(change=change):
+                out = self.verdict(self.log, self.raw, [self.payload, {**self.payload, **change}])
+                self.assertEqual(out["status"], "INCOMPLETE")
+                self.assertEqual(len(out["panel_only"]), 1)
+        for reason in ("crash", "native_crash", "anr"):
+            bad = dict(self.payload, exit_reason=reason)
+            self.assertEqual(self.verdict(self.log, self.raw, [bad])["status"], "FAIL")
+        self.assertEqual(
+            self.verdict(self.log + fatal(PACKAGE + ":vpn", f"{T}.200"), self.raw)["status"], "FAIL"
+        )
+
+    def test_exact_second_is_not_enough_without_reported_milliseconds(self):
+        raw = self.raw.replace(f"{T}120", f"{T + 1}000")
+        payload = dict(
+            self.payload, exit_timestamp_unix=T + 1, exit_timestamp_unix_ms=(T + 1) * 1000
+        )
+        self.assertEqual(self.verdict(self.log, raw, [payload])["status"], "PASS")
+        del payload["exit_timestamp_unix_ms"]
+        self.assertEqual(self.verdict(self.log, raw, [payload])["status"], "INCOMPLETE")
+
+    def test_missing_history_must_block_even_when_only_start_and_death_survive(self):
+        empty = "ACTIVITY MANAGER PROCESS EXIT INFO"
+        out = self.verdict(self.log.replace(self.signal, ""), empty)
+        self.assertEqual(out["status"], "INCOMPLETE")
+        self.assertIn("exit_history_incomplete", out["gaps"])
+        self.assertEqual(
+            self.verdict(self.marker + self.ui, empty, final={})["status"], "INCOMPLETE"
+        )
+
+    def test_bad_record_or_lost_marker_cannot_suppress_another_crash(self):
+        broken = "ApplicationExitInfo #2: unreadable\n"
+        out = self.verdict(self.log, broken + self.raw.replace("reason=2", "reason=5"))
+        self.assertIn("exit_info_unavailable", out["gaps"])
+        self.assertEqual(out["status"], "FAIL")
+        out = self.verdict(fatal(PACKAGE, f"{T}.700"), "ACTIVITY MANAGER PROCESS EXIT INFO")
+        self.assertIn("logcat_unavailable", out["gaps"])
+        self.assertEqual(out["status"], "FAIL")
+
+    def test_reused_pid_has_separate_lifetimes_and_cannot_reuse_a_signal(self):
+        child = self.child.replace(".020", ".200")
+        kill = self.signal.replace(".100", ".300")
+        death = self.death.replace(".115", ".315")
+        raw = self.raw + self.raw.replace(f"{T}120", f"{T}320")
+        result = self.verdict(self.log + child + kill + death, raw)
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(len(result["local_only"]), 2)
+        self.assertEqual(self.verdict(self.log + child + death, raw)["status"], "INCOMPLETE")
+        # A force-stop may have exit-info but no am_proc_died. Its PID cannot
+        # continue to identify the sender of a later signal.
+        stop = (
+            f"ApplicationExitInfo #1: timestamp={T}080 pid=42 process={PACKAGE} reason=10 status=0"
+        )
+        self.assertEqual(self.verdict(self.log, self.raw + stop)["status"], "INCOMPLETE")
+
+    def test_logcat_stream_retains_rotated_anr_and_detects_reader_death(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "source.py"
+            script.write_text(
+                "import sys, time, pathlib\n"
+                "done = pathlib.Path(__file__).with_suffix('.done')\n"
+                "if 'shell' in sys.argv:\n"
+                " print('42 ru.nelomai.client',flush=True)\n"
+                " done.touch(); sys.exit(0)\n"
+                "assert 'events' in sys.argv and 'am_anr:I' in sys.argv\n"
+                f"print('{T}.010 1 1 I NelomaiQA: qa-mark',flush=True)\n"
+                f"print('{T}.020 1 1 I am_anr: [0,42,{PACKAGE}:vpn,0]',flush=True)\n"
+                f"print({(self.child + self.recycle + self.signal.replace('42 53', '51 51') + self.death)!r}, flush=True)\n"
+                "if 'die' in sys.argv: sys.exit(1)\n"
+                "while not done.exists(): time.sleep(0.01)\n"
+                f"print('{T}.500 1 1 I NelomaiQA: qa-mark-end',flush=True)\n"
+            )
+            for die in (False, True):
+                guest = [sys.executable, "-B", str(script)] + (["die"] if die else [])
+                before = {"at": T, "offset": 0, "marker": "qa-mark", "processes": {42: PACKAGE}}
+                with collect.watch_exits({"guest": guest, "platform": "android"}, before):
+                    pass
+                self.assertEqual([e["kind"] for e in before.get("stream_events", [])], ["anr"])
+                self.assertEqual(bool(before.get("errors")), die)
+
+                if die:
+                    continue
+                case = {"guest": ["adb", "-s", "qa"], "platform": "android"}
+                for dump in (
+                    "",
+                    self.child + self.recycle + self.signal.replace("42 53", "51 51") + self.death,
+                ):
+
+                    def transport(cmd, dump=dump, **kwargs):
+                        if "logcat" in cmd:
+                            return self.marker.replace("QA: start", "QA: qa-mark") + dump
+                        if "exit-info" in cmd[-1]:
+                            return self.raw
+                        if "date +%s" in cmd[-1]:
+                            return str(T + 2)
+                        return ""
+
+                    with patch.object(collect, "execute", side_effect=transport):
+                        snapshot = collect.capture(case, before)
+                    self.assertFalse(snapshot["errors"])
+                    self.assertEqual(snapshot["at"], T + 0.500)
+                    self.assertEqual(snapshot["processes"], {42: PACKAGE})
+                    self.assertEqual([e["kind"] for e in snapshot["events"]], ["expected_exit"])
+
+                errors = []
+                collect.android_events(
+                    self.marker,
+                    "ACTIVITY MANAGER PROCESS EXIT INFO",
+                    "start",
+                    T,
+                    T + 2,
+                    0,
+                    errors,
+                    lifecycle=before["lifecycle"],
+                    final={},
+                )
+                self.assertIn("exit_history_incomplete", errors)
+
+    def test_inflight_exit_poll_does_not_assign_a_later_crash_to_this_run(self):
+        case = {"platform": "android", "guest": ["adb", "-s", "qa"], "driver": ["scenario"]}
+        report = dict(id="1234abcd", sha256="c" * 64, trigger="tunnel_stopped", events=[])
+        late = self.raw.replace(f"{T}120", f"{T}121").replace("reason=2", "reason=5")
+        started = threading.Event()
+        marked = threading.Event()
+
+        @contextmanager
+        def stream(guest, before, gaps):
+            yield
+            before.update(stream_end=T + 0.120, end_processes={42: PACKAGE})
+            marked.set()
+
+        def transport(cmd, **kwargs):
+            if "exit-info" in cmd[-1]:
+                started.set()
+                if not marked.wait(2):
+                    raise OSError("marker missing")
+                return self.raw + late
+            if cmd[-1] == "date +%s":
+                if unavailable:
+                    raise OSError("offline after end marker")
+                return str(T + 1)
+            if "logcat" in cmd:
+                return self.log
+            self.fail(str(cmd))
+
+        def driver(cmd, env, cwd, check):
+            self.assertTrue(started.wait(2))
+            audit.save(Path(env["NELOMAI_RECEIPT"]), {"artifact_sha256": "test", "device_id": "qa"})
+            return subprocess.CompletedProcess(cmd, 0)
+
+        capture = collect.capture
+        for unavailable in (False, True):
+            started.clear()
+            marked.clear()
+            baseline = {"at": T, "marker": "start", "offset": 0, "processes": {}}
+            row = dict(case="android", platform="android", artifact_sha256="test")
+            with (
+                self.subTest(unavailable=unavailable),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.object(collect, "watch_logcat", stream),
+                patch.object(collect, "EXIT_POLL_SECONDS", 0.01),
+                patch.object(collect, "execute", side_effect=transport),
+                patch.object(collect, "capture", lambda c, b=None: baseline if b is None else capture(c, b)),
+                patch.object(audit.subprocess, "run", side_effect=driver),
+                patch.object(audit, "fetch", return_value={"receipt": True, "reports": [report]}),
+            ):
+                folder = Path(tmp) / "process-audit/android"
+                result = audit.run({"wait": 0, "settle": 0}, case, folder, row)
+                self.assertEqual(result, "INCOMPLETE" if unavailable else "PASS")
+                saved = audit.read(folder / "local.json")
+                self.assertEqual([e["at"] for e in saved["exit_history"]], [T + 0.120])
+
+    def test_poll_retains_early_exit_after_rotation_and_reconciles_again(self):
+        sampled = threading.Event()
+        case = {"platform": "android", "guest": ["adb", "-s", "qa"], "driver": ["scenario"]}
+        row = {"case": "android", "platform": "android", "artifact_sha256": "test"}
+        report = {"id": "1234abcd", "sha256": "c" * 64, "trigger": "manual", "events": []}
+        reply = {"receipt": True, "reports": [report]}
+
+        def transport(cmd, **kwargs):
+            if cmd[-1].startswith("date '+%s"):
+                return str(T) + " +0000"
+            if "date +%s" in cmd[-1]:
+                return str(T + 4)
+            if "ps " in cmd[-1]:
+                return "42 ru.nelomai.client" if sampled.is_set() else ""
+            if "exit-info" in cmd[-1]:
+                if sampled.is_set():
+                    return "ACTIVITY MANAGER PROCESS EXIT INFO"
+                sampled.set()
+                return self.raw + self.raw
+            if "logcat" in cmd:
+                tags = {"Process:I", "am_proc_start:I", "am_proc_died:I", "NelomaiTunnel:I"}
+                self.assertTrue(tags <= set(cmd))
+                return self.log.replace("NelomaiQA: start", "NelomaiQA: qa-mark")
+            self.fail(str(cmd))
+
+        def driver(cmd, env, cwd, check):
+            self.assertTrue(sampled.wait(2))
+            receipt = {"artifact_sha256": "test", "report_id": report["id"]}
+            audit.save(Path(env["NELOMAI_RECEIPT"]), receipt)
+            return audit.subprocess.CompletedProcess(cmd, 0)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(collect, "execute", side_effect=transport),
+            patch.object(collect, "watch_logcat", return_value=nullcontext()),
+            patch.object(collect, "EXIT_POLL_SECONDS", 0.01),
+            patch.object(collect.secrets, "token_hex", return_value="mark"),
+            patch.object(audit.subprocess, "run", side_effect=driver),
+            patch.object(audit, "fetch", return_value=reply),
+        ):
+            folder = Path(tmp) / "process-audit" / "android"
+            self.assertEqual(audit.run({"wait": 0, "settle": 0}, case, folder, row), "PASS")
+            saved = audit.read(folder / "local.json")
+            self.assertEqual(len(saved["exit_history"]), 1)
+            self.assertEqual(saved["events"][0]["kind"], "expected_exit")
+            helper = {**self.payload, "event": "tunnel.previous_process_exit"}
+            del helper["kind"]
+            report["events"] = events.report(
+                {"helper_log": json.dumps(helper)}, "android", T, T + 5, 0
+            )
+            self.assertEqual(audit.reconcile({}, saved, folder, 0), "PASS")
+            self.assertEqual(len(audit.read(folder / "result.json")["matched"]), 1)
+            report["events"][0]["pid"] += 1
+            self.assertEqual(audit.reconcile({}, saved, folder, 0), "INCOMPLETE")
+
+
+class Desktop(unittest.TestCase):
+    def test_crashes_in_helpers_despite_surviving_ui(self):
+        cases = [
+            (
+                "windows",
+                "Application Error",
+                1000,
+                "Faulting application name: nelomai-windows-worker.exe",
+            ),
+            ("windows", "Service Control Manager", 7031, "Nelomai Tunnel Service"),
+            ("windows", "Application Hang", 1002, "Nelomai.exe"),
+            ("macos", "ReportCrash", 0, "Saved crash report for nelomai-runtime[3]"),
+            ("macos", "launchd", 0, "[ru.nelomai.tunnel] exited due to SIGSEGV"),
+            ("linux", "systemd-coredump", 0, "Process 4423 (nelomai-unix-se) dumped core."),
+            ("linux", "kernel", 0, "nelomai-runtime[43]: segfault at 12"),
+            (
+                "linux",
+                "systemd",
+                0,
+                "nelomai-tunnel.service: Main process exited, code=killed, status=9/KILL",
+            ),
+        ]
+        for platform, source, number, message in cases:
+            with self.subTest(message=message):
+                self.assertTrue(events.native(platform, source, number, message, T))
+
+    def test_normal_shutdown_unrelated_error_and_plain_diagnostic_code_do_not_fail(self):
+        for platform, source, number, msg in (
+            ("windows", "Application Error", 1000, "calculator.exe"),
+            ("windows", "Service Control Manager", 7036, "Nelomai stopped"),
+            ("linux", "systemd", 0, "nelomai-tunnel.service: Deactivated successfully."),
+            (
+                "linux",
+                "systemd",
+                0,
+                "nelomai.service: Main process exited, code=killed, status=15/TERM",
+            ),
+            ("macos", "launchd", 0, "ru.nelomai.tunnel exited with code 0"),
+        ):
+            self.assertFalse(events.native(platform, source, number, msg, T))
+        self.assertFalse(
+            events.report(
+                {
+                    "application_log": json.dumps(
+                        {"kind": "kill_switch.enable_failed", "timestamp_unix": T}
+                    )
+                },
+                "windows",
+                T - 5,
+                T + 5,
+                0,
+            )
+        )
+
+    def test_panel_nested_helper_and_time_scope(self):
+        for platform in ("macos", "linux", "windows"):
+            helper = {
+                "service_log": {
+                    "events": [
+                        {"event": "service.crash", "timestamp_unix": T - 10},
+                        {"event": "worker.panic", "process": "nelomai-worker", "timestamp_unix": T},
+                    ]
+                }
+            }
+            rows = events.report({"helper_log": json.dumps(helper)}, platform, T - 1, T + 1, 0)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["kind"], "crash")
+
+
+class NativeEvidence(unittest.TestCase):
+    def test_android_marker_lost_is_not_clean(self):
+        with self.assertRaises(ValueError):
+            collect.android_events(
+                "", "ACTIVITY MANAGER PROCESS EXIT INFO", "missing", T, T + 10, 0
+            )
+        marker = f"{T}.100 1 1 I NelomaiQA: start-123\n"
+        raw = marker + fatal(PACKAGE + ":vpn")
+        hits = collect.android_events(
+            raw, "ACTIVITY MANAGER PROCESS EXIT INFO", "start-123", T, T + 5, 10800
+        )
+        self.assertEqual(hits[0]["process"], PACKAGE + ":vpn")
+        with self.assertRaises(ValueError):
+            collect.android_events(marker, "Permission Denial: dumpsys", "start-123", T, T + 5, 0)
+
+    def test_child_crashes_require_owned_image_or_incomplete_attribution(self):
+        def journal(path):
+            rows = [
+                {"__CURSOR": "old"},
+                {
+                    "__REALTIME_TIMESTAMP": str(T * 1000000),
+                    "COREDUMP_EXE": path,
+                    "COREDUMP_COMM": "amneziawg-go",
+                },
+            ]
+            return collect.journal("\n".join(map(json.dumps, rows)), "old")
+
+        linux = "/usr/local/libexec/nelomai/releases/r/engines/latest/0.5.3/amneziawg-go"
+        mac = "/Library/PrivilegedHelperTools/ru.nelomai.tunnel/releases/r/engines/stable/0.5.2/wireguard-go"
+        self.assertEqual(journal(linux)[0]["process"], "amneziawg-go")
+        self.assertEqual(journal(linux)[0]["kind"], "crash")
+        self.assertFalse(journal("/other/amneziawg-go"))
+        self.assertEqual(journal("")[0]["kind"], "unattributed")
+        log = json.dumps({"timestamp": T, "processImagePath": mac, "eventMessage": "fatal signal"})
+        self.assertEqual(collect.apple(log, [], [], T, T + 2)[0]["process"], "wireguard-go")
+        self.assertFalse(collect.apple(log.replace(mac, "/other/wireguard-go"), [], [], T, T + 2))
+        reports = ["owned:/reports/wireguard-go-2026-01.ips", "/reports/amneziawg-go-2026-01.ips"]
+        self.assertEqual(
+            {e["kind"] for e in collect.apple("", [], reports, T, T + 2)}, {"crash", "unattributed"}
+        )
+
+    def test_journal_requires_exact_old_cursor_and_catches_core(self):
+        def row(cursor, msg):
+            return json.dumps(
+                {"__CURSOR": cursor, "__REALTIME_TIMESTAMP": str(T * 1000000), "MESSAGE": msg}
+            )
+
+        log = (
+            row("old", "nelomai-runtime[1]: segfault")
+            + "\n"
+            + row("new", "Process 3 (nelomai-unix-se) dumped core.")
+        )
+        self.assertEqual(len(collect.journal(log, "old")), 1)
+        with self.assertRaises(ValueError):
+            collect.journal(log, "rotated")
+
+    def test_macos_new_helper_ips_and_unified_log(self):
+        raw = json.dumps(
+            {
+                "timestamp": "2026-12-11 21:13:13.123456+0300",
+                "processImagePath": "/usr/libexec/launchd",
+                "eventMessage": "ru.nelomai.tunnel exited due to SIGABRT",
+            }
+        )
+        self.assertEqual(
+            len(
+                collect.apple(
+                    raw, ["old.ips"], ["old.ips", "nelomai-unix-service-01.ips"], T, T + 2
+                )
+            ),
+            2,
+        )
+        self.assertFalse(
+            collect.apple("", ["nelomai-app-01.crash"], ["nelomai-app-01.crash"], T, T + 2)
+        )
+
+    def test_unix_damaged_record_does_not_hide_independent_crashes(self):
+        raw = json.dumps(
+            {
+                "__CURSOR": "new",
+                "__REALTIME_TIMESTAMP": str(T * 1000000),
+                "MESSAGE": "nelomai-runtime[42]: segfault",
+            }
+        )
+        gaps = []
+        self.assertEqual(len(collect.journal("bad\n" + raw, "old", gaps)), 1)
+        self.assertIn("journal_cursor_lost", gaps)
+        gaps = []
+        self.assertEqual(
+            len(collect.apple("bad", [], ["nelomai-runtime-2026-01.ips"], T, T + 1, gaps)), 1
+        )
+        self.assertTrue(gaps)
+
+    def test_windows_rotated_channel_does_not_hide_independent_crashes(self):
+        before = {"node": "qa", "boot": 1, "application": 100, "system": 200}
+        for changes in ({"firstApplication": 105}, {"system": 45}):
+            now = {
+                **before,
+                "at": T,
+                "processes": {},
+                "firstApplication": 90,
+                "firstSystem": 150,
+                "events": [
+                    {"source": "Application Error", "id": 1000, "text": "nelomai-app.exe", "at": T},
+                    {
+                        "source": "Service Control Manager",
+                        "id": 7031,
+                        "text": "NelomaiTunnelManager",
+                        "at": T,
+                    },
+                ],
+                **changes,
+            }
+            with patch.object(collect, "windows_snapshot", return_value=now):
+                result = collect.capture({"platform": "windows", "guest": ["qa"]}, before)
+            self.assertTrue(result["errors"])
+            self.assertEqual(len(result["events"]), 2)
+
+    def test_windows_rolled_channel_or_wrong_machine_blocks(self):
+        before = {"node": "qa", "boot": 1, "application": 100, "system": 200}
+        now = {
+            "node": "qa",
+            "boot": 1,
+            "application": 101,
+            "system": 200,
+            "firstApplication": 92,
+            "firstSystem": 199,
+            "events": [
+                {"source": "Application Error", "id": 1000, "text": "nelomai-runtime.exe", "at": T}
+            ],
+        }
+        self.assertEqual(len(collect.windows(now, before)), 1)
+        for changes in ({"node": "other"}, {"boot": 2}, {"firstApplication": 102}, {"system": 42}):
+            with self.assertRaises(ValueError):
+                collect.windows({**now, **changes}, before)
+
+
+class CrossCheck(unittest.TestCase):
+    def setUp(self):
+        self.report = {"id": "a1234567", "sha256": "e" * 64, "trigger": "manual", "events": []}
+        self.row = {
+            "case": "upgrade",
+            "platform": "android",
+            "begin": T - 30,
+            "end": T + 20,
+            "errors": [],
+            "driver_exit": 0,
+            "events": [],
+        }
+        self.fatal = events.hit(T, PACKAGE + ":vpn", "crash", "logcat")
+
+    def compare(self, reports):
+        return audit.compare(self.row, {"receipt": True, "reports": reports})
+
+    def test_silent_vpn_crash_after_successful_driver_is_red_even_without_panel(self):
+        self.row["events"] = [self.fatal]
+        outcome = audit.compare(self.row, None)
+        self.assertEqual(outcome["status"], "FAIL")
+        self.assertEqual(outcome["local_only"], [self.fatal])
+        self.assertIn("panel_unavailable", outcome["gaps"])
+
+    def test_both_channels_must_be_accounted_for(self):
+        self.assertEqual(self.compare([self.report])["status"], "PASS")
+        self.assertEqual(self.compare([])["status"], "INCOMPLETE")
+        reply = {"receipt": False, "reports": [self.report]}
+        self.assertEqual(audit.compare(self.row, reply)["status"], "INCOMPLETE")
+        self.row["errors"] = ["guest_unavailable"]
+        self.assertEqual(self.compare([self.report])["status"], "INCOMPLETE")
+        self.row["driver_exit"] = 2
+        self.assertEqual(self.compare([self.report])["status"], "FAIL")
+
+    def test_delayed_panel_only_crash_and_duplicate_uploads(self):
+        self.report["events"] = [self.fatal]
+        reports = [self.report, {**self.report, "id": "b1234567"}]
+        out = self.compare(reports)
+        self.assertEqual(out["status"], "FAIL")
+        self.assertEqual(len(out["panel_only"]), 1)
+        self.row["events"] = [{**self.fatal, "at": T + 0.4}]
+        out = self.compare(reports)
+        self.assertEqual(len(out["matched"]), 1)
+        self.assertFalse(out["panel_only"] or out["local_only"])
+        self.assertEqual(out["status"], "FAIL")
+
+    def test_tunnel_interruption_needs_investigation_when_exit_info_missing(self):
+        self.report["trigger"] = "tunnel_interrupted"
+        self.assertEqual(self.compare([self.report])["status"], "INCOMPLETE")
+
+    def test_different_process_or_time_must_not_be_reconciled(self):
+        self.row["events"] = [self.fatal]
+        for modified in ({"process": PACKAGE + ":runtime"}, {"at": T + 19}):
+            self.report["events"] = [{**self.fatal, **modified}]
+            result = self.compare([self.report])
+            self.assertFalse(result["matched"])
+            self.assertEqual(len(result["local_only"]), 1)
+            self.assertEqual(len(result["panel_only"]), 1)
+
+
+class Suite(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.plan = self.root / "plan.json"
+        self.config = {
+            "inventory": "candidate-inventory.json",
+            "panel": ["ssh", "qa"],
+            "admin": "qa",
+            "version": "0.5.3",
+            "settle": 0,
+            "wait": 0,
+            "cases": {},
+        }
+        assets = {}
+        for platform, suffix in (
+            ("android", "android-aarch64.apk"),
+            ("linux", "linux-x86_64.AppImage"),
+            ("macos", "macos-aarch64.dmg"),
+            ("windows", "windows-x86_64.exe"),
+        ):
+            name = "nelomai-0.5.3-" + suffix
+            (self.root / name).write_bytes(platform.encode())
+            assets[name] = hashlib.sha256(platform.encode()).hexdigest()
+            program = (
+                "import os,json,pathlib;pathlib.Path(os.environ['NELOMAI_RECEIPT']).write_text("
+                f"json.dumps(dict(observed_starts=[dict(pid=8, process='nelomai-app', at={T + 1})],"
+                f"observed_exits=[dict(pid=8, process='nelomai-app', at={T + 2}, exit_code=0)],"
+                "report_id='1234abcd',artifact_sha256='" + assets[name] + "')))"
+            )
+            self.config["cases"][platform] = {
+                "platform": platform,
+                "guest": ["ssh", "vm"],
+                "driver": [sys.executable, "-B", "-c", program],
+            }
+        self.plan.write_text(json.dumps(self.config))
+        (self.root / self.config["inventory"]).write_text(
+            json.dumps(
+                {
+                    "run_id": "343",
+                    "source_sha": "a" * 40,
+                    "assets": assets,
+                    "mode": "sign_candidate",
+                    "release_scope": "all",
+                    "trust": "release",
+                    "purpose": "shipping",
+                }
+            )
+        )
+        self.reply = {
+            "receipt": True,
+            "reports": [{"id": "1234abcd", "sha256": "c" * 64, "events": [], "trigger": "manual"}],
+        }
+
+    def run_case(self, key):
+        with patch.object(collect, "capture", side_effect=[{"at": T}, {"at": T + 3, "events": []}]):
+            return audit.main(["run", str(self.plan), key])
+
+    def verify(self):
+        with patch.object(collect, "capture", return_value={"at": T + 5, "events": []}):
+            return audit.main(["verify", str(self.plan)])
+
+    def test_only_upgrades_cannot_cover_clean_installations(self):
+        for case in self.config["cases"].values():
+            case.update(installation="upgrade", expected_stops=1)
+        self.plan.write_text(json.dumps(self.config))
+        self.reply["reports"][0]["trigger"] = "tunnel_stopped"
+        with patch.object(audit, "fetch", return_value=self.reply):
+            for name in self.config["cases"]:
+                self.assertEqual(self.run_case(name), 0)
+            with patch.object(collect, "capture", return_value={"at": T + 5, "events": []}):
+                self.assertEqual(self.verify(), 2)
+
+    def test_missing_stop_or_duplicate_delivery_cannot_pass(self):
+        manual = self.reply["reports"][0]
+        stop = dict(manual, trigger="tunnel_stopped", sha256="d" * 64, id="1234abce")
+        extra = dict(stop, sha256="e" * 64, id="1234abcf")
+        row = {"events": [], "errors": [], "driver_exit": 0, "expected_stops": 2}
+        for reports in ([manual], [manual, stop, stop], [manual, stop, extra]):
+            verdict = audit.compare(row, {"receipt": True, "reports": reports})
+            self.assertEqual(verdict["status"], "PASS" if extra in reports else "INCOMPLETE")
+
+    def test_wait_for_stop_must_keep_the_original_receipt_after_transport_retry(self):
+        self.config["wait"] = 60
+        self.config["cases"]["android"]["expected_stops"] = 1
+        self.plan.write_text(json.dumps(self.config))
+        manual = self.reply["reports"][0]
+        stop = dict(manual, trigger="tunnel_stopped", sha256="d" * 64, id="1234abce")
+        folder = self.root / "process-audit/android"
+
+        def wait(seconds):
+            if seconds:
+                path = folder / "receipt.json"
+                audit.save(path, dict(audit.read(path), report_id="ff001122"))
+
+        replies = [self.reply, OSError("panel offline"), {"receipt": True, "reports": [manual, stop]}]
+        with patch.object(audit, "fetch", side_effect=replies), patch.object(audit.time, "sleep", wait):
+            self.assertEqual(self.run_case("android"), 2)
+        verdict = audit.read(folder / "result.json")
+        self.assertEqual(verdict["gaps"], ["receipt_changed"])
+
+    def test_unexplained_desktop_pid_change_blocks_pass(self):
+        for platform in ("linux", "windows", "macos"):
+            row = {
+                "platform": platform,
+                "events": [],
+                "errors": [],
+                "driver_exit": 0,
+                "processes_before": {"42": "nelomai-worker"},
+                "processes_after": {"43": "nelomai-worker"},
+            }
+            self.assertEqual(audit.compare(row, self.reply)["status"], "INCOMPLETE")
+            row["processes_after"] = {42: "nelomai-worker"}
+            self.assertEqual(audit.compare(row, self.reply)["status"], "PASS")
+
+    def test_driver_observed_normal_desktop_exit_is_bound_to_pid_image_and_interval(self):
+        row = {
+            "platform": "windows",
+            "events": [],
+            "errors": [],
+            "driver_exit": 0,
+            "begin": T,
+            "end": T + 10,
+            "processes_before": {"42": "nelomai-worker"},
+            "processes_after": {"43": "nelomai-worker"},
+            "observed_starts": [{"pid": 43, "process": "nelomai-worker", "at": T + 3}],
+        }
+        proof = {"pid": 42, "process": "nelomai-worker", "at": T + 1, "exit_code": 0}
+        for changes in (
+            {"pid": 43},
+            {"process": "nelomai"},
+            {"at": T - 1},
+            {"exit_code": 1},
+            {},
+        ):
+            row["observed_exits"] = [dict(proof, **changes)]
+            self.assertEqual(
+                audit.compare(row, self.reply)["status"], "INCOMPLETE" if changes else "PASS"
+            )
+
+    def test_unexplained_android_exit_status_blocks_pass(self):
+        for reason, status in [(0, 0), (12, 0), (13, 0), (1, 23), (2, 15), (2, 1)]:
+            row = {
+                "at": T,
+                "process": PACKAGE + ":vpn",
+                "pid": 42,
+                "reason": reason,
+                "status": status,
+            }
+            findings = list(events.exit_findings([row]))
+            result = audit.compare({"errors": [], "driver_exit": 0, "events": findings}, self.reply)
+            self.assertEqual(result["status"], "INCOMPLETE", row)
+
+    def test_lost_android_end_snapshot_still_reads_late_crash_on_verify(self):
+        case = self.config["cases"]["android"]
+        case["guest"] = ["adb", "-s", "qa"]
+        self.config["cases"] = {"android": case}
+        audit.save(self.plan, self.config)
+        before = {"at": T, "offset": 0, "marker": "start", "processes": {}}
+        with patch.object(audit, "fetch", return_value=self.reply):
+            with (
+                patch.object(collect, "watch_exits", return_value=nullcontext()),
+                patch.object(collect, "capture", side_effect=[before, OSError("adb unavailable")]),
+            ):
+                self.assertEqual(audit.main(["run", str(self.plan), "android"]), 2)
+
+            def transport(cmd, **kwargs):
+                if cmd[-1] == "date +%s":
+                    return str(T + 30)
+                if "exit-info" in cmd[-1]:
+                    return "ACTIVITY MANAGER PROCESS EXIT INFO"
+                if "logcat" in cmd:
+                    return AndroidTermination.marker + fatal(PACKAGE + ":vpn", f"{T}.243")
+                self.fail(f"unexpected read after the original interval: {cmd}")
+
+            with patch.object(collect, "execute", side_effect=transport):
+                self.assertEqual(audit.main(["verify", str(self.plan)]), 1)
+            verdict = audit.read(self.root / "process-audit/android/result.json")
+            self.assertIn("incomplete_guest_capture", verdict["gaps"])
+            self.assertEqual(verdict["local_only"][0]["kind"], "crash")
+            self.assertEqual(self.verify(), 1)
+
+    def test_interrupt_during_final_read_keeps_stream_crash_for_verify(self):
+        self.config["cases"] = {"android": self.config["cases"]["android"]}
+        audit.save(self.plan, self.config)
+        crash = events.hit(T + 0.2, PACKAGE + ":vpn", "crash", "logcat")
+
+        @contextmanager
+        def watch(case, before):
+            yield
+            before.update(stream_events=[crash], stream_end=T + 0.5)
+
+        with (
+            patch.object(collect, "watch_exits", watch),
+            patch.object(collect, "capture", side_effect=[{"at": T}, KeyboardInterrupt]),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            audit.main(["run", str(self.plan), "android"])
+        self.reply["reports"][0]["events"] = [dict(crash, source="panel")]
+        with patch.object(audit, "fetch", return_value=self.reply):
+            self.assertEqual(self.verify(), 1)
+        result = audit.read(self.root / "process-audit/android/result.json")
+        self.assertIn("incomplete_guest_capture", result["gaps"])
+        self.assertEqual(result["matched"][0]["local"], crash)
+
+    def test_interrupted_driver_has_no_exit_code_and_does_not_mask_a_crash(self):
+        self.config["cases"] = {"android": self.config["cases"]["android"]}
+        audit.save(self.plan, self.config)
+        with patch.object(audit.subprocess, "run", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_case("android")
+        folder = self.root / "process-audit/android"
+        self.assertEqual(self.verify(), 2)
+        result = audit.read(folder / "result.json")
+        self.assertIsNone(result["driver_exit"])
+        self.assertIn("observation_interrupted", result["gaps"])
+        late = events.hit(T + 1, PACKAGE, "crash", "logcat")
+        with patch.object(collect, "capture", return_value={"at": T + 5, "events": [late]}):
+            self.assertEqual(audit.main(["verify", str(self.plan)]), 1)
+
+    def test_interrupted_settle_cannot_certify_a_shortened_interval(self):
+        self.config["settle"] = 15
+        self.config["cases"]["android"].update(installation="upgrade", expected_stops=1)
+        audit.save(self.plan, self.config)
+        self.reply["reports"][0]["trigger"] = "tunnel_stopped"
+        with patch.object(audit, "fetch", return_value=self.reply):
+            with patch.object(audit.time, "sleep", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.run_case("android")
+            self.verify()
+        folder = self.root / "process-audit/android"
+        self.assertEqual(audit.read(folder / "local.json")["driver_exit"], 0)
+        verdict = audit.read(folder / "result.json")
+        self.assertEqual(verdict["status"], "INCOMPLETE")
+        self.assertIn("observation_interrupted", verdict["gaps"])
+
+    def test_full_run_owns_the_matrix_through_final_verification(self):
+        for name, case in list(self.config["cases"].items()):
+            case.update(installation="upgrade", expected_stops=1)
+            self.config["cases"][name + "-clean"] = dict(case, installation="clean")
+        audit.save(self.plan, self.config)
+        self.reply["reports"][0]["trigger"] = "tunnel_stopped"
+        contenders = []
+
+        def capture(case, before=None):
+            if before is None:
+                return {"at": T}
+            return {"at": T + 3, "events": []}
+
+        def during_matrix(plan, row, receipt, timeout):
+            if row["case"] == "android":
+                with patch.object(audit, "fetch", return_value=self.reply):
+                    contenders.append(self.run_case("windows"))
+                    contenders.append(self.verify())
+            return self.reply
+
+        with (
+            patch.object(collect, "capture", side_effect=capture),
+            patch.object(audit, "fetch", side_effect=during_matrix),
+        ):
+            self.assertEqual(audit.main(["run", str(self.plan)]), 0)
+        self.assertEqual(contenders, [2, 2, 2, 2])
+        summary = audit.read(self.root / "process-audit/summary.json")
+        self.assertEqual(summary["cases"], dict.fromkeys(self.config["cases"], "PASS"))
+
+    def test_overlapping_verify_cannot_overwrite_a_late_failure(self):
+        self.config["cases"] = {"android": self.config["cases"]["android"]}
+        audit.save(self.plan, self.config)
+        crash = dict(self.reply["reports"][0], events=[events.hit(T + 1, PACKAGE, "crash", "logcat")])
+        failed = {"receipt": True, "reports": [crash]}
+        with patch.object(audit, "fetch", return_value=self.reply):
+            self.assertEqual(self.run_case("android"), 0)
+        overlapping = []
+
+        def while_fetching(*args, **kwargs):
+            with patch.object(audit, "fetch", return_value=failed):
+                overlapping.append(self.verify())
+            return self.reply
+
+        with patch.object(audit, "fetch", side_effect=while_fetching):
+            self.verify()
+        self.assertEqual(overlapping, [2])
+        with patch.object(audit, "fetch", return_value=failed):
+            self.assertEqual(self.verify(), 1)
+        with patch.object(audit, "fetch", return_value=self.reply):
+            self.assertEqual(self.verify(), 1)
+
+    def test_interrupted_recheck_cannot_leave_pass_after_a_late_crash(self):
+        self.config["cases"] = {
+            f"{name}-{mode}": dict(case, installation=mode, expected_stops=1)
+            for name, case in self.config["cases"].items()
+            for mode in ("clean", "upgrade")
+        }
+        audit.save(self.plan, self.config)
+        self.reply["reports"][0]["trigger"] = "tunnel_stopped"
+        folder = self.root / "process-audit"
+        late = events.hit(T + 1, PACKAGE + ":vpn", "crash", "logcat")
+        with patch.object(audit, "fetch", return_value=self.reply):
+            for name in self.config["cases"]:
+                self.assertEqual(self.run_case(name), 0)
+            self.assertEqual(self.verify(), 0)
+            self.assertEqual(audit.read(folder / "summary.json")["status"], "PASS")
+            with patch.object(
+                collect, "capture", side_effect=[{"at": T + 5, "events": [late]}, KeyboardInterrupt]
+            ), self.assertRaises(KeyboardInterrupt):
+                audit.main(["verify", str(self.plan)])
+            self.assertEqual(audit.read(folder / "android-clean/result.json")["status"], "FAIL")
+            self.assertNotEqual(audit.read(folder / "summary.json")["status"], "PASS")
+            self.assertEqual(self.verify(), 1)
+            self.assertEqual(audit.read(folder / "summary.json")["status"], "FAIL")
+
+    def test_previous_crash_survives_candidate_disappearance(self):
+        with patch.object(audit, "fetch", return_value=self.reply):
+            self.reply["reports"][0]["events"] = [events.hit(T + 1, PACKAGE, "crash", "logcat")]
+            self.assertEqual(self.run_case("android"), 1)
+            (self.root / "nelomai-0.5.3-android-aarch64.apk").unlink()
+            self.assertEqual(self.verify(), 1)
+            summary = audit.read(self.root / "process-audit/summary.json")
+            self.assertEqual(summary["cases"]["android"], "FAIL")
+
+    def test_worker_started_inside_desktop_interval_must_have_an_outcome(self):
+        worker = {"process": "nelomai-worker", "pid": 72, "at": T + 1}
+        row = {
+            "platform": "linux",
+            "events": [],
+            "errors": [],
+            "driver_exit": 0,
+            "begin": T,
+            "end": T + 10,
+            "processes_before": {},
+            "processes_after": {},
+            "observed_starts": [worker],
+            "observed_exits": [],
+        }
+        self.assertEqual(audit.compare(row, self.reply)["status"], "INCOMPLETE")
+        row["observed_exits"] = [dict(worker, at=T, exit_code=0)]
+        self.assertEqual(audit.compare(row, self.reply)["status"], "INCOMPLETE")
+        row["observed_exits"] = [dict(worker, at=T + 2, exit_code=0)]
+        self.assertEqual(audit.compare(row, self.reply)["status"], "PASS")
+
+    def test_untimed_wer_requires_review_but_does_not_mask_a_timed_crash(self):
+        before = {"node": "qa", "boot": 1, "application": 1, "system": 1}
+        now = {
+            **before,
+            "firstApplication": 1,
+            "firstSystem": 1,
+            "application": 2,
+            "events": [
+                {
+                    "source": "Windows Error Reporting",
+                    "id": 1001,
+                    "text": "APPCRASH nelomai-app.exe",
+                    "at": T + 1,
+                }
+            ],
+        }
+        row = {
+            "begin": T,
+            "end": T + 6,
+            "platform": "windows",
+            "errors": [],
+            "driver_exit": 0,
+            "events": collect.windows(now, before),
+        }
+        self.assertEqual(audit.compare(row, self.reply)["status"], "INCOMPLETE")
+        timed = events.hit(T + 1, "nelomai-app.exe", "crash", "windows")
+        row["events"].append(timed)
+        self.assertEqual(audit.compare(row, self.reply)["status"], "FAIL")
+        row["events"].pop()
+        self.reply["reports"][0]["events"] = [timed]
+        self.assertEqual(audit.compare(row, self.reply)["status"], "FAIL")
+
+    def test_wer_does_not_blame_a_foreign_executable(self):
+        def scan(text):
+            return events.native("windows", "Windows Error Reporting", 1001, text, T)
+
+        self.assertFalse(scan("APPCRASH explorer.exe nelomai-app.exe"))
+        self.assertEqual(scan("APPCRASH nelomai-app.exe helper.dll")[0]["kind"], "crash")
+        self.assertEqual(scan("AppHangB1 nelomai-runtime.exe")[0]["kind"], "anr")
+
+    def test_initial_run_ignores_delayed_core_from_previous_case(self):
+        crash = events.hit(T - 2, "nelomai-worker", "crash", "linux")
+        with (
+            patch.object(
+                collect, "capture", side_effect=[{"at": T}, {"at": T + 3, "events": [crash]}]
+            ),
+            patch.object(audit, "fetch", return_value=self.reply),
+        ):
+            self.assertEqual(audit.main(["run", str(self.plan), "linux"]), 0)
+        self.assertFalse(audit.read(self.root / "process-audit/linux/local.json")["events"])
+
+    def test_late_core_belongs_to_the_original_interval_only(self):
+        def snapshot(when):
+            raw = (
+                json.dumps({"__CURSOR": "old"})
+                + "\n"
+                + json.dumps(
+                    {
+                        "__REALTIME_TIMESTAMP": str((T + 30) * 1000000),
+                        "COREDUMP_TIMESTAMP": str(when * 1000000),
+                        "COREDUMP_EXE": "/opt/nelomai/nelomai-worker",
+                    }
+                )
+            )
+            return {"at": T + 40, "events": collect.journal(raw, "old")}
+
+        for when in (T + 1, T + 20):
+            folder = self.root / str(when)
+            folder.mkdir()
+            audit.save(folder / "baseline.json", {"at": T})
+            row = {"begin": T, "end": T + 5, "errors": [], "events": []}
+            with patch.object(collect, "capture", return_value=snapshot(when)):
+                audit.refresh_guest({"platform": "linux"}, folder, row)
+            self.assertEqual(row["errors"], [])
+            self.assertEqual(len(row["events"]), int(when == T + 1))
+
+    def test_unrelated_bad_history_cannot_hide_a_confirmed_renderer_crash(self):
+        renderer = "msedgewebview2.exe"
+        crash = {**events.hit(T + 2, renderer, "crash", "webview"), "pid": 24}
+        for bad in (
+            None,
+            {"pid": 9, "process": "nelomai-app", "at": T + 1},
+            {"pid": 17, "process": renderer, "at": T + 1, "parent_pid": 999},
+        ):
+            row = {
+                "begin": T,
+                "end": T + 4,
+                "errors": [],
+                "driver_exit": 0,
+                "platform": "windows",
+                "processes_before": {"9": "nelomai-app", "24": renderer},
+                "processes_after": {"9": "nelomai-app"},
+                "observed_starts": [bad],
+                "observed_exits": [],
+                "events": [crash],
+            }
+            outcome = audit.compare(row, self.reply)
+            self.assertEqual(outcome["status"], "FAIL")
+            self.assertEqual(outcome["local_only"], [crash])
+            self.assertTrue(outcome["gaps"])
+
+    def test_late_foreign_wer_must_not_poison_previous_scenario(self):
+        for pid, status in [(24, "INCOMPLETE"), (None, "INCOMPLETE"), (53, "PASS")]:
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                audit.save(folder / "baseline.json", {"at": T})
+                renderer = "msedgewebview2.exe"
+                fault = {
+                    **events.hit(T + 8, renderer, "anr", "webview"),
+                    "pid": pid,
+                    "delivery_time_only": True,
+                }
+                for current in ([fault], []):
+                    row = {
+                        "begin": T,
+                        "end": T + 6,
+                        "errors": [],
+                        "driver_exit": 0,
+                        "platform": "windows",
+                        "processes_before": {"24": renderer},
+                        "processes_after": {"24": renderer},
+                        "events": [],
+                    }
+                    with patch.object(
+                        collect, "capture", return_value={"at": T + 10, "events": current}
+                    ):
+                        audit.refresh_guest({"platform": "windows"}, folder, row)
+                    self.assertEqual(audit.compare(row, self.reply)["status"], status)
+
+    def test_late_wer_cannot_be_ignored_or_attributed_to_reused_pid(self):
+        renderer = "msedgewebview2.exe"
+        for pid, reuse, status in [
+            (None, False, "INCOMPLETE"),
+            (24, False, "FAIL"),
+            (24, True, "INCOMPLETE"),
+            (42, False, "PASS"),
+        ]:
+            row = {
+                "begin": T,
+                "end": T + 6,
+                "errors": [],
+                "driver_exit": 0,
+                "platform": "windows",
+                "processes_before": {"9": "nelomai-app", "24": renderer},
+                "processes_after": {"9": "nelomai-app"},
+                "observed_starts": [],
+                "observed_exits": [{"pid": 24, "at": T + 1, "process": renderer, "exit_code": 0}],
+                "events": [
+                    {
+                        **events.hit(T + 4, renderer, "anr", "webview"),
+                        "pid": pid,
+                        "delivery_time_only": True,
+                    }
+                ],
+            }
+            if reuse:
+                row["observed_starts"].append({"pid": 24, "at": T + 2, "process": "nelomai-worker"})
+                row["processes_after"]["24"] = "nelomai-worker"
+            self.assertEqual(audit.compare(row, self.reply)["status"], status)
+
+    def test_webkit_uses_owned_pid_across_guest_sources(self):
+        for platform, name in (
+            ("macos", "com.apple.WebKit.WebContent"),
+            ("linux", "WebKitWebProces"),
+        ):
+            before = collect.inventory(f"9 1 nelomai-app\n24 9 {name}\n42 1 {name}", platform)
+            self.assertEqual(before, {9: "nelomai-app", 24: name})
+            for pid in (24, 42):
+                if platform == "macos":
+                    faults = collect.apple(
+                        "", [], [f"webkit:{pid}:/reports/{name}-2026-01.ips"], T, T + 5
+                    )
+                else:
+                    raw = (
+                        json.dumps({"__CURSOR": "old"})
+                        + "\n"
+                        + json.dumps(
+                            {
+                                "__REALTIME_TIMESTAMP": str((T + 2) * 1000000),
+                                "COREDUMP_PID": str(pid),
+                                "COREDUMP_COMM": name,
+                                "COREDUMP_EXE": "/usr/bin/WebKitWebProcess",
+                            }
+                        )
+                    )
+                    faults = collect.journal(raw, "old")
+                row = {
+                    "begin": T,
+                    "end": T + 6,
+                    "errors": [],
+                    "driver_exit": 0,
+                    "platform": platform,
+                    "processes_before": before,
+                    "processes_after": before,
+                    "observed_starts": [],
+                    "observed_exits": [],
+                    "events": faults,
+                }
+                self.assertEqual(
+                    audit.compare(row, self.reply)["status"], "FAIL" if pid == 24 else "PASS"
+                )
+                row["processes_before"] = {9: "nelomai-app"}
+                row["observed_starts"] = [
+                    {"pid": 24, "parent_pid": 9, "at": T + 1, "process": name}
+                ]
+                self.assertEqual(
+                    audit.compare(row, self.reply)["status"], "FAIL" if pid == 24 else "PASS"
+                )
+
+    def test_renderer_crash_belongs_only_to_the_observed_webview_process(self):
+        before = {"node": "qa", "boot": 1, "application": 1, "system": 1}
+        for pid in (24, 25):
+            snapshot = {
+                **before,
+                "firstApplication": 1,
+                "firstSystem": 1,
+                "application": 2,
+                "events": [
+                    {
+                        "source": "Application Error",
+                        "id": 1000,
+                        "text": "msedgewebview2.exe",
+                        "at": T + 2,
+                        "pid": pid,
+                    }
+                ],
+            }
+            row = {
+                "begin": T,
+                "end": T + 4,
+                "errors": [],
+                "driver_exit": 0,
+                "platform": "windows",
+                "processes_before": {"9": "nelomai-app"},
+                "processes_after": {"9": "nelomai-app"},
+                "observed_starts": [
+                    {"pid": 24, "at": T + 1, "process": "msedgewebview2.exe", "parent_pid": 9}
+                ],
+                "observed_exits": [
+                    {"pid": 24, "at": T + 3, "process": "msedgewebview2.exe", "exit_code": 0}
+                ],
+                "events": collect.windows(snapshot, before),
+            }
+            self.assertEqual(
+                audit.compare(row, self.reply)["status"], "FAIL" if pid == 24 else "PASS"
+            )
+            row["observed_starts"][0]["parent_pid"] = 63
+            self.assertEqual(audit.compare(row, self.reply)["status"], "INCOMPLETE")
+
+    def test_windows_installer_lifetime_uses_process_name_without_extension(self):
+        for suffix in ("", ".exe"):
+            installer = {"pid": 42, "process": "nelomai-0.5.3-windows-x86_64" + suffix, "at": T}
+            row = {
+                "begin": T,
+                "end": T + 6,
+                "errors": [],
+                "driver_exit": 0,
+                "platform": "windows",
+                "processes_before": {},
+                "processes_after": {},
+                "observed_starts": [installer],
+                "observed_exits": [{**installer, "at": T + 1, "exit_code": 0}],
+                "events": [],
+            }
+            self.assertEqual(audit.compare(row, self.reply)["status"], "PASS")
+
+    def test_windows_installers_are_attributed_to_this_product(self):
+        def scan(text):
+            return events.native("windows", "Application Error", 1000, text, T)
+
+        for name in (
+            "nelomai-0.5.3-windows-x86_64.exe",
+            r"uninstall.exe C:\Users\qa\AppData\Local\Nelomai\uninstall.exe",
+        ):
+            self.assertEqual(scan(name)[0]["kind"], "crash")
+        self.assertFalse(scan(r"uninstall.exe C:\Users\qa\AppData\Local\Other\uninstall.exe"))
+        self.assertFalse(scan(r"explorer.exe C:\Users\qa\AppData\Local\Nelomai\uninstall.exe"))
+
+    def test_upgrade_crash_in_old_version_cannot_certify_candidate_stop(self):
+        row = SimpleNamespace(
+            id="1234abcd", sha256="d" * 64, app_version="0.5.1", user_id=4, generated_at=T
+        )
+        data = {
+            "device": {"id": "dev", "platform": "android", "app_version": "0.5.1"},
+            "report_id": row.id,
+            "trigger": "tunnel_stopped",
+            "logcat_log": fatal(PACKAGE, f"{T}.100"),
+        }
+        (self.root / row.id).write_text(json.dumps(data))
+        request = {"platform": "android", "begin": T, "end": T + 3, "offset": 0, "version": "0.5.3"}
+        reports = panel.read_reports(
+            [row], self.root.joinpath, "dev", 4, request, events.report, T, T + 3
+        )
+        self.assertEqual(reports[0]["events"][0]["kind"], "crash")
+        self.assertEqual(reports[0]["trigger"], "other")
+
+    def test_upgrade_interruption_on_prior_version_requires_review(self):
+        row = SimpleNamespace(
+            id="1234abcd", sha256="d" * 64, app_version="0.5.1", user_id=4, generated_at=T
+        )
+        data = {
+            "device": {"id": "dev", "platform": "android", "app_version": "0.5.1"},
+            "report_id": row.id,
+            "trigger": "tunnel_interrupted",
+            "application_log": "diagnostics",
+        }
+        (self.root / row.id).write_text(json.dumps(data))
+        request = {"platform": "android", "begin": T, "end": T + 3, "offset": 0, "version": "0.5.3"}
+        reports = panel.read_reports(
+            [row], self.root.joinpath, "dev", 4, request, events.report, T, T + 3
+        )
+        self.reply["reports"].extend(reports)
+        result = audit.compare({"errors": [], "events": [], "driver_exit": 0}, self.reply)
+        self.assertIn("interruption_requires_review", result["gaps"])
+
+    def test_missing_driver_still_records_failure(self):
+        self.config["cases"]["linux"]["driver"] = [str(self.root / "missing")]
+        self.plan.write_text(json.dumps(self.config))
+        self.assertEqual(self.run_case("linux"), 1)
+        result = audit.read(self.root / "process-audit/linux/result.json")
+        self.assertEqual(result["status"], "FAIL")
+        self.assertIn("driver_launch_failed", result["gaps"])
+
+    def test_bad_file_does_not_hide_another_report_with_crash(self):
+        rows = [
+            SimpleNamespace(
+                id=str(i) * 8, sha256=str(i) * 64, app_version="0.5.3", user_id=4, generated_at=T
+            )
+            for i in (1, 2, 3)
+        ]
+        data = {
+            "device": {"id": "dev", "platform": "android", "app_version": "0.5.3"},
+            "report_id": "33333333",
+            "logcat_log": fatal(PACKAGE, f"{T}.100"),
+        }
+        (self.root / "22222222").write_text("invalid")
+        (self.root / "33333333").write_text(json.dumps(data))
+        request = {"platform": "android", "begin": T, "end": T + 3, "offset": 0, "version": "0.5.3"}
+        reports = panel.read_reports(
+            rows, self.root.joinpath, "dev", 4, request, events.report, T, T + 3
+        )
+        result = audit.compare(
+            {"errors": [], "events": [], "driver_exit": 0}, {"receipt": True, "reports": reports}
+        )
+        self.assertIn("invalid_panel_record", result["gaps"])
+        self.assertEqual(result["status"], "FAIL")
+
+    def test_desktop_short_lived_worker_exit_code_matters(self):
+        row = {
+            "platform": "linux",
+            "events": [],
+            "errors": [],
+            "driver_exit": 0,
+            "begin": T,
+            "end": T + 10,
+            "processes_before": {},
+            "processes_after": {},
+        }
+        row["observed_starts"] = [{"pid": 8, "process": "nelomai-worker", "at": T + 1}]
+        for code in (1, 0):
+            row["observed_exits"] = [
+                {"pid": 8, "process": "nelomai-worker", "at": T + 3, "exit_code": code}
+            ]
+            result = audit.compare(row, self.reply)
+            self.assertEqual(result["status"], "INCOMPLETE" if code else "PASS")
+
+    def test_late_apple_ips_uses_incident_time_not_reread(self):
+        raw = "2026-12-11 21:13:13.230 +0300\t/reports/nelomai-runtime-2026-12-11.ips"
+        (hit,) = collect.apple("", [], [raw], T, T + 240)
+        self.assertAlmostEqual(hit["at"], T + 0.23)
+
+    def test_late_os_evidence_cannot_be_erased_by_next_verify(self):
+        for event, gap in (
+            (
+                dict(
+                    events.hit(T + 8, "nelomai-worker", "crash", "windows"), delivery_time_only=True
+                ),
+                "late_os_event_requires_review",
+            ),
+            (
+                events.hit(T + 1, "nelomai-worker", "unexplained_exit", "windows"),
+                "unexplained_exit",
+            ),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                audit.save(folder / "baseline.json", {"at": T})
+                for current in ([event], []):
+                    row = {"begin": T, "end": T + 3, "errors": [], "events": [], "driver_exit": 0}
+                    with patch.object(
+                        collect, "capture", return_value={"at": T + 10, "events": current}
+                    ):
+                        audit.refresh_guest({"platform": "windows"}, folder, row)
+                    self.assertIn(gap, audit.compare(row, self.reply)["gaps"])
+
+    def test_late_os_failure_survives_verify(self):
+        with patch.object(audit, "fetch", return_value=self.reply):
+            self.assertEqual(self.run_case("windows"), 0)
+            late = {
+                "at": T + 9,
+                "events": [events.hit(T + 2, "nelomai-worker", "crash", "windows")],
+            }
+            with patch.object(collect, "capture", return_value=late):
+                self.assertEqual(audit.main(["verify", str(self.plan)]), 1)
+            with patch.object(collect, "capture", side_effect=ValueError()):
+                self.assertEqual(audit.main(["verify", str(self.plan)]), 1)
+
+    def test_four_platforms_then_late_failure_blocks_even_if_next_query_is_clean(self):
+        for platform, case in list(self.config["cases"].items()):
+            case.update(installation="upgrade", expected_stops=1)
+            self.config["cases"][platform + "-clean"] = dict(case, installation="clean")
+        self.reply["reports"][0]["trigger"] = "tunnel_stopped"
+        self.plan.write_text(json.dumps(self.config))
+        with patch.object(audit, "fetch", return_value=self.reply):
+            for name in self.config["cases"]:
+                if name == "windows":
+                    continue
+                self.assertEqual(self.run_case(name), 0)
+            self.assertNotEqual(self.verify(), 0)
+            self.assertEqual(self.run_case("windows"), 0)
+            self.assertEqual(self.verify(), 0)
+            self.reply["reports"][0]["events"] = [
+                events.hit(T + 1, "nelomai-worker", "crash", "helper_log")
+            ]
+            self.assertNotEqual(self.verify(), 0)
+            self.reply["reports"][0]["events"] = []
+            self.assertNotEqual(self.verify(), 0)
+
+    def test_changed_candidate_or_failed_driver_does_not_pass(self):
+        with patch.object(audit, "fetch", return_value=self.reply):
+            self.assertEqual(self.run_case("linux"), 0)
+            (self.root / "nelomai-0.5.3-linux-x86_64.AppImage").write_bytes(b"other")
+            self.assertNotEqual(self.verify(), 0)
+            self.config["cases"]["android"]["driver"] = [
+                sys.executable,
+                "-B",
+                "-c",
+                "raise SystemExit(4)",
+            ]
+            self.plan.write_text(json.dumps(self.config))
+            self.assertNotEqual(self.run_case("android"), 0)
+
+    def test_interrupted_run_and_stale_receipt_are_not_success(self):
+        with patch.object(audit, "fetch", return_value=self.reply):
+            self.assertEqual(self.run_case("macos"), 0)
+            self.assertNotEqual(self.run_case("macos"), 0)
+            with patch.object(
+                collect, "capture", side_effect=[{"at": T}, ValueError("inaccessible source")]
+            ):
+                self.assertNotEqual(audit.main(["run", str(self.plan), "android"]), 0)
+
+
+class CoverageRegressions(unittest.TestCase):
+    def test_service_manager_and_child_executables(self):
+        for name in (
+            "NelomaiTunnelManager",
+            "nelomai-windows-worker.exe",
+            "nelomai-update-helper.exe",
+        ):
+            self.assertTrue(events.native("windows", "Service Control Manager", 7034, name, T))
+
+    def test_report_for_unrelated_app_mentioning_installation_path_is_ignored(self):
+        self.assertFalse(
+            events.native("windows", "Application Error", 1000, "explorer.exe nelomai-app.exe", T)
+        )
+
+    def test_legacy_exit_reason_and_native_signal(self):
+        for signal in (6, 11):
+            body = {
+                "helper_log": json.dumps(
+                    {
+                        "event": "tunnel.previous_process_exit",
+                        "exit_reason": "signaled",
+                        "exit_status": signal,
+                        "exit_timestamp_unix_ms": T * 1000,
+                        "process": "vpn",
+                    }
+                )
+            }
+            self.assertEqual(events.report(body, "android", T - 5, T + 5, 0)[0]["kind"], "crash")
+        body = {
+            "application_log": json.dumps(
+                {
+                    "kind": "startup.android.previous_process_exit",
+                    "exit_status": 15,
+                    "exit_reason": "signaled",
+                    "exit_timestamp_unix": T,
+                }
+            )
+        }
+        self.assertEqual(
+            events.report(body, "android", T - 5, T + 5, 0)[0]["kind"], "unexplained_exit"
+        )
+
+    def test_silent_log_wrap_cannot_match_an_earlier_failure_in_same_second(self):
+        log = fatal(PACKAGE) + f"{T}.700 2 3 I NelomaiQA: start-123\n"
+        self.assertFalse(
+            collect.android_events(
+                log,
+                f"ApplicationExitInfo #0: timestamp={T}100 pid=45 process={PACKAGE} reason=4 status=0",
+                "start-123",
+                T,
+                T + 5,
+                10800,
+            )
+        )
+
+    def test_panels_without_a_receipt_can_supply_failures_but_never_green(self):
+        row = {"errors": [], "driver_exit": 0, "events": []}
+        remote = {"trigger": "other", "events": []}
+        reply = {"receipt": False, "reports": [remote]}
+        self.assertEqual(audit.compare(row, reply)["status"], "INCOMPLETE")
+        remote["events"].append(events.hit(T, PACKAGE + ":vpn", "crash", "logcat"))
+        self.assertEqual(audit.compare(row, reply)["status"], "FAIL")
+
+    def test_missing_channel_and_nonzero_driver_cannot_be_green(self):
+        with self.assertRaises(ValueError):
+            collect.journal("", "missing")
+        with self.assertRaises(ValueError):
+            collect.android_events(
+                f"{T}.700 2 3 I NelomaiQA: id\n",
+                "ApplicationExitInfo #0: bad format",
+                "id",
+                T,
+                T + 1,
+                0,
+            )
+
+    def test_macos_crash_and_hang_for_same_process_cannot_collapse(self):
+        rows = collect.apple(
+            "",
+            [],
+            ["nelomai-runtime-2026-01-03-131513.ips", "nelomai-runtime-2026-01-03-131523.hang"],
+            T - 50,
+            T,
+        )
+        self.assertEqual({r["process"] for r in rows}, {"nelomai-runtime"})
+        self.assertEqual({r["kind"] for r in rows}, {"crash", "anr"})
+
+
+class ExistingDrivers(unittest.TestCase):
+    def test_exact_device_from_clean_or_upgrade_snapshot(self):
+        def snap(device, version):
+            return {"id": device, "os": "android", "v": version}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = {
+                "before": "pre.jsonl",
+                "after": "post.jsonl",
+                "owner": 42,
+                "installed": "guest.json",
+            }
+            (root / "guest.json").write_text(json.dumps({"sha256": "a" * 64}))
+
+            def write(key, devices):
+                (root / settings[key]).write_text(
+                    json.dumps({"owner": 42, "devices": devices})
+                    + "\n"
+                    + json.dumps({"owner": 43, "devices": [snap("foreign", "0.5.3")]})
+                )
+
+            row = {"version": "0.5.3", "platform": "android"}
+            write("before", [snap("other", "0.5.3"), snap("up", "0.5.1")])
+            for which in ("clean", "up"):
+                write("after", [snap("other", "0.5.3"), snap(which, "0.5.3")])
+                self.assertEqual(
+                    audit.snapshot_receipt(root, settings, row),
+                    {"device_id": which, "owner": 42, "artifact_sha256": "a" * 64},
+                )
+            for bad in ([snap("other", "0.5.3")], [snap("x", "0.5.3"), snap("y", "0.5.3")]):
+                write("after", bad)
+                with self.assertRaises(ValueError):
+                    audit.snapshot_receipt(root, settings, row)
+
+    def test_incomplete_plan_cannot_be_passed_by_truncating_the_matrix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.json"
+            path.write_text('{"cases":{}}')
+            self.assertEqual(audit.main(["verify", str(path)]), 2)
+
+    def test_does_not_infer_package_from_filename_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = {"before": "pre", "after": "post", "owner": 42, "installed": "guest"}
+            (root / "pre").write_text('{"owner":42,"devices":[]}')
+            (root / "post").write_text(
+                '{"owner":42,"devices":[{"id":"device","os":"android","v":"0.5.3"}]}'
+            )
+            (root / "guest").write_text("nelomai-0.5.3-android-aarch64.apk")
+            with self.assertRaises(ValueError):
+                audit.snapshot_receipt(root, settings, {"version": "0.5.3", "platform": "android"})
+
+
+class InstallEvidence(unittest.TestCase):
+    def test_consumes_existing_guest_logs_ignoring_the_baseline(self):
+        old = "b" * 64
+        new = "a" * 64
+        examples = [
+            ("android", json.dumps({"versionName": "0.5.3", "sha256": new})),
+            (
+                "linux",
+                f"{old}  nelomai-0.5.1-linux-x86_64.AppImage\n{new}  nelomai-0.5.3-linux-x86_64.AppImage",
+            ),
+            (
+                "windows",
+                json.dumps(
+                    {"from": "0.5.1", "to": "0.5.3", "package_sha256": new, "upgrade_exit": 0}
+                ),
+            ),
+            ("macos", f"stable_release_set_sha256={old}\nInstalled 0.5.3, sha256 {new}"),
+        ]
+        for platform, raw in examples:
+            with self.subTest(platform=platform):
+                self.assertEqual(audit.installed_hash(raw, platform, "0.5.3"), new)
+
+    def test_mismatched_version_or_multiple_guest_installer_hashes_block(self):
+        wrong = "b" * 64
+        good = "a" * 64
+        for raw in (
+            f"{wrong}  nelomai-0.5.1-linux-x86_64.AppImage",
+            f"{wrong}  nelomai-0.5.3-linux-x86_64.AppImage\n{good}  nelomai-0.5.3-linux-x86_64.AppImage",
+        ):
+            with self.assertRaises(ValueError):
+                audit.installed_hash(raw, "linux", "0.5.3")
+
+
+class CollectionFailures(unittest.TestCase):
+    def test_slow_baseline_and_lost_guest_do_not_truncate_panel_crash_window(self):
+        case = {"platform": "android", "driver": ["scenario"]}
+        row = dict(case="android", platform="android", artifact_sha256="test")
+        now = 0.0
+        crash = events.hit(T + 6, PACKAGE + ":vpn", "crash", "logcat")
+
+        def capture(case, before=None):
+            nonlocal now
+            if before is None:
+                # The guest writes the marker before the baseline Logcat read.
+                now += 4
+                return {"at": T}
+            raise OSError("adb disconnected")
+
+        def driver(cmd, env, cwd, check):
+            nonlocal now
+            now += 3
+            audit.save(Path(env["NELOMAI_RECEIPT"]), {"artifact_sha256": "test", "device_id": "qa"})
+            return subprocess.CompletedProcess(cmd, 0)
+
+        def panel_reply(plan, row, receipt, timeout):
+            findings = [crash] if row["begin"] <= crash["at"] <= row["end"] else []
+            report = dict(id="1234abcd", sha256="c" * 64, trigger="manual", events=findings)
+            return {"receipt": True, "reports": [report]}
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(collect, "capture", side_effect=capture),
+            patch.object(audit.subprocess, "run", side_effect=driver),
+            patch.object(audit.time, "monotonic", lambda: now),
+            patch.object(audit, "fetch", side_effect=panel_reply),
+        ):
+            folder = Path(tmp) / "process-audit/android"
+            self.assertEqual(audit.run({"wait": 0, "settle": 0}, case, folder, row), "FAIL")
+            verdict = audit.read(folder / "result.json")
+            self.assertIn("incomplete_guest_capture", verdict["gaps"])
+            self.assertEqual(verdict["panel_only"], [crash])
+
+    def test_guest_loss_must_not_suppress_panel_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "process-audit" / "phone"
+            driver = [
+                sys.executable,
+                "-B",
+                "-c",
+                "import json,os,pathlib;pathlib.Path(os.environ['NELOMAI_RECEIPT']).write_text(json.dumps({'report_id':'1234abcd','artifact_sha256':'test'}))",
+            ]
+            row = {"case": "phone", "artifact_sha256": "test"}
+            reply = {
+                "receipt": True,
+                "reports": [
+                    {
+                        "trigger": "manual",
+                        "events": [events.hit(T, PACKAGE + ":vpn", "crash", "logcat")],
+                    }
+                ],
+            }
+            with (
+                patch.object(collect, "capture", side_effect=[{"at": T}, OSError("lost guest")]),
+                patch.object(audit, "fetch", return_value=reply),
+            ):
+                self.assertEqual(
+                    audit.run({"wait": 0, "settle": 0}, {"driver": driver}, folder, row), "FAIL"
+                )
+            verdict = audit.read(folder / "result.json")
+            self.assertIn("incomplete_guest_capture", verdict["gaps"])
+            self.assertEqual(verdict["panel_only"][0]["process"], PACKAGE + ":vpn")
+
+    def test_unexplained_sigkill_needs_review_not_a_claim_of_crash(self):
+        body = {
+            "helper_log": json.dumps(
+                {
+                    "event": "tunnel.previous_process_exit",
+                    "exit_reason": "signaled",
+                    "exit_status": 9,
+                    "exit_timestamp_unix_ms": T * 1000,
+                    "process": "vpn",
+                }
+            )
+        }
+        diagnosis = events.report(body, "android", T - 5, T + 5, 0)
+        self.assertEqual(diagnosis[0]["kind"], "unexplained_exit")
+        row = {"events": diagnosis, "errors": [], "driver_exit": 0}
+        outcome = audit.compare(
+            row, {"receipt": True, "reports": [{"trigger": "manual", "events": []}]}
+        )
+        self.assertEqual(outcome["status"], "INCOMPLETE")
+        self.assertIn("unexplained_exit", outcome["gaps"])
+
+    def test_empty_or_invalid_evidence_cannot_turn_green(self):
+        row = {"events": [], "errors": [], "driver_exit": 0}
+        for payload in (
+            {"receipt": True, "reports": [{"trigger": "manual", "events": [], "sha256": "x"}]},
+            {
+                "receipt": True,
+                "reports": [
+                    {
+                        "trigger": "manual",
+                        "events": [],
+                        "sha256": "c" * 64,
+                        "id": "00000000",
+                        "invalid": True,
+                    }
+                ],
+            },
+        ):
+            self.assertNotEqual(audit.compare(row, payload)["status"], "PASS")
+
+    def test_short_wait_rechecks_stop_before_the_deadline(self):
+        manual = dict(id="1234abcd", sha256="c" * 64, trigger="manual", events=[])
+        stop = dict(id="abcdef12", sha256="d" * 64, trigger="tunnel_stopped", events=[])
+        row = dict(
+            case="phone", artifact_sha256="test", events=[], driver_exit=0, end=T, expected_stops=1
+        )
+        now = 0.0
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def fetch(*args, timeout):
+            self.assertGreater(timeout, 0)
+            self.assertLessEqual(now + timeout, 5)
+            sleep(0.1)
+            return {"receipt": True, "reports": [manual, stop] if now >= 3 else [manual]}
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(audit, "fetch", side_effect=fetch),
+            patch.object(audit.time, "monotonic", lambda: now),
+            patch.object(audit.time, "sleep", sleep),
+        ):
+            root = Path(tmp)
+            audit.save(root / "receipt.json", {"artifact_sha256": "test", "device_id": "phone"})
+            self.assertEqual(audit.reconcile({}, dict(row, errors=[]), root, 5), "PASS")
+            self.assertLessEqual(now, 5)
+
+    def test_report_seen_while_waiting_for_stop_survives_recheck_and_interruption(self):
+        early = dict(id="1234abcd", sha256="c" * 64, trigger="tunnel_interrupted", events=[])
+        stop = {"id": "abcdef12", "sha256": "d" * 64, "trigger": "tunnel_stopped", "events": []}
+        first = {"receipt": True, "reports": [early]}
+        last = {"receipt": True, "reports": [stop]}
+        row = dict(
+            case="phone", platform="android", artifact_sha256="test",
+            events=[], driver_exit=0, end=T, expected_stops=1,
+        )
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                audit.save(root / "receipt.json", {"artifact_sha256": "test", "device_id": "phone"})
+                with (
+                    patch.object(audit, "fetch", side_effect=[first, last]),
+                    patch.object(
+                        audit.time, "sleep", side_effect=KeyboardInterrupt if interrupted else None
+                    ),
+                ):
+                    if interrupted:
+                        with self.assertRaises(KeyboardInterrupt):
+                            audit.reconcile({}, dict(row, errors=[]), root, 60)
+                    else:
+                        verdict = audit.reconcile({}, dict(row, errors=[]), root, 60)
+                        self.assertEqual(verdict, "INCOMPLETE")
+                with patch.object(audit, "fetch", return_value=last):
+                    self.assertEqual(audit.reconcile({}, dict(row, errors=[]), root, 0), "INCOMPLETE")
+                result = audit.read(root / "result.json")
+                self.assertIn("panel_evidence_lost", result["gaps"])
+                self.assertEqual(result["observed_sha256"], ["c" * 64, "d" * 64])
+
+    def test_disappearing_panel_evidence_must_block_even_after_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audit.save(root / "receipt.json", {"artifact_sha256": "test", "report_id": "1234abcd"})
+            row = {
+                "case": "linux",
+                "artifact_sha256": "test",
+                "errors": [],
+                "events": [],
+                "driver_exit": 0,
+                "end": T,
+            }
+            a = {"id": "1234abcd", "sha256": "c" * 64, "trigger": "manual", "events": []}
+            b = {"id": "abcdef12", "sha256": "d" * 64, "trigger": "tunnel_stopped", "events": []}
+            with patch.object(audit, "fetch", return_value={"receipt": True, "reports": [a, b]}):
+                self.assertEqual(audit.reconcile({}, row, root, 0), "PASS")
+            with patch.object(audit, "fetch", return_value={"receipt": True, "reports": [a]}):
+                self.assertEqual(audit.reconcile({}, row, root, 0), "INCOMPLETE")
+
+
+class ProcessCoverage(unittest.TestCase):
+    def test_inventory_all_app_processes_without_command_lines_or_foreign_apps(self):
+        raw = """PID NAME
+123 ru.nelomai.client
+124 ru.nelomai.client:runtime
+125 ru.nelomai.client:vpn
+126 ru.nelomai.client:other_service
+127 ru.nelomai.client2:vpn
+128 unrelated
+"""
+        self.assertEqual(
+            collect.inventory(raw, "android"),
+            {
+                123: PACKAGE,
+                124: PACKAGE + ":runtime",
+                125: PACKAGE + ":vpn",
+                126: PACKAGE + ":other_service",
+            },
+        )
+        desktop = """  50 /Applications/Nelomai.app/Contents/MacOS/nelomai-app
+  55 /Library/PrivilegedHelperTools/ru.nelomai.tunnel/nelomai-unix-service
+  62 /usr/lib/Nelomai/engines/nelomai-runtime
+  71 /Applications/Other.app/Contents/MacOS/Other"""
+        self.assertEqual(
+            collect.inventory(desktop, "macos"),
+            {50: "nelomai-app", 55: "nelomai-unix-service", 62: "nelomai-runtime"},
+        )
+
+    def test_same_pid_after_restore_must_not_hide_the_os_event(self):
+        case = {"guest": ["adb", "-s", "emulator-5554"], "platform": "android"}
+
+        def response(cmd, **kwargs):
+            if cmd[-1].startswith("date '+%s"):
+                return str(T) + " +0300\nPID NAME\n42 ru.nelomai.client:vpn\n"
+            if "logcat" in cmd:
+                return f"{T}.100 1 1 I NelomaiQA: qa-mark\n" + fatal(PACKAGE + ":vpn")
+            if "ps " in cmd[-1]:
+                return "PID NAME\n42 ru.nelomai.client:vpn\n"
+            if "exit-info" in cmd[-1]:
+                return "ACTIVITY MANAGER PROCESS EXIT INFO"
+            if "date +%s" in cmd[-1]:
+                return str(T + 4)
+            self.fail(str(cmd))
+
+        with (
+            patch.object(collect, "execute", side_effect=response),
+            patch.object(collect.secrets, "token_hex", return_value="mark"),
+        ):
+            before = collect.capture(case)
+            after = collect.capture(case, before)
+        self.assertEqual(before["at"], T + 0.1)
+        self.assertEqual(before["processes"], {42: PACKAGE + ":vpn"})
+        self.assertEqual(after["processes"], before["processes"])
+        self.assertEqual(after["events"][0]["kind"], "crash")
+
+
+class NativeStreams(unittest.TestCase):
+    def test_android_exit_permission_error_cannot_hide_a_logcat_crash(self):
+        def simulate(cmd, **opts):
+            if "logcat" in cmd:
+                return f"{T}.100 1 1 I NelomaiQA: qa-mark\n" + fatal(PACKAGE + ":vpn")
+            if "ps " in cmd[-1]:
+                return "PID NAME\n42 ru.nelomai.client\n"
+            if "exit-info" in cmd[-1]:
+                return "Permission Denial: dumpsys"
+            if "date +%s" in cmd[-1]:
+                return str(T + 4)
+            self.fail(str(cmd))
+
+        with patch.object(collect, "execute", side_effect=simulate):
+            result = collect.capture(
+                {"guest": ["adb", "-s", "qa"], "platform": "android"},
+                {"at": T, "offset": 10800, "marker": "qa-mark"},
+            )
+        self.assertIn("exit_info_unavailable", result["errors"])
+        self.assertEqual(result["events"][0]["kind"], "crash")
+
+    def test_user_stop_is_not_a_crash_but_failed_worker_exit_is(self):
+        failed = "nelomai-tunnel.service: Main process exited, code=exited, status=101/n/a"
+        self.assertTrue(events.native("linux", "journal", 0, failed, T))
+        normal = failed.replace("101/n/a", "0/SUCCESS")
+        self.assertFalse(events.native("linux", "journal", 0, normal, T))
+
+    def test_android_marker_lost_does_not_hide_exit_information(self):
+        def simulate(cmd, **opts):
+            if "logcat" in cmd:
+                return ""
+            if "ps " in cmd[-1]:
+                return "PID NAME\n42 ru.nelomai.client\n"
+            if "exit-info" in cmd[-1]:
+                return f"ApplicationExitInfo #0:\n  timestamp={T * 1000} pid=37 process={PACKAGE}:runtime reason=5 (CRASH NATIVE)"
+            return str(T + 4)
+
+        with patch.object(collect, "execute", side_effect=simulate):
+            result = collect.capture(
+                {"guest": ["adb", "-s", "qa"], "platform": "android"},
+                {"at": T, "offset": 10800, "marker": "lost"},
+            )
+        self.assertIn("logcat_unavailable", result["errors"])
+        self.assertEqual(result["events"][0]["process"], PACKAGE + ":runtime")
+
+    @unittest.skipIf(sys.platform == "win32", "requires POSIX guest shell")
+    def test_linux_owned_child_image_is_resolved_from_short_comm(self):
+        def simulate(cmd, **opts):
+            script = shlex.split(cmd[-1])[-1]
+            if "ps -ax" in script:
+                fixture = """
+                ps() { printf '42 1 amneziawg-go\\n43 1 amneziawg-go\\n44 1 nelomai-app\\n'; }
+                readlink() {
+                    case "$1" in
+                        /proc/42/exe) echo /usr/local/libexec/nelomai/releases/r/engines/latest/0.5.3/amneziawg-go ;;
+                        /proc/43/exe) echo /opt/other/amneziawg-go ;;
+                        *) exit 3 ;;
+                    esac
+                }
+                """
+                return subprocess.check_output(["sh", "-c", fixture + script], text=True)
+            if "boot_id" in script:
+                return "boot"
+            if "date +%s" in script:
+                return str(T)
+            return json.dumps({"__CURSOR": "old"})
+
+        case = {"guest": ["ssh", "vm"], "platform": "linux"}
+        with patch.object(collect, "execute", side_effect=simulate):
+            self.assertEqual(
+                collect.capture(case)["processes"], {42: "amneziawg-go", 44: "nelomai-app"}
+            )
+
+    def test_persistent_linux_journal_cannot_bridge_guest_reboot(self):
+        def simulate(cmd, **opts):
+            script = cmd[-1]
+            if "boot_id" in script:
+                return "new"
+            if "ps -ax" in script:
+                return ""
+            if "date +%s" in script:
+                return str(T + 1)
+            return json.dumps({"__CURSOR": "old"})
+
+        case = {"guest": ["ssh", "vm"], "platform": "linux"}
+        with patch.object(collect, "execute", side_effect=simulate), self.assertRaises(ValueError):
+            collect.capture(case, {"boot": "first", "cursor": "old", "at": T})
+
+    def test_linux_cursor_preserved_and_quick_worker_not_in_ps_still_fails(self):
+        def simulate(cmd, **opts):
+            if "ps -ax" in cmd[-1]:
+                return "66 nelomai-app"
+            if "boot_id" in cmd[-1]:
+                return "first"
+            if "date +%s" in cmd[-1]:
+                return str(T)
+            last = json.dumps({"__CURSOR": "c=123"})
+            if "-n 1" in cmd[-1]:
+                return last
+            if "--cursor=c=123" in cmd[-1]:
+                return (
+                    last
+                    + "\n"
+                    + json.dumps(
+                        {
+                            "__CURSOR": "c=124",
+                            "COREDUMP_EXE": "/opt/nelomai/nelomai-worker",
+                            "__REALTIME_TIMESTAMP": str(T * 1000000),
+                        }
+                    )
+                )
+            self.fail(str(cmd))
+
+        case = {"guest": ["ssh", "vm"], "platform": "linux"}
+        with patch.object(collect, "execute", side_effect=simulate):
+            result = collect.capture(case, collect.capture(case))
+        self.assertEqual(
+            [(x["process"], x["kind"]) for x in result["events"]], [("nelomai-worker", "crash")]
+        )
+        self.assertEqual(result["processes"], {66: "nelomai-app"})
+
+
+class FullRun(unittest.TestCase):
+    def test_driver_transport_and_final_panel_compare_are_both_mandatory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            driver = root / "driver.py"
+            driver.write_text(
+                "import json,os,sys,pathlib\n"
+                "pathlib.Path(os.environ['NELOMAI_RECEIPT']).write_text(json.dumps("
+                "{'artifact_sha256':sys.argv[1],'report_id':'1a2b3c4d',"
+                "'observed_starts':[],'observed_exits':[]}))\n"
+            )
+            plan = {
+                "inventory": "candidate-inventory.json",
+                "version": "0.5.3",
+                "admin": "qa",
+                "panel": ["ssh", "panel"],
+                "cases": {},
+                "settle": 0,
+                "wait": 0,
+            }
+            data = {
+                "run_id": "343",
+                "source_sha": "a" * 40,
+                "assets": {},
+                "mode": "sign_candidate",
+                "release_scope": "all",
+                "trust": "release",
+                "purpose": "shipping",
+            }
+            for platform, suffix in audit.PACKAGES.items():
+                artifact = root / ("nelomai-0.5.3-" + suffix)
+                artifact.write_bytes(platform.encode())
+                digest = hashlib.sha256(platform.encode()).hexdigest()
+                data["assets"][artifact.name] = digest
+                plan["cases"][platform] = {
+                    "platform": platform,
+                    "guest": ["ssh", "vm"],
+                    "driver": [sys.executable, "-B", str(driver), digest],
+                }
+            audit.save(root / plan["inventory"], data)
+            path = root / "plan.json"
+            audit.save(path, plan)
+            checked = []
+
+            def panel(plan, row, receipt, timeout):
+                checked.append(row["platform"])
+                late = len(checked) > 4 and row["platform"] == "android"
+                return {
+                    "receipt": True,
+                    "reports": [
+                        {
+                            "id": "1a2b3c4d",
+                            "sha256": "e" * 64,
+                            "trigger": "manual",
+                            "events": [events.hit(T, PACKAGE + ":vpn", "crash", "logcat")]
+                            if late
+                            else [],
+                        }
+                    ],
+                }
+
+            def guest(case, before=None):
+                return (
+                    {"at": T, "processes": {}}
+                    if before is None
+                    else {"at": T + 15, "events": [], "processes": {}}
+                )
+
+            with (
+                patch.object(audit, "fetch", side_effect=panel),
+                patch.object(collect, "capture", side_effect=guest),
+            ):
+                self.assertEqual(audit.main(["run", str(path)]), 1)
+            summary = audit.read(root / "process-audit/summary.json")
+            self.assertEqual(summary["status"], "FAIL")
+            self.assertEqual(summary["cases"]["android"], "FAIL")
+            self.assertEqual(summary["cases"]["windows"], "PASS")
+
+    def test_archived_events_from_another_device_do_not_mask_wrong_scope(self):
+        row = {"errors": [], "driver_exit": 0, "events": []}
+        reply = {
+            "receipt": False,
+            "reports": [{"id": "a1234567", "sha256": "a" * 64, "trigger": "manual", "events": []}],
+        }
+        self.assertIn("missing_panel_receipt", audit.compare(row, reply)["gaps"])
+
+
+class GuestAdapterTests(unittest.TestCase):
+    def test_windows_channel_records_cross_application_and_system(self):
+        def simulate(guest, **opts):
+            script = Path(guest[-1]).read_text()
+            first = "[long]0" in script
+            return json.dumps(
+                {
+                    "node": "test-vm",
+                    "boot": 1,
+                    "at": T if first else T + 8,
+                    "application": 125 if first else 126,
+                    "system": 190 if first else 191,
+                    "firstApplication": 100,
+                    "firstSystem": 150,
+                    "processes": {"2": "nelomai-app"},
+                    "events": []
+                    if first
+                    else [
+                        {
+                            "at": T + 1,
+                            "source": "Application Error",
+                            "id": 1000,
+                            "text": "nelomai-runtime.exe",
+                        },
+                        {
+                            "at": T + 3,
+                            "source": "Service Control Manager",
+                            "id": 7034,
+                            "text": "NelomaiTunnelManager",
+                        },
+                    ],
+                }
+            )
+
+        case = {"guest": ["guest-wrapper"], "platform": "windows"}
+        with patch.object(collect, "execute", side_effect=simulate):
+            result = collect.capture(case, collect.capture(case))
+        self.assertEqual(
+            [x["process"] for x in result["events"]],
+            ["nelomai-runtime.exe", "nelomaitunnelmanager"],
+        )
+
+    def test_macos_diagnostic_record_when_ui_did_not_change(self):
+        files = iter(
+            [
+                "/reports/nelomai-app-2026-01.ips",
+                "/reports/nelomai-app-2026-01.ips\n/reports/nelomai-unix-service-2026-04.ips",
+            ]
+        )
+
+        def simulate(guest, **opts):
+            command = guest[-1]
+            if "ps -ax" in command:
+                return "6 /Applications/Nelomai.app/Contents/MacOS/nelomai-app"
+            if "DiagnosticReports" in command:
+                return next(files)
+            if "sysctl" in command:
+                return f"{T} 2026-12-11 21:13:13\nboot-id"
+            if "log show" in command:
+                return ""
+            self.fail(command)
+
+        case = {"guest": ["ssh", "vm"], "platform": "macos"}
+        with patch.object(collect, "execute", side_effect=simulate):
+            before = collect.capture(case)
+            result = collect.capture(case, before)
+        self.assertEqual(result["processes"], before["processes"])
+        self.assertEqual([x["process"] for x in result["events"]], ["nelomai-unix-service"])

@@ -1,0 +1,312 @@
+"""Crash evidence shared by the acceptance host and the read-only panel query.
+
+Only timestamps, process identities and fixed classifications leave the parser.
+"""
+
+import datetime as dt
+import json
+import re
+
+PACKAGE = "ru.nelomai.client"
+APP = re.compile(r"ru\.nelomai\.client(?::[\w.-]+)?")
+PROC = re.compile(
+    r"(?<![\w.-])(?:ru\.nelomai\.(?:client|tunnel)(?:[.:][\w-]+)*|"
+    r"nelomai-\d+\.\d+\.\d+-windows-x86_64(?:\.exe)?|nelomai(?:tunnelmanager)?(?:[-_][a-z0-9_-]+)*(?:\.exe|\.service|\.app)?)(?![\w.-])",
+    re.IGNORECASE,
+)
+WEBKIT = re.compile(r"(?:com\.apple\.WebKit\.[\w.-]+|WebKit(?:Web|Network|GPU)[\w.-]*)")
+TUNNEL_CHILD = re.compile(r"(?<![\w.-])(?:amneziawg-go|wireguard-go)(?![\w.-])")
+CHILD_IMAGE = re.compile(
+    r"(?<![\w./-])(?:/usr/local/libexec/nelomai|/Library/PrivilegedHelperTools/ru\.nelomai\.tunnel)"
+    r"/releases/[^/\s]+/engines/(?:latest|stable)/[^\s]*?/(amneziawg-go|wireguard-go)(?![\w.-])"
+)
+EXIT = {
+    "crash": "crash",
+    "native_crash": "crash",
+    "crash_native": "crash",
+    "initialization_failure": "crash",
+    "anr": "anr",
+}
+REASONS = {4: "crash", 5: "crash", 6: "anr", 7: "crash"}
+
+
+def hit(at, process, kind, source):
+    return {"at": at, "process": process, "kind": kind, "source": source}
+
+
+def instant(value, offset=0):
+    if isinstance(value, (int, float)):
+        return value / 1000 if value > 10**11 else value
+    if not isinstance(value, str):
+        return None
+    if re.fullmatch(r"\d{10}(?:\.\d+)?|\d{13}", value):
+        return instant(float(value))
+    try:
+        date = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=dt.timezone(dt.timedelta(seconds=offset)))
+        return date.timestamp()
+    except ValueError:
+        return None
+
+
+def log_time(stamp, begin, offset):
+    if stamp[2:3] != "-":
+        return instant(stamp, offset)
+    # Logcat threadtime lacks the year. Use the run's clock, including New Year.
+    year = dt.datetime.fromtimestamp(begin + offset, dt.timezone.utc).year
+    candidates = [instant(f"{y}-{stamp}", offset) for y in range(year - 1, year + 2)]
+    return min((v for v in candidates if v is not None), key=lambda v: abs(v - begin), default=None)
+
+
+LOG_LINE = re.compile(
+    r"^\s*((?:\d{4}-)?\d\d-\d\d \d\d:\d\d:\d\d\.\d+|\d{10}\.\d+)"
+    r"\s+(\d+)\s+(\d+)\s+[A-Z]\s+([^:]+):\s*(.*)"
+)
+
+
+def android_log(raw, begin, end, offset):
+    pending, found = {}, []
+    for line in raw.splitlines():
+        match = LOG_LINE.match(line)
+        if not match:
+            continue
+        stamp, pid, _tid, tag, body = match.groups()
+        tag = tag.strip()
+        when = log_time(stamp, begin, offset)
+        if when is None or not begin <= when <= end:
+            continue
+        if tag == "AndroidRuntime":
+            if body.startswith("FATAL EXCEPTION"):
+                pending[pid] = when
+            match = re.match(r"Process:\s*([^, ]+),\s*PID:\s*(\d+)", body)
+            if match and pid == match[2] and pid in pending:
+                t = pending.pop(pid)
+                if 0 <= when - t <= 5 and APP.fullmatch(match[1]):
+                    found.append({**hit(t, match[1], "crash", "logcat"), "pid": int(pid)})
+        elif tag in ("am_crash", "am_anr"):
+            fields = body.strip("[]").split(",")
+            if len(fields) > 2 and APP.fullmatch(fields[2].strip()):
+                item = hit(when, fields[2].strip(), "anr" if tag == "am_anr" else "crash", "events")
+                if fields[1].strip().isdigit():
+                    item["pid"] = int(fields[1])
+                found.append(item)
+        else:
+            match = re.search(
+                r"(?:>>> |ANR in |Fatal signal .*?, pid \d+ \()"
+                r"(ru\.nelomai\.client(?::[\w.-]+)?)(?=\s|\)|$)",
+                body,
+            )
+            if match and tag in (
+                "DEBUG",
+                "libc",
+                "ActivityManager",
+                "crash_dump32",
+                "crash_dump64",
+            ):
+                item = hit(when, match[1], "anr" if "ANR in " in body else "crash", "logcat")
+                # The sender may be crash_dump or ActivityManager.
+                target = re.search(r"\bpid:?\s+([1-9]\d*)\b", body, re.IGNORECASE)
+                if target:
+                    item["pid"] = int(target[1])
+                found.append(item)
+    return found
+
+
+def exit_kind(reason, number, status):
+    failure = EXIT.get(reason) or REASONS.get(number)
+    if failure:
+        return failure
+    # SIGTERM alone does not establish that the exit was requested.
+    if reason == "signaled" or number == 2:
+        if status in (4, 5, 6, 7, 8, 11, 31):
+            return "crash"
+        return "unexplained_exit"
+    if reason == "exit_self" or number == 1:
+        return "unexplained_exit" if status not in (0, None) else None
+    if number is not None and number not in (8, 10, 11, 15, 16):
+        return "unexplained_exit"
+    if reason.startswith("unknown") or reason in (
+        "other",
+        "dependency_died",
+        "freezer",
+        "low_memory",
+        "excessive_resource_usage",
+    ):
+        return "unexplained_exit"
+    return None
+
+
+def exit_records(raw, begin, end, offset):
+    """Keep normal exits too, so PID ownership can be closed on update/force-stop."""
+    if not re.search(
+        "PROCESS EXIT INFO|ApplicationExitInfo|Historical Process Exit|no.*exit info",
+        raw,
+        re.IGNORECASE,
+    ):
+        raise ValueError("Android exit info unavailable")
+    malformed = False
+    for block in re.split(r"ApplicationExitInfo\s*#\d+:", raw)[1:]:
+        proc = re.search(r"\bprocess(?:Name)?=([^\s,]+)", block)
+        pid = re.search(r"\bpid=([1-9]\d*)\b", block)
+        reason = re.search(r"\breason=(\d+)", block)
+        stamp = re.search(r"timestamp=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d+)?|\d{13})", block)
+        when = instant(stamp[1], offset) if stamp else None
+        status = re.search(r"\bstatus=(\d+)", block)
+        if (
+            not proc
+            or not reason
+            or when is None
+            or not pid
+            or (reason[1] in ("1", "2") and not status)
+        ):
+            malformed = True
+            continue
+        if APP.fullmatch(proc[1]) and begin <= when <= end:
+            yield {
+                "at": when,
+                "process": proc[1],
+                "pid": int(pid[1]),
+                "reason": int(reason[1]),
+                "status": int(status[1]) if status else None,
+            }
+    if malformed:
+        # Do not let one damaged record suppress a crash later in the same dump.
+        raise ValueError("incomplete Android exit record")
+
+
+def exit_findings(records):
+    for row in records:
+        kind = exit_kind("", row["reason"], row["status"])
+        if kind:
+            item = dict(hit(row["at"], row["process"], kind, "exit-info"), pid=row["pid"])
+            if row["reason"] == 2:
+                item["signal"] = row["status"]
+            yield item
+
+
+def exit_history(raw, begin, end, offset):
+    return list(exit_findings(exit_records(raw, begin, end, offset)))
+
+
+def native(platform, source, number, message, when):
+    # Prefer the executable to a parent directory such as /opt/Nelomai/.
+    proc = next(
+        (p for p in PROC.finditer(message) if not message[p.end() :].startswith(("/", "\\"))), None
+    )
+    child = TUNNEL_CHILD.search(message) if platform in ("linux", "macos") else None
+    image = CHILD_IMAGE.search(message) if child else None
+    uninstall = platform == "windows" and re.search(
+        r"\\(?:AppData\\Local|Program Files(?: \(x86\))?)\\Nelomai\\uninstall\.exe\b",
+        message,
+        re.IGNORECASE,
+    )
+    if not proc and not child and not uninstall:
+        return []
+    application = (
+        "nelomai-uninstaller" if uninstall else image[1] if image else (proc or child)[0].lower()
+    )
+    if platform == "windows":
+        allowed = {
+            "application error": (1000,),
+            "windows error reporting": (1001,),
+            "application hang": (1002,),
+            ".net runtime": (1026,),
+            "service control manager": (7023, 7024, 7031, 7034),
+        }
+        if number not in allowed.get(source.lower(), ()):
+            return []
+        if number in (1000, 1001, 1002, 1026):
+            executable = re.search(r"[\w.-]+\.exe\b", message, re.IGNORECASE)
+            if (
+                executable
+                and not PROC.fullmatch(executable[0])
+                and not (uninstall and executable[0].lower() == "uninstall.exe")
+            ):
+                return []
+        if number == 1001 and not re.search(
+            r"APPCRASH|APPHANG|BEX|CLR20r3|MoAppCrash|StackHash", message, re.IGNORECASE
+        ):
+            return []
+        kind = "anr" if number == 1002 or "apphang" in message.lower() else "crash"
+    else:
+        if not re.search(
+            r"segfault|dumped core|core.dump|fatal (?:error|signal)|"
+            r"SIG(?:SEGV|ABRT|BUS|ILL|FPE|TRAP|KILL)|panicked at|"
+            r"code=(?:killed|dumped), status=(?!15/TERM)|code=exited, status=[1-9]\d*/|status=\d+/FAILURE|"
+            r"saved crash report|crashed|exited with (?:exit )?code[: ]+[1-9]\d*",
+            message,
+            re.IGNORECASE,
+        ):
+            return []
+        if child and not image and not proc:
+            # A bare kernel comm cannot identify which installation crashed.
+            if "/" + child[0] in message:
+                return []
+            return [hit(when, application, "unattributed", platform)]
+        kind = "crash"
+    return [hit(when, application, kind, platform)]
+
+
+def records(data):
+    if isinstance(data, str):
+        for line in data.splitlines():
+            if line.lstrip().startswith(("{", "[")):
+                try:
+                    value = json.loads(line)
+                except ValueError:  # reports can start with a partial line
+                    continue
+                yield from records(value)
+    elif isinstance(data, list):
+        for item in data:
+            yield from records(item)
+    elif isinstance(data, dict):
+        yield data
+        for item in data.values():
+            if isinstance(item, (dict, list)):
+                yield from records(item)
+
+
+def report(body, platform, begin, end, offset):
+    found = []
+    if platform == "android":
+        # A manual report also includes threadtime logcat in helper_log.
+        # Parse independently: either tail can be truncated or absent.
+        for key in ("logcat_log", "helper_log"):
+            raw = body.get(key)
+            if isinstance(raw, str):
+                found.extend(android_log(raw, begin, end, offset))
+    for src in ("application_log", "helper_log", "network_incidents"):
+        for j in records(body.get(src)):
+            name = str(j.get("kind") or j.get("event") or "").lower()
+            reason = str(j.get("exit_reason", "")).lower()
+            kind = exit_kind(reason, j.get("exit_reason_code"), j.get("exit_status"))
+            if not kind and re.search(
+                r"(?:^|[._])(?:crash|crashed|panic|anr|fatal_exception|unexpected_exit)$", name
+            ):
+                kind = "anr" if name.endswith("anr") else "crash"
+            if not kind:
+                continue
+            stamp = j.get("exit_timestamp_unix_ms") or j.get("exit_timestamp_unix")
+            if stamp is None and not name.endswith("previous_process_exit"):
+                stamp = j.get("timestamp_unix") or j.get("timestamp")
+            when = instant(stamp, offset)
+            proc = str(j.get("process") or "")
+            if platform == "android" and proc in ("vpn", "runtime", "ui"):
+                proc = PACKAGE + (":" + proc if proc != "ui" else "")
+            if not PROC.fullmatch(proc):
+                proc = "unknown"
+            if when is None:
+                found.append(hit(begin, proc, "unattributed", src))
+            elif begin <= when <= end:
+                event = hit(when, proc, kind, src)
+                if platform == "android" and name.endswith("previous_process_exit"):
+                    pid = j.get("pid")
+                    if type(pid) is int and pid > 0:
+                        event["pid"] = pid
+                    if kind == "unexplained_exit":
+                        if reason == "signaled" or j.get("exit_reason_code") == 2:
+                            event["signal"] = j.get("exit_status")
+                        event["precise"] = type(j.get("exit_timestamp_unix_ms")) is int
+                found.append(event)
+    return found

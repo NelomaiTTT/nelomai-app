@@ -4393,6 +4393,183 @@ impl PrivateBackgroundDispatcher for Provision {
     }
 }
 #[tokio::test]
+async fn start_bootstrap_is_one_shot_scoped_and_expires_before_dispatch() {
+    struct StartOwner(
+        AtomicUsize,
+        AtomicUsize,
+        AtomicUsize,
+        tokio::sync::Notify,
+        tokio::sync::Notify,
+    );
+    #[async_trait::async_trait]
+    impl PrivateBackgroundDispatcher for StartOwner {
+        async fn prepare_revocation(&self, _: u64) -> Result<(), crate::BrokerError> {
+            Ok(())
+        }
+        async fn start_route(&self) -> Option<std::num::NonZeroU64> {
+            std::num::NonZeroU64::new(self.2.load(Ordering::SeqCst) as u64)
+        }
+        async fn read_start_bootstrap(
+            &self,
+            _: &AccessSnapshot,
+            _: Instant,
+        ) -> Option<nelomai_contracts::Bootstrap> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let mut value: nelomai_contracts::Bootstrap = serde_json::from_str(include_str!(
+                "../../../../contracts/fixtures/valid/bootstrap.json"
+            ))
+            .unwrap();
+            value.device.id = "device".into();
+            if self.2.load(Ordering::SeqCst) == 3 {
+                value.request_id = "a".repeat(MAX_FRAME_BYTES);
+            }
+            if self.2.load(Ordering::SeqCst) == 4 {
+                self.3.notify_one();
+                self.4.notified().await;
+            }
+            Some(value)
+        }
+        async fn dispatch_observed_provision(
+            &self,
+            req: crate::NativeAuthRequest,
+            _: Option<nelomai_contracts::ConnectionIntentCapability>,
+        ) -> Result<Option<nelomai_client_api::TokenResponse>, crate::NativeAuthFailure> {
+            assert_eq!(req.ticket.device_id.as_deref(), Some("device"));
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+        async fn dispatch(
+            &self,
+            _: crate::NativeAuthRequest,
+            action: BackgroundAction,
+        ) -> Result<Option<nelomai_client_api::TokenResponse>, crate::NativeAuthFailure> {
+            assert!(matches!(action, BackgroundAction::Provision));
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+    let native = Arc::new(StartOwner(
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(1),
+        tokio::sync::Notify::new(),
+        tokio::sync::Notify::new(),
+    ));
+    let fixture = Fixture::with_background(
+        ClientApi::new("http://127.0.0.1:9").unwrap(),
+        true,
+        Some(native.clone()),
+    );
+    let mut auth = fixture.auth.load().unwrap().unwrap();
+    auth.broker.as_mut().unwrap().confirmed_device_id = Some("device".into());
+    fixture.auth.save(&auth).unwrap();
+    fixture
+        .parent
+        .admit_empty_current(&fixture.broker)
+        .await
+        .unwrap();
+    let access = fixture.client.access(None).await.unwrap();
+    let read = || async {
+        fixture
+            .client
+            .start_bootstrap(&access)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let snapshot = read().await;
+    let action = BackgroundAction::provision_start(&snapshot.request_id);
+    fixture.client.background(action).await.unwrap();
+    assert_eq!(native.0.load(Ordering::SeqCst), 1);
+    assert_eq!(native.1.load(Ordering::SeqCst), 1);
+    fixture.client.background(action).await.unwrap();
+    read().await;
+    fixture
+        .client
+        .background(BackgroundAction::provision_start("another"))
+        .await
+        .unwrap();
+    read().await;
+    native.2.store(2, Ordering::SeqCst);
+    fixture.client.background(action).await.unwrap();
+    // Pin both ends of a real IPC exchange to the exact expiry boundary.
+    // Yield while the socket is idle so Tokio cannot auto-advance the clock.
+    tokio::time::pause();
+    let ticker = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    read().await;
+    tokio::time::advance(Duration::from_millis(1999)).await;
+    fixture.client.background(action).await.unwrap();
+    assert_eq!(native.1.load(Ordering::SeqCst), 2);
+    read().await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    fixture.client.background(action).await.unwrap();
+    ticker.abort();
+    tokio::time::resume();
+    assert_eq!(native.0.load(Ordering::SeqCst), 9);
+    assert_eq!(native.1.load(Ordering::SeqCst), 2);
+    // An oversized optional response must not close the channel or leave
+    // evidence in place from an earlier request.
+    read().await;
+    native.2.store(3, Ordering::SeqCst);
+    assert!(fixture
+        .client
+        .start_bootstrap(&access)
+        .await
+        .unwrap()
+        .is_none());
+    native.2.store(2, Ordering::SeqCst);
+    fixture.client.background(action).await.unwrap();
+    for change_device in [false, true] {
+        let current = fixture.client.access(None).await.unwrap();
+        assert!(fixture
+            .client
+            .start_bootstrap(&current)
+            .await
+            .unwrap()
+            .is_some());
+        let mut updated = fixture.auth.load().unwrap().unwrap();
+        if change_device {
+            updated.broker.as_mut().unwrap().confirmed_device_id = Some("different".into());
+        } else {
+            updated.access_token = Some("refreshed-same-scope".into());
+        }
+        fixture.auth.save(&updated).unwrap();
+        fixture.client.background(action).await.unwrap();
+    }
+    assert_eq!(native.0.load(Ordering::SeqCst), 16);
+    assert_eq!(native.1.load(Ordering::SeqCst), 2);
+    // Race a completed same-scope refresh and then a change of epoch against
+    // the in-flight owner read. Neither may publish the old observation.
+    native.2.store(4, Ordering::SeqCst);
+    for changed_scope in [false, true] {
+        let current = fixture.client.access(None).await.unwrap();
+        let change = async {
+            native.3.notified().await;
+            let mut updated = fixture.auth.load().unwrap().unwrap();
+            if changed_scope {
+                updated.auth_epoch += 1;
+            } else {
+                updated.access_token = Some("rotated-during-read".into());
+            }
+            fixture.auth.save(&updated).unwrap();
+            native.4.notify_one();
+        };
+        let (reply, ()) = tokio::join!(fixture.client.start_bootstrap(&current), change);
+        if changed_scope {
+            assert!(reply.is_err());
+        } else {
+            assert!(matches!(reply, Ok(None)));
+            fixture.client.background(action).await.unwrap();
+            assert_eq!(native.1.load(Ordering::SeqCst), 2);
+        }
+    }
+}
+
+#[tokio::test]
 async fn background_action_stays_owner_side_and_stale_action_never_dispatches() {
     let (api, _, server) = logout_panel().await;
     let native = Arc::new(Provision(AtomicUsize::new(0), AtomicUsize::new(0)));
