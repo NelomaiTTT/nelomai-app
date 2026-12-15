@@ -15,7 +15,7 @@ const REPORT_SUFFIX: &str = ".json";
 const CHECKPOINT_SECONDS: i64 = 6 * 60 * 60;
 const SUCCESS_UPLOAD_SPACING_SECONDS: i64 = 65;
 const MAX_SENT_REPORTS: usize = 3;
-const MAX_REPORT_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_REPORT_BYTES: usize = 512 * 1024;
 const RETRY_DELAYS_SECONDS: [i64; 4] = [5 * 60, 30 * 60, 2 * 60 * 60, 6 * 60 * 60];
 
 pub(crate) struct DesktopAutomaticDiagnostics {

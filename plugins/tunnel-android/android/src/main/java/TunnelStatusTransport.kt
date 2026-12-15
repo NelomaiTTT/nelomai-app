@@ -194,6 +194,13 @@ internal object TunnelStatusTransport {
                 override fun onReceiveResult(code: Int, value: Bundle?) {
                     if (closed || request !in requests) return
                     val result = value ?: Bundle.EMPTY
+                    // A dispatcher rejection has no endpoint. Retaining the
+                    // lifetime binding across polls would pin a revoked service
+                    // after stopSelf and route every later Start to that owner.
+                    if (code != SERVICE_RESULT_OK && result.getBinder(EXTRA_STATUS_ENDPOINT) == null) {
+                        close(result.getString(EXTRA_ERROR_CODE) ?: "tunnel_backend_error")
+                        return
+                    }
                     if (result.getString(EXTRA_ERROR_CODE) == STATUS_ENDPOINT_UNAVAILABLE) {
                         close(STATUS_ENDPOINT_UNAVAILABLE)
                         return

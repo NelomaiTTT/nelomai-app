@@ -326,6 +326,47 @@ pub enum SwitchJournalError {
     Pending,
 }
 
+/// Keep the attempt reversible until both child and helper have stopped.
+/// The observer can outlive a journal revision, so recheck it at commit.
+#[cfg(target_os = "macos")]
+pub struct AdmissionRestart {
+    // Exclude a concurrent RuntimeReady from admitting a child being reaped.
+    _execution: tokio::sync::OwnedMutexGuard<()>,
+    owner: Arc<ContainerOwnerLock>,
+    journal_path: PathBuf,
+    journal: SwitchJournalV1,
+    fingerprint: String,
+    previous: Option<Vec<u8>>,
+}
+
+#[cfg(target_os = "macos")]
+impl AdmissionRestart {
+    pub fn commit(self, send: impl FnOnce() -> io::Result<()>) -> Result<(), SwitchJournalError> {
+        let _guard = self.owner.lock_transition_journal()?;
+        let marker = self.owner.root().join("common/storage-restart-v1");
+        if load_journal(&self.journal_path)?.as_ref() != Some(&self.journal)
+            || crate::read_optional_bounded(&marker, 64)? != self.previous
+        {
+            return Err(SwitchJournalError::Pending);
+        }
+        let fingerprint = self.fingerprint.as_bytes();
+        if let Err(error) = atomic_nonsecret_write(&marker, fingerprint).and_then(|_| send()) {
+            // A directory sync may fail after rename. Restore only our own
+            // marker, under the same journal lock, if go was never delivered.
+            if crate::read_optional_bounded(&marker, 64)?.as_deref() == Some(fingerprint) {
+                if let Some(previous) = self.previous {
+                    atomic_nonsecret_write(&marker, &previous)?;
+                } else {
+                    std::fs::remove_file(&marker)?;
+                    File::open(marker.parent().ok_or(SwitchJournalError::Invalid)?)?.sync_all()?;
+                }
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    }
+}
+
 pub struct SwitchCoordinator {
     owner: Arc<ContainerOwnerLock>,
     path: PathBuf,
@@ -338,7 +379,9 @@ pub struct SwitchCoordinator {
     stale_initial_completion: Option<String>,
     inherited_stop_operation: Option<String>,
     initial_transition_satisfied: AtomicBool,
-    execution: tokio::sync::Mutex<()>,
+    execution: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(target_os = "macos")]
+    admission_failures: std::sync::Mutex<Option<(String, u8)>>,
 }
 
 impl SwitchCoordinator {
@@ -368,7 +411,9 @@ impl SwitchCoordinator {
             stale_initial_completion: None,
             inherited_stop_operation: None,
             initial_transition_satisfied: AtomicBool::new(false),
-            execution: tokio::sync::Mutex::new(()),
+            execution: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(target_os = "macos")]
+            admission_failures: std::sync::Mutex::new(None),
         };
         coordinator.snapshot()?;
         Ok(coordinator)
@@ -729,6 +774,101 @@ impl SwitchCoordinator {
         let _execution = self.execution.lock().await;
         let (broker, control) = self.components()?;
         self.recover_locked(broker, control, None).await
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn repeated_admission_failure(&self) -> bool {
+        self.admission_failures
+            .try_lock()
+            .is_ok_and(|failures| failures.as_ref().is_some_and(|(_, count)| *count >= 3))
+    }
+
+    /// The one-shot storage endpoint is gone or this child repeatedly failed
+    /// cleanup after Resume. Only a stopped, applied switch may restart this way.
+    /// Keep a separate bounded marker so the existing switch wire and journal
+    /// remain readable by older versions. It grants no admission or cleanup.
+    #[cfg(target_os = "macos")]
+    pub fn claim_admission_restart<R>(
+        &self,
+        storage_closed: bool,
+        prepare: impl FnOnce() -> std::io::Result<R>,
+    ) -> Result<Option<(AdmissionRestart, R)>, SwitchError> {
+        let Ok(execution) = self.execution.clone().try_lock_owned() else {
+            return Ok(None);
+        };
+        let Some(journal) = self.snapshot()? else {
+            return Ok(None);
+        };
+        let (Some(source), Some(resume)) = (
+            journal.source_identity.as_ref(),
+            journal.resume_operation_id.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+        if !storage_closed
+            && !self.admission_failures.try_lock().is_ok_and(|failures| {
+                failures
+                    .as_ref()
+                    .is_some_and(|(id, count)| id == &journal.operation_id && *count >= 3)
+            })
+        {
+            return Ok(None);
+        }
+        let target = &journal.target_identity;
+        if journal.phase != SwitchPhase::AuthResuming
+            || journal.decision != Some(SwitchDecision::Apply)
+            || journal.cancel_requested
+            || journal.local_stop_receipt.is_none()
+            || journal.active_reconcile_operation_id.is_some()
+            || journal.supersede_operation_id.is_some()
+            || source.slot != nelomai_contracts::RuntimeSlot::Latest
+            || target.runtime_slot != nelomai_contracts::RuntimeSlot::Stable
+            || self.installed_target.as_ref() != Some(target)
+            || self.status_for(target)?.restart_required()
+            || crate::update_barrier_pending(&self.owner)?
+        {
+            return Ok(None);
+        }
+        let marker = self.owner.root().join("common/storage-restart-v1");
+        let fingerprint = digest_json(&journal.operation_id)?;
+        let previous = crate::read_optional_bounded(&marker, 64).map_err(SwitchJournalError::Io)?;
+        if let Some(bytes) = previous.as_deref() {
+            if bytes == fingerprint.as_bytes()
+                || !std::str::from_utf8(bytes).is_ok_and(valid_fingerprint)
+            {
+                return Ok(None);
+            }
+        }
+        let (broker, _) = self.components()?;
+        let frozen = FrozenReconcileRequest::from_persisted(
+            journal.reconcile_request(),
+            journal
+                .source_device_id
+                .clone()
+                .ok_or(SwitchError::RecoveryRequired)?,
+            journal.source_scope_fingerprint.clone(),
+            Some(&journal.request_fingerprint),
+        )?;
+        if !broker.matches_applied_switch(&frozen, resume)? {
+            return Ok(None);
+        }
+        // A spawn error must leave the current runtime and its retry intact.
+        // On marker I/O failure dropping the armed guard cancels the launch.
+        let armed = prepare().map_err(|_| SwitchError::RecoveryRequired)?;
+        let restart = AdmissionRestart {
+            _execution: execution,
+            owner: self.owner.clone(),
+            journal_path: self.path.clone(),
+            journal,
+            fingerprint,
+            previous,
+        };
+        broker.record_switch_failure(if storage_closed {
+            "storage_channel_closed"
+        } else {
+            "admission_retry_exhausted"
+        });
+        Ok(Some((restart, armed)))
     }
 
     #[cfg(target_os = "android")]
@@ -1805,7 +1945,12 @@ impl SwitchCoordinator {
                             self.installed_target.as_ref(),
                         ),
                     )
-                    .await?;
+                    .await;
+                    #[cfg(target_os = "macos")]
+                    if resumed.is_err() {
+                        broker.record_switch_failure("resume");
+                    }
+                    let resumed = resumed?;
                     if decision == SwitchDecision::Apply {
                         let selection = current_selection(&self.owner, &self.manifest)
                             .map_err(SwitchJournalError::Io)?;
@@ -1867,9 +2012,28 @@ impl SwitchCoordinator {
                         .local_stop_receipt
                         .as_ref()
                         .ok_or(SwitchError::RecoveryRequired)?;
-                    control
+                    if let Err(error) = control
                         .complete_cleanup_and_admit(snapshot, local, access)
-                        .await?;
+                        .await
+                    {
+                        #[cfg(target_os = "macos")]
+                        {
+                            broker.record_switch_failure("cleanup_admission");
+                            if let Ok(mut failures) = self.admission_failures.lock() {
+                                match failures.as_mut() {
+                                    Some((id, count)) if *id == journal.operation_id => {
+                                        *count = count.saturating_add(1)
+                                    }
+                                    _ => *failures = Some((journal.operation_id.clone(), 1)),
+                                }
+                            }
+                        }
+                        return Err(error.into());
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Ok(mut failures) = self.admission_failures.lock() {
+                        *failures = None;
+                    }
                     let selected = match decision {
                         SwitchDecision::Apply => journal.target_identity.runtime_slot,
                         SwitchDecision::Cancel => {

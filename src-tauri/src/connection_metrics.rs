@@ -59,6 +59,7 @@ struct SessionMetrics {
     received_bytes: u64,
     sent_bytes: u64,
     probes: VecDeque<ProbeSample>,
+    awaiting_first_rx: bool,
     last_probe_at: Option<Instant>,
 }
 
@@ -235,10 +236,16 @@ impl ConnectionMetricsTracker {
         if current.probe_target.as_deref() != target {
             current.probe_target = target.map(str::to_owned);
             current.probes.clear();
+            current.awaiting_first_rx = false;
             current.last_probe_at = None;
         }
         let now = Instant::now();
-        let interval = if current.probes.len() < INITIAL_PROBE_SAMPLES {
+        // Don't spend a whole steady-state interval waiting for the first
+        // reply after Windows installs an ordinary Stray route. Bound the
+        // extra initial samples even when the panel stays unreachable.
+        let interval = if current.probes.len() < INITIAL_PROBE_SAMPLES
+            || (current.awaiting_first_rx && current.probes.len() < 2 * INITIAL_PROBE_SAMPLES)
+        {
             INITIAL_PROBE_INTERVAL
         } else {
             PROBE_INTERVAL
@@ -275,11 +282,23 @@ impl ConnectionMetricsTracker {
         }
     }
 
+    #[cfg(any(target_os = "android", test))]
     pub async fn record(
         &self,
         lease_id: &str,
         sample: TunnelMetrics,
         probe_result: Option<Option<u32>>,
+    ) {
+        self.record_sample(lease_id, sample, probe_result, false)
+            .await;
+    }
+
+    pub(crate) async fn record_sample(
+        &self,
+        lease_id: &str,
+        sample: TunnelMetrics,
+        probe_result: Option<Option<u32>>,
+        stray_network_error: bool,
     ) {
         let mut session = self.session.lock().await;
         let current = session.get_or_insert_with(|| SessionMetrics {
@@ -309,6 +328,25 @@ impl ConnectionMetricsTracker {
         current.sent_bytes = current.sent_offset.saturating_add(sample.sent_bytes);
 
         if let Some(latency_ms) = probe_result {
+            // Keep every failed check for outage detection. Only a short,
+            // consecutive run of network errors before any inbound byte
+            // belongs to initial setup. Never erase an established outage.
+            let initial = current.probes.is_empty() || current.awaiting_first_rx;
+            let pre_rx = initial
+                && current.received_bytes == 0
+                && stray_network_error
+                && latency_ms.is_none();
+            if current.awaiting_first_rx
+                && !pre_rx
+                && (current.received_bytes > 0 || latency_ms.is_some())
+                && current
+                    .probes
+                    .front()
+                    .is_some_and(|p| p.completed_at.elapsed() < PANEL_PROBE_TTL)
+            {
+                current.probes.clear();
+            }
+            current.awaiting_first_rx = pre_rx;
             current.push_probe(latency_ms);
         }
     }
@@ -839,6 +877,68 @@ mod tests {
                 .unwrap()
                 .packet_loss_percent,
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_rx_stray_errors_are_not_established_path_samples() {
+        let tracker = ConnectionMetricsTracker::new();
+        for _ in 0..3 {
+            tracker
+                .record_sample("stray", TunnelMetrics::default(), Some(None), true)
+                .await;
+        }
+        let mut sample = TunnelMetrics {
+            received_bytes: 10,
+            ..Default::default()
+        };
+        for result in [Some(19), None, Some(21)] {
+            tracker
+                .record_sample("stray", sample.clone(), Some(result), result.is_none())
+                .await;
+        }
+        let state = tracker.snapshot("stray").await.unwrap();
+        assert_eq!(state.packet_loss_percent, Some(33));
+        assert_eq!(state.latency_ms, Some(20));
+        // A counter reset on reconnect within the same lease isn't a new launch.
+        sample.received_bytes = 0;
+        tracker
+            .record_sample("stray", sample, Some(None), true)
+            .await;
+        assert_eq!(
+            tracker.snapshot("stray").await.unwrap().packet_loss_percent,
+            Some(50)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_panel_must_still_expire_without_rx() {
+        let tracker = ConnectionMetricsTracker::new();
+        for _ in 0..3 {
+            tracker
+                .record_sample("stray", TunnelMetrics::default(), Some(None), true)
+                .await;
+        }
+        for probe in &mut tracker.session.lock().await.as_mut().unwrap().probes {
+            probe.completed_at -= PANEL_PROBE_TTL;
+        }
+        assert!(tracker.snapshot("stray").await.unwrap().panel_unavailable);
+        tracker
+            .record_sample("stray", TunnelMetrics::default(), Some(Some(80)), false)
+            .await;
+        assert_eq!(
+            tracker.snapshot("stray").await.unwrap().packet_loss_percent,
+            Some(75)
+        );
+        tracker.clear().await;
+        for result in [None, Some(20), Some(30)] {
+            tracker
+                .record_sample("stray", TunnelMetrics::default(), Some(result), false)
+                .await;
+        }
+        assert_eq!(
+            tracker.snapshot("stray").await.unwrap().packet_loss_percent,
+            Some(33)
         );
     }
 

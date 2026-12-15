@@ -423,7 +423,7 @@ async fn macos_kill_switch_facts(window: &[&str]) -> Option<Value> {
 }
 
 pub(crate) async fn automatic_kill_switch_log(
-    _tunnel: &crate::platform::PlatformTunnelController,
+    _tunnel: Option<&crate::platform::PlatformTunnelController>,
     report: &DiagnosticUploadRequest,
 ) -> Option<String> {
     if report
@@ -438,7 +438,9 @@ pub(crate) async fn automatic_kill_switch_log(
     let facts = {
         let after = format!("@{}", start.max(0));
         let before = format!("@{}", end.saturating_add(1));
-        macos_kill_switch_facts(&["--start", &after, "--end", &before]).await?
+        macos_kill_switch_facts(&["--start", &after, "--end", &before])
+            .await
+            .unwrap_or_else(|| unavailable("runtime_diagnostics_unavailable"))
     };
     #[cfg(not(target_os = "macos"))]
     let facts = {
@@ -447,9 +449,24 @@ pub(crate) async fn automatic_kill_switch_log(
         if report.interval_started_at_unix.is_some() {
             return None;
         }
-        runtime_kill_switch(Some(_tunnel)).await
+        runtime_kill_switch(_tunnel).await
     };
+    if report.trigger == "tunnel_stopped" {
+        return Some(stop_kill_switch_section(&facts, start, end));
+    }
     automatic_kill_switch_section(&facts, start, end)
+}
+
+// Freeze the first observation even if no records were available. The panel
+// acknowledges retries by report ID and may already have the original bytes.
+fn stop_kill_switch_section(facts: &Value, start: i64, end: i64) -> String {
+    automatic_kill_switch_section(facts, start, end).unwrap_or_else(|| {
+        let empty = json!({"result": facts["result"], "value": []});
+        format!(
+            "{KILL_SWITCH_LOG_HEADER}
+{empty}"
+        )
+    })
 }
 
 fn kill_switch_report_window(report: &DiagnosticUploadRequest) -> (i64, i64) {
@@ -765,6 +782,31 @@ mod tests {
             assert!(section.contains("macos_pf_command_failed"));
             assert!(section.contains("truncated"));
             assert!(!section.contains("old event"));
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_retry_never_replaces_empty_or_unavailable_first_observation() {
+        for facts in [
+            unavailable("timeout"),
+            included(json!([])),
+            included(json!([{"timestamp_unix": 99}])),
+        ] {
+            let section = stop_kill_switch_section(&facts, 10, 20);
+            let (_, body) = section.split_once('\n').unwrap();
+            let frozen: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(frozen["value"], json!([]));
+            assert_eq!(frozen["result"], facts["result"]);
+            let mut report: DiagnosticUploadRequest = serde_json::from_value(json!({
+                "trigger":"tunnel_stopped", "generated_at_unix":20, "interval_started_at_unix":10,
+                "interval_ended_at_unix":20, "architecture":"test", "app_version":"test",
+                "application_log":"", "helper_log":"[nelomai.unix_helper.snapshot]\n".to_owned()
+                    + &"x".repeat(65536) + "\n[nelomai.userspace_tunnel.log]\n"
+            }))
+            .unwrap();
+            report.helper_log = crate::diagnostics::append_kill_switch_log(&report, &section);
+            assert!(report.helper_log.as_deref().unwrap().ends_with(&section));
+            assert!(automatic_kill_switch_log(None, &report).await.is_none());
         }
     }
 

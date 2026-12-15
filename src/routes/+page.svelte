@@ -2609,7 +2609,10 @@
           {/if}
 
           {#if !startupConnection && !transitionText && phase === "connected"}
-            <dl class="connection-metrics" aria-label="Показатели подключения">
+            <dl class="connection-metrics" aria-label="Показатели подключения"
+              title={isAndroidRuntime()
+                ? "Задержка и доля неудачных HTTPS-запросов до узла вне VPN"
+                : "Задержка и доля неудачных HTTPS-запросов к панели"}>
               <div>
                 <dt>Трафик сессии</dt>
                 <dd>
@@ -2618,7 +2621,7 @@
                 </dd>
               </div>
               <div>
-                <dt>{isAndroidRuntime() ? "До узла" : "Пинг"}</dt>
+                <dt>{isAndroidRuntime() ? "До узла" : "До панели"}</dt>
                 <dd>
                   {connectionMetrics?.latencyMs == null
                     ? "—"
@@ -2626,7 +2629,7 @@
                 </dd>
               </div>
               <div>
-                <dt>{isAndroidRuntime() ? "Сбои проб" : "Потери"}</dt>
+                <dt>Сбои проб</dt>
                 <dd>
                   {connectionMetrics?.packetLossPercent == null
                     ? "—"

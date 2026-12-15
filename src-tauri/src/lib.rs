@@ -646,7 +646,7 @@ async fn upload_automatic_diagnostics(
         }
     };
     if let Some(section) =
-        support_diagnostics::automatic_kill_switch_log(tunnel, &candidate.report).await
+        support_diagnostics::automatic_kill_switch_log(Some(tunnel), &candidate.report).await
     {
         if let Err(error) = diagnostics.retain_automatic_kill_switch_log(&mut candidate, &section) {
             diagnostics.record_named(
@@ -655,6 +655,12 @@ async fn upload_automatic_diagnostics(
                 candidate.report.report_id.as_deref(),
                 Some(&error.kind().to_string()),
             );
+            #[cfg(target_os = "macos")]
+            if candidate.report.trigger == "tunnel_stopped" {
+                // Retry from the durable queue before any HTTP dispatch.
+                let _ = diagnostics.automatic_upload_failed(now);
+                return true;
+            }
         }
     }
     let expected_report_id = candidate.report.report_id.clone();
@@ -1241,7 +1247,6 @@ fn start_connection_metrics_scheduler(
         let mut windows_service_recovery = WindowsServiceRecoveryEpisode::default();
         loop {
             interval.tick().await;
-            #[cfg(target_os = "android")]
             let measurement_epoch = application.start_cancellation_epoch();
             #[cfg(target_os = "android")]
             let context = tracker.android_context(&application).await;
@@ -1624,9 +1629,30 @@ fn start_connection_metrics_scheduler(
                         last_diagnostics_sample = Some(sample.clone());
                     }
                     #[cfg(not(target_os = "android"))]
-                    tracker
-                        .record(&context.session_id, sample, probe_result.map(Result::ok))
-                        .await;
+                    {
+                        if application
+                            .check_start_cancellation(measurement_epoch)
+                            .is_err()
+                        {
+                            tracker.clear().await;
+                            continue;
+                        }
+                        let opening_error = cfg!(windows)
+                            && context.layer == nelomai_contracts::Layer::Stray
+                            && !pair_owns_tunnel
+                            && matches!(
+                                &probe_result,
+                                Some(Err(nelomai_contracts::ProbeFailureCode::NetworkError))
+                            );
+                        tracker
+                            .record_sample(
+                                &context.session_id,
+                                sample,
+                                probe_result.map(Result::ok),
+                                opening_error,
+                            )
+                            .await;
+                    }
                     #[cfg(target_os = "android")]
                     tracker.record(counter_key, sample, None).await;
                 }

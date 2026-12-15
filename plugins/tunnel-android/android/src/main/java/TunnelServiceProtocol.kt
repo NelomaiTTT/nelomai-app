@@ -20,6 +20,7 @@ internal fun androidServiceDispatchErrorCode(): String =
 internal const val EXTRA_RESULT_RECEIVER = "result_receiver"
 internal const val EXTRA_API_VERSION = "api_version"
 internal const val EXTRA_FAILED_START_OPERATION_ID = "failed_start_operation_id"
+internal const val EXTRA_STOP_SEAL_REPLY = "stop_seal_reply"
 internal const val EXTRA_LOCAL_STOP_RECEIPT = "local_stop_receipt"
 internal const val EXTRA_LEGACY_STOP_ONLY = "legacy_stop_only"
 internal const val EXTRA_START_SOURCE = "start_source"
@@ -343,6 +344,7 @@ internal object TunnelServiceClient {
         onError: (String) -> Unit,
         legacyOnly: Boolean = false,
         failedStartOperationId: String? = null,
+        sealReply: ResultReceiver? = null,
     ) {
         val receipts = LocalStopReceipts.open(context.applicationContext)
         val receipt = if (legacyOnly) null else receipts.create()
@@ -352,6 +354,7 @@ internal object TunnelServiceClient {
                 .setAction(NelomaiVpnService.ACTION_CLIENT_STOP)
                 .putExtra(EXTRA_API_VERSION, apiVersion)
                 .putExtra(EXTRA_LEGACY_STOP_ONLY, legacyOnly)
+                .apply { if (sealReply != null) putExtra(EXTRA_STOP_SEAL_REPLY, sealReply) }
                 .putExtra(EXTRA_FAILED_START_OPERATION_ID, failedStartOperationId)
                 .putExtra(EXTRA_LOCAL_STOP_RECEIPT, receipt),
             { result ->
@@ -757,12 +760,12 @@ internal object TunnelServiceClient {
     }
 }
 
-internal fun Intent.resultReceiver(): ResultReceiver? =
+internal fun Intent.resultReceiver(key: String = EXTRA_RESULT_RECEIVER): ResultReceiver? =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        getParcelableExtra(EXTRA_RESULT_RECEIVER, ResultReceiver::class.java)
+        getParcelableExtra(key, ResultReceiver::class.java)
     } else {
         @Suppress("DEPRECATION")
-        getParcelableExtra(EXTRA_RESULT_RECEIVER)
+        getParcelableExtra(key)
     }
 
 internal fun ConnectionIntentServiceStatus.toBundle(): Bundle = Bundle().apply {

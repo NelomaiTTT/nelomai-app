@@ -2244,6 +2244,16 @@ describe("foreground native state callback", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it("identifies the HTTPS probe endpoint and distinguishes failed probes from packet loss", () => {
+    const metrics = page.match(/<dl class="connection-metrics"[\s\S]*?<\/dl>/)![0];
+    const labels = [...metrics.matchAll(/<dt>([^<]+)<\/dt>/g)].map(match => match[1]);
+    const render = (android: boolean) => labels.map(label => label.replace(/\{([^}]+)\}/g,
+      (_, expression) => new Function("isAndroidRuntime", "return " + expression)(() => android)));
+    expect(render(false)).toEqual(["Трафик сессии", "До панели", "Сбои проб"]);
+    expect(render(true)).toEqual(["Трафик сессии", "До узла", "Сбои проб"]);
+    expect(metrics).toContain("HTTPS");
+  });
+
   it("distinguishes failed desktop panel probes from a stopped tunnel, then restores the same session", async () => {
     const { context, state } = fixture();
     const status = page.match(/<span class="status" data-phase=\{([^}]+)\}>\s*<span[^>]*><\/span>\s*\{([^}]+)\}/)!;

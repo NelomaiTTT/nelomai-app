@@ -418,8 +418,52 @@ impl NativeOperationState {
         Ok(())
     }
 }
+async fn wait_for_runtime_exit(
+    deadline: Instant,
+    request: impl FnOnce() -> bool + Send + 'static,
+    mut exited: impl FnMut() -> bool,
+) {
+    // The request and the child event loop share one grace period. A refusal,
+    // hung UI or timeout falls through to the existing verified reap and Stop.
+    if Instant::now() >= deadline {
+        return;
+    }
+    let _ = tokio::time::timeout_at(deadline.into(), async {
+        if matches!(tokio::task::spawn_blocking(request).await, Ok(true)) {
+            while !exited() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+    })
+    .await;
+}
+
 #[cfg(target_os = "macos")]
 impl NativeStop {
+    fn request_macos_exit(&self, deadline: Instant) -> bool {
+        use objc2_app_kit::NSRunningApplication;
+        let Some(pid) = self
+            .child
+            .try_lock()
+            .ok()
+            .and_then(|child| child.as_ref().map(Child::id))
+        else {
+            return false;
+        };
+        // Pin an application instance, then recheck the original unreaped
+        // process and verified executable. Never hold the mutex across AppKit.
+        let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid as i32)
+        else {
+            return false;
+        };
+        let verified = self.child.try_lock().is_ok_and(|mut child| {
+            child
+                .as_mut()
+                .is_some_and(|child| child.id() == pid && child.verify_alive().is_ok())
+        });
+        verified && Instant::now() < deadline && app.terminate()
+    }
+
     async fn stop_after_installation(&self) -> io::Result<()> {
         // The caller holds the native gate and verified the installed stop proof.
         // Reuse normal common teardown, including when unsolicited EOF already
@@ -736,6 +780,15 @@ impl ShutdownConsent for DesktopShutdownPrompt {
 struct DesktopBackground;
 #[async_trait::async_trait]
 impl PrivateBackgroundDispatcher for DesktopBackground {
+    #[cfg(target_os = "macos")]
+    async fn stop_report_attachment(
+        &self,
+        report: &nelomai_client_api::DiagnosticUploadRequest,
+    ) -> Option<String> {
+        let section = crate::support_diagnostics::automatic_kill_switch_log(None, report).await?;
+        crate::diagnostics::append_kill_switch_log(report, &section)
+    }
+
     async fn cleanup_push(&self) -> Result<(), BrokerError> {
         Ok(())
     }
@@ -766,14 +819,44 @@ pub(crate) struct CommonState {
     // and a successful stop receipt remains valid through the window's Close.
     runtime_failure_cleanup: OnceLock<bool>,
 }
-#[derive(Clone, Copy)]
 enum CommonFinish {
+    #[cfg(target_os = "macos")]
+    AdmissionRestart(
+        Box<nelomai_client_container::AdmissionRestart>,
+        crate::macos_launch::Relaunch,
+    ),
     Quit,
     Restart,
     RuntimeFailure,
 }
 impl CommonState {
-    async fn finish(self: Arc<Self>, app: tauri::AppHandle, reason: CommonFinish) {
+    async fn wait_for_child(&self, child_exit_acknowledged: bool) {
+        // A runtime awaiting Done calls app.exit itself. A guarded tray Quit
+        // or recovery of the lost storage channel originates in Common.
+        let deadline = Instant::now() + std::time::Duration::from_secs(1);
+        #[cfg(target_os = "macos")]
+        let request = {
+            let stop = self.stop.clone();
+            move || child_exit_acknowledged || stop.request_macos_exit(deadline)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let request = move || child_exit_acknowledged;
+        wait_for_runtime_exit(deadline, request, || {
+            self.stop.child.try_lock().is_ok_and(|mut child| {
+                child
+                    .as_mut()
+                    .is_none_or(|child| child.exited().unwrap_or(false))
+            })
+        })
+        .await;
+    }
+
+    async fn finish(
+        self: Arc<Self>,
+        app: tauri::AppHandle,
+        reason: CommonFinish,
+        child_exit_acknowledged: bool,
+    ) {
         if self.finishing.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -799,6 +882,12 @@ impl CommonState {
         } else {
             Ok(false)
         };
+        if !matches!(reason, CommonFinish::RuntimeFailure)
+            && self.runtime_failure_cleanup.get().is_none()
+            && (child_exit_acknowledged || cfg!(target_os = "macos"))
+        {
+            self.wait_for_child(child_exit_acknowledged).await;
+        }
         let mut stopped_for_replacement = false;
         let stopped = self.runtime_failure_cleanup.get() == Some(&true)
             || nelomai_client_container::desktop::stop_runtime_before_helper(
@@ -842,6 +931,21 @@ impl CommonState {
             self.finishing.store(false, Ordering::Release);
             drop(operation);
             present_runtime_failure(&app);
+            return;
+        }
+        // Restart handoff follows confirmed child and helper shutdown.
+        #[cfg(target_os = "macos")]
+        if let CommonFinish::AdmissionRestart(restart, armed) = reason {
+            match restart.commit(|| armed.commit_admission()) {
+                Ok(()) => app.exit(0),
+                Err(error) => {
+                    startup::error("common.restart_handoff", &error);
+                    let _ = self.runtime_failure_cleanup.set(true);
+                    self.finishing.store(false, Ordering::Release);
+                    drop(operation);
+                    present_runtime_failure(&app);
+                }
+            }
             return;
         }
         if matches!(reason, CommonFinish::Restart) {
@@ -952,7 +1056,7 @@ fn runtime_switch_owns_quit(state: &CommonState) -> bool {
 fn confirm_common_quit(app: tauri::AppHandle, state: Arc<CommonState>) {
     tauri::async_runtime::spawn(async move {
         if crate::desktop::confirm_application_quit(&app).await {
-            state.finish(app, CommonFinish::Quit).await;
+            state.finish(app, CommonFinish::Quit, false).await;
         }
     });
 }
@@ -1417,7 +1521,11 @@ pub(crate) fn show_support_diagnostics(app: tauri::AppHandle) {
 fn serve_native(app: tauri::AppHandle, state: Arc<CommonState>, mut stream: NativeStream) {
     use nelomai_client_container::desktop::read_native_frame;
     #[cfg(target_os = "macos")]
-    let mut storage_opened = false;
+    let mut storage_worker: Option<std::thread::JoinHandle<()>> = None;
+    #[cfg(target_os = "macos")]
+    let storage_failure = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "macos")]
+    let mut restart_retry_after = Instant::now();
     loop {
         let Ok((tag, body)) = read_native_frame(&mut stream) else {
             break;
@@ -1440,6 +1548,8 @@ fn serve_native(app: tauri::AppHandle, state: Arc<CommonState>, mut stream: Nati
         }
         let mut exit = None;
         #[cfg(target_os = "macos")]
+        let mut idle_storage_poll = false;
+        #[cfg(target_os = "macos")]
         let mut storage_endpoint = None;
         let reply = if tag == 1 {
             tauri::async_runtime::block_on(engine_exchange(&state, &body))
@@ -1451,7 +1561,7 @@ fn serve_native(app: tauri::AppHandle, state: Arc<CommonState>, mut stream: Nati
                         #[cfg(target_os = "macos")]
                         NativeControl::OpenStorage => {
                             use nelomai_client_storage::ProtectedRecordFactory;
-                            if storage_opened {
+                            if storage_worker.is_some() {
                                 return Err(io::Error::other("storage already opened"));
                             }
                             let selection = tauri::async_runtime::block_on(state.host.selection())
@@ -1464,11 +1574,11 @@ fn serve_native(app: tauri::AppHandle, state: Arc<CommonState>, mut stream: Nati
                                 .map(|path| state.records.record(path.namespace()))
                                 .collect();
                             let (server, client) = std::os::unix::net::UnixStream::pair()?;
-                            std::thread::Builder::new()
+                            let failed = storage_failure.clone();
+                            storage_worker = Some(std::thread::Builder::new()
                                 .name("runtime-storage".into())
-                                .spawn(move || crate::macos_storage::serve(server, records))?;
+                                .spawn(move || crate::macos_storage::serve(server, records, &failed))?);
                             storage_endpoint = Some(client);
-                            storage_opened = true;
                             NativeReply::Done
                         }
                         NativeControl::Prepare => {
@@ -1508,6 +1618,8 @@ fn serve_native(app: tauri::AppHandle, state: Arc<CommonState>, mut stream: Nati
                                 .map_err(|_| io::Error::other("tray unavailable"))?
                                 .drain(..)
                                 .collect();
+                            #[cfg(target_os = "macos")]
+                            { idle_storage_poll = actions.is_empty(); }
                             if actions.iter().any(|action| matches!(action, RuntimeAction::Quit)) {
                                 if runtime_switch_owns_quit(&state) {
                                     actions.retain(|action| !matches!(action, RuntimeAction::Quit));
@@ -1620,9 +1732,44 @@ fn serve_native(app: tauri::AppHandle, state: Arc<CommonState>, mut stream: Nati
             Err(io::Error::other("native command rejected"))
         };
         let sent = write_native_reply(&mut stream, tag, reply);
+        #[cfg(target_os = "macos")]
+        if idle_storage_poll
+            && sent.is_ok()
+            && !state.finishing.load(Ordering::Acquire)
+            && Instant::now() >= restart_retry_after
+        {
+            // Complete the poll reply before any protected-storage I/O. Only
+            // the owner can verify a stopped, applied switch and claim a retry.
+            let closed = storage_worker
+                .as_ref()
+                .is_some_and(|worker| worker.is_finished());
+            let restart = tauri::async_runtime::block_on(async {
+                if storage_failure.swap(false, Ordering::AcqRel) {
+                    state.host.record_switch_storage_failure();
+                }
+                state.host.claim_admission_restart(closed, || {
+                    crate::macos_launch::prepare_admission_restart(Path::new(
+                        "/Library/Application Support/Nelomai/common/Nelomai.app",
+                    ))
+                    .inspect_err(|error| startup::error("common.restart_handoff", error))
+                })
+            });
+            match restart {
+                Ok(Some((restart, armed))) => {
+                    tauri::async_runtime::block_on(state.finish(
+                        app,
+                        CommonFinish::AdmissionRestart(Box::new(restart), armed),
+                        false,
+                    ));
+                    return;
+                }
+                Ok(None) => {}
+                Err(_) => restart_retry_after = Instant::now() + std::time::Duration::from_secs(5),
+            }
+        }
         // Once validated, explicit shutdown/restart still owns a closed reply.
         if let Some(reason) = exit {
-            tauri::async_runtime::block_on(state.finish(app, reason));
+            tauri::async_runtime::block_on(state.finish(app, reason, sent.is_ok()));
             return;
         }
         if sent.is_err() {
@@ -1639,7 +1786,7 @@ fn serve_native(app: tauri::AppHandle, state: Arc<CommonState>, mut stream: Nati
     // helper acknowledgement and durable journal completion. Unsolicited EOF
     // still needs ordered finish; neither kind of EOF is a helper stop receipt.
     if state.stop.exit_owner.finish_on_native_eof() {
-        tauri::async_runtime::block_on(state.finish(app, CommonFinish::RuntimeFailure));
+        tauri::async_runtime::block_on(state.finish(app, CommonFinish::RuntimeFailure, false));
     }
 }
 
@@ -2292,6 +2439,50 @@ fn pre_auth_handoff() -> Result<PreAuthHandoff, PreAuthFailure> {
 
 #[cfg(test)]
 mod lifecycle_tests {
+
+    #[tokio::test]
+    async fn exit_wait_handles_normal_exit_refusal_and_unresponsive_runtime() {
+        use std::time::{Duration, Instant};
+        let mut checks = 0;
+        super::wait_for_runtime_exit(
+            Instant::now() + Duration::from_secs(1),
+            || true,
+            || {
+                checks += 1;
+                checks == 2
+            },
+        )
+        .await;
+        assert_eq!(checks, 2);
+        super::wait_for_runtime_exit(
+            Instant::now() + Duration::from_secs(1),
+            || false,
+            || panic!("refused request must go straight to reap"),
+        )
+        .await;
+
+        let deadline = Instant::now() + Duration::from_millis(25);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            super::wait_for_runtime_exit(deadline, || true, || false),
+        )
+        .await
+        .expect("unresponsive child cannot extend the grace period");
+        assert!(Instant::now() >= deadline);
+
+        let (release, stalled) = std::sync::mpsc::channel::<()>();
+        let bounded = tokio::time::timeout(
+            Duration::from_secs(1),
+            super::wait_for_runtime_exit(
+                Instant::now() + Duration::from_millis(25),
+                move || stalled.recv().is_ok(),
+                || panic!("a stalled request must not start another wait"),
+            ),
+        )
+        .await;
+        drop(release);
+        bounded.expect("a blocked AppKit call must share the same deadline");
+    }
 
     fn startup_switch_identities() -> (
         nelomai_contracts::dispatcher::EngineIdentity,

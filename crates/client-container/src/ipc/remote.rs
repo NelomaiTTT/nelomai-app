@@ -16,6 +16,14 @@ use tokio::sync::{mpsc, Semaphore};
 /// callback credentials terminate here; runtime sees action/status/access only.
 #[async_trait]
 pub trait PrivateBackgroundDispatcher: Send + Sync {
+    /// Platform-specific data normally added on the first upload, after seal.
+    /// No new IPC request from the runtime is accepted for this operation.
+    async fn stop_report_attachment(
+        &self,
+        _report: &nelomai_client_api::DiagnosticUploadRequest,
+    ) -> Option<String> {
+        None
+    }
     async fn cleanup_push(&self) -> Result<(), BrokerError> {
         Err(BrokerError::RecoveryRequired)
     }

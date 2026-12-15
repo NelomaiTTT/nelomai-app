@@ -454,6 +454,64 @@ class RedundantAutomaticDiagnosticsTest {
         assertFalse(f.running())
     }
 
+    @Test fun processRetirementWaitsOnlyForTheSealBudgetAndNeverConfusesItWithStop() {
+        val main = Looper.getMainLooper()
+        for (order in listOf("sealed", "stopped", "timeout")) {
+            val reply = StopSealReply(android.os.Handler(main))
+            var calls = 0
+            if (order == "sealed") reply.send(SERVICE_RESULT_OK, null)
+            shadowOf(main).idle()
+            assertEquals(0, calls)
+            reply.afterStopped { calls++ }
+            if (order == "stopped") reply.send(SERVICE_RESULT_OK, null)
+            shadowOf(main).idleFor(299, TimeUnit.MILLISECONDS)
+            assertEquals(order, if (order == "timeout") 0 else 1, calls)
+            shadowOf(main).idleFor(1, TimeUnit.MILLISECONDS)
+            assertEquals(order, 1, calls)
+            reply.send(SERVICE_RESULT_OK, null)
+            shadowOf(main).idle()
+            assertEquals(order, 1, calls)
+        }
+    }
+
+    @Test fun runtimeRetirementRepliesBeforeSealingAndThenReportsReadiness() = fixture { f ->
+        val owner = f.owner()
+        assertTrue(owner.start(f.tx, configs())); f.idle()
+        val id = f.session()
+        assertTrue(f.store.cancelRedundantIntentAndDeferStop("stop", f.tx.startOperationId) is RecoveryStoreResult.Success)
+        assertTrue(owner.closeDataplaneForStop())
+        call(f.service, "completeRedundantStopWaiters", f.tx.startOperationId, RedundantRevokeResult(true, true))
+        val endedAt = f.prefs.getLong("stopped_session_ended_at", 0)
+        assertTrue(endedAt > 0)
+        val counts = mutableListOf<Int>()
+        val target = object : android.os.ResultReceiver(null) {
+            override fun onReceiveResult(resultCode: Int, resultData: android.os.Bundle?) {
+                counts += f.reports().size
+            }
+        }
+        fun reply(retiring: Boolean, code: Int) {
+            val intent = android.content.Intent().putExtra(EXTRA_RESULT_RECEIVER, target)
+            val sealed = java.util.concurrent.CountDownLatch(1)
+            if (retiring) intent.putExtra(EXTRA_STOP_SEAL_REPLY, object : android.os.ResultReceiver(null) {
+                override fun onReceiveResult(resultCode: Int, resultData: android.os.Bundle?) {
+                    if (resultCode == SERVICE_RESULT_OK) sealed.countDown()
+                }
+            })
+            val receiver = call(f.service, "clientStopReceiver", intent) as android.os.ResultReceiver
+            receiver.send(code, android.os.Bundle().apply { putString(EXTRA_STATE, SessionState.STOPPED.wireName) })
+            if (retiring && code == SERVICE_RESULT_OK) assertTrue(sealed.await(5, TimeUnit.SECONDS))
+        }
+        reply(false, SERVICE_RESULT_OK)
+        reply(true, SERVICE_RESULT_ERROR)
+        reply(true, SERVICE_RESULT_OK)
+        reply(true, SERVICE_RESULT_OK)
+        assertEquals(listOf(0, 0, 0, 1), counts)
+        val report = f.reports().single()
+        assertEquals("tunnel_stopped", report.getString("trigger"))
+        assertEquals(id, report.getString("tunnel_session_id"))
+        assertEquals(endedAt, report.getLong("interval_ended_at_unix"))
+    }
+
     @Test fun localStopAckPersistsNormalEndBeforeRemoteCleanupAndProcessExit() = fixture { f ->
         val owner = f.owner()
         assertTrue(owner.start(f.tx, configs())); f.idle()
@@ -623,6 +681,49 @@ class RedundantAutomaticDiagnosticsTest {
         AutomaticDiagnostics.initialize(f.context)
         AutomaticDiagnostics.initialize(f.context)
         f.assertOriginalIdentity(f.reports().single())
+    }
+
+    @Test fun logoutStopWaitsForReactivatedDeviceAndKeepsItsReportId() = fixture { f ->
+        val device = f.tx.template.deviceId
+        val owner = f.owner()
+        assertTrue(owner.start(f.tx, configs()))
+        f.idle()
+        f.withDiagnosticOwner("0.3.13", transform = {
+            it.copy(active = null, logoutState = BackgroundLogoutState("logout", 1, BackgroundLogoutPhase.PENDING))
+        }) {
+            AutomaticDiagnostics.onTunnelStopped(f.context)
+            assertFalse(AutomaticDiagnostics.hasActiveUpload())
+        }
+        val report = f.reports().single()
+        assertEquals("tunnel_stopped", report.getString("trigger"))
+        val otherDevice = "33333333-3333-4333-8333-333333333333"
+        f.withDiagnosticOwner("0.3.13", transform = {
+            it.copy(deviceId = otherDevice, ownerScope = it.ownerScope!!.copy(deviceId = otherDevice),
+                active = it.active!!.copy(deviceId = otherDevice))
+        }) {
+            AutomaticDiagnostics.credentialUpdated(f.context)
+            assertFalse(AutomaticDiagnostics.hasActiveUpload())
+        }
+        val pending = BackgroundPendingToken("new", 1000, 2, "prepare", "activate", 1)
+        f.withDiagnosticOwner("0.3.13", transform = {
+            it.copy(active = null, installGeneration = 2,
+                logoutState = BackgroundLogoutState("logout", 1, BackgroundLogoutPhase.FINALIZED),
+                reservation = BackgroundMutationReservation("prepare", "activate", device, 500),
+                pending = pending)
+        }) {
+            AutomaticDiagnostics.initialize(f.context)
+            assertFalse(AutomaticDiagnostics.hasActiveUpload())
+            f.prefs.edit().putLong("next_upload_at", Long.MAX_VALUE).commit()
+            val store = AndroidBackgroundCredentialStores.open(f.context)
+            val credential = backgroundCredentialForSessionRecovery(store) { envelope ->
+                (store.promotePending(envelope.revision, "activate", 9999999999) as CredentialStoreResult.Success).value
+            }
+            assertEquals(device, credential.deviceId)
+            repeat(2) { AutomaticDiagnostics.credentialUpdated(f.context) }
+            assertTrue(AutomaticDiagnostics.hasActiveUpload())
+            assertEquals(0L, f.prefs.getLong("next_upload_at", -1))
+            assertEquals(report.getString("report_id"), f.reports().single().getString("report_id"))
+        }
     }
 
     @Test fun normalStopKeepsIdentityWhenBackgroundJobSealsFirst() = fixture { f ->

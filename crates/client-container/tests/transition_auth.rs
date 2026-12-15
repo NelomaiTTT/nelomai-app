@@ -2635,6 +2635,187 @@ async fn restart_can_recover_an_auth_resuming_switch_after_local_stop_is_durable
     server.abort();
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn lost_storage_restarts_only_the_applied_stable_switch_once_across_owner_reopen() {
+    let state = Arc::new(Panel::default());
+    let (api, server) = panel(state.clone()).await;
+    let store = enrolled_store();
+    let root = tempfile::tempdir().unwrap();
+    write_test_selection(root.path(), "0.2.16");
+    let control = Arc::new(SwitchControl::default());
+    let reopen = || {
+        let owner = Arc::new(ContainerOwnerLock::try_acquire(root.path()).unwrap());
+        let broker = Arc::new(AuthBroker::new(api.clone(), store.clone(), Arc::new(Stop)).unwrap());
+        SwitchCoordinator::open(
+            owner,
+            manifest_with_optional_stable("0.2.16", "0.2.16", true),
+        )
+        .unwrap()
+        .attach(broker, control.clone())
+    };
+    let unexpected = || -> std::io::Result<()> { panic!("restart not authorized") };
+    let latest = reopen();
+    assert!(latest.request(RuntimeSlot::Stable).await.is_err());
+    latest.prepare_runtime_restart(&target()).await.unwrap();
+    assert!(latest
+        .claim_admission_restart(true, unexpected)
+        .unwrap()
+        .is_none());
+    drop(latest);
+
+    let stable = reopen();
+    assert!(
+        stable
+            .claim_admission_restart(true, unexpected)
+            .unwrap()
+            .is_none(),
+        "no protected resume yet"
+    );
+    control.hold_completion.store(1, Ordering::SeqCst);
+    {
+        let recovery = stable.recover();
+        tokio::pin!(recovery);
+        tokio::select! {
+            _ = control.completion_entered.notified() => {},
+            _ = &mut recovery => panic!("cleanup must be held"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => panic!("cleanup not reached"),
+        }
+        assert!(
+            stable
+                .claim_admission_restart(true, unexpected)
+                .unwrap()
+                .is_none(),
+            "busy switch"
+        );
+        // Interrupt admission after protected Resume and before the child's ACK.
+    }
+    control.hold_completion.store(0, Ordering::SeqCst);
+    control.reject_completion.store(1, Ordering::SeqCst);
+    assert!(stable.recover().await.is_err());
+    let applied = stable.snapshot().unwrap().unwrap();
+    assert_eq!(applied.phase(), SwitchPhase::AuthResuming);
+    let path = root.path().join("common/runtime-switch-v1.json");
+    let mut foreign = serde_json::to_value(&applied).unwrap();
+    foreign["resume_operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    std::fs::write(&path, serde_json::to_vec(&foreign).unwrap()).unwrap();
+    assert!(
+        stable
+            .claim_admission_restart(true, unexpected)
+            .unwrap()
+            .is_none(),
+        "foreign resume"
+    );
+    std::fs::write(&path, serde_json::to_vec(&applied).unwrap()).unwrap();
+    assert!(
+        stable
+            .claim_admission_restart(false, unexpected)
+            .unwrap()
+            .is_none(),
+        "one transient failure"
+    );
+    assert!(stable.recover().await.is_err());
+    assert!(
+        stable
+            .claim_admission_restart(false, unexpected)
+            .unwrap()
+            .is_none(),
+        "second failure"
+    );
+    assert!(stable.recover().await.is_err());
+    let marker = root.path().join("common/storage-restart-v1");
+    assert!(stable
+        .claim_admission_restart(false, || Err::<(), _>(std::io::Error::other(
+            "spawn failed"
+        )))
+        .is_err());
+    assert!(!marker.exists());
+    assert_eq!(stable.snapshot().unwrap().unwrap(), applied);
+    // Failure to stop the runtime/helper drops the staged relaunch. Reopen
+    // the owner just as a manual retry after such an exit would.
+    let abandoned = stable
+        .claim_admission_restart(false, || Ok(41))
+        .unwrap()
+        .unwrap();
+    // An ordinary RuntimeReady retry must not admit the child while the
+    // restart owns its shutdown, even if the storage channel recovered.
+    assert!(stable
+        .claim_admission_restart(true, unexpected)
+        .unwrap()
+        .is_none());
+    {
+        let recovery = stable.recover();
+        tokio::pin!(recovery);
+        tokio::select! {
+            biased;
+            _ = &mut recovery => panic!("admission raced shutdown"),
+            _ = std::future::ready(()) => {}
+        }
+    }
+    drop(abandoned);
+    assert!(!marker.exists());
+    drop(stable);
+    let stable = reopen();
+    let (stale, _) = stable
+        .claim_admission_restart(true, || Ok(41))
+        .unwrap()
+        .unwrap();
+    std::fs::write(&path, serde_json::to_vec(&foreign).unwrap()).unwrap();
+    assert!(stale.commit(unexpected).is_err());
+    assert!(!marker.exists());
+    std::fs::write(&path, serde_json::to_vec(&applied).unwrap()).unwrap();
+    for old in [None, Some("a".repeat(64))] {
+        if let Some(value) = &old {
+            std::fs::write(&marker, value).unwrap();
+        }
+        let (lost, _) = stable
+            .claim_admission_restart(true, || Ok(41))
+            .unwrap()
+            .unwrap();
+        assert!(lost
+            .commit(|| {
+                assert!(marker.is_file());
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            })
+            .is_err());
+        assert_eq!(std::fs::read_to_string(&marker).ok(), old);
+    }
+    std::fs::remove_file(&marker).unwrap();
+    let (restart, armed) = stable
+        .claim_admission_restart(true, || Ok(42))
+        .unwrap()
+        .unwrap();
+    assert_eq!(armed, 42);
+    assert!(!marker.exists());
+    restart.commit(|| Ok(())).unwrap();
+    assert!(marker.is_file());
+    assert!(stable
+        .claim_admission_restart(true, unexpected)
+        .unwrap()
+        .is_none());
+    assert_eq!(stable.snapshot().unwrap().unwrap(), applied);
+    drop(stable);
+
+    let recovered = reopen();
+    assert!(recovered
+        .claim_admission_restart(true, unexpected)
+        .unwrap()
+        .is_none());
+    control.reject_completion.store(0, Ordering::SeqCst);
+    assert_eq!(recovered.recover().await.unwrap(), SwitchProgress::Ready);
+    assert_eq!(
+        recovered.status().unwrap().phase,
+        Some(SwitchPhase::Complete)
+    );
+    assert!(recovered
+        .claim_admission_restart(true, unexpected)
+        .unwrap()
+        .is_none());
+    assert_eq!(state.resume_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.reconcile_calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
 struct PausedStartPreflight {
     coordinator: Arc<SwitchCoordinator>,
     passed: Notify,

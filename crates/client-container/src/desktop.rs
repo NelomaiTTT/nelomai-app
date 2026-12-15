@@ -412,7 +412,7 @@ mod unix {
             }
             Ok(())
         }
-        pub(crate) fn verify_alive(&mut self) -> io::Result<()> {
+        pub fn verify_alive(&mut self) -> io::Result<()> {
             if self.exited()? || self.kernel_executable()? != self.executable {
                 return Err(blocked());
             }

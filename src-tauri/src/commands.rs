@@ -1008,6 +1008,30 @@ fn runtime_readiness_error(error: nelomai_client_container::ipc::PrivateError) -
 }
 
 #[cfg(any(target_os = "android", test))]
+async fn android_start_bootstrap<T, F>(
+    bootstrap: impl Fn() -> F,
+    check_current: impl Fn() -> Result<(), ApplicationError>,
+    recover: impl std::future::Future<Output = Result<(), nelomai_client_container::ipc::PrivateError>>,
+) -> Result<T, CommandError>
+where
+    F: std::future::Future<Output = Result<T, ApplicationError>>,
+{
+    let first_error = match bootstrap().await {
+        Err(error @ ApplicationError::Core(CoreError::AuthRecoveryRequired)) => error,
+        other => return other.map_err(Into::into),
+    };
+    // Recovery needs the child's writer gates. The failed bootstrap has
+    // released lifecycle here. Never interrupt an admitted owner RPC on Stop,
+    // and only repeat bootstrap, never a possibly dispatched Start.
+    check_current()?;
+    route_android_startup_recovery(first_error, recover, async {
+        check_current()?;
+        bootstrap().await
+    })
+    .await
+}
+
+#[cfg(any(target_os = "android", test))]
 async fn route_android_startup_recovery<T>(
     first_error: ApplicationError,
     recovery: impl std::future::Future<Output = Result<(), nelomai_client_container::ipc::PrivateError>>,
@@ -1573,6 +1597,9 @@ async fn stop_connection(
     }
     #[cfg(not(target_os = "android"))]
     {
+        #[cfg(windows)]
+        let (pending_cancelled, waiting) = application.begin_foreground_stop();
+        #[cfg(not(windows))]
         let pending_cancelled = application.signal_start_cancellation();
         let runtime_cancelled = cancel_desktop_connection_intent(app).await;
         let intent_cancelled = runtime_cancelled || pending_cancelled;
@@ -1589,6 +1616,8 @@ async fn stop_connection(
         };
         #[cfg(desktop)]
         let stopped = desktop_stop_with_fallback(local_stop, force_desktop_tunnel_stop()).await?;
+        #[cfg(windows)]
+        drop(waiting);
         #[cfg(not(desktop))]
         let stopped = local_stop.await.map(Some);
         let result = match stopped {
@@ -2531,6 +2560,16 @@ fn record_start_preflight_failure(diagnostics: &AppDiagnostics, stage: &str, err
         "temporarily_unavailable"
         | "android_service_status_unavailable"
         | "android_service_dispatch_unavailable"
+        | "private_closed"
+        | "private_timeout"
+        | "private_refresh_pending"
+        | "private_refresh_rejected"
+        | "private_protocol"
+        | "private_cancelled"
+        | "private_recovery_required"
+        | "private_outcome_unknown"
+        | "private_access_unavailable"
+        | "private_service"
         | "connection_cleanup_pending"
         | "auth_recovery_required"
         | "storage_unavailable"
@@ -4113,18 +4152,36 @@ pub async fn app_start(
                     };
                     let start_epoch = start_attempt.as_ref().map(|attempt| attempt.epoch);
                     let current_bootstrap = if let Some(epoch) = start_epoch {
-                        let bootstrap = rust_application
-                            .bootstrap_for_android_start(now, epoch)
-                            .await
-                            .map_err(|error| {
-                                let error = CommandError::from(error);
-                                record_start_preflight_failure(
-                                    &start_diagnostics,
-                                    "bootstrap",
-                                    &error,
+                        let bootstrap = android_start_bootstrap(
+                            || rust_application.bootstrap_for_android_start(now_unix(), epoch),
+                            || {
+                                ANDROID_UI_START_STOP_COORDINATOR
+                                    .ensure_current(android_start_ticket)
+                                    .map_err(|_| {
+                                        ApplicationError::Core(CoreError::StartCancelled)
+                                    })?;
+                                rust_application.check_start_cancellation(epoch)
+                            },
+                            async {
+                                use nelomai_client_container::ipc::{
+                                    BackgroundAction, PrivateRuntimeAuthClient,
+                                };
+                                let owner = service_app.state::<Arc<PrivateRuntimeAuthClient>>();
+                                let result = owner.background(BackgroundAction::Recover).await;
+                                start_diagnostics.record_named(
+                                    "connection.start_auth_recovery",
+                                    None,
+                                    None,
+                                    result.as_ref().err().copied().map(private_error_code),
                                 );
-                                error
-                            })?;
+                                result.map(|_| ())
+                            },
+                        )
+                        .await
+                        .map_err(|error| {
+                            record_start_preflight_failure(&start_diagnostics, "bootstrap", &error);
+                            error
+                        })?;
                         if bootstrap.device.id != device_id {
                             return Err(CommandError::new(
                                 "device_mismatch",
@@ -4224,13 +4281,75 @@ pub async fn app_start(
                                         .map_err(CommandError::from)?;
                                 }
                                 let connection = rust_application
-                                    .start_recovery_v2_with_cancellation_epoch(
+                                    .start_android_with_owner_recovery(
                                         options,
                                         now_unix(),
                                         reserve_enabled,
                                         start_epoch,
+                                        async {
+                                            use nelomai_client_container::ipc::{
+                                                BackgroundAction, PrivateError,
+                                                PrivateRuntimeAuthClient,
+                                            };
+                                            ANDROID_UI_START_STOP_COORDINATOR
+                                                .ensure_current(android_start_ticket)
+                                                .map_err(|_| {
+                                                    ApplicationError::Core(
+                                                        CoreError::StartCancelled,
+                                                    )
+                                                })?;
+                                            let owner = service_app
+                                                .state::<Arc<PrivateRuntimeAuthClient>>();
+                                            let result =
+                                                owner.background(BackgroundAction::Recover).await;
+                                            start_diagnostics.record_named(
+                                                "connection.start_auth_replay",
+                                                None,
+                                                None,
+                                                result
+                                                    .as_ref()
+                                                    .err()
+                                                    .copied()
+                                                    .map(private_error_code),
+                                            );
+                                            result.map_err(|error| {
+                                                ApplicationError::Core(match error {
+                                                    PrivateError::Cancelled
+                                                    | PrivateError::Closed => {
+                                                        CoreError::StartCancelled
+                                                    }
+                                                    PrivateError::OutcomeUnknown => {
+                                                        CoreError::AuthenticationOutcomeUnknown
+                                                    }
+                                                    PrivateError::AccessUnavailable => {
+                                                        CoreError::AccessExpired
+                                                    }
+                                                    PrivateError::RefreshPending
+                                                    | PrivateError::Timeout
+                                                    | PrivateError::Service => {
+                                                        CoreError::Api(CoreApiError::Retryable)
+                                                    }
+                                                    _ => CoreError::AuthRecoveryRequired,
+                                                })
+                                            })?;
+                                            ANDROID_UI_START_STOP_COORDINATOR
+                                                .ensure_current(android_start_ticket)
+                                                .map_err(|_| {
+                                                    ApplicationError::Core(
+                                                        CoreError::StartCancelled,
+                                                    )
+                                                })
+                                        },
                                     )
                                     .await
+                                    .inspect_err(|error| {
+                                        start_diagnostics.record_named(
+                                            "connection.start_dispatch_failed",
+                                            None,
+                                            None,
+                                            Some(application_error_diagnostic_code(error)),
+                                        );
+                                    })
                                     .map_err(CommandError::from)?;
                                 ANDROID_UI_START_STOP_COORDINATOR.remember_ui_provision(
                                     AndroidProjectionTicket(projection_ticket.projection_epoch),
@@ -6727,6 +6846,11 @@ mod tests {
         );
         super::record_start_preflight_failure(
             &diagnostics,
+            "background_provision",
+            &super::CommandError::new("private_recovery_required", "secret response"),
+        );
+        super::record_start_preflight_failure(
+            &diagnostics,
             "status",
             &super::CommandError::new("private-token", "secret response"),
         );
@@ -6741,6 +6865,8 @@ mod tests {
             .filter(|entry| entry.path().is_file())
             .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
             .collect();
+        assert!(logs.contains("connection.start.background_provision_failed"));
+        assert!(logs.contains("private_recovery_required"));
         assert!(logs.contains("connection.start.bootstrap_failed"));
         assert!(logs.contains("temporarily_unavailable"));
         assert!(logs.contains("connection.start.status_failed"));
@@ -6793,6 +6919,79 @@ mod tests {
     fn runtime_selection_boolean_maps_only_to_the_verified_slot_enum() {
         assert_eq!(runtime_slot_for_selection(false), RuntimeSlot::Latest);
         assert_eq!(runtime_slot_for_selection(true), RuntimeSlot::Stable);
+    }
+
+    #[tokio::test]
+    async fn android_start_recovers_once_before_dispatch_and_respects_stop() {
+        use std::cell::Cell;
+        for stop in ["before", "during", "never"] {
+            let attempts = Cell::new(0);
+            let recovered = Cell::new(false);
+            let cancelled = Cell::new(stop == "before");
+            let result = android_start_bootstrap(
+                || async {
+                    attempts.set(attempts.get() + 1);
+                    if recovered.get() {
+                        Ok(42)
+                    } else {
+                        Err(ApplicationError::Core(CoreError::AuthRecoveryRequired))
+                    }
+                },
+                || {
+                    if cancelled.get() {
+                        Err(ApplicationError::Core(CoreError::StartCancelled))
+                    } else {
+                        Ok(())
+                    }
+                },
+                async {
+                    cancelled.set(stop == "during");
+                    tokio::task::yield_now().await;
+                    recovered.set(true);
+                    Ok(())
+                },
+            )
+            .await;
+            assert_eq!(recovered.get(), stop != "before");
+            if stop == "never" {
+                assert_eq!(result.ok(), Some(42));
+                assert_eq!(attempts.get(), 2);
+            } else {
+                assert_eq!(result.err().unwrap().code, "connection_intent_cancelled");
+                assert_eq!(attempts.get(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn android_start_never_recovers_an_ordinary_rejection_or_loops_on_a_fence() {
+        use std::cell::Cell;
+        for error in [
+            CoreError::SignedOut,
+            CoreError::Api(CoreApiError::Unauthorized),
+            CoreError::AuthenticationOutcomeUnknown,
+        ] {
+            let first = Cell::new(Some(error));
+            let result = android_start_bootstrap(
+                || std::future::ready(Err::<(), _>(ApplicationError::Core(first.take().unwrap()))),
+                || Ok(()),
+                async { panic!("must not recover a rejected login") },
+            )
+            .await;
+            assert!(result.is_err());
+        }
+        let attempts = Cell::new(0);
+        let result = android_start_bootstrap(
+            || async {
+                attempts.set(attempts.get() + 1);
+                Err::<(), _>(ApplicationError::Core(CoreError::AuthRecoveryRequired))
+            },
+            || Ok(()),
+            async { Ok(()) },
+        )
+        .await;
+        assert_eq!(result.err().unwrap().code, "auth_recovery_required");
+        assert_eq!(attempts.get(), 2);
     }
 
     #[tokio::test]

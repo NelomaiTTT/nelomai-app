@@ -184,6 +184,123 @@ class AndroidTermination(unittest.TestCase):
             {"receipt": True, "reports": [report]},
         )
 
+    def test_preexisting_renderer_fault_cannot_vanish_or_prove_ownership(self):
+        image = "com.google.android.webview:sandboxed_process0:org.chromium.content.app.SandboxedProcessService0:0"
+        case = {"platform": "android", "guest": ["adb", "-s", "qa"]}
+        with patch.object(collect.secrets, "token_hex", return_value="start"), patch.object(
+            collect, "execute", side_effect=[f"{T} +0000\n51 {image}", self.marker.replace("start", "qa-start")]
+        ):
+            baseline = collect.capture(case)
+        initial = baseline["processes"]
+        self.assertEqual(initial, {51: image})
+        self.assertEqual(self.verdict(
+            self.marker, "PROCESS EXIT INFO", initial=initial, final={}
+        )["status"], "INCOMPLETE")
+        anr = f"{T}.110 1 1 I am_anr: [0,51,{image},0]\n"
+        self.assertEqual(self.verdict(
+            self.marker + anr, "PROCESS EXIT INFO", initial=initial, final={51: image}
+        )["status"], "INCOMPLETE")
+        report = {"id": "1234abcd", "sha256": "c" * 64, "trigger": "tunnel_stopped",
+                  "events": events.android_log(anr, T, T+2, 0)}
+        row = dict(platform="android", begin=T, end=T+2, offset=0, lifecycle=[],
+                   processes_before=initial, events=[], errors=[], driver_exit=0)
+        self.assertEqual(audit.compare(row, {"receipt": True, "reports": [report]})["status"], "INCOMPLETE")
+        # A foreign process reused the PID before this fault.
+        row["lifecycle"] = []
+        row["processes_before"] = {}
+        self.assertEqual(audit.compare(row, {"receipt": True, "reports": [report]})["status"], "INCOMPLETE")
+        service = events.WEBVIEW.fullmatch(image)[1]
+        foreign = f"{T}.050 1 1 I am_proc_start: [0,51,99001,{image},,{{unrelated.app/{service}}}]"
+        row["processes_before"] = initial
+        row["lifecycle"] = [collect.android_exits.lifecycle_line(foreign)]
+        self.assertNotIn("unrelated.app", row["lifecycle"][0])
+        self.assertEqual(audit.compare(row, {"receipt": True, "reports": [report]})["status"], "PASS")
+
+    def test_preexisting_renderer_loss_requires_exit_evidence(self):
+        image = "com.google.android.webview:sandboxed_process0:org.chromium.content.app.SandboxedProcessService0:0"
+        death = f"{T}.134 1 1 I am_proc_died: [0,51,{image},0,10]\n"
+        reuse = f"{T}.150 1 1 I am_proc_start: [0,51,10005,other,service]\n"
+        for trailer, final, expected in [
+            ("", {51: image}, "PASS"),
+            (death, {}, "INCOMPLETE"),
+            ("", {}, "INCOMPLETE"),
+            (reuse, {51: image}, "INCOMPLETE"),
+        ]:
+            with self.subTest(trailer=trailer, final=final):
+                verdict = self.verdict(self.marker + trailer, "PROCESS EXIT INFO",
+                                       initial={51: image}, final=final)
+                self.assertEqual(verdict["status"], expected)
+
+    def test_renderer_death_without_observed_owner_cannot_pass(self):
+        service = "org.chromium.content.app.SandboxedProcessService0:0"
+        image = "com.google.android.webview:sandboxed_process0:" + service
+        death = f"{T}.134 1 1 I am_proc_died: [0,51,{image},0,10]"
+        unknown = f"{T}.010 1 1 I am_proc_start: [0,51,99003,{image},service]"
+        foreign = f"{T}.010 1 1 I am_proc_start: [0,51,99003,{image},,{{unrelated.app/{service}}}]"
+        for lines, expected in [
+            ([death], "INCOMPLETE"), ([unknown, death], "INCOMPLETE"),
+            ([foreign, death], "PASS"), ([foreign, unknown, death], "INCOMPLETE"),
+        ]:
+            with self.subTest(lines=lines):
+                lifecycle = [collect.android_exits.lifecycle_line(line) for line in lines]
+                result = self.verdict(self.marker, "PROCESS EXIT INFO", initial={}, final={}, lifecycle=lifecycle)
+                self.assertEqual(result["status"], expected)
+
+    def test_isolated_webview_needs_owned_lifetime_and_exact_exit(self):
+        service = "org.chromium.content.app.SandboxedProcessService0:0"
+        image = "com.google.android.webview:sandboxed_process0:" + service
+        start = f"{T}.010 1 1 I am_proc_start: [0,51,99003,{image},,{{{PACKAGE}/{service}}}]\n"
+        death = f"{T}.134 1 1 I am_proc_died: [0,51,{image},0,10]\n"
+        raw = (
+            f"ApplicationExitInfo #0: timestamp={T}120 pid=51 realUid=99003 packageUid=10207 "
+            f"process={image} reason=13 (OTHER KILLS BY SYSTEM) "
+            "subreason=17 (ISOLATED NOT NEEDED) status=0"
+        )
+        panel = dict(self.payload, process="unknown", exit_reason="other", exit_status=0)
+        lifecycle = [collect.android_exits.lifecycle_line(line) for line in (start, death)]
+        result = self.verdict(self.marker, raw, [panel], lifecycle=lifecycle, final={})
+        self.assertEqual(result["status"], "PASS")
+        self.assertEqual(result["matched"][0]["local"]["process"], image)
+        log = self.marker + start + death
+        for bad in (
+            log.replace(PACKAGE, PACKAGE + "2"), log.replace("99003", "99004"),
+            log.replace(start, ""), log.replace(death, ""), log.replace(".134", ".099"),
+            log.replace(death, start.replace(".010", ".090").replace(PACKAGE, "other") + death),
+        ):
+            self.assertEqual(self.verdict(bad, raw, [panel])["status"], "INCOMPLETE")
+        for key, value in (("subreason=17", "subreason=18"), ("status=0", "status=1")):
+            self.assertEqual(self.verdict(log, raw.replace(key, value), [panel])["status"], "INCOMPLETE")
+        for change in ({"pid": 52}, {"exit_timestamp_unix_ms": T * 1000 + 121},
+                       {"exit_reason": "low_memory"}, {"exit_status": 2}, {"process": "vpn"}):
+            self.assertEqual(self.verdict(log, raw, [panel, dict(panel, **change)])["status"], "INCOMPLETE")
+        failure = raw.replace("reason=13", "reason=5")
+        self.assertEqual(self.verdict(log, failure, [panel])["status"], "FAIL")
+        anr = f"{T}.110 1 1 I am_anr: [0,51,{image},0]\n"
+        self.assertEqual(self.verdict(log + anr, raw, [panel])["status"], "FAIL")
+        unknown = anr.replace(",51,", ",52,")
+        self.assertEqual(self.verdict(log + unknown, raw, [panel])["status"], "INCOMPLETE")
+        foreign = start.replace(",51,", ",52,").replace(PACKAGE, "unrelated.app")
+        self.assertEqual(self.verdict(log + foreign + unknown, raw, [panel])["status"], "PASS")
+        late = f"{T}.210 12 12 F DEBUG: pid: 51, tid: 4 >>> {image} <<<\n"
+        self.assertEqual(self.verdict(log + late, raw, [panel])["status"], "INCOMPLETE")
+        reused = f"{T}.190 1 1 I am_proc_start: [0,51,10005,other,service]\n"
+        self.assertEqual(self.verdict(log + reused + late, raw, [panel])["status"], "INCOMPLETE")
+        # A manual report may be the only source of a renderer crash.
+        row = dict(platform="android", begin=T, end=T+5, offset=0, lifecycle=lifecycle,
+                   events=[result["matched"][0]["local"]], errors=[], driver_exit=0)
+        row["lifecycle"] = [*lifecycle, collect.android_exits.lifecycle_line(foreign)]
+        for pid, status in ((51, "FAIL"), (52, "PASS"), (53, "INCOMPLETE")):
+            report = dict(result["reports"][0])
+            report["events"] = events.report(
+                {"application_log": json.dumps(panel), "logcat_log": fatal(image, f"{T}.110", pid)},
+                "android", T, T+5, 0,
+            )
+            reply = {"receipt": True, "reports": [report]}
+            self.assertEqual(audit.compare(row, reply)["status"], status)
+        self.assertEqual(self.verdict(
+            self.marker + start, "PROCESS EXIT INFO", final={51: image}
+        )["status"], "PASS")
+
     def test_exact_signal_and_repeated_startup_records(self):
         for role in ("vpn", "runtime"):
             with self.subTest(role=role):
@@ -343,7 +460,7 @@ class AndroidTermination(unittest.TestCase):
             )
             for die in (False, True):
                 guest = [sys.executable, "-B", str(script)] + (["die"] if die else [])
-                before = {"at": T, "offset": 0, "marker": "qa-mark", "processes": {42: PACKAGE}}
+                before = {"at": T + 0.010, "offset": 0, "marker": "qa-mark", "processes": {42: PACKAGE}}
                 with collect.watch_exits({"guest": guest, "platform": "android"}, before):
                     pass
                 self.assertEqual([e["kind"] for e in before.get("stream_events", [])], ["anr"])
@@ -372,6 +489,19 @@ class AndroidTermination(unittest.TestCase):
                     self.assertEqual(snapshot["at"], T + 0.500)
                     self.assertEqual(snapshot["processes"], {42: PACKAGE})
                     self.assertEqual([e["kind"] for e in snapshot["events"]], ["expected_exit"])
+
+                with patch.object(collect, "execute", side_effect=lambda cmd, **kw: (
+                    f"{T}.500 1 1 I NelomaiQA: qa-mark-end\n" if "logcat" in cmd else transport(cmd)
+                )):
+                    rotated = collect.capture(case, before)
+                    self.assertFalse(rotated["errors"])
+                    for proof in (None, dict(before["logcat_stream"], begin=T)):
+                        incomplete = collect.capture(case, dict(before, logcat_stream=proof))
+                        self.assertIn("logcat_unavailable", incomplete["errors"])
+                with patch.object(collect, "execute", side_effect=lambda cmd, **kw: (
+                    "permission denied" if "logcat" in cmd else transport(cmd)
+                )):
+                    self.assertIn("logcat_unavailable", collect.capture(case, before)["errors"])
 
                 errors = []
                 collect.android_events(
@@ -448,6 +578,15 @@ class AndroidTermination(unittest.TestCase):
         report = {"id": "1234abcd", "sha256": "c" * 64, "trigger": "manual", "events": []}
         reply = {"receipt": True, "reports": [report]}
 
+        @contextmanager
+        def watch(guest, before, gaps):
+            yield
+            before.update(
+                stream_end=T + 1,
+                lifecycle=[collect.android_exits.lifecycle_line(line) for line in self.log.splitlines()[1:]],
+                logcat_stream=dict(marker=before["marker"], begin=T, end=T+1),
+            )
+
         def transport(cmd, **kwargs):
             if cmd[-1].startswith("date '+%s"):
                 return str(T) + " +0000"
@@ -463,6 +602,8 @@ class AndroidTermination(unittest.TestCase):
             if "logcat" in cmd:
                 tags = {"Process:I", "am_proc_start:I", "am_proc_died:I", "NelomaiTunnel:I"}
                 self.assertTrue(tags <= set(cmd))
+                if sampled.is_set():
+                    return f"{T+1}.000 1 1 I NelomaiQA: qa-mark-end\n"
                 return self.log.replace("NelomaiQA: start", "NelomaiQA: qa-mark")
             self.fail(str(cmd))
 
@@ -475,7 +616,7 @@ class AndroidTermination(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tmp,
             patch.object(collect, "execute", side_effect=transport),
-            patch.object(collect, "watch_logcat", return_value=nullcontext()),
+            patch.object(collect, "watch_logcat", watch),
             patch.object(collect, "EXIT_POLL_SECONDS", 0.01),
             patch.object(collect.secrets, "token_hex", return_value="mark"),
             patch.object(audit.subprocess, "run", side_effect=driver),
@@ -486,6 +627,8 @@ class AndroidTermination(unittest.TestCase):
             saved = audit.read(folder / "local.json")
             self.assertEqual(len(saved["exit_history"]), 1)
             self.assertEqual(saved["events"][0]["kind"], "expected_exit")
+            audit.refresh_guest(case, folder, saved)
+            self.assertFalse(saved["errors"])
             helper = {**self.payload, "event": "tunnel.previous_process_exit"}
             del helper["kind"]
             report["events"] = events.report(
@@ -498,6 +641,112 @@ class AndroidTermination(unittest.TestCase):
 
 
 class Desktop(unittest.TestCase):
+    def test_concurrent_renderer_starts_and_macos_responsibility(self):
+        for platform, name in (("windows", "msedgewebview2.exe"), ("macos", "com.apple.WebKit.GPU")):
+            root = dict(pid=7, process="nelomai-app", at=T)
+            parent = dict(pid=8, process=name, at=T, parent_pid=7)
+            if platform == "macos":
+                parent.update(parent_pid=1, responsible_pid=7)
+            child = dict(pid=9, process=name, at=T, parent_pid=8)
+            starts = [child, parent, root]
+            row = dict(platform=platform, begin=T, end=T+5, observed_starts=starts,
+                       observed_exits=[dict(p, at=T+3, exit_code=0) for p in starts],
+                       events=[dict(events.hit(T, name, "crash", "webview"), pid=9)])
+            local = []
+            self.assertFalse(audit.desktop_exit_gaps(row, local))
+            self.assertEqual(local, row["events"])
+            if platform == "macos":
+                candidates = {}
+                final = collect.inventory(
+                    f"7 1 nelomai-app\n8 1 {name}\n77 1 {name}", platform, launchd_webkit=candidates
+                )
+                row.update(processes_after=final, launchd_webkit=candidates,
+                           observed_exits=row["observed_exits"][:1])
+                self.assertFalse(audit.desktop_exit_gaps(row, []))
+                candidates.pop(8)
+                self.assertIn("desktop_process_history_incomplete", audit.desktop_exit_gaps(row, []))
+            root["at"] += 1
+            self.assertIn("unattributed_webview_process", audit.desktop_exit_gaps(row, []))
+
+    def test_nonzero_desktop_exit_needs_os_termination_evidence(self):
+        for platform, name in (("windows", "nelomai-runtime"), ("linux", "nelomai-unix-se"),
+                               ("macos", "nelomai-unix-service")):
+            windows = platform == "windows"
+            owner = "nelomai-app" if windows else name
+            start = dict(pid=71, process=name, at=T+1, parent_pid=70 if windows else 69)
+            proof = dict(sender_pid=70, at=T+2)
+            if windows:
+                start["role"] = "donor"
+            else:
+                start["role"] = "guardian"
+                proof.update(signal=9, leader_pid=69, leader_at=T+0.5, owner_pid=70)
+            end = dict(pid=71, process=name, at=T+3, exit_code=1 if windows else -9,
+                       termination=proof)
+            row = dict(platform=platform, begin=T, end=T+5, observed_starts=[start],
+                       observed_exits=[end], events=[], processes_before={70:owner},
+                       processes_after={70:owner})
+            self.assertFalse(audit.desktop_exit_gaps(row, []))
+            owner_end = dict(pid=70, process=owner, at=end["at"], exit_code=0)
+            for pair in ([owner_end, end], [end, owner_end]):
+                same_tick = dict(row, observed_exits=pair, processes_after={})
+                self.assertFalse(audit.desktop_exit_gaps(same_tick, []))
+            earlier = dict(row, observed_exits=[dict(owner_end, at=T+1.5), end], processes_after={})
+            self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(earlier, []))
+            for source in ("os", "panel"):
+                event = dict(events.hit(T+2, name, "crash", source), pid=71)
+                report = dict(id="1234abcd", sha256="c" * 64, trigger="manual",
+                              events=[event] if source == "panel" else [])
+                local = dict(row, errors=[], driver_exit=0, events=[event] if source == "os" else [])
+                reply = {"receipt": True, "reports": [report]}
+                self.assertEqual(audit.compare(local, reply)["status"], "FAIL")
+            for bad in (None, {}, dict(proof, sender_pid=72), dict(proof, at=T+4),
+                        dict(proof, at=T)):
+                row["observed_exits"] = [dict(end, termination=bad)]
+                self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(row, []))
+            row["observed_exits"] = [end]
+            if windows:
+                start.pop("role")
+            else:
+                proof["signal"] = 15
+            self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(row, []))
+
+    def test_guardian_signal_matches_the_recorded_leader_and_group(self):
+        for platform, name in (("linux", "nelomai-unix-se"), ("macos", "nelomai-unix-service")):
+            leader = dict(pid=69, process=name, at=T+0.5, parent_pid=70)
+            start = dict(pid=71, process=name, at=T+1, parent_pid=69, role="guardian")
+            proof = dict(sender_pid=70, owner_pid=70, at=T+2, leader_at=T+0.5,
+                         leader_pid=69, signal=9, group=69)
+            end = dict(pid=71, process=name, at=T+3, exit_code=-9, termination=proof)
+            row = dict(platform=platform, begin=T, end=T+5, processes_before={70:name},
+                       processes_after={70:name}, observed_starts=[leader, start],
+                       observed_exits=[dict(leader, at=T+1.5, exit_code=0), end], events=[])
+            self.assertFalse(audit.desktop_exit_gaps(row, []))
+            for wrong in (dict(leader, parent_pid=88), dict(leader, at=T+0.6), dict(leader, at=T+0.3)):
+                altered = dict(row, observed_starts=[wrong, start])
+                self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(altered, []))
+            early = dict(row, observed_exits=[dict(leader, at=T+0.8, exit_code=0), end])
+            self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(early, []))
+            proof.update(sender_pid=71, signal_group=69)
+            self.assertFalse(audit.desktop_exit_gaps(row, []))
+            # The dispatcher may exit normally before the guardian reads EOF.
+            closed = dict(pid=70, process=name, at=T+1.6, exit_code=0)
+            delayed = dict(row, processes_after={}, observed_exits=[*row["observed_exits"], closed])
+            self.assertFalse(audit.desktop_exit_gaps(delayed, []))
+            without_owner = dict(delayed, processes_before={},
+                                 observed_exits=[*row["observed_exits"], dict(closed, at=T+1.8)],
+                                 observed_starts=[leader, start, dict(closed, at=T+1.3)])
+            self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(without_owner, []))
+            by_owner = dict(end, termination=dict(proof, sender_pid=70))
+            self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(
+                dict(delayed, observed_exits=[closed, row["observed_exits"][0], by_owner]), []
+            ))
+            in_flight = dict(delayed, observed_exits=[dict(closed, at=T+2.5), row["observed_exits"][0], by_owner])
+            self.assertFalse(audit.desktop_exit_gaps(in_flight, []))
+            for bad in (dict(proof, signal_group=72), dict(proof, signal_group=None),
+                        dict(proof, group=72), dict(proof, owner_pid=71), dict(proof, owner_pid=88)):
+                changed = dict(row, observed_exits=[row["observed_exits"][0], dict(end, termination=bad)])
+                self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(changed, []))
+
     def test_crashes_in_helpers_despite_surviving_ui(self):
         cases = [
             (
@@ -1382,6 +1631,35 @@ class Suite(unittest.TestCase):
         self.assertFalse(scan(r"uninstall.exe C:\Users\qa\AppData\Local\Other\uninstall.exe"))
         self.assertFalse(scan(r"explorer.exe C:\Users\qa\AppData\Local\Nelomai\uninstall.exe"))
 
+    def test_android_stop_needs_attached_logcat_and_preserves_independent_crashes(self):
+        row = SimpleNamespace(
+            id="1234abcd", sha256="d" * 64, app_version="0.5.3", user_id=4, generated_at=T
+        )
+        request = {"platform": "android", "begin": T, "end": T + 3, "offset": 0, "version": "0.5.3"}
+        sample = dict(platform="android", errors=[], events=[], driver_exit=0, expected_stops=1)
+        for log, expected in [(None, "INCOMPLETE"), ("", "INCOMPLETE"), ("   ", "INCOMPLETE"),
+                              (f"{T}.200 77 77 I Nelomai: Stop", "PASS"),
+                              ("12-11 18:13:13.003 77 77 I Nelomai: Stop", "PASS"),
+                              (f"{T+40}.200 77 77 I Nelomai: rotated", "INCOMPLETE"),
+                              (f"{T+2}.200 77 77 I Nelomai: after stop", "INCOMPLETE"),
+                              (fatal(PACKAGE, f"{T}.100"), "FAIL")]:
+            for crash in (False, True):
+                data = {
+                    "device": {"id": "dev", "platform": "android", "app_version": "0.5.3"},
+                    "report_id": row.id, "trigger": "tunnel_stopped",
+                    "interval_started_at_unix": T, "interval_ended_at_unix": T,
+                    "application_log": json.dumps({"kind":"crash", "timestamp_unix":T}) if crash else "diagnostics",
+                }
+                if log is not None:
+                    data["logcat_log"] = log
+                (self.root / row.id).write_text(json.dumps(data))
+                reports = panel.read_reports(
+                    [row], self.root.joinpath, "dev", 4, request, events.report, T, T + 3, events.has_stop_logcat
+                )
+                result = audit.compare(sample, {"receipt": True, "reports": reports})
+                self.assertEqual(result["status"], "FAIL" if crash else expected)
+                self.assertEqual("missing_stop_logcat" in result["gaps"], expected == "INCOMPLETE")
+
     def test_upgrade_crash_in_old_version_cannot_certify_candidate_stop(self):
         row = SimpleNamespace(
             id="1234abcd", sha256="d" * 64, app_version="0.5.1", user_id=4, generated_at=T
@@ -1395,7 +1673,7 @@ class Suite(unittest.TestCase):
         (self.root / row.id).write_text(json.dumps(data))
         request = {"platform": "android", "begin": T, "end": T + 3, "offset": 0, "version": "0.5.3"}
         reports = panel.read_reports(
-            [row], self.root.joinpath, "dev", 4, request, events.report, T, T + 3
+            [row], self.root.joinpath, "dev", 4, request, events.report, T, T + 3, events.has_stop_logcat
         )
         self.assertEqual(reports[0]["events"][0]["kind"], "crash")
         self.assertEqual(reports[0]["trigger"], "other")
@@ -1413,7 +1691,7 @@ class Suite(unittest.TestCase):
         (self.root / row.id).write_text(json.dumps(data))
         request = {"platform": "android", "begin": T, "end": T + 3, "offset": 0, "version": "0.5.3"}
         reports = panel.read_reports(
-            [row], self.root.joinpath, "dev", 4, request, events.report, T, T + 3
+            [row], self.root.joinpath, "dev", 4, request, events.report, T, T + 3, events.has_stop_logcat
         )
         self.reply["reports"].extend(reports)
         result = audit.compare({"errors": [], "events": [], "driver_exit": 0}, self.reply)
@@ -1443,7 +1721,7 @@ class Suite(unittest.TestCase):
         (self.root / "33333333").write_text(json.dumps(data))
         request = {"platform": "android", "begin": T, "end": T + 3, "offset": 0, "version": "0.5.3"}
         reports = panel.read_reports(
-            rows, self.root.joinpath, "dev", 4, request, events.report, T, T + 3
+            rows, self.root.joinpath, "dev", 4, request, events.report, T, T + 3, events.has_stop_logcat
         )
         result = audit.compare(
             {"errors": [], "events": [], "driver_exit": 0}, {"receipt": True, "reports": reports}
@@ -1839,6 +2117,51 @@ class CollectionFailures(unittest.TestCase):
             },
         ):
             self.assertNotEqual(audit.compare(row, payload)["status"], "PASS")
+
+    def test_timeout_keeps_observed_reports_without_claiming_recheck(self):
+        manual = dict(id="1234abcd", sha256="c" * 64, trigger="manual", events=[])
+        row = dict(case="phone", artifact_sha256="test", events=[], errors=[], driver_exit=0,
+                   end=T, expected_stops=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            audit.save(root / "receipt.json", {"artifact_sha256": "test", "device_id": "phone"})
+            with patch.object(audit, "fetch", return_value={"receipt": True, "reports": [manual]}):
+                self.assertEqual(audit.reconcile({}, row, root, 0), "INCOMPLETE")
+            with patch.object(audit, "fetch", side_effect=subprocess.TimeoutExpired("ssh", 1)):
+                self.assertEqual(audit.reconcile({}, row, root, 0), "INCOMPLETE")
+            result = audit.read(root / "result.json")
+            self.assertEqual(result["reports"], [manual])
+            self.assertIn("panel_unavailable", result["gaps"])
+            self.assertIn("missing_stop_report", result["gaps"])
+            self.assertNotIn("panel_evidence_lost", result["gaps"])
+
+    def test_slow_poll_does_not_replace_a_successful_reply_with_a_short_timeout(self):
+        manual = dict(id="1234abcd", sha256="c" * 64, trigger="manual", events=[])
+        row = dict(case="phone", artifact_sha256="test", events=[], errors=[], driver_exit=0,
+                   end=T, expected_stops=1)
+        now = 0
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def fetch(*args, timeout):
+            self.assertGreaterEqual(timeout, 2)
+            self.assertLessEqual(now + timeout, 5)
+            sleep(2)
+            return {"receipt": True, "reports": [manual]}
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(audit, "fetch", side_effect=fetch) as polls,
+            patch.object(audit.time, "monotonic", lambda: now),
+            patch.object(audit.time, "sleep", sleep),
+        ):
+            root = Path(tmp)
+            audit.save(root / "receipt.json", {"artifact_sha256": "test", "device_id": "phone"})
+            self.assertEqual(audit.reconcile({}, row, root, 5), "INCOMPLETE")
+            self.assertEqual(polls.call_count, 2)
+            self.assertEqual(audit.read(root / "result.json")["gaps"], ["missing_stop_report"])
 
     def test_short_wait_rechecks_stop_before_the_deadline(self):
         manual = dict(id="1234abcd", sha256="c" * 64, trigger="manual", events=[])

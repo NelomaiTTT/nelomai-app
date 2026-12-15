@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import sys
 import time
 from pathlib import Path
 
+import android_exits
 import collect
 import events
 
@@ -134,7 +136,7 @@ def fetch(plan, row, receipt, timeout):
     # Pass JSON as quoted data, never interpolate device IDs into shell or SQL.
     code = "\n".join((HERE / file).read_text() for file in ("events.py", "panel.py"))
     code += (
-        "\nprint(json.dumps(select_reports(json.loads(" + repr(json.dumps(args)) + "),report)))\n"
+        "\nprint(json.dumps(select_reports(json.loads(" + repr(json.dumps(args)) + "),report,has_stop_logcat)))\n"
     )
     reply = collect.execute(
         [*command, "cd /opt/nelomai/current && .venv/bin/python -B -"],
@@ -145,7 +147,10 @@ def fetch(plan, row, receipt, timeout):
 
 
 def same_event(a, b, *, duplicate=False):
-    if a["process"] != b["process"]:
+    isolated = (
+        not duplicate and a["kind"] == "expected_exit" and a.get("isolated") and b.get("isolated")
+    )
+    if not isolated and a["process"] != b["process"]:
         return False
     if a["kind"] in ("expected_exit", "unexplained_exit"):
         # A legacy, second-resolution report cannot borrow another PID's evidence.
@@ -154,7 +159,11 @@ def same_event(a, b, *, duplicate=False):
         if a.get("signal") != b.get("signal"):
             return False
         if duplicate:
-            return a["kind"] == b["kind"] and a.get("precise") == b.get("precise")
+            return (
+                a["kind"] == b["kind"]
+                and a.get("precise") == b.get("precise")
+                and a.get("isolated") == b.get("isolated")
+            )
         return b["kind"] == "unexplained_exit" and bool(a.get("pid")) and b.get("precise")
     if a["kind"] != b["kind"] or ("pid" in a and "pid" in b and a["pid"] != b["pid"]):
         return False
@@ -178,6 +187,79 @@ def missing_stops(row, reports):
     return len(stops) < row.get("expected_stops", 0)
 
 
+def process_at(history, pid, when):
+    # A same-tick exit does not retire the process before its last action.
+    # Starts and exits are validated independently by desktop_exit_gaps.
+    last = max(
+        ((event["at"], field == "observed_starts", event) for field, event in history.get(str(pid), ())
+         if event["at"] <= when and (field == "observed_starts" or event["at"] < when)),
+        key=lambda entry: (entry[0], entry[1]), default=None,
+    )
+    return last[2] if last and last[1] else None
+
+
+def confirmed_termination(platform, start, end, history):
+    """Tie the observed sender to this exact child's lifetime."""
+    proof = end.get("termination")
+    if not start or not isinstance(proof, dict):
+        return False
+    sender = proof.get("sender_pid")
+    at = proof.get("at")
+    if (
+        type(sender) is not int or sender <= 0
+        or type(at) not in (int, float) or not start["at"] <= at <= end["at"]
+    ):
+        return False
+    owner_pid = sender if platform == "windows" else proof.get("owner_pid")
+    if type(owner_pid) is not int or owner_pid <= 0 or owner_pid == end["pid"]:
+        return False
+    fork_at = start["at"] if platform == "windows" else proof.get("leader_at")
+    if type(fork_at) not in (int, float) or not fork_at <= start["at"]:
+        return False
+    # After the owner exits, its pipe can wake the guardian in a later tick.
+    # Only an owner-originated signal requires the owner to survive until at.
+    parent = process_at(history, owner_pid, fork_at)
+    if parent is None or (sender == owner_pid and process_at(history, owner_pid, at) is not parent):
+        return False
+    owner = parent["process"]
+    if platform == "windows":
+        return (
+            owner in ("nelomai-app", "nelomai-app.exe")
+            and start.get("parent_pid") == sender
+            and start.get("role") == "donor"
+            and start["process"] in ("nelomai-runtime", "nelomai-runtime.exe")
+            and end["exit_code"] == 1
+        )
+    # own_process_group forks before exec. The leader may exec a system
+    # utility outside our inventory and may already be gone at cleanup.
+    leader = proof.get("leader_pid")
+    if not (
+        (owner in ("nelomai-unix-service", "nelomai-unix-se")
+         or (platform == "macos" and owner == "Nelomai"))
+        and start.get("role") == "guardian"
+        and start["process"] == owner
+        and type(leader) is int and leader > 1 and leader not in (owner_pid, end["pid"])
+        and start.get("parent_pid") == leader
+        and proof.get("group", leader) == leader
+        and proof.get("signal") == 9
+        and end["exit_code"] == -9 and end.get("wait_status", 9) == 9
+    ):
+        return False
+    # A receipt cannot override an independently recorded PID lifetime.
+    # A later reuse after the fork does not invalidate the original parent.
+    observed = process_at(history, leader, start["at"])
+    if observed is not None:
+        if observed["at"] != fork_at or observed.get("parent_pid") != owner_pid:
+            return False
+    elif any(fork_at <= event["at"] < start["at"] for _, event in history.get(str(leader), ())):
+        return False
+    if sender == owner_pid:
+        return True
+    # EOF on the dispatcher's pipe leads to kill(0, SIGKILL) in the
+    # guardian. A signal to an individual PID is not proof of this path.
+    return sender == end["pid"] and proof.get("signal_group") == leader and proof.get("group") == leader
+
+
 def desktop_exit_gaps(row, local_events):
     """Match guest lifecycle events, including processes absent from both snapshots."""
     live = {str(k): v for k, v in row.get("processes_before", {}).items()}
@@ -196,6 +278,10 @@ def desktop_exit_gaps(row, local_events):
 
     renderer_pids = {pid for pid, proc in live.items() if renderer(proc)}
     seen = set(live)
+    history = {
+        pid: [("observed_starts", {"at": row["begin"], "process": name})]
+        for pid, name in live.items() if "begin" in row
+    }
     reused = set()
     for field in ("observed_starts", "observed_exits"):
         for item in row.get(field, []):
@@ -214,13 +300,43 @@ def desktop_exit_gaps(row, local_events):
             ):
                 gaps.append("invalid_desktop_event")
                 continue
+            history.setdefault(str(item["pid"]), []).append((field, item))
             records.append((item["at"], field, item))
     for event in row["events"]:
         if event["source"] == "webview":
             records.append((event["at"], "fault", event))
-    # Order equal timestamps as start, fault, exit.
+
+    def owner(item):
+        parent = item.get("parent_pid")
+        if row["platform"] == "macos" and parent == 1:
+            parent = item.get("responsible_pid")
+        return str(parent) if type(parent) is int and parent > 0 else None
+
+    # WMI can deliver an entire renderer tree in reverse order in one tick.
+    # Only defer within the same timestamp; cycles remain unattributed.
     priority = {"observed_starts": 0, "fault": 1, "observed_exits": 2}
-    for _, field, item in sorted(records, key=lambda record: (record[0], priority[record[1]])):
+
+    def ordered():
+        def key(record):
+            return record[0], priority[record[1]]
+
+        for (_, phase), group in itertools.groupby(sorted(records, key=key), key=key):
+            pending = list(group)
+            while phase == 0 and len(pending) > 1:
+                deferred = []
+                for record in pending:
+                    item = record[2]
+                    if renderer(item["process"]) and owner(item) not in live:
+                        deferred.append(record)
+                    else:
+                        yield record
+                if len(deferred) == len(pending):
+                    break
+                pending = deferred
+            yield from pending
+
+    started = {}
+    for _, field, item in ordered():
         pid, name = str(item["pid"]), item["process"]
         if field == "fault":
             # WER may be delivered after the corresponding OS exit. Its
@@ -240,7 +356,7 @@ def desktop_exit_gaps(row, local_events):
             if pid in seen:
                 reused.add(pid)
             seen.add(pid)
-            if renderer(name) and str(item.get("parent_pid")) not in live:
+            if renderer(name) and owner(item) not in live:
                 gaps.append("unattributed_webview_process")
                 live.pop(pid, None)
                 continue
@@ -249,13 +365,24 @@ def desktop_exit_gaps(row, local_events):
                 live.pop(pid)
                 continue
             live[pid] = name
+            started[pid] = item
             if renderer(name):
                 renderer_pids.add(pid)
         else:
+            start = started.pop(pid, None)
             if live.pop(pid, None) != name:
                 gaps.append("desktop_process_history_incomplete")
-            if type(item.get("exit_code")) is not int or item["exit_code"] != 0:
+            if type(item.get("exit_code")) is not int or (
+                item["exit_code"] != 0
+                and not confirmed_termination(row["platform"], start, item, history)
+            ):
                 gaps.append("desktop_exit_unexplained")
+    if row["platform"] == "macos":
+        # ps shows launchd, not the responsible app. Only the exact renderer
+        # already attributed by the driver's events can confirm survival.
+        for pid, name in row.get("launchd_webkit", {}).items():
+            if renderer(name) and live.get(str(pid)) == name:
+                after.setdefault(str(pid), name)
     if live != after:
         gaps.append("desktop_process_history_incomplete")
     return gaps
@@ -278,6 +405,8 @@ def compare(row, reply):
         gaps.append("missing_panel_receipt")
     if missing_stops(row, reports):
         gaps.append("missing_stop_report")
+    if any(r.get("missing_stop_logcat") for r in reports):
+        gaps.append("missing_stop_logcat")
     local_events = [e for e in row["events"] if e["source"] != "webview"]
     if row.get("platform") in ("linux", "windows", "macos"):
         gaps.extend(desktop_exit_gaps(row, local_events))
@@ -289,7 +418,20 @@ def compare(row, reply):
     if any(r["trigger"] == "tunnel_interrupted" for r in reports):
         gaps.append("interruption_requires_review")
     local = distinct(local_events)
-    remote = distinct(e for r in reports for e in r["events"])
+    remote = [e for r in reports for e in r["events"]]
+    if row.get("platform") == "android" and any(events.WEBVIEW.fullmatch(e["process"]) for e in remote):
+        # An attached Logcat can contain other applications' sandboxes.
+        # Attribute its faults against the independently collected OS stream.
+        if row.get("lifecycle") is None:
+            gaps.append("unattributed_webview_event")
+            remote = [e for e in remote if not events.WEBVIEW.fullmatch(e["process"])]
+        else:
+            processes = android_exits.lifetimes(
+                "\n".join(row["lifecycle"]), row["begin"], row["end"], row["offset"],
+                row.get("processes_before", {}), gaps,
+            )
+            remote = android_exits.owned_faults(remote, processes)
+    remote = distinct(remote)
     matched = []
     for a in list(local):
         match = next((b for b in remote if same_event(a, b)), None)
@@ -348,23 +490,27 @@ def reconcile(plan, row, folder, wait):
     previous = read(verdict) if verdict.exists() else {}
     expected_receipt = previous.get("receipt_sha256") or receipt_digest
     observed = set(previous.get("observed_sha256", []))
+    last_reports = previous.get("reports", [])
     can_fetch = bool(receipt and row.get("end"))
     deadline = time.monotonic() + wait
     while True:
         reply = None
+        requested = time.monotonic()
         if can_fetch:
             try:
                 reply = fetch(
                     plan,
                     row,
                     receipt,
-                    timeout=min(45, max(0, deadline - time.monotonic())) if wait else 45,
+                    timeout=min(45, max(0, deadline - requested)) if wait else 45,
                 )
             except ERRORS:
                 pass
         # Checkpoint every poll before waiting for Stop. A later reply (or a
         # restarted verify) must account for every digest already observed.
-        reports = reply["reports"] if reply else []
+        if reply is not None:
+            last_reports = reply["reports"]
+        reports = last_reports
         current = {r["sha256"] for r in reports if "sha256" in r}
         errors = list(row["errors"])
         if expected_receipt and (
@@ -373,10 +519,12 @@ def reconcile(plan, row, folder, wait):
             or sha(receipt_file) != expected_receipt
         ):
             errors.append("receipt_changed")
-        if observed - current:
+        if reply is None:
+            errors.append("panel_unavailable")
+        elif observed - current:
             errors.append("panel_evidence_lost")
         observed.update(current)
-        result = compare({**row, "errors": errors}, reply)
+        result = compare({**row, "errors": errors}, reply or {"receipt": False, "reports": reports})
         result["observed_sha256"] = sorted(observed)
         if previous.get("status") == "FAIL":
             result["status"] = "FAIL"
@@ -386,18 +534,19 @@ def reconcile(plan, row, folder, wait):
             result["receipt_sha256"] = expected_receipt
         result.update({k: v for k, v in row.items() if k not in ("errors", "events", "lifecycle")})
         save(verdict, result)
-        if not can_fetch or any(
-            e["kind"] in ("crash", "anr") for r in reports for e in r["events"]
-        ):
+        panel_events = itertools.chain(result["panel_only"], (m["panel"] for m in result["matched"]))
+        if not can_fetch or (reply and any(e["kind"] in ("crash", "anr") for e in panel_events)):
             break
         if reply and reply["receipt"] and reports and not missing_stops(row, reports):
             break
-        left = deadline - time.monotonic()
+        now = time.monotonic()
+        left = deadline - now
         # Leave time for the next SSH read even when the entire wait is
         # shorter than our usual polling interval. Bound the last retries.
-        if left <= min(1, wait / 4):
+        reserve = max(min(1, wait / 4), now - requested)
+        if left <= reserve:
             break
-        time.sleep(min(left / 2, 5))
+        time.sleep(min(left / 2, left - reserve, 5))
         if time.monotonic() >= deadline:
             break
     print(
@@ -468,6 +617,8 @@ def run(plan, case, folder, row):
             if after["at"] < row["begin"]:
                 raise ValueError("clock rolled back")
             row.update(end=after["at"], processes_after=after.get("processes", {}))
+            if "launchd_webkit" in after:
+                row["launchd_webkit"] = after["launchd_webkit"]
             gaps = set(after.get("errors", []))
             row["events"] = [e for e in after["events"] if in_interval(e, row, gaps)]
             row["errors"].extend(sorted(gaps))
@@ -490,6 +641,8 @@ def run(plan, case, folder, row):
                 row["events"].extend(events.exit_findings(row["exit_history"]))
         if "lifecycle" in before:
             row["lifecycle"] = before["lifecycle"]
+        if "logcat_stream" in before:
+            row["logcat_stream"] = before["logcat_stream"]
         for event in before.get("stream_events", []):
             if row["begin"] <= event["at"] <= row["end"] and event not in row["events"]:
                 row["events"].append(event)
@@ -531,6 +684,7 @@ def refresh_guest(case, folder, row):
                 for e in row.get("exit_history", [])
             }
             before["lifecycle"] = row.get("lifecycle")
+            before["logcat_stream"] = row.get("logcat_stream")
             before["verify_end"] = row["end"]
             if "processes_after" in row:
                 before["verify_processes"] = {int(k): v for k, v in row["processes_after"].items()}

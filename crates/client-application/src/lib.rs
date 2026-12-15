@@ -571,6 +571,23 @@ struct ProbeCache {
     stray: Option<CachedProbes>,
 }
 
+// A definitive rejection from the exact post-401 replay has the same
+// cache consequence as the original Start, even with no probe retry left.
+fn invalidate_rejected_start_probes(
+    cache: &StdMutex<ProbeCache>,
+    layer: Layer,
+    egress: EgressMode,
+    result: &Result<Connection, CoreError>,
+) {
+    if matches!(result, Err(CoreError::Api(CoreApiError::Rejected { code, .. }))
+        if nelomai_client_core::android_start_requires_remeasurement(code))
+    {
+        if let Ok(mut cache) = cache.lock() {
+            cache.set(layer, egress, None);
+        }
+    }
+}
+
 fn requested_binding_matches(request: &BindPeerRequest, binding: &PeerBinding) -> bool {
     binding.preference_revision.is_some()
         && request.expected_binding_id.as_deref() == Some(binding.id.as_str())
@@ -1958,6 +1975,68 @@ where
         .await
     }
 
+    #[cfg(target_os = "android")]
+    pub async fn start_android_with_owner_recovery(
+        &self,
+        options: ConnectOptions,
+        now_unix: i64,
+        reserve_enabled: bool,
+        epoch: StartCancellationEpoch,
+        recover: impl std::future::Future<Output = Result<(), ApplicationError>>,
+    ) -> Result<Connection, ApplicationError> {
+        let started = Instant::now();
+        let replay = nelomai_client_core::AndroidAuthReplay::default();
+        let first = Box::pin(self.start_with_contract(
+            options.clone(),
+            now_unix,
+            epoch,
+            Some(reserve_enabled),
+            &replay,
+        ))
+        .await;
+        if !matches!(
+            &first,
+            Err(ApplicationError::Core(
+                CoreError::AuthRecoveryRequired | CoreError::Api(CoreApiError::Retryable)
+            ))
+        ) || !replay.interrupted()
+        {
+            return first;
+        }
+        // Owner recovery takes the same lifecycle writers. The first call
+        // has returned and released them. Never cancel an admitted owner RPC.
+        self.check_start_cancellation(epoch)?;
+        recover.await?;
+        self.check_start_cancellation(epoch)?;
+        self.start_preflight.before_tunnel_start().await?;
+        let _lifecycle = self
+            .core
+            .await_with_start_cancellation(Some(epoch), self.lifecycle_gate.lock())
+            .await?;
+        self.start_preflight.check_start_barrier()?;
+        // Do not call prepare_explicit_start or remeasure. They could retire
+        // the old request. Core rechecks its exact journal under the writers.
+        let options = options.normalized_for_layer();
+        let (layer, egress, mode) = (
+            options.layer,
+            options.egress_mode,
+            options.tic_connection_mode,
+        );
+        let result = Box::pin(self.core.start_recovery_v2_with_probe_retry_guarded(
+            options,
+            now_unix.saturating_add(started.elapsed().as_secs() as i64),
+            reserve_enabled,
+            epoch,
+            None,
+            &replay,
+        ))
+        .await;
+        if mode == TicConnectionMode::Dynamic {
+            invalidate_rejected_start_probes(&self.probe_cache, layer, egress, &result);
+        }
+        result.map_err(Into::into)
+    }
+
     #[cfg(not(target_os = "android"))]
     fn desktop_probe_admission<'a>(
         &'a self,
@@ -2123,22 +2202,17 @@ where
                 };
                 let result = self
                     .core
-                    .start_recovery_v2_with_probe_retry(
+                    .start_recovery_v2_with_probe_retry_guarded(
                         options,
                         now_unix,
                         reserve,
                         cancel_epoch,
                         refresh,
+                        admission,
                     )
                     .await;
-                if android_v2
-                    && matches!(&result,
-                    Err(CoreError::Api(CoreApiError::Rejected { code, .. }))
-                        if nelomai_client_core::android_start_requires_remeasurement(code))
-                {
-                    if let Ok(mut cache) = self.probe_cache.lock() {
-                        cache.set(layer, egress, None);
-                    }
+                if android_v2 {
+                    invalidate_rejected_start_probes(&self.probe_cache, layer, egress, &result);
                 }
                 result
             }
@@ -2796,6 +2870,11 @@ where
         Ok(())
     }
 
+    #[cfg(windows)]
+    pub fn begin_foreground_stop(&self) -> (bool, impl Drop + '_) {
+        self.core.begin_foreground_stop()
+    }
+
     pub async fn stop(&self) -> Result<Connection, ApplicationError> {
         self.core.signal_start_cancellation();
         #[cfg(not(target_os = "android"))]
@@ -3231,6 +3310,71 @@ fn shutdown_requires_core_stop(phase: Phase, cancelled_pending_start: bool) -> b
 mod tests {
     use super::{pending_stop_requires_core_stop, shutdown_requires_core_stop};
     use nelomai_client_core::Phase;
+
+    #[test]
+    fn rejected_start_invalidates_only_the_normalized_measurement_slot() {
+        use super::{
+            CachedProbes, CoreApiError, CoreError, EgressMode, Layer, ProbeCache, ProbeResults,
+            StdMutex,
+        };
+        let cache = StdMutex::new(ProbeCache::default());
+        let target = EgressMode::PreferIpv6;
+        for code in [
+            "transport_error",
+            "candidate_unavailable",
+            "probe_results_required",
+            "candidate_expired",
+            "connection_no_longer_active",
+            "probe_targets_unreachable",
+        ] {
+            for mode in [EgressMode::Ipv4, target] {
+                cache.lock().unwrap().set(
+                    Layer::Tic,
+                    mode,
+                    Some(CachedProbes {
+                        desktop_network: None,
+                        #[cfg(not(target_os = "android"))]
+                        desktop_paths: Vec::new(),
+                        measured_at_unix: 10,
+                        valid_until_unix: 300,
+                        results: ProbeResults {
+                            layer: Layer::Tic,
+                            egress_mode: mode,
+                            probes: vec![super::ProbeResult {
+                                candidate_id: "old".into(),
+                                latency_ms: Some(12.0),
+                                failure_code: None,
+                                measured_at: "2026-01-01T00:00:00Z".into(),
+                            }],
+                        },
+                        android_route: None,
+                    }),
+                );
+            }
+            let error = if code == "transport_error" {
+                CoreApiError::Retryable
+            } else {
+                CoreApiError::Rejected {
+                    code: code.into(),
+                    message: String::new(),
+                    retry_after_seconds: None,
+                }
+            };
+            super::invalidate_rejected_start_probes(
+                &cache,
+                Layer::Tic,
+                target,
+                &Err(CoreError::Api(error)),
+            );
+            let cache = cache.lock().unwrap();
+            assert!(cache.get(Layer::Tic, EgressMode::Ipv4).is_some());
+            assert_eq!(
+                cache.get(Layer::Tic, target).is_some(),
+                code == "transport_error",
+                "{code}"
+            );
+        }
+    }
 
     #[test]
     fn start_probe_deadline_uses_the_earlier_token_or_measurement_limit() {

@@ -407,6 +407,29 @@ impl nelomai_client_container::host::NativeRuntimeRelaunch for Native {
 }
 #[async_trait::async_trait]
 impl PrivateBackgroundDispatcher for Native {
+    async fn stop_report_attachment(
+        &self,
+        _: &nelomai_client_api::DiagnosticUploadRequest,
+    ) -> Option<String> {
+        let callbacks = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut env = callbacks.vm.attach_current_thread().ok()?;
+            let result = env
+                .call_method(callbacks.object.as_obj(), "automaticLogcat", "()[B", &[])
+                .and_then(|v| v.l())
+                .and_then(|v| env.convert_byte_array(jni::objects::JByteArray::from(v)));
+            if result.is_err() {
+                let _ = env.exception_clear();
+            }
+            String::from_utf8(result.ok()?)
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn cleanup_push(&self) -> Result<(), BrokerError> {
         self.call(Call::PushCleanup).await.map(|_| ())
     }

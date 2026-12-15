@@ -1,5 +1,8 @@
 use super::*;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 
 #[derive(Clone, Default)]
 struct MemoryRecord(Arc<Mutex<Option<Vec<u8>>>>);
@@ -22,7 +25,7 @@ fn runtime_reads_and_writes_only_common_owned_admitted_records() {
     let record = MemoryRecord::default();
     let (server, client) = UnixStream::pair().unwrap();
     let owner = record.clone();
-    let thread = std::thread::spawn(move || serve(server, vec![owner]));
+    let thread = std::thread::spawn(move || serve(server, vec![owner], &AtomicBool::new(false)));
     let client = Arc::new(StorageClient::new(client).unwrap());
     let remote = RemoteRecord::new(client.clone(), 0);
     assert_eq!(remote.load_record().unwrap(), None);
@@ -44,6 +47,37 @@ fn closed_storage_is_an_error_not_an_empty_record() {
     drop(server);
     assert!(remote.load_record().is_err());
     assert!(remote.save_record(b"state").is_err());
+}
+
+#[test]
+fn broken_storage_endpoint_ends_the_server_while_the_native_peer_can_still_poll() {
+    use std::time::Instant;
+    let (mut native_server, mut native_client) = UnixStream::pair().unwrap();
+    let (server, client) = UnixStream::pair().unwrap();
+    send_endpoint(&mut native_server, &client).unwrap();
+    drop(client);
+    let received = receive_endpoint(&mut native_client).unwrap();
+    let interrupt = received.try_clone().unwrap();
+    let record = MemoryRecord::default();
+    let owner = record.clone();
+    let worker = std::thread::spawn(move || serve(server, vec![owner], &AtomicBool::new(false)));
+    let remote = RemoteRecord::new(Arc::new(StorageClient::new(received).unwrap()), 0);
+    remote.save_record(b"committed").unwrap();
+    interrupt.shutdown(std::net::Shutdown::Both).unwrap();
+    assert!(remote.load_record().is_err());
+    assert!(remote.save_record(b"new").is_err());
+    assert_eq!(record.load_record().unwrap().unwrap(), b"committed");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !worker.is_finished() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    worker.join().unwrap();
+    native_client.write_all(b"poll").unwrap();
+    let mut buffer = [0; 4];
+    native_server.read_exact(&mut buffer).unwrap();
+    assert_eq!(&buffer, b"poll");
 }
 
 #[test]
@@ -83,14 +117,22 @@ fn temporary_backend_failure_can_be_retried_without_restart() {
         }
     }
     let (server, client) = UnixStream::pair().unwrap();
+    let observed = Arc::new(AtomicBool::new(false));
+    let failure = observed.clone();
     let thread = std::thread::spawn(move || {
         serve(
             server,
             vec![FailsOnce(true.into(), MemoryRecord::default())],
+            &failure,
         )
     });
     let remote = RemoteRecord::new(Arc::new(StorageClient::new(client).unwrap()), 0);
     assert!(remote.load_record().is_err());
+    assert!(observed.swap(false, Ordering::AcqRel));
+    assert!(
+        !thread.is_finished(),
+        "a backend error is not endpoint loss"
+    );
     remote.save_record(b"retained state").unwrap();
     assert_eq!(
         remote.load_record().unwrap().as_deref(),
@@ -98,6 +140,7 @@ fn temporary_backend_failure_can_be_retried_without_restart() {
     );
     remote.delete_record().unwrap();
     assert_eq!(remote.load_record().unwrap(), None);
+    assert!(!observed.load(Ordering::Acquire));
     drop(remote);
     thread.join().unwrap();
 }
@@ -107,7 +150,7 @@ fn oversized_write_is_rejected_without_losing_existing_record() {
     let record = MemoryRecord::default();
     record.save_record(b"existing").unwrap();
     let (server, client) = UnixStream::pair().unwrap();
-    let thread = std::thread::spawn(move || serve(server, vec![record]));
+    let thread = std::thread::spawn(move || serve(server, vec![record], &AtomicBool::new(false)));
     let remote = RemoteRecord::new(Arc::new(StorageClient::new(client).unwrap()), 0);
     assert!(remote.save_record(&vec![0; MAX_FRAME]).is_err());
     assert_eq!(

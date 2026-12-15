@@ -783,6 +783,63 @@ impl AuthBroker {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn record_switch_failure(&self, stage: &'static str) {
+        let Some(directory) = self.refresh_diagnostics_directory.clone() else {
+            return;
+        };
+        let Ok(permit) = self.login_diagnostics_gate.clone().try_acquire_owned() else {
+            return;
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(move || {
+                let _permit = permit;
+                let _ = crate::refresh_diagnostics::append_switch_failure(&directory, stage);
+            });
+        }
+    }
+
+    /// The public journal alone is never authority to restart a child. This
+    /// read must not dispatch another Resume or disclose a token to the UI.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn matches_applied_switch(
+        &self,
+        frozen: &FrozenReconcileRequest,
+        resume_id: &str,
+    ) -> Result<bool, BrokerError> {
+        let Ok(_state) = self.state.try_lock() else {
+            return Ok(false);
+        };
+        let auth = self.load()?;
+        if Self::observed_state(&auth)? != BrokerAuthState::Active {
+            return Ok(false);
+        }
+        let access = Self::snapshot(&auth)?;
+        let Some(proof) = NativeProvisionPredecessor::from_completed_transition(&auth) else {
+            return Ok(false);
+        };
+        let request = frozen.request();
+        if proof.decision != "apply"
+            || proof.family != access.family()
+            || proof.reconcile_operation_id != request.operation_id
+            || proof.resume_operation_id != resume_id
+            || RuntimeTarget::from_identity(access.identity()) != request.target_identity
+        {
+            return Ok(false);
+        }
+        let authority = auth
+            .broker
+            .as_ref()
+            .and_then(|meta| {
+                meta.transition_authorities
+                    .iter()
+                    .find(|entry| entry.reconcile_operation_id == request.operation_id)
+            })
+            .ok_or(BrokerError::RecoveryRequired)?;
+        Self::match_transition_authority(authority, frozen)?;
+        Ok(true)
+    }
+
     pub(crate) fn take_refresh_events(&self) -> Vec<RefreshDiagnosticV1> {
         self.refresh_events
             .lock()
@@ -2228,6 +2285,30 @@ impl AuthBroker {
 
     pub async fn auth_state(&self) -> Result<BrokerAuthState, BrokerError> {
         Ok(self.observe().await?.state)
+    }
+
+    /// Use the same confirmed record for the file scope and request headers.
+    /// Background reports must not trigger issuance or a runtime transition.
+    pub(crate) async fn diagnostic_upload_context(
+        &self,
+    ) -> Result<Option<(String, AccessSnapshot, ClientApi)>, BrokerError> {
+        let _state = self.state.lock().await;
+        let auth = self.load()?;
+        match Self::observed_state(&auth)? {
+            BrokerAuthState::Active => {}
+            BrokerAuthState::RecoveryRequired => return Err(BrokerError::RecoveryRequired),
+            _ => return Ok(None),
+        }
+        let Some(device) = auth
+            .broker
+            .as_ref()
+            .and_then(|b| b.confirmed_device_id.clone())
+        else {
+            return Ok(None);
+        };
+        let access = Self::snapshot(&auth)?;
+        let client = self.api.clone().with_access_snapshot(&access)?;
+        Ok(Some((device, access, client)))
     }
 
     pub async fn observe(&self) -> Result<BrokerObservation, BrokerError> {

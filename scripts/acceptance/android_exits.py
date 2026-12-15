@@ -16,6 +16,7 @@ class Process:
     name: str
     start: float
     uid: str | None = None
+    foreign: bool = False
     reused: float = float("inf")
     died: float | None = None
     recycled: float | None = None
@@ -52,6 +53,16 @@ class Process:
         return None
 
 
+def webview_owner(parts):
+    match = events.WEBVIEW.fullmatch(parts[3].strip())
+    if not match or len(parts) != 6:
+        return None
+    component = re.fullmatch(r"\{([\w.]+)/([^{}]+)\}", parts[5].strip())
+    if not component or component[2] != match[1]:
+        return None
+    return events.PACKAGE if component[1] == events.PACKAGE else "other"
+
+
 def lifecycle_line(line):
     """Retain only identity and termination fields, never activity or intent data."""
     match = events.LOG_LINE.match(line)
@@ -66,10 +77,14 @@ def lifecycle_line(line):
             body = "[]"
         else:
             name = parts[index].strip()
-            if not events.APP.fullmatch(name):
+            owner = webview_owner(parts) if index == 3 else None
+            if not (events.APP.fullmatch(name) or events.WEBVIEW.fullmatch(name)):
                 name = "other"
             uid = parts[2] if parts[2].isdigit() else "0"
             body = f"[0,{parts[1]},{uid},{name}]" if index == 3 else f"[0,{parts[1]},{name}]"
+            if owner:
+                service = events.WEBVIEW.fullmatch(name)[1]
+                body = f"[0,{parts[1]},{uid},{name},,{{{owner}/{service}}}]"
     elif not (
         (tag == "Process" and re.fullmatch(r"Sending signal\. PID: \d+ SIG: 9", body))
         or (tag == "NelomaiTunnel" and body == "service.process_recycled")
@@ -127,12 +142,16 @@ def lifetimes(log, begin, end, offset, initial, gaps):
                 if old:
                     old.reused = when
                     del active[target]
-                if events.APP.fullmatch(name):
-                    active[target] = Process(target, name, when, fields[2])
+                owner = webview_owner(fields)
+                if events.APP.fullmatch(name) or events.WEBVIEW.fullmatch(name):
+                    # An unrecognized service may still be our renderer. Keep
+                    # the lifetime until there is independent ownership proof.
+                    uid = fields[2] if owner or events.APP.fullmatch(name) else None
+                    active[target] = Process(target, name, when, uid, foreign=owner == "other")
                     processes.append(active[target])
             elif old and old.name == name and old.died is None:
                 old.died = when
-            elif old or events.APP.fullmatch(name):
+            elif old or events.APP.fullmatch(name) or events.WEBVIEW.fullmatch(name):
                 gaps.append("process_history_incomplete")
         elif tag == "NelomaiTunnel" and body.strip() == "service.process_recycled":
             if sender and sender.name == VPN and sender.died is None:
@@ -153,19 +172,46 @@ def lifetimes(log, begin, end, offset, initial, gaps):
                         sender = None
                     marker = target.recycled if target.exit_tid == tid else None
                     target.signals.append((when, sender, marker))
-                elif sender:
+                elif sender and not sender.foreign:
                     gaps.append("signal_target_unknown")
     return processes
 
 
-def correlate(log, begin, end, offset, initial, final, history, gaps):
+def owned_faults(findings, processes):
+    for item in findings:
+        if not events.WEBVIEW.fullmatch(item["process"]):
+            yield item
+            continue
+        # WebView is shared. Only a matching foreign service lifetime can
+        # exclude a fault. A missing start or ambiguous PID is not evidence.
+        matches = [
+            p for p in processes
+            if p.name == item["process"] and p.pid == item.get("pid")
+            and p.start <= item["at"] < p.reused
+        ]
+        if len(matches) == 1:
+            process = matches[0]
+            if process.uid is not None and (process.died is None or item["at"] <= process.died):
+                if not process.foreign:
+                    yield item
+                elif item["kind"] == "crash" and item["source"] == "logcat" and any(
+                    not p.foreign and p.pid == process.pid and p.name == process.name
+                    and p.reused <= item["at"] for p in processes
+                ):
+                    # A native tombstone may arrive after a foreign PID reuse.
+                    yield dict(item, reported_kind=item["kind"], kind="unattributed")
+                continue
+        yield dict(item, reported_kind=item["kind"], kind="unattributed")
+
+
+def correlate(log, begin, end, offset, initial, final, history, gaps, faults=()):
     processes = lifetimes(log, begin, end, offset, initial, gaps)
     owners = {}
     for record in history:
         candidates = [
             p
             for p in processes
-            if p.pid == record["pid"]
+            if not p.foreign and p.pid == record["pid"]
             and p.name == record["process"]
             and p.start <= record["at"] < p.reused
         ]
@@ -178,6 +224,17 @@ def correlate(log, begin, end, offset, initial, final, history, gaps):
 
     survivors = {}
     for process in processes:
+        if process.foreign:
+            continue
+        if process.uid is None and events.WEBVIEW.fullmatch(process.name):
+            # Baseline ps also contains unrelated apps' renderers. Only the
+            # package-scoped exit history can attribute their exits.
+            if (
+                process.exits or process.died is not None or process.signals or process.reused <= end
+                or (final is not None and final.get(process.pid) != process.name)
+            ):
+                gaps.append("unattributed_webview_event")
+            continue
         if (
             not process.exits
             and process.died is None
@@ -189,11 +246,30 @@ def correlate(log, begin, end, offset, initial, final, history, gaps):
             gaps.append("exit_history_incomplete")
         elif process.signals and (process.exits[0]["reason"], process.exits[0]["status"]) != (2, 9):
             gaps.append("signal_exit_mismatch")
-    if final is not None and survivors != final:
-        gaps.append("exit_history_incomplete")
+    if final is not None:
+        # ps also lists other apps' sandbox processes. Include only observed
+        # Nelomai services, even when they are alive at the final marker.
+        owned = {
+            p.pid for p in processes
+            if not p.foreign and p.uid is not None and events.WEBVIEW.fullmatch(p.name) and p.reused > end
+        }
+        if survivors != {k: v for k, v in final.items() if k in owned or events.APP.fullmatch(v)}:
+            gaps.append("exit_history_incomplete")
 
-    findings = list(events.exit_findings(history))
+    findings = [*owned_faults(faults, processes), *events.exit_findings(history)]
     for item in findings:
+        if item["kind"] == "unexplained_exit" and events.WEBVIEW.fullmatch(item["process"]):
+            process = owners.get((item["pid"], item["at"]))
+            if not process or len(process.exits) != 1 or process.died is None:
+                continue
+            record = process.exits[0]
+            if (
+                process.uid and process.uid != "0" and record.get("uid") == process.uid
+                and (record["reason"], record.get("subreason"), record["status"]) == (13, 17, 0)
+                and 0 <= process.died - item["at"] < SIGNAL_WINDOW
+                and not process.signals
+            ):
+                item.update(kind="expected_exit", isolated=True, died_at=process.died)
         if item["kind"] == "unexplained_exit" and item.get("signal") == 9:
             process = owners.get((item["pid"], item["at"]))
             proof = process.evidence() if process else None

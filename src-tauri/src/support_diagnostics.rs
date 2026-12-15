@@ -656,6 +656,7 @@ pub(super) fn safe_event(value: Value) -> Option<Map<String, Value>> {
     let known_kind = matches!(
         kind,
         "application.started"
+            | "runtime.switch.failed"
             | "startup.runtime_ready"
             | "startup.runtime_recovery_required"
             | "startup.frontend.mounted"
@@ -809,8 +810,20 @@ pub(super) fn safe_event(value: Value) -> Option<Map<String, Value>> {
             event.insert(field.into(), json!(id.to_string()));
         }
     }
-    if let Some(stage @ ("download" | "verification" | "manifest" | "installer" | "transition")) =
-        value["stage"].as_str()
+    if kind == "runtime.switch.failed" {
+        if let Some(
+            stage @ ("storage_backend"
+            | "storage_channel_closed"
+            | "admission_retry_exhausted"
+            | "resume"
+            | "cleanup_admission"),
+        ) = value["stage"].as_str()
+        {
+            event.insert("stage".into(), json!(stage));
+        }
+    } else if let Some(
+        stage @ ("download" | "verification" | "manifest" | "installer" | "transition"),
+    ) = value["stage"].as_str()
     {
         event.insert("stage".into(), json!(stage));
     }
@@ -1390,6 +1403,43 @@ mod tests {
         assert!(!log.contains("invalid UTF-8"));
         assert!(log.contains("auth.refresh.pending"));
         assert!(log.contains("truncated"));
+    }
+
+    #[test]
+    fn switch_owner_failure_is_exported_without_error_prose() {
+        let root = tempfile::tempdir().unwrap();
+        let logs = root.path().join("runtime/latest/state/0.5.3/diagnostics");
+        fs::create_dir_all(&logs).unwrap();
+        let mut lines = String::new();
+        for stage in [
+            "storage_channel_closed",
+            "admission_retry_exhausted",
+            "storage_backend",
+            "resume",
+            "cleanup_admission",
+            "synthetic-secret",
+        ] {
+            lines.push_str(
+                &json!({"kind":"runtime.switch.failed","stage":stage,"message":"synthetic-secret"})
+                    .to_string(),
+            );
+            lines.push('\n');
+        }
+        fs::write(logs.join("auth-refresh.jsonl"), lines).unwrap();
+        let report = collect_desktop_support_report(Some(root.path()), false).unwrap();
+        let payload: Value = serde_json::from_slice(&report.bytes).unwrap();
+        let log = payload["application_log"].as_str().unwrap();
+        assert!(log.contains("runtime.switch.failed"));
+        for stage in [
+            "storage_channel_closed",
+            "admission_retry_exhausted",
+            "storage_backend",
+            "resume",
+            "cleanup_admission",
+        ] {
+            assert!(log.contains(stage));
+        }
+        assert!(!log.contains("synthetic-secret"));
     }
 
     #[test]

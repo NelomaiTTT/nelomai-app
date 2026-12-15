@@ -819,6 +819,14 @@ impl PrivateOwnerCommands for HostCommands {
                         Ok(())
                     })
                     .await?;
+                    if let Some(queue) = &bridge.inactive_stops {
+                        queue.start(
+                            Arc::downgrade(&broker),
+                            target.clone(),
+                            &bridge.inactive_upload_wake,
+                            Arc::downgrade(&bridge.native.background),
+                        );
+                    }
                 }
                 #[cfg(not(target_os = "android"))]
                 if active {
@@ -1421,6 +1429,8 @@ impl<R: ProtectedRecordStore> LegacyRuntimeRecords for LegacyRecords<R> {
 }
 
 struct HostBridge {
+    inactive_stops: Option<crate::refresh_diagnostics::queued_stops::Queue>,
+    inactive_upload_wake: crate::refresh_diagnostics::queued_stops::UploadWake,
     peer: Mutex<Option<HostPeer>>,
     native: HostNativePorts,
     shutdown_consent: std::sync::OnceLock<Arc<dyn ShutdownConsent>>,
@@ -1770,6 +1780,12 @@ impl CommonHost {
             .map(|record| record.paths().namespace().to_owned())
             .collect();
         let bridge = Arc::new(HostBridge {
+            inactive_stops: crate::refresh_diagnostics::queued_stops::Queue::inactive(
+                owner.root(),
+                selection.manifest(),
+                selection.target().runtime_slot,
+            ),
+            inactive_upload_wake: Default::default(),
             peer: Mutex::new(None),
             native,
             shutdown_consent: std::sync::OnceLock::new(),
@@ -1993,6 +2009,33 @@ impl CommonHost {
         self.coordinator
             .prepare_runtime_restart(self.installed.target())
             .await
+            .map_err(|_| HostError::RecoveryRequired)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn record_switch_storage_failure(&self) {
+        if self
+            .runtime_switch_blocks_native_start(false)
+            .unwrap_or(false)
+        {
+            self.broker.record_switch_failure("storage_backend");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn claim_admission_restart<R>(
+        &self,
+        storage_closed: bool,
+        prepare: impl FnOnce() -> std::io::Result<R>,
+    ) -> Result<Option<(crate::AdmissionRestart, R)>, HostError> {
+        if !storage_closed && !self.coordinator.repeated_admission_failure() {
+            return Ok(None);
+        }
+        if self.native_start_blocked()? || !self.bridge.peer()?.is_connected() {
+            return Ok(None);
+        }
+        self.coordinator
+            .claim_admission_restart(storage_closed, prepare)
             .map_err(|_| HostError::RecoveryRequired)
     }
 

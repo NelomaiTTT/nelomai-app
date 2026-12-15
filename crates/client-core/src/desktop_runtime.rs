@@ -1016,8 +1016,17 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
                 }
                 self.set_phase(Phase::Stopping).await;
                 *self.active_recovery_episode.lock().await = None;
-                self.close_desktop_pair(desktop_redundancy::scope(pair, stored.slot)?)
-                    .await?;
+                let scope = desktop_redundancy::scope(pair, stored.slot)?;
+                // Consume only the live Start writer's exact close receipt.
+                // After a restart or an interrupted UI wait, reissue scoped Stop.
+                let confirmed = self.foreground_stop.lock().is_ok_and(|mut stop| {
+                    stop.confirmed
+                        .take()
+                        .is_some_and(|(request, closed)| &request == pending && closed == scope)
+                });
+                if !confirmed {
+                    self.close_desktop_pair(scope).await?;
+                }
                 self.state.lock().await.connection = Some(pair.connection.clone());
                 return Ok(pair.connection.clone());
             }

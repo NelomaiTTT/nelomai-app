@@ -7,6 +7,8 @@ use std::{
     sync::Mutex,
 };
 
+pub(crate) mod queued_stops;
+
 const ROTATE_AT_BYTES: u64 = 64 * 1024;
 static JOURNAL_WRITE: Mutex<()> = Mutex::new(());
 
@@ -14,6 +16,25 @@ pub(crate) fn append(directory: &Path, event: &RefreshDiagnosticV1) -> io::Resul
     append_named(
         directory,
         event,
+        "auth-refresh.jsonl",
+        "auth-refresh.previous.jsonl",
+    )
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn append_switch_failure(directory: &Path, stage: &'static str) -> io::Result<()> {
+    append_named(
+        directory,
+        &serde_json::json!({
+            "timestamp_unix": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            "kind": "runtime.switch.failed",
+            "stage": stage,
+        }),
+        // The owner records failures while the child cannot finish bootstrap.
+        // Both support export and automatic reports collect this journal.
         "auth-refresh.jsonl",
         "auth-refresh.previous.jsonl",
     )
@@ -158,7 +179,7 @@ fn open_relative(
 }
 
 #[cfg(unix)]
-fn open_journal_directory(directory: &Path) -> io::Result<JournalDirectory> {
+fn open_directory(directory: &Path, create: bool) -> io::Result<JournalDirectory> {
     use std::ffi::CString;
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
@@ -186,7 +207,7 @@ fn open_journal_directory(directory: &Path) -> io::Result<JournalDirectory> {
         let name = CString::new(name.as_bytes())?;
         handle = match open_relative(&handle, &name, search, 0) {
             Ok(child) => child,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
                 if unsafe { libc::mkdirat(handle.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
                     let error = io::Error::last_os_error();
                     if error.kind() != io::ErrorKind::AlreadyExists {
@@ -202,12 +223,14 @@ fn open_journal_directory(directory: &Path) -> io::Result<JournalDirectory> {
     if handle.metadata()?.uid() != unsafe { libc::geteuid() } {
         return Err(io::Error::other("unsafe diagnostic directory owner"));
     }
-    handle.set_permissions(fs::Permissions::from_mode(0o700))?;
+    if create {
+        handle.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
     Ok(JournalDirectory { handle })
 }
 
 #[cfg(windows)]
-fn open_journal_directory(directory: &Path) -> io::Result<JournalDirectory> {
+fn open_directory(directory: &Path, create: bool) -> io::Result<JournalDirectory> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::path::Component;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -236,7 +259,11 @@ fn open_journal_directory(directory: &Path) -> io::Result<JournalDirectory> {
     for path in chain.into_iter().rev() {
         let handle = match options.open(path) {
             Ok(handle) => handle,
-            Err(error) if error.kind() == io::ErrorKind::NotFound && path.file_name().is_some() => {
+            Err(error)
+                if create
+                    && error.kind() == io::ErrorKind::NotFound
+                    && path.file_name().is_some() =>
+            {
                 if let Err(error) = fs::create_dir(path) {
                     if error.kind() != io::ErrorKind::AlreadyExists {
                         return Err(error);
@@ -262,14 +289,23 @@ fn open_journal_directory(directory: &Path) -> io::Result<JournalDirectory> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_journal_directory(_directory: &Path) -> io::Result<JournalDirectory> {
+fn open_directory(_directory: &Path, _create: bool) -> io::Result<JournalDirectory> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
-fn open_journal(
+fn open_journal_directory(directory: &Path) -> io::Result<JournalDirectory> {
+    open_directory(directory, true)
+}
+
+fn open_journal(directory: &JournalDirectory, path: &Path, name: &str) -> io::Result<File> {
+    open_file(directory, path, name, true)
+}
+
+fn open_file(
     directory: &JournalDirectory,
     directory_path: &Path,
     name: &str,
+    write: bool,
 ) -> io::Result<File> {
     #[cfg(unix)]
     let file = {
@@ -279,7 +315,12 @@ fn open_journal(
         open_relative(
             &directory.handle,
             &name,
-            libc::O_RDWR | libc::O_CREAT | libc::O_NONBLOCK,
+            libc::O_NONBLOCK
+                | if write {
+                    libc::O_RDWR | libc::O_CREAT
+                } else {
+                    libc::O_RDONLY
+                },
             0o600,
         )?
     };
@@ -287,7 +328,7 @@ fn open_journal(
     let file = {
         let _ = &directory.handle;
         let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true);
+        options.read(true).write(write).create(write);
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;

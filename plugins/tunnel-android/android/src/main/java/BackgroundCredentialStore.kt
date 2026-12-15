@@ -144,6 +144,16 @@ internal data class BackgroundCredentialEnvelope(
     // idempotent server receipt says APPLIED. Keep fresh issuance durable.
     val requiresFreshProvision: Boolean = false,
 ) {
+    // FINALIZED stays on disk until activation. reserveProvision has already
+    // stored the successor generation, so retries must use the receipt's floor.
+    fun generationForProvision(): Long = if (logoutState?.phase == BackgroundLogoutPhase.FINALIZED) {
+        Math.addExact(logoutState.installGeneration, 1)
+    } else installGeneration ?: 1
+
+    val replacingFinalizedLogout: Boolean
+        get() = logoutState?.phase == BackgroundLogoutPhase.FINALIZED &&
+            installSecret != null && installGeneration == generationForProvision()
+
     override fun toString(): String =
         "BackgroundCredentialEnvelope(formatVersion=$formatVersion, revision=$revision, deviceId=$deviceId, panelBase=$panelBase, installSecret=${if (installSecret == null) null else "<redacted>"}, installGeneration=$installGeneration, active=${active?.copy(token = "<redacted>")}, previous=${previous?.copy(token = "<redacted>")}, pending=${pending?.copy(token = "<redacted>")}, capability=$capability, reservation=$reservation, cleanupCredential=${cleanupCredential?.copy(token = "<redacted>")}, logoutState=$logoutState)"
 }
@@ -241,11 +251,7 @@ internal object BackgroundCredentialEnvelopeCodec {
         envelope.logoutState?.let {
             requireSafeValue(it.operationId)
             require(it.installGeneration > 0)
-            val replacingFinalizedLogout =
-                it.phase == BackgroundLogoutPhase.FINALIZED &&
-                    envelope.installGeneration == Math.addExact(it.installGeneration, 1) &&
-                    envelope.installSecret != null
-            require(it.installGeneration == envelope.installGeneration || replacingFinalizedLogout)
+            require(it.installGeneration == envelope.installGeneration || envelope.replacingFinalizedLogout)
         }
         if (envelope.revision == 0L) require(envelope == BackgroundCredentialEnvelope())
         if (envelope.installSecret != null) require(envelope.installGeneration != null)
@@ -273,10 +279,7 @@ internal object BackgroundCredentialEnvelopeCodec {
         if (envelope.logoutState?.phase == BackgroundLogoutPhase.FINALIZED) {
             require(envelope.active == null && envelope.previous == null)
             require(envelope.cleanupCredential == null)
-            val replacingFinalizedLogout = envelope.installGeneration ==
-                Math.addExact(envelope.logoutState.installGeneration, 1) &&
-                envelope.installSecret != null
-            if (!replacingFinalizedLogout) {
+            if (!envelope.replacingFinalizedLogout) {
                 require(envelope.pending == null)
                 require(envelope.installSecret == null && envelope.reservation == null)
             }
@@ -942,7 +945,10 @@ internal class BackgroundCredentialStore(
             return@synchronized CredentialStoreResult.Failure(currentResult.code)
         }
         val current = (currentResult as CredentialStoreResult.Success).value
-        if (current.logoutState != null) {
+        // A receipt for generation N cannot acknowledge Logout of N+1.
+        // Settle its pending activation under a new logout, or return NotOwned
+        // for an uncommitted prepare so the common owner performs cleanup.
+        if (current.logoutState != null && !current.replacingFinalizedLogout) {
             return@synchronized CredentialStoreResult.Success(
                 BackgroundLogoutBegin.Owned(current),
             )
@@ -952,7 +958,7 @@ internal class BackgroundCredentialStore(
                 current.cleanupCredential != null
             val next = if (nativeCanRevoke) {
                 beginLogoutTransition(
-                    current,
+                    current.copy(logoutState = null),
                     operationId,
                     current.installGeneration
                         ?: throw MutationFailure("background_credential_unavailable"),

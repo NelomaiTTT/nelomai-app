@@ -259,6 +259,83 @@ class NativeAuthScopeTest {
         }
     }
 
+    @Test fun interruptedReloginRetriesTheSameGenerationOrFencesItOnAnotherLogout() {
+        for (prepared in listOf(false, true)) for (logoutAgain in listOf(false, true)) {
+            val backend = MemoryBackend()
+            var store = BackgroundCredentialStore(backend)
+            val old = operation().let { it.copy(scope = it.scope.copy(slot = "latest")) }
+            val scope = old.scope.copy(authEpoch = 5, family = "next-login", sessionGeneration = 8)
+            val owner = old.copy(attempt = 2, scope = scope)
+            val capability = BackgroundCapabilitySnapshot(1, true, 1000)
+            val begun = store.beginOwnerOperation(0, old, false).value()
+            store.configure(begun.revision, BackgroundCredentialProvision(old.scope.deviceId,
+                "https://synthetic.invalid", "old-token", 1000, "install", 7, capability)).value()
+            store.fenceOwnerLogout(4).value()
+            val prior = store.beginLogoutCurrent("old-logout").value().envelope
+            store.finalizeLogout(prior.revision, "old-logout").value()
+
+            val token = BackgroundPendingToken("new-token", 500, 2, "prepare", "activate", 1)
+            fun issue(attempt: NativeOwnerOperation): BackgroundCredentialEnvelope {
+                val current = store.read().value()
+                val request = BackgroundUiProvisionRequest(current.revision, scope.deviceId,
+                    "https://synthetic.invalid", "bearer", "install", current.generationForProvision(), capability, scope)
+                val admitted = store.beginProvisionOperation(request, attempt).value()
+                return store.withOwnerOperation(attempt) {
+                    provisionBackgroundCredential(store, request.copy(expectedRevision = admitted.revision), 100,
+                        operationIds = {
+                            check(attempt == owner) { "must reuse the saved operation IDs" }
+                            "prepare" to "activate"
+                        },
+                        prepare = { _, prepare, activate, _ ->
+                            assertEquals("prepare", prepare)
+                            assertEquals("activate", activate)
+                            if (!prepared && attempt == owner) throw BackgroundConnectionException("background_transport_unavailable")
+                            check(!prepared || attempt == owner) { "must replay activation only" }
+                            token
+                        },
+                        activate = { _, pending, _ ->
+                            assertEquals(token, pending)
+                            if (attempt == owner) throw BackgroundConnectionException("background_transport_unavailable")
+                            BackgroundActivationResult(2, 1000)
+                        })
+                }
+            }
+
+            val failure = assertThrows(BackgroundConnectionException::class.java) { issue(owner) }
+            assertEquals("background_transport_unavailable", failure.code)
+            store = BackgroundCredentialStore(backend)
+            val interrupted = store.read().value()
+            assertEquals(8L, interrupted.installGeneration)
+            assertEquals(7L, interrupted.logoutState?.installGeneration)
+            if (!logoutAgain) {
+                val promoted = issue(owner.copy(attempt = 3))
+                assertEquals(8L, promoted.installGeneration)
+                assertEquals(token.token, promoted.active?.token)
+                assertNull(promoted.logoutState)
+                continue
+            }
+            store.fenceOwnerLogout(6).value()
+            val result = store.beginLogoutCurrent("new-logout").value()
+            store = BackgroundCredentialStore(backend)
+            assertEquals(CredentialStoreResult.Failure("background_owner_cancelled"),
+                store.withOwnerOperation(owner) { store.read() })
+            if (prepared) {
+                assertTrue(result is BackgroundLogoutBegin.Owned)
+                val replay = store.beginLogoutCurrent("retry").value().envelope
+                assertEquals("new-logout", replay.logoutState?.operationId)
+                assertEquals(BackgroundLogoutPhase.PENDING, replay.logoutState?.phase)
+                assertEquals(token, replay.pending)
+                val resolved = store.resolveLogoutPendingActivation(replay.revision, "new-logout", "activate", 1000).value()
+                store.finalizeLogout(resolved.revision, "new-logout").value()
+            } else {
+                assertTrue(result is BackgroundLogoutBegin.NotOwned)
+                assertNull(store.read().value().reservation)
+            }
+            val third = owner.copy(attempt = 3, scope = scope.copy(authEpoch = 7, family = "third-login"))
+            assertEquals(third.scope, store.beginOwnerOperation(store.read().value().revision, third, false).value().ownerScope)
+        }
+    }
+
     @Test fun failedFreshIssuanceThenNotOwnedLogoutAllowsAnotherLoginWithoutLosingFences() {
         val store = BackgroundCredentialStore(MemoryBackend())
         val old = operation()

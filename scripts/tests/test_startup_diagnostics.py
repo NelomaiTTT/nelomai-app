@@ -430,7 +430,8 @@ struct CommonState {
     finish_attempts: AtomicUsize,
 }
 impl CommonState {
-    async fn finish(&self, app: Handle, _: CommonFinish) {
+    async fn finish(&self, app: Handle, _: CommonFinish, acknowledged: bool) {
+        assert!(!acknowledged);
         if self.finish_attempts.fetch_add(1, Ordering::SeqCst) == 1 { app.exit(0); }
     }
 }
@@ -569,14 +570,22 @@ struct CommonState {
     presentation: Mutex<(Presentation, Option<Instant>)>, actions: Mutex<VecDeque<RuntimeAction>>,
 }
 impl CommonState {
-    async fn finish(&self, _: App, reason: CommonFinish) { self.finished.set(Some(reason)); }
+    async fn finish(&self, _: App, reason: CommonFinish, acknowledged: bool) {
+        assert_eq!(acknowledged, reason == CommonFinish::Restart);
+        self.finished.set(Some(reason));
+    }
 }
 fn runtime_switch_owns_quit%s
 fn poll(app: &App, state: &Arc<CommonState>, presentation: Presentation) -> io::Result<NativeReply> {
+    #[cfg(target_os = "macos")]
+    let idle_storage_poll: bool;
     let reply = { %s };
+    #[cfg(target_os = "macos")]
+    let _ = idle_storage_poll;
     Ok(reply)
 }
 fn native_eof(app: App, state: &CommonState, exit: Option<CommonFinish>) {
+    let sent = if exit == Some(CommonFinish::Restart) { Ok(()) } else { Err(()) };
     %s
     if state.stop.exit_owner.finish_on_native_eof() %s
 }
@@ -701,7 +710,7 @@ fn main() {
     def test_runtime_eof_cleanup_keeps_common_alive_until_guarded_close(self):
         container = (ROOT / "src-tauri/src/container.rs").read_text()
         finish = container.split("    async fn finish(", 1)[1].split(
-            "        if matches!(reason, CommonFinish::Restart) {", 1
+            "        // Restart handoff follows confirmed child and helper shutdown.", 1
         )[0]
         desktop = (ROOT / "crates/client-container/src/desktop.rs").read_text()
         stop = desktop.split("pub async fn stop_runtime_before_helper(", 1)[1].split(
@@ -782,6 +791,7 @@ struct CommonState {
 }
 fn present_runtime_failure(_: &tauri::AppHandle) { event("show_window"); }
 impl CommonState {
+    async fn wait_for_child(&self, _: bool) { panic!("no live child after native EOF"); }
     async fn finish(%s
         app.exit(0);
     }
@@ -818,7 +828,7 @@ fn main() {
             finishing: AtomicBool::new(false),
             runtime_failure_cleanup: OnceLock::new(),
         });
-        complete(state.clone().finish(tauri::AppHandle, CommonFinish::RuntimeFailure));
+        complete(state.clone().finish(tauri::AppHandle, CommonFinish::RuntimeFailure, false));
         let mut expected = Vec::new();
         if replacement_verified {
             append_finish_events(&mut expected, &["reap", "exit"]);
@@ -833,13 +843,13 @@ fn main() {
         drop(presentation);
         state.stop.tunnel.store(true, Ordering::Release);
         if protected {
-            complete(state.clone().finish(tauri::AppHandle, CommonFinish::Quit));
+            complete(state.clone().finish(tauri::AppHandle, CommonFinish::Quit, false));
             append_finish_events(&mut expected, &[
                 "check_protection", "stop_helper", "release_protection", "show_window",
             ]);
             assert_eq!(*EVENTS.lock().unwrap(), expected, "an unconfirmed release must prevent exit");
         }
-        complete(state.finish(tauri::AppHandle, CommonFinish::Quit));
+        complete(state.finish(tauri::AppHandle, CommonFinish::Quit, false));
         let closing = if protected {
             &["check_protection", "stop_helper", "release_protection", "exit"][..]
         } else if initially_stopped {

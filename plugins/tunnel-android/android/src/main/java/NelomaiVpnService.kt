@@ -3798,8 +3798,23 @@ class NelomaiVpnService(
         )
     }
 
+    private fun clientStopReceiver(intent: Intent): ResultReceiver? {
+        val target = intent.resultReceiver() ?: return null
+        val seal = intent.resultReceiver(EXTRA_STOP_SEAL_REPLY) ?: return target
+        return object : ResultReceiver(null) {
+            override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+                target.send(resultCode, resultData)
+                if (resultCode == SERVICE_RESULT_OK && resultData?.getString(EXTRA_STATE) == SessionState.STOPPED.wireName) {
+                    AutomaticDiagnostics.sealBeforeRetirement(applicationContext) { saved ->
+                        seal.send(if (saved) SERVICE_RESULT_OK else SERVICE_RESULT_ERROR, null)
+                    }
+                }
+            }
+        }
+    }
+
     private fun handleClientStop(intent: Intent) {
-        val receiver = intent.resultReceiver()
+        val receiver = clientStopReceiver(intent)
         val apiVersion = intent.getIntExtra(EXTRA_API_VERSION, 0)
         if (apiVersion != TUNNEL_API_VERSION) {
             receiver.sendError("unsupported_api_version")
@@ -4516,13 +4531,6 @@ class NelomaiVpnService(
                     return
                 }
             }
-            val installGeneration = if (
-                current.logoutState?.phase == BackgroundLogoutPhase.FINALIZED
-            ) {
-                requireNotNull(current.installGeneration) + 1
-            } else {
-                current.installGeneration ?: 1
-            }
             val configured = store.configure(
                 expectedRevision = intent.getLongExtra(EXTRA_CREDENTIAL_REVISION, -1),
                 provision = BackgroundCredentialProvision(
@@ -4533,7 +4541,7 @@ class NelomaiVpnService(
                     installSecret = requireNotNull(
                         intent.getStringExtra(EXTRA_INSTALL_SECRET),
                     ),
-                    installGeneration = installGeneration,
+                    installGeneration = current.generationForProvision(),
                     capability = BackgroundCapabilitySnapshot(
                         revision = intent.getLongExtra(EXTRA_CAPABILITY_REVISION, -1),
                         enabled = intent.getBooleanExtra(EXTRA_CAPABILITY_ENABLED, false),
@@ -4637,20 +4645,13 @@ class NelomaiVpnService(
             require(intent.getIntExtra(EXTRA_API_VERSION, 0) == TUNNEL_API_VERSION)
             val store = AndroidBackgroundCredentialStores.open(applicationContext)
             val current = store.read().credentialOrThrow()
-            val installGeneration = if (
-                current.logoutState?.phase == BackgroundLogoutPhase.FINALIZED
-            ) {
-                Math.addExact(requireNotNull(current.installGeneration), 1)
-            } else {
-                current.installGeneration ?: 1
-            }
             BackgroundUiProvisionRequest(
                 expectedRevision = intent.getLongExtra(EXTRA_CREDENTIAL_REVISION, -1),
                 deviceId = requireNotNull(intent.getStringExtra(EXTRA_DEVICE_ID)),
                 panelBase = requireNotNull(intent.getStringExtra(EXTRA_PANEL_BASE)),
                 accessToken = requireNotNull(intent.getStringExtra(EXTRA_ACCESS_TOKEN)),
                 installSecret = requireNotNull(intent.getStringExtra(EXTRA_INSTALL_SECRET)),
-                installGeneration = installGeneration,
+                installGeneration = current.generationForProvision(),
                 capability = BackgroundCapabilitySnapshot(
                     revision = intent.getLongExtra(EXTRA_CAPABILITY_REVISION, -1),
                     enabled = intent.getBooleanExtra(EXTRA_CAPABILITY_ENABLED, false),
@@ -4841,6 +4842,7 @@ class NelomaiVpnService(
             return
         }
         submitCredentialTask {
+            var activated = false
             try {
                 val store = AndroidBackgroundCredentialStores.open(applicationContext)
                 val ownerOperation = NativeOwnerOperation.fromJson(JSONObject(requireNotNull(intent.getStringExtra(EXTRA_OWNER_OPERATION))))
@@ -4866,7 +4868,7 @@ class NelomaiVpnService(
                             error("pending activation must not prepare another token")
                         },
                         activate = BackgroundConnectionClient::activateToken,
-                    )
+                    ).also { activated = true }
                 }
                 val result = BackgroundConnectionClient.recoverSession(
                     credential,
@@ -4888,6 +4890,12 @@ class NelomaiVpnService(
             } catch (_: Throwable) {
                 receiver.sendError("invalid_background_recovery")
             } finally {
+                // A cold recovery can finish a lost activation before any UI
+                // provision. Wake this device's queue after replying to the owner.
+                if (activated) {
+                    runCatching { AutomaticDiagnostics.credentialUpdated(applicationContext) }
+                        .onFailure { TunnelLog.warning("diagnostics.credential_update_failed", error = it) }
+                }
                 stopIfIdle()
             }
         }

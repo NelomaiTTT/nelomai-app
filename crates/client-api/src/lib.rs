@@ -1555,6 +1555,23 @@ impl ClientApi {
         .await
     }
 
+    /// Replaying a validated Stop must keep the original platform-specific
+    /// fields (including Android memory samples and redundant runtime stats).
+    pub async fn upload_sealed_diagnostics(
+        &self,
+        access_token: &str,
+        json: Vec<u8>,
+    ) -> Result<DiagnosticUploadResponse, ClientApiError> {
+        self.send_json(
+            self.http
+                .post(self.endpoint("diagnostics")?)
+                .bearer_auth(access_token)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(json),
+        )
+        .await
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     pub async fn upload_support_diagnostics(
         &self,

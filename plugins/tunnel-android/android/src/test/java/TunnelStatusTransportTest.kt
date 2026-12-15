@@ -257,6 +257,29 @@ class TunnelStatusTransportTest {
         assertEquals(2, host.starts)
     }
 
+    @Test fun rejectedStatusAfterRevokeCannotKeepRetiredServiceBoundAcrossPolls() {
+        val host = Host()
+        poll(host)
+        host.endpoint.close()
+        poll(host, expectedError = STATUS_ENDPOINT_UNAVAILABLE)
+        assertEquals(1, host.unbinds)
+
+        // The dispatcher rejects the next bootstrap before it can return an endpoint.
+        val retiring = Host().apply {
+            error = "runtime_switch_pending"
+            transformReply = { it.remove(EXTRA_STATUS_ENDPOINT) }
+        }
+        repeat(2) { index ->
+            poll(retiring)
+            assertEquals(index + 1, retiring.unbinds)
+        }
+        // No idle delay or runtime process restart between rejection and regrant.
+        val granted = Host().apply { state = SessionState.RUNNING }
+        repeat(2) { poll(granted) }
+        assertEquals(1, granted.starts)
+        assertEquals(2, granted.observations)
+    }
+
     @Test fun unavailableBindingFallsBackToExistingRpcWithoutInventingStopped() {
         for (throws in listOf(false, true)) {
             val host = Host().apply { bindResult = false; bindThrows = throws; state = SessionState.RUNNING }

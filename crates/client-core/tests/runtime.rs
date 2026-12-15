@@ -21275,6 +21275,90 @@ async fn cancelled_desktop_start_survives_an_unavailable_native_service() {
 
 #[cfg(not(target_os = "android"))]
 #[tokio::test(start_paused = true)]
+async fn foreground_stop_hands_cancelled_pair_to_worker_after_native_close_only() {
+    for (waiting, interrupted) in [(false, false), (true, false), (true, true)] {
+        let (core, api, store, tunnel) = desktop_pair_fixture();
+        api.async_stop_start.store(true, Ordering::SeqCst);
+        api.accept_async_stop.store(true, Ordering::SeqCst);
+        tunnel.hold_primary_start.store(true, Ordering::SeqCst);
+        let epoch = core.begin_start_attempt();
+        let (result, mut waiter) = tokio::join!(
+            core.desktop_connection_intent_attempt_with_cancellation_epoch(
+                options(),
+                1_700_000_000,
+                true,
+                epoch,
+            ),
+            async {
+                tunnel.primary_start_entered.notified().await;
+                let waiter = if waiting {
+                    let (cancelled, guard) = core.begin_foreground_stop();
+                    assert!(cancelled);
+                    Some(guard)
+                } else {
+                    assert!(core.signal_start_cancellation());
+                    None
+                };
+                // Complete native Start while the UI still waits on the
+                // desktop intent. The lifecycle Stop has not yet been polled.
+                tunnel.release_primary_start.notify_one();
+                waiter
+            }
+        );
+        core.finish_start_attempt();
+        assert!(matches!(result, Err(CoreError::StartCancelled)));
+        assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+        if waiting {
+            assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 0);
+            let pending = store
+                .value
+                .lock()
+                .unwrap()
+                .pending_compensation_stop
+                .clone()
+                .unwrap();
+            assert!(pending.background_cleanup);
+            assert!(pending.start_operation_id.is_some());
+            let closes = || {
+                tunnel
+                    .commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|c| c.as_str() == "stop_pair")
+                    .count()
+            };
+            assert_eq!(closes(), 1);
+            // Dropping the initial UI future loses the receipt. A later
+            // caller must re-confirm local cleanup even with the same journal.
+            if interrupted {
+                drop(waiter.take());
+                waiter = Some(core.begin_foreground_stop().1);
+            }
+            core.stop_locally().await.unwrap();
+            assert_eq!(closes(), if interrupted { 2 } else { 1 });
+            drop(waiter);
+            assert!(core.local_stop_pending_cleanup().await);
+            assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 0);
+            core.retry_pending_stop_cleanup().await.unwrap().unwrap();
+            assert_eq!(
+                api.redundant_stop_requests.lock().unwrap()[0].operation_id,
+                pending.operation_id
+            );
+        }
+        assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 1);
+        assert!(store
+            .value
+            .lock()
+            .unwrap()
+            .pending_compensation_stop
+            .is_none());
+        assert_eq!(core.state().await.phase, Phase::Ready);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
 async fn cancelled_desktop_start_keeps_stopping_while_panel_cleanup_is_pending() {
     let (core, api, store, tunnel) = desktop_pair_fixture();
     api.async_stop_start.store(true, Ordering::SeqCst);

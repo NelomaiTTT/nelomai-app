@@ -15,6 +15,8 @@ object SupportBackgroundDiagnostics {
         "background_credential_device_mismatch", "background_credential_activation_pending",
         "background_credential_pending_absent", "background_credential_logout_absent",
         "app_access_unavailable", "native_outcome_unknown", "background_transport_unavailable",
+        "runtime_switch_pending", "runtime_vpn_authority_retired", "runtime_owner_unavailable",
+        "vpn_permission_required", "runtime_teardown_failed",
     )
 
     fun recordFailure(action: String, code: String) {

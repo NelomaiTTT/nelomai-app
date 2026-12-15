@@ -1157,12 +1157,10 @@ impl AppDiagnostics {
         candidate: &mut UploadCandidate,
         section: &str,
     ) -> io::Result<()> {
-        let combined = match candidate.report.helper_log.as_deref() {
-            Some(log) => format!("{log}\n{section}"),
-            None => section.to_owned(),
+        let Some(combined) = append_kill_switch_log(&candidate.report, section) else {
+            return Ok(());
         };
-        self.automatic
-            .retain_helper_log(candidate, bounded_helper_log(Some(combined)))
+        self.automatic.retain_helper_log(candidate, Some(combined))
     }
 
     #[cfg(desktop)]
@@ -1171,25 +1169,66 @@ impl AppDiagnostics {
     }
 }
 
+#[cfg(desktop)]
+pub(crate) fn append_kill_switch_log(
+    report: &DiagnosticUploadRequest,
+    section: &str,
+) -> Option<String> {
+    // A long userspace log must not crowd out the entire frozen section.
+    let mut room = MAX_HELPER_REPORT_BYTES
+        .checked_sub(section.len())?
+        .saturating_sub(1);
+    let previous = report.helper_log.as_deref();
+    // Bound the escaped wire payload as well as the raw helper log. Even a
+    // nearly full, already sealed Stop must remain deliverable.
+    let base = serde_json::to_vec(report)
+        .ok()?
+        .len()
+        .checked_sub(serde_json::to_vec(&previous).ok()?.len())?;
+    let limit = crate::automatic_diagnostics::MAX_REPORT_BYTES.saturating_sub(base);
+    if serde_json::to_vec(section).ok()?.len() > limit {
+        let marker = "[nelomai.kill_switch]\n{\"result\":\"truncated\",\"value\":[]}";
+        return (serde_json::to_vec(marker).ok()?.len() <= limit).then(|| marker.to_owned());
+    }
+    loop {
+        let prior = bounded_helper_log_to(report.helper_log.clone(), room);
+        let combined = match prior {
+            Some(log) if !log.is_empty() => format!("{log}\n{section}"),
+            _ => return Some(section.to_owned()),
+        };
+        let size = serde_json::to_vec(&combined).ok()?.len();
+        if size <= limit {
+            return Some(combined);
+        }
+        room = (room / 2).min(room.saturating_sub(size - limit));
+    }
+}
+
 fn bounded_helper_log(value: Option<String>) -> Option<String> {
+    bounded_helper_log_to(value, MAX_HELPER_REPORT_BYTES)
+}
+
+fn bounded_helper_log_to(value: Option<String>, maximum: usize) -> Option<String> {
     value.filter(|value| !value.is_empty()).map(|value| {
-        if value.len() > MAX_HELPER_REPORT_BYTES {
+        if value.len() > maximum {
             let userspace_header = if value.starts_with("[windows.defender]\n") {
                 "[amneziawg.ringlogger]\n"
             } else if value.starts_with("[nelomai.unix_helper.snapshot]\n") {
                 "[nelomai.userspace_tunnel.log]\n"
             } else {
-                return tail_string(&value, MAX_HELPER_REPORT_BYTES);
+                return tail_string(&value, maximum);
             };
             if let Some((service, userspace)) = value.split_once(userspace_header) {
-                let available = MAX_HELPER_REPORT_BYTES - userspace_header.len();
+                let Some(available) = maximum.checked_sub(userspace_header.len()) else {
+                    return tail_string(&value, maximum);
+                };
                 // Preserve service diagnostic records before the noisier userspace output.
                 let service = tail_string(service, available);
                 let userspace = tail_string(userspace, available - service.len());
                 return format!("{service}{userspace_header}{userspace}");
             }
         }
-        tail_string(&value, MAX_HELPER_REPORT_BYTES)
+        tail_string(&value, maximum)
     })
 }
 
@@ -1537,6 +1576,23 @@ fn safe_connection_intent_log(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(desktop)]
+    #[test]
+    fn large_stop_keeps_a_frozen_section_inside_the_wire_limit() {
+        let mut report: DiagnosticUploadRequest = serde_json::from_value(serde_json::json!({
+            "trigger":"tunnel_stopped", "generated_at_unix":20, "architecture":"test",
+            "app_version":"test", "application_log":"", "helper_log":"x".repeat(1024)
+        }))
+        .unwrap();
+        let limit = crate::automatic_diagnostics::MAX_REPORT_BYTES;
+        report.application_log = "x".repeat(limit - serde_json::to_vec(&report).unwrap().len());
+        assert_eq!(serde_json::to_vec(&report).unwrap().len(), limit);
+        let section = "[nelomai.kill_switch]\n{}";
+        report.helper_log = append_kill_switch_log(&report, section);
+        assert!(report.helper_log.as_ref().unwrap().ends_with(section));
+        assert!(serde_json::to_vec(&report).unwrap().len() <= limit);
+    }
 
     #[test]
     fn linux_helper_limit_keeps_the_native_failure_before_userspace_output() {

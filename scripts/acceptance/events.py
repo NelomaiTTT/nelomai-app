@@ -9,6 +9,10 @@ import re
 
 PACKAGE = "ru.nelomai.client"
 APP = re.compile(r"ru\.nelomai\.client(?::[\w.-]+)?")
+WEBVIEW = re.compile(
+    r"com\.(?:google\.)?android\.webview:sandboxed_process\d+:"
+    r"(org\.chromium\.content\.app\.SandboxedProcessService\d+:\d+)"
+)
 PROC = re.compile(
     r"(?<![\w.-])(?:ru\.nelomai\.(?:client|tunnel)(?:[.:][\w-]+)*|"
     r"nelomai-\d+\.\d+\.\d+-windows-x86_64(?:\.exe)?|nelomai(?:tunnelmanager)?(?:[-_][a-z0-9_-]+)*(?:\.exe|\.service|\.app)?)(?![\w.-])",
@@ -65,7 +69,33 @@ LOG_LINE = re.compile(
 )
 
 
+def has_stop_logcat(body, begin, end, offset):
+    raw = body.get("logcat_log")
+    if not isinstance(raw, str):
+        return False
+    # Interval endpoints have whole-second precision. A later upload can
+    # capture a nonempty ring with no records left from the original Stop.
+    lower = body.get("interval_started_at_unix")
+    upper = body.get("interval_ended_at_unix")
+    for line in raw.splitlines():
+        match = LOG_LINE.match(line)
+        if not match:
+            continue
+        at = log_time(match[1], begin, offset)
+        if at is None or not begin <= at <= end:
+            continue
+        if lower is not None and (type(lower) is not int or at < lower):
+            continue
+        if upper is not None and (type(upper) is not int or at >= upper + 1):
+            continue
+        return True
+    return False
+
+
 def android_log(raw, begin, end, offset):
+    def candidate(name):
+        return APP.fullmatch(name) or WEBVIEW.fullmatch(name)
+
     pending, found = {}, []
     for line in raw.splitlines():
         match = LOG_LINE.match(line)
@@ -82,28 +112,31 @@ def android_log(raw, begin, end, offset):
             match = re.match(r"Process:\s*([^, ]+),\s*PID:\s*(\d+)", body)
             if match and pid == match[2] and pid in pending:
                 t = pending.pop(pid)
-                if 0 <= when - t <= 5 and APP.fullmatch(match[1]):
+                if 0 <= when - t <= 5 and candidate(match[1]):
                     found.append({**hit(t, match[1], "crash", "logcat"), "pid": int(pid)})
         elif tag in ("am_crash", "am_anr"):
             fields = body.strip("[]").split(",")
-            if len(fields) > 2 and APP.fullmatch(fields[2].strip()):
+            if len(fields) > 2 and candidate(fields[2].strip()):
                 item = hit(when, fields[2].strip(), "anr" if tag == "am_anr" else "crash", "events")
                 if fields[1].strip().isdigit():
                     item["pid"] = int(fields[1])
                 found.append(item)
         else:
-            match = re.search(
-                r"(?:>>> |ANR in |Fatal signal .*?, pid \d+ \()"
-                r"(ru\.nelomai\.client(?::[\w.-]+)?)(?=\s|\)|$)",
-                body,
-            )
-            if match and tag in (
+            if tag not in (
                 "DEBUG",
                 "libc",
                 "ActivityManager",
                 "crash_dump32",
                 "crash_dump64",
             ):
+                continue
+            for match in re.finditer(
+                r"(?:>>> |ANR in |Fatal signal .*?, pid \d+ \()"
+                r"([\w.:-]+)(?=\s|\)|$)",
+                body,
+            ):
+                if not candidate(match[1]):
+                    continue
                 item = hit(when, match[1], "anr" if "ANR in " in body else "crash", "logcat")
                 # The sender may be crash_dump or ActivityManager.
                 target = re.search(r"\bpid:?\s+([1-9]\d*)\b", body, re.IGNORECASE)
@@ -162,8 +195,15 @@ def exit_records(raw, begin, end, offset):
         ):
             malformed = True
             continue
-        if APP.fullmatch(proc[1]) and begin <= when <= end:
+        isolated = WEBVIEW.fullmatch(proc[1])
+        if (APP.fullmatch(proc[1]) or isolated) and begin <= when <= end:
+            extra = {}
+            if isolated:
+                uid = re.search(r"\brealUid=(\d+)\b", block)
+                sub = re.search(r"\bsubreason=(\d+)\b", block)
+                extra = {"uid": uid[1] if uid else None, "subreason": int(sub[1]) if sub else None}
             yield {
+                **extra,
                 "at": when,
                 "process": proc[1],
                 "pid": int(pid[1]),
@@ -308,5 +348,14 @@ def report(body, platform, begin, end, offset):
                         if reason == "signaled" or j.get("exit_reason_code") == 2:
                             event["signal"] = j.get("exit_status")
                         event["precise"] = type(j.get("exit_timestamp_unix_ms")) is int
+                        # StartupDiagnostics maps every non-package image to
+                        # "unknown". Only the OS can establish WebView ownership.
+                        if (
+                            name == "startup.android.previous_process_exit"
+                            and j.get("process") == "unknown"
+                            and reason == "other" and j.get("exit_reason_code", 13) == 13
+                            and j.get("exit_status") == 0
+                        ):
+                            event["isolated"] = True
                 found.append(event)
     return found

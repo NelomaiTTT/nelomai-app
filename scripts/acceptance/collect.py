@@ -86,7 +86,10 @@ def watch_logcat(guest, before, gaps):
     def drain():
         for line in stream.stdout:
             if line.rstrip().endswith("NelomaiQA: " + marker):
-                ready.set()
+                if log_marker(line, marker)[1] == before["at"]:
+                    ready.set()
+                else:
+                    gaps.append("logcat_stream_start_mismatch")
             elif line.rstrip().endswith("NelomaiQA: " + marker + "-end"):
                 _, marked_at = log_marker(line, marker + "-end")
                 if marked_at is not None and marked_at >= before["at"]:
@@ -101,7 +104,7 @@ def watch_logcat(guest, before, gaps):
                 item = android_exits.lifecycle_line(line)
                 if item is not None:
                     lifecycle.append(item)
-                elif "AndroidRuntime" in line or events.PACKAGE in line:
+                elif "AndroidRuntime" in line or events.PACKAGE in line or events.WEBVIEW.search(line):
                     lines.append(line)
 
     reader = threading.Thread(target=drain)
@@ -119,7 +122,7 @@ def watch_logcat(guest, before, gaps):
                     [*guest, "shell", f"ps -A -o PID,NAME && log -t NelomaiQA {marker}-end"],
                     timeout=5,
                 )
-                before["end_processes"] = inventory(snapshot, "android")
+                before["end_processes"] = inventory(snapshot, "android", include_webview=True)
                 complete.wait(5)
         except (ValueError, OSError, subprocess.SubprocessError):
             gaps.append("logcat_stream_unavailable")
@@ -135,9 +138,16 @@ def watch_logcat(guest, before, gaps):
             stream.stdout.close()
             if not complete.is_set():
                 gaps.append("logcat_stream_truncated")
-            before["stream_events"] = events.android_log(
-                "".join(lines), before["at"], float("inf"), before["offset"]
+            if ready.is_set() and complete.is_set() and not gaps:
+                before["logcat_stream"] = {
+                    "marker": marker, "begin": before["at"], "end": before["stream_end"]
+                }
+            faults = events.android_log("".join(lines), before["at"], float("inf"), before["offset"])
+            processes = android_exits.lifetimes(
+                "\n".join(lifecycle), before["at"], float("inf"), before["offset"],
+                before.get("processes", {}), [],
             )
+            before["stream_events"] = list(android_exits.owned_faults(faults, processes))
 
 
 @contextmanager
@@ -198,19 +208,23 @@ def android_events(
     initial=None,
     final=None,
     lifecycle=None,
+    stream=None,
 ):
-    found = []
     gaps = []
     lines = log.splitlines()
     position, marked_at = log_marker(log, marker)
     if position is None or marked_at is None:
-        gaps.append("logcat_unavailable")
-        # A missing start marker invalidates coverage, not a surviving crash.
+        if (
+            lifecycle is None or stream != {"marker": marker, "begin": begin, "end": end}
+            or not any(events.LOG_LINE.match(line) for line in lines)
+        ):
+            gaps.append("logcat_unavailable")
+        # Also parse surviving faults when the ring no longer covers the start.
         window = log
     else:
         begin = max(begin, marked_at)
         window = "\n".join(lines[position + 1 :])
-    found.extend(events.android_log(window, begin, end, offset))
+    faults = events.android_log(window, begin, end, offset)
     if lifecycle is not None:
         window = android_exits.merge_lifecycle(lifecycle, window)
     history = earlier if earlier is not None else {}
@@ -218,8 +232,8 @@ def android_events(
     records = [e for e in history.values() if begin <= e["at"] <= end]
     if len(records) != len(history):
         gaps.append("exit_clock_mismatch")
-    found.extend(
-        android_exits.correlate(window, begin, end, offset, initial or {}, final, records, gaps)
+    found = android_exits.correlate(
+        window, begin, end, offset, initial or {}, final, records, gaps, faults
     )
     if errors is not None:
         errors.extend(sorted(set(gaps)))
@@ -412,7 +426,7 @@ def windows_snapshot(guest, before):
     return response
 
 
-def inventory(raw, platform):
+def inventory(raw, platform, *, include_webview=False, launchd_webkit=None):
     processes = {}
     children = {}
     for line in raw.splitlines():
@@ -425,10 +439,14 @@ def inventory(raw, platform):
                 fields[1] = image.strip()
                 name = Path(fields[1]).name
                 if events.WEBKIT.fullmatch(name):
+                    if launchd_webkit is not None and parent == "1":
+                        launchd_webkit[int(fields[0])] = name
                     children[int(fields[0])] = (int(parent), name)
                     continue
         name = Path(fields[1]).name
-        if (events.APP if platform == "android" else events.PROC).fullmatch(name) or (
+        if (include_webview and events.WEBVIEW.fullmatch(name)) or (
+            events.APP if platform == "android" else events.PROC
+        ).fullmatch(name) or (
             platform in ("linux", "macos") and events.CHILD_IMAGE.fullmatch(fields[1])
         ):
             processes[int(fields[0])] = name
@@ -485,7 +503,7 @@ def capture(case, before=None):
                 "at": marked_at,
                 "offset": offset,
                 "marker": marker,
-                "processes": inventory(snapshot, platform),
+                "processes": inventory(snapshot, platform, include_webview=True),
             }
         end = int(shell("date +%s")) + 1
         end = min(end, before.get("stream_end", end))
@@ -497,7 +515,7 @@ def capture(case, before=None):
         elif "end_processes" in before:
             processes = before["end_processes"]
         else:
-            processes = inventory(shell("ps -A -o PID,NAME"), platform)
+            processes = inventory(shell("ps -A -o PID,NAME"), platform, include_webview=True)
         try:
             exits = shell("dumpsys activity exit-info " + events.PACKAGE)
         except (ValueError, OSError, subprocess.SubprocessError):
@@ -525,6 +543,7 @@ def capture(case, before=None):
             gaps,
             earlier=history,
             lifecycle=before.get("lifecycle"),
+            stream=before.get("logcat_stream"),
             initial=before.get("processes"),
             final=processes,
         )
@@ -591,7 +610,12 @@ def capture(case, before=None):
         }
 
     if platform == "macos":
-        processes = inventory(read_source("processes", "ps -ax -o pid=,ppid=,comm="), platform)
+        launchd_webkit = {}
+        processes = inventory(
+            read_source("processes", "ps -ax -o pid=,ppid=,comm="),
+            platform,
+            launchd_webkit=launchd_webkit,
+        )
         # Snapshot both user reports and system reports for the privileged helper.
         files = read_source(
             "diagnostic_reports",
@@ -643,6 +667,7 @@ def capture(case, before=None):
         return {
             "at": end,
             "events": apple(raw, before["files"], files.splitlines(), before["at"], end, gaps),
+            "launchd_webkit": launchd_webkit,
             "errors": gaps,
             "processes": processes,
         }

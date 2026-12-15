@@ -61,6 +61,32 @@ use zeroize::{Zeroize, Zeroizing};
 
 const FRAME: usize = 65536;
 const STOP: Duration = Duration::from_secs(7);
+// A delayed service log must not delay route publication or the Stop receipt.
+// Keep timings separate from the Kill Switch queue so they cannot evict facts.
+fn record_worker_timing(stage: &'static str, message: String) {
+    use std::sync::OnceLock;
+    type Timing = (&'static str, String, u64);
+    static WRITER: OnceLock<Option<mpsc::SyncSender<Timing>>> = OnceLock::new();
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if let Some(writer) = WRITER.get_or_init(|| {
+        let (sender, receiver) = mpsc::sync_channel::<Timing>(8);
+        std::thread::Builder::new()
+            .name("nelomai-worker-timings".into())
+            .spawn(move || {
+                for (stage, message, timestamp) in receiver {
+                    super::install::record_service_message_at(stage, &message, timestamp);
+                }
+            })
+            .ok()?;
+        Some(sender)
+    }) {
+        let _ = writer.try_send((stage, message, timestamp));
+    }
+}
+
 fn failed() -> io::Error {
     io::Error::other("worker_ownership_conflict")
 }
@@ -3113,6 +3139,7 @@ impl PairControl for Control {
         member: &Member,
         options: &DesktopTunnelOptions,
     ) -> io::Result<()> {
+        let started = Instant::now();
         if scope != &self.scope
             || self.original.child.borrow().is_some()
             || self.stopped
@@ -3141,6 +3168,7 @@ impl PairControl for Control {
                 .map_err(|_| failed())?,
         )
         .max(1);
+        let prepared = Instant::now();
         *self.rpc.borrow_mut() = Some(self.original.spawn(session)?);
         self.journal
             .borrow_mut()
@@ -3203,6 +3231,7 @@ impl PairControl for Control {
         self.journal
             .borrow_mut()
             .save_with_receipt(true, |r| r.interface = Some(p))?;
+        let adapter_ready = Instant::now();
         self.guard = Some(Rc::new(RefCell::new(checked(Guard::open(Model::empty(
             self.scope.clone(),
         )))?)));
@@ -3219,6 +3248,7 @@ impl PairControl for Control {
         if !params.dns.is_empty() {
             self.set_dns(&params.dns)?;
         }
+        let address_ready = Instant::now();
         let WorkerRoutePlan {
             values,
             physical,
@@ -3256,6 +3286,7 @@ impl PairControl for Control {
             .as_mut()
             .ok_or_else(failed)?
             .select(member.slot, values)?;
+        let routes_ready = Instant::now();
         let mut admitted = deny;
         admitted.admitted = true;
         self.guard_transition(admitted, false)?;
@@ -3268,6 +3299,18 @@ impl PairControl for Control {
         self.common_routes = common_routes;
         self.common_physical = common_physical;
         self.options = Some(options.clone());
+        // Fixed stage durations only. The driver's final publication follows this call.
+        record_worker_timing(
+            "worker primary",
+            format!(
+                "prepare_ms={} adapter_ms={} guard_address_dns_ms={} routes_ms={} attach_switch_ms={}",
+                (prepared - started).as_millis(),
+                (adapter_ready - prepared).as_millis(),
+                (address_ready - adapter_ready).as_millis(),
+                (routes_ready - address_ready).as_millis(),
+                routes_ready.elapsed().as_millis(),
+            ),
+        );
         Ok(())
     }
     fn complete_start(&mut self, scope: &SessionScope) -> io::Result<()> {
@@ -4073,9 +4116,9 @@ impl NativePair for Control {
                 let budget =
                     crate::member_worker_stop::graceful_stop_timeout(deadline, now, withdrawn)
                         .inspect_err(|_| {
-                            super::install::record_service_message(
+                            record_worker_timing(
                                 "worker stop deferred",
-                                &format!(
+                                format!(
                                     "prepare_and_guard_ms={} dns_policy_ms={} routes_ms={} dns_restore_ms={} address_ms={}",
                                     (guard_finished - stop_started).as_millis(),
                                     (dns_policy_finished - guard_finished).as_millis(),
@@ -4094,6 +4137,7 @@ impl NativePair for Control {
                 error = Some(e);
             }
         }
+        let worker_exited_at = Instant::now();
         if !dns_closed {
             return Err(error.take().unwrap_or_else(failed));
         }
@@ -4260,6 +4304,18 @@ impl NativePair for Control {
         *self.completed.borrow_mut() = Some(completed);
         self.stopped = true;
         self.cold_guard = None;
+        record_worker_timing(
+            "worker closed",
+            format!(
+                "prepare_and_guard_ms={} dns_policy_ms={} routes_ms={} dns_restore_ms={} address_and_exit_ms={} retirement_ms={}",
+                (guard_finished - stop_started).as_millis(),
+                (dns_policy_finished - guard_finished).as_millis(),
+                (routes_finished - dns_policy_finished).as_millis(),
+                (dns_restore_finished - routes_finished).as_millis(),
+                (worker_exited_at - dns_restore_finished).as_millis(),
+                worker_exited_at.elapsed().as_millis(),
+            ),
+        );
         Ok(())
     }
 }

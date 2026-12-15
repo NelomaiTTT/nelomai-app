@@ -868,6 +868,29 @@ internal object AutomaticDiagnostics {
         }
     }
 
+    fun sealBeforeRetirement(context: Context, complete: (Boolean) -> Unit) {
+        // Keep disk access and the diagnostics lock off the service looper.
+        // On failure the original marker is retried by scheduled recovery.
+        runCatching {
+            startFailureExecutor.execute {
+                val saved = runCatching { sealPendingStop(context) }.getOrDefault(false)
+                runCatching { complete(saved) }
+            }
+        }.onFailure { runCatching { complete(false) } }
+    }
+
+    private fun sealPendingStop(context: Context): Boolean = synchronized(gate) {
+        val preferences = preferences(context)
+        if (!preferences.getBoolean(KEY_SESSION_RUNNING, false) ||
+            !preferences.getBoolean(KEY_STOPPED_SESSION_PENDING, false)
+        ) return@synchronized true
+        val stopped = stoppedSessionSeal(preferences)
+        sealCurrentInterval(
+            context, stopped.trigger, tunnelRunning = false,
+            endedAtUnix = stopped.endedAt, captureRuntimeIdentity = false,
+        )
+    }
+
     fun onTunnelStopped(context: Context) {
         val applicationContext = context.applicationContext
         synchronized(gate) {
@@ -2136,15 +2159,7 @@ internal object AutomaticDiagnostics {
                         .remove(KEY_PENDING_SEAL)
                         .apply()
                 } else if (preferences.getBoolean(KEY_STOPPED_SESSION_PENDING, false)) {
-                    val stoppedSession = stoppedSessionSeal(preferences)
-                    if (!sealCurrentInterval(
-                            context,
-                            stoppedSession.trigger,
-                            tunnelRunning = false,
-                            endedAtUnix = stoppedSession.endedAt,
-                            captureRuntimeIdentity = false,
-                        )
-                    ) {
+                    if (!sealPendingStop(context)) {
                         scheduleRetry(context, "automatic_diagnostics_report_queue_failed")
                         return true
                     }

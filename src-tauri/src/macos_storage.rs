@@ -99,7 +99,16 @@ impl ProtectedRecordStore for RemoteRecord {
         }
     }
 }
-pub(crate) fn serve<R: ProtectedRecordStore>(mut stream: UnixStream, records: Vec<R>) {
+pub(crate) fn serve<R: ProtectedRecordStore>(
+    mut stream: UnixStream,
+    records: Vec<R>,
+    backend_failure: &std::sync::atomic::AtomicBool,
+) {
+    // Report failed store operations separately from framing errors. The
+    // native poll coalesces failures without delaying or logging record data.
+    let failed_record = |_: &StorageError| {
+        backend_failure.store(true, std::sync::atomic::Ordering::Release);
+    };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     while let Ok(body) = read_frame(&mut stream) {
         let result = (|| -> Result<Vec<u8>, StorageError> {
@@ -107,7 +116,7 @@ pub(crate) fn serve<R: ProtectedRecordStore>(mut stream: UnixStream, records: Ve
             let (&index, data) = rest.split_first().ok_or_else(failed)?;
             let record = records.get(index as usize).ok_or_else(failed)?;
             match op {
-                1 if data.is_empty() => match record.load_record()? {
+                1 if data.is_empty() => match record.load_record().inspect_err(failed_record)? {
                     None => Ok(vec![0]),
                     Some(bytes) if bytes.len() < MAX_FRAME => {
                         let mut reply = vec![1];
@@ -117,11 +126,11 @@ pub(crate) fn serve<R: ProtectedRecordStore>(mut stream: UnixStream, records: Ve
                     _ => Err(failed().into()),
                 },
                 2 => {
-                    record.save_record(data)?;
+                    record.save_record(data).inspect_err(failed_record)?;
                     Ok(vec![0])
                 }
                 3 if data.is_empty() => {
-                    record.delete_record()?;
+                    record.delete_record().inspect_err(failed_record)?;
                     Ok(vec![0])
                 }
                 _ => Err(failed().into()),

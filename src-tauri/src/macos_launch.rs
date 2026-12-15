@@ -63,6 +63,24 @@ pub(crate) fn restart_after_exit(bundle: &Path) -> io::Result<()> {
 
 pub(crate) struct Relaunch(Option<std::process::Child>);
 impl Relaunch {
+    pub(crate) fn commit_admission(mut self) -> io::Result<()> {
+        use std::io::Write;
+        let child = self
+            .0
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing relaunch helper"))?;
+        if child.try_wait()?.is_some() {
+            return Err(io::Error::other("relaunch helper exited before shutdown"));
+        }
+        let pipe = child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing admission pipe"))?;
+        pipe.write_all(b"go\n")?;
+        self.commit();
+        Ok(())
+    }
+
     fn commit(mut self) {
         self.0.take();
     }
@@ -77,6 +95,9 @@ impl Drop for Relaunch {
 }
 
 const RESTART_SCRIPT: &str = concat!(
+    // Only admission recovery is staged. Start the bounded exit wait after
+    // shutdown and durable journal I/O. EOF alone must never launch a child.
+    "if [ \"$4\" = admission ]; then IFS= read -r reply && [ \"$reply\" = go ] || exit 1; fi; ",
     "nelomai_wait_count=0; ",
     "while /bin/kill -0 \"$1\" 2>/dev/null; do ",
     "[ \"$nelomai_wait_count\" -lt 300 ] || exit 1; ",
@@ -89,6 +110,14 @@ const RESTART_SCRIPT: &str = concat!(
 );
 
 pub(crate) fn prepare_restart_after_exit(bundle: &Path) -> io::Result<Relaunch> {
+    prepare_relaunch(bundle, false)
+}
+
+pub(crate) fn prepare_admission_restart(bundle: &Path) -> io::Result<Relaunch> {
+    prepare_relaunch(bundle, true)
+}
+
+fn prepare_relaunch(bundle: &Path, admission: bool) -> io::Result<Relaunch> {
     use std::process::Stdio;
     // The existing owner still holds auth/journal locks. A short-lived helper
     // waits for its exit before asking LaunchServices to start a fresh owner.
@@ -100,7 +129,12 @@ pub(crate) fn prepare_restart_after_exit(bundle: &Path) -> io::Result<Relaunch> 
         .arg(std::process::id().to_string())
         .arg(bundle)
         .arg("/usr/bin/open")
-        .stdin(Stdio::null())
+        .arg(if admission { "admission" } else { "restart" })
+        .stdin(if admission {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
@@ -141,6 +175,40 @@ mod update_tests {
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     };
+
+    #[test]
+    fn expired_relaunch_rejects_the_admission_restart() {
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        child.wait().unwrap();
+        assert!(Relaunch(Some(child)).commit_admission().is_err());
+    }
+
+    #[test]
+    fn admission_requires_explicit_commit_even_if_parent_is_already_gone() {
+        use std::io::Write;
+        use std::process::Stdio;
+        for release in [false, true] {
+            let mut child = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    RESTART_SCRIPT,
+                    "nelomai-relaunch",
+                    "2147483647",
+                    "/Test Applications/Nelomai.app",
+                    "/usr/bin/true",
+                    "admission",
+                ])
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut pipe = child.stdin.take().unwrap();
+            if release {
+                pipe.write_all(b"go\n").unwrap();
+            }
+            drop(pipe);
+            assert_eq!(child.wait().unwrap().success(), release);
+        }
+    }
 
     #[test]
     fn restart_retries_transient_launchservices_failure_after_exit() {

@@ -10,7 +10,7 @@ import json
 import re
 
 
-def read_reports(rows, load, device, user_id, request, decode, start, end):
+def read_reports(rows, load, device, user_id, request, decode, start, end, check_logcat):
     reports = []
     for row in rows:
         try:
@@ -45,6 +45,12 @@ def read_reports(rows, load, device, user_id, request, decode, start, end):
                         if during and trigger in ("tunnel_interrupted", "tunnel_stopped", "manual")
                         else "other",
                         "events": findings,
+                        # Old versions and manual reports may omit this attachment.
+                        # Keep all decoded crashes even if the Stop evidence is partial.
+                        "missing_stop_logcat": (
+                            during and trigger == "tunnel_stopped" and request["platform"] == "android"
+                            and not check_logcat(data, request["begin"], request["end"], request["offset"])
+                        ),
                     }
                 )
         except (
@@ -70,7 +76,7 @@ def read_reports(rows, load, device, user_id, request, decode, start, end):
     return reports
 
 
-def select_reports(request, decode):
+def select_reports(request, decode, check_logcat):
     from app.client_diagnostics import load_client_diagnostic_report
     from app.database import SessionLocal
     from app.models import AppDevice, User
@@ -139,6 +145,7 @@ def select_reports(request, decode):
             decode,
             start,
             end,
+            check_logcat,
         )
         # A report produced after the case can expose a crash, never certify the case.
         if rid or digest:

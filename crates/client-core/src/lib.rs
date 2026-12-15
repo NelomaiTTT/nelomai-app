@@ -680,10 +680,77 @@ fn inferred_pair_stop_matches(
     })
 }
 
+/// Scoped to one UI Start. Only a fresh V2 dispatch can arm this receipt.
+/// Never allow owner recovery to turn a lost journal into a second issuance.
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+pub struct AndroidAuthReplay {
+    interrupted:
+        std::sync::OnceLock<(nelomai_client_storage::RuntimeAuthScope, StoredPendingStart)>,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl AndroidAuthReplay {
+    pub fn interrupted(&self) -> bool {
+        self.interrupted.get().is_some()
+    }
+
+    fn capture(
+        &self,
+        stored: &nelomai_client_storage::RuntimeStateV1,
+        operation: &str,
+        access: &AccessSnapshot,
+    ) {
+        let (Some(scope), Some(pending)) = (&stored.auth_scope, &stored.pending_start) else {
+            return;
+        };
+        if scope.family == access.family()
+            && scope.auth_epoch == access.auth_epoch()
+            && &scope.identity == access.identity()
+            && pending.operation_id == operation
+            && pending.recovery_contract_version == Some(2)
+            && pending.cancel_operation_id.is_none()
+            && pending.issued_lease_id.is_none()
+            && pending.native_start_attempted != Some(true)
+            && !pending.refresh_probes_on_retry
+            && stored.pending_compensation_stop.is_none()
+        {
+            let _ = self.interrupted.set((scope.clone(), pending.clone()));
+        }
+    }
+
+    fn check(&self, stored: &nelomai_client_storage::RuntimeStateV1) -> Result<(), CoreError> {
+        if let Some((scope, pending)) = self.interrupted.get() {
+            if stored.auth_scope.as_ref() != Some(scope)
+                || stored.pending_start.as_ref() != Some(pending)
+                || stored.pending_compensation_stop.is_some()
+            {
+                return Err(CoreError::StartCancelled);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+impl StartAdmission for AndroidAuthReplay {
+    fn allows_start(&self) -> bool {
+        true
+    }
+    fn android_auth_replay(&self) -> Option<&AndroidAuthReplay> {
+        Some(self)
+    }
+}
+
 /// Admission for panel work and the eventual local Start. The macOS scheduler
 /// can carry its captured wake through the last asynchronous native queue.
 pub trait StartAdmission: Sync {
     fn allows_start(&self) -> bool;
+
+    #[cfg(any(target_os = "android", test))]
+    fn android_auth_replay(&self) -> Option<&AndroidAuthReplay> {
+        None
+    }
 
     #[cfg(not(target_os = "android"))]
     fn desktop_probe_check(&self) -> Option<StartProbeRefresh<'_>> {
@@ -2091,6 +2158,16 @@ async fn bootstrap_wake_unless<T>(
     }
 }
 
+#[cfg(not(target_os = "android"))]
+#[derive(Default)]
+struct ForegroundStop {
+    waiters: usize,
+    confirmed: Option<(
+        StoredPendingCompensationStop,
+        nelomai_client_tunnel::redundancy::SessionScope,
+    )>,
+}
+
 pub struct ClientCore<A, S, T, L> {
     api: Arc<A>,
     store: Arc<S>,
@@ -2116,6 +2193,8 @@ pub struct ClientCore<A, S, T, L> {
     local_stop_gate: Arc<Mutex<()>>,
     killswitch_requested: Arc<AtomicBool>,
     start_in_progress: AtomicBool,
+    #[cfg(not(target_os = "android"))]
+    foreground_stop: std::sync::Mutex<ForegroundStop>,
     pending_start_active: AtomicBool,
     start_retry_wake: Arc<Notify>,
     start_network_changes: Option<std::sync::Mutex<StartNetworkTransport>>,
@@ -2206,6 +2285,8 @@ where
             local_stop_gate: local.stop_gate.clone(),
             killswitch_requested: local.killswitch_requested.clone(),
             start_in_progress: AtomicBool::new(false),
+            #[cfg(not(target_os = "android"))]
+            foreground_stop: Default::default(),
             pending_start_active: AtomicBool::new(pending_start_active),
             start_retry_wake: local.wake.clone(),
             start_network_changes: None,
@@ -4012,6 +4093,26 @@ where
         cancel_epoch: StartCancellationEpoch,
         refresh: Option<StartProbeRetries<'_>>,
     ) -> Result<Connection, CoreError> {
+        self.start_recovery_v2_with_probe_retry_guarded(
+            options,
+            now_unix,
+            reserve_enabled,
+            cancel_epoch,
+            refresh,
+            &|| true,
+        )
+        .await
+    }
+
+    pub async fn start_recovery_v2_with_probe_retry_guarded(
+        &self,
+        options: ConnectOptions,
+        now_unix: i64,
+        reserve_enabled: bool,
+        cancel_epoch: StartCancellationEpoch,
+        refresh: Option<StartProbeRetries<'_>>,
+        admission: &dyn StartAdmission,
+    ) -> Result<Connection, CoreError> {
         let _intent_recovery_guard = self.intent_recovery_gate.lock().await;
         self.start_internal(
             options,
@@ -4024,7 +4125,7 @@ where
                 desktop_pair: false,
             },
             cancel_epoch,
-            &|| true,
+            admission,
         )
         .await
         .map(|attempt| attempt.connection)
@@ -4244,6 +4345,10 @@ where
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
         }
+        #[cfg(any(target_os = "android", test))]
+        if let Some(replay) = admission.android_auth_replay().filter(|r| r.interrupted()) {
+            replay.check(&self.read_runtime()?)?;
+        }
         if let Some(pending) = self.load_runtime()?.pending_compensation_stop {
             self.set_phase(Phase::Stopping).await;
             self.resume_pending_compensation_stop(pending, allowed, cancel_epoch, false)
@@ -4252,6 +4357,10 @@ where
         }
         let _split_guard = self.split_tunnel_gate.lock().await;
         let _guard = self.connection_gate.lock().await;
+        #[cfg(any(target_os = "android", test))]
+        if let Some(replay) = admission.android_auth_replay().filter(|r| r.interrupted()) {
+            replay.check(&self.read_runtime()?)?;
+        }
         let mut stored = self.load_for_start(
             cfg!(target_os = "android") || matches!(retries, StartRetries::Android(_)),
         )?;
@@ -4318,6 +4427,10 @@ where
                 self.set_phase(Phase::ServerUnavailable).await;
                 return Err(unresolved_start_operation_error());
             }
+        }
+        #[cfg(any(target_os = "android", test))]
+        if let Some(replay) = admission.android_auth_replay() {
+            replay.check(&stored)?;
         }
         let split_policy = self.cached_policy_for_start()?;
         let (preflight_tunnel_options, platform) = match &split_policy {
@@ -4589,7 +4702,7 @@ where
                 retries,
                 cancel_epoch,
                 pending_start_created_for_dispatch,
-                allowed,
+                admission,
             )
             .await;
         operation_id.clone_from(&request.operation_id);
@@ -4661,7 +4774,7 @@ where
                     // terminal reconciliation or Stop removes the journal.
                     let needs_reconciliation = cfg!(not(target_os = "android"))
                         && request.recovery_contract_version == Some(2);
-                    if !needs_reconciliation && !start_error_preserves_operation(&error) {
+                    if !needs_reconciliation && !start_error_preserves_operation(&error, contract) {
                         let _ = self.clear_pending_start(&operation_id);
                     }
                     error
@@ -5244,6 +5357,30 @@ where
 
     pub fn finish_start_attempt(&self) {
         self.start_in_progress.store(false, Ordering::SeqCst);
+    }
+
+    /// Only a live foreground Stop has a caller to wake the cleanup worker.
+    /// Shutdown, Logout and a cancellation signal alone keep their existing path.
+    #[cfg(not(target_os = "android"))]
+    pub fn begin_foreground_stop(&self) -> (bool, impl Drop + '_) {
+        struct Waiting<'a>(Option<&'a std::sync::Mutex<ForegroundStop>>);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                if let Some(mut stop) = self.0.and_then(|m| m.lock().ok()) {
+                    stop.waiters -= 1;
+                    if stop.waiters == 0 {
+                        stop.confirmed = None;
+                    }
+                }
+            }
+        }
+        let waiting = Waiting(self.foreground_stop.lock().ok().map(|mut stop| {
+            stop.waiters += 1;
+            &self.foreground_stop
+        }));
+        // Publish the waiter before the first cancellation signal. Start can
+        // finish on a different worker before the UI acquires the intent lock.
+        (self.signal_start_cancellation(), waiting)
     }
 
     pub fn signal_start_cancellation(&self) -> bool {
@@ -9927,6 +10064,8 @@ where
                 return Err(storage_error);
             }
         };
+        #[cfg(not(target_os = "android"))]
+        let mut closed_scope = None;
         if stage.local_start_may_be_incomplete() {
             let native_stop: Result<(), CoreError> = async {
                 #[cfg(not(target_os = "android"))]
@@ -9941,9 +10080,10 @@ where
                         // A stopped dataplane is not proof that native guard,
                         // route and DNS cleanup has finished. Close only the
                         // scope persisted before this Start, even on a lost ACK.
-                        return self
-                            .close_desktop_pair(desktop_redundancy::scope(pair, stored.slot)?)
-                            .await;
+                        let scope = desktop_redundancy::scope(pair, stored.slot)?;
+                        self.close_desktop_pair(scope.clone()).await?;
+                        closed_scope = Some(scope);
+                        return Ok(());
                     }
                 }
                 #[cfg(not(target_os = "android"))]
@@ -10020,6 +10160,48 @@ where
             return Ok(());
         }
         let before_stop = self.load_runtime()?;
+        // A foreground Stop waits for this writer. After a scoped native
+        // close, hand the already durable request to the same worker as Stop.
+        // Leave the pair and pending Start intact until the panel confirms.
+        #[cfg(not(target_os = "android"))]
+        if matches!(error, CoreError::StartCancelled)
+            && stage.local_start_may_be_incomplete()
+            && presentation_epoch.is_some()
+            && background_cleanup
+            && durable_compensation.background_cleanup
+            && durable_compensation.start_operation_id.as_deref() == Some(operation_id)
+            && before_stop.pending_compensation_stop.as_ref() == Some(&durable_compensation)
+            && before_stop.desktop_redundancy.as_ref().is_some_and(|pair| {
+                pair.stop.is_none()
+                    && pair.connection.lease_id == connection.lease_id
+                    && Some(pair.session.session_id.as_str()) == redundant_session_id
+            })
+            && closed_scope.is_some_and(|scope| {
+                self.foreground_stop.lock().is_ok_and(|mut stop| {
+                    if stop.waiters == 0 {
+                        return false;
+                    }
+                    stop.confirmed = Some((durable_compensation.clone(), scope));
+                    true
+                })
+            })
+        {
+            self.set_compensation_state(
+                CoreState {
+                    phase: Phase::Stopping,
+                    connection: Some(connection.clone()),
+                },
+                presentation_epoch,
+            )
+            .await;
+            self.logger.record(CoreLogEvent {
+                kind: "connection.stop_cleanup_pending",
+                operation_id: Some(durable_compensation.operation_id),
+                request_id: None,
+                code: Some("local_stop_confirmed".into()),
+            });
+            return Ok(());
+        }
         let (connection, mut phase) = match self
             .retry_compensation_stop(
                 access_token,
@@ -10751,8 +10933,11 @@ where
         retries: StartRetries<'_>,
         cancel_epoch: StartCancellationEpoch,
         mut pending_unsent: bool,
-        allowed: &(impl Fn() -> bool + Sync),
+        admission: &dyn StartAdmission,
     ) -> Result<ConnectionStartResponse, CoreError> {
+        let allowed = &|| admission.allows_start();
+        #[cfg(any(target_os = "android", test))]
+        let capture = admission.android_auth_replay().filter(|_| pending_unsent);
         let allow_internal_retry = !matches!(retries, StartRetries::Disabled);
         // A journal loaded from disk may describe an already applied Start.
         // Its measurements are immutable, even when the current route differs.
@@ -10776,7 +10961,13 @@ where
         let mut retry_index = 0;
         let mut access_token = access_token.clone();
         let mut refreshed = false;
-        let mut replaced_finished_operation = false;
+        #[cfg(any(target_os = "android", test))]
+        let replay_only = admission
+            .android_auth_replay()
+            .is_some_and(AndroidAuthReplay::interrupted);
+        #[cfg(not(any(target_os = "android", test)))]
+        let replay_only = false;
+        let mut replaced_finished_operation = replay_only;
         let desktop_redundant =
             cfg!(not(target_os = "android")) && request.recovery_contract_version == Some(2);
         let mut network_changes =
@@ -10979,7 +11170,22 @@ where
                 Ok(response) => return Ok(response),
                 Err(_) if !allowed() => return Err(CoreError::RecoveryDeferred),
                 Err(CoreApiError::Unauthorized) if !refreshed => {
-                    access_token = self.refresh_access_token(&access_token).await?;
+                    let refresh = self.refresh_access_token(&access_token).await;
+                    #[cfg(any(target_os = "android", test))]
+                    if let Some(replay) = capture {
+                        // Only the refresh following a real Start 401 may arm this retry.
+                        // A transport failure here can leave a pending native ticket.
+                        if matches!(
+                            &refresh,
+                            Err(CoreError::AuthRecoveryRequired
+                                | CoreError::Api(CoreApiError::Retryable))
+                        ) {
+                            if let Ok(stored) = self.read_runtime() {
+                                replay.capture(&stored, &request.operation_id, &access_token);
+                            }
+                        }
+                    }
+                    access_token = refresh?;
                     refreshed = true;
                 }
                 Err(CoreApiError::Retryable) if retry_index < delays.len() => {
@@ -11018,7 +11224,14 @@ where
                         CoreApiError::Rejected { code, .. } => code.as_str(),
                         _ => "",
                     };
-                    if android_probe_retry && android_start_requires_remeasurement(code) {
+                    // Owner recovery may replay only the saved POST. A definite
+                    // measurement rejection still retires it, even for codes
+                    // otherwise classified as RetrySameOperation.
+                    let measured_replay =
+                        replay_only && request.tic_connection_mode == TicConnectionMode::Dynamic;
+                    if (android_probe_retry || measured_replay)
+                        && android_start_requires_remeasurement(code)
+                    {
                         // Only the structured Start rejection settles the old send.
                         // Transport errors and handoffs above keep its exact request.
                         if let Some(refresh) = probe_refresh
@@ -11840,8 +12053,11 @@ fn phase_for_start_error(error: &CoreError) -> Phase {
     }
 }
 
-fn start_error_preserves_operation(error: &CoreError) -> bool {
+fn start_error_preserves_operation(error: &CoreError, contract: ConnectionStartContract) -> bool {
     match error {
+        // A 401 on a replay says nothing about an earlier POST on the old
+        // network. Android must keep that V2 operation until owner recovery.
+        CoreError::AuthRecoveryRequired => contract == ConnectionStartContract::RecoveryV2,
         CoreError::StartCancelled | CoreError::RecoveryDeferred | CoreError::AuthRefreshPending => {
             true
         }
@@ -12256,6 +12472,90 @@ mod tests {
         scheduler.set_foreground(true);
         scheduler.set_connected(true);
         assert!(!scheduler.should_probe(2_000));
+    }
+
+    #[test]
+    fn start_auth_replay_rejects_replaced_cancelled_or_missing_journals() {
+        use nelomai_client_storage::{RuntimeAuthScope, RuntimePaths, RuntimeStateV1};
+        use nelomai_contracts::{RuntimeIdentity, RuntimeSlot};
+        let identity = RuntimeIdentity {
+            slot: RuntimeSlot::Latest,
+            runtime_version: "0.5.3".into(),
+            container_version: "0.5.3".into(),
+            runtime_contract_version: 1,
+            session_generation: Some(2),
+        };
+        let access =
+            AccessSnapshot::new("test".into(), identity.clone(), 1, "family".into()).unwrap();
+        let paths = RuntimePaths::new("test", RuntimeSlot::Latest, "0.5.3").unwrap();
+        let mut stored = RuntimeStateV1::empty(&paths, false);
+        stored.auth_scope = Some(RuntimeAuthScope {
+            family: "family".into(),
+            auth_epoch: 1,
+            identity,
+        });
+        stored.pending_start = Some(StoredPendingStart {
+            operation_id: "a".into(),
+            issued_lease_id: None,
+            native_start_attempted: None,
+            layer: Layer::Stray,
+            tic_connection_mode: TicConnectionMode::Dynamic,
+            route_mode: RouteMode::Standalone,
+            egress_mode: EgressMode::Ipv4,
+            allow_alternate: false,
+            probes: Vec::new(),
+            refresh_probes_on_retry: false,
+            recovery_contract_version: Some(2),
+            redundancy_contract_version: Some(1),
+            reserve_enabled: Some(true),
+            request_fingerprint: Some("a".repeat(64)),
+            cancel_operation_id: None,
+        });
+        let receipt = AndroidAuthReplay::default();
+        receipt.capture(&stored, "different", &access);
+        assert!(!receipt.interrupted());
+        receipt.capture(&stored, "a", &access);
+        assert!(receipt.interrupted());
+        assert!(receipt.check(&stored).is_ok());
+        for change in 0..6 {
+            let mut other = stored.clone();
+            match change {
+                0 => other.pending_start = None,
+                1 => other.pending_start.as_mut().unwrap().operation_id = "other".into(),
+                2 => {
+                    other.pending_start.as_mut().unwrap().cancel_operation_id =
+                        Some("cancel".into())
+                }
+                3 => other.pending_start.as_mut().unwrap().issued_lease_id = Some("issued".into()),
+                4 => other.auth_scope.as_mut().unwrap().auth_epoch += 1,
+                _ => other.pending_start.as_mut().unwrap().native_start_attempted = Some(true),
+            }
+            assert!(matches!(
+                receipt.check(&other),
+                Err(CoreError::StartCancelled)
+            ));
+            let empty = AndroidAuthReplay::default();
+            empty.capture(&other, "a", &access);
+            assert!(!empty.interrupted());
+        }
+    }
+
+    #[test]
+    fn android_owner_recovery_preserves_only_the_v2_start_journal() {
+        for contract in [
+            ConnectionStartContract::Legacy,
+            ConnectionStartContract::RecoveryV1,
+            ConnectionStartContract::RecoveryV2,
+        ] {
+            assert_eq!(
+                start_error_preserves_operation(&CoreError::AuthRecoveryRequired, contract),
+                contract == ConnectionStartContract::RecoveryV2
+            );
+            assert!(!start_error_preserves_operation(
+                &CoreError::SignedOut,
+                contract
+            ));
+        }
     }
 
     #[test]
