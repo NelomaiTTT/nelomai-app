@@ -1740,9 +1740,78 @@ async fn delayed_android_transition_stop_returns_a_negative_ack_before_wire_expi
 }
 
 #[tokio::test]
-async fn pending_limit_is_diagnosed_and_still_closes_the_channel() {
+async fn saturated_owner_keeps_processing_acks_until_a_slot_is_released() {
+    let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), true);
+    let (stream, mut peer) = private_socketpair().unwrap();
+    let owner = RemoteOwner::new(
+        stream,
+        LaunchBinding::fixture(
+            RuntimeTarget {
+                container_version: "0.2.16".into(),
+                runtime_version: "0.2.16".into(),
+                runtime_contract_version: 1,
+                runtime_slot: RuntimeSlot::Stable,
+            },
+            "saturated-owner",
+        ),
+        RuntimeClientProfile {
+            platform: Platform::Macos,
+            platform_version: None,
+            architecture: "aarch64".into(),
+        },
+    )
+    .unwrap();
+    let _service = owner.serve(fixture.broker.clone()).unwrap();
+    let deadline = Instant::now() + REQUEST_BUDGET;
+    let state_request = |id| FrameV1::new(id, MessageV1::Request(AuthRequestV1::State));
+    let ack = |id| FrameV1::new(id, MessageV1::Ack(ControlAckV1::Done));
+    let mut checks = vec![];
+    for id in 1..=MAX_PENDING as u64 {
+        write_frame(&mut peer, state_request(id), deadline)
+            .await
+            .unwrap();
+        let check = read_frame(&mut peer, deadline).await.unwrap();
+        assert!(matches!(
+            check.message,
+            MessageV1::Control(ControlV1::CheckScope { .. })
+        ));
+        checks.push(check.id);
+    }
+    // Hold all owner tasks open. Queue the next request ahead of the ACKs
+    // so the read pump must drain them without admitting a ninth operation.
+    write_frame(&mut peer, state_request(MAX_PENDING as u64 + 1), deadline)
+        .await
+        .unwrap();
+    for id in checks {
+        write_frame(&mut peer, ack(id), deadline).await.unwrap();
+    }
+    let mut replies = Vec::new();
+    for _ in 0..MAX_PENDING + 2 {
+        let frame = read_frame(&mut peer, deadline).await.unwrap();
+        match frame.message {
+            MessageV1::Control(ControlV1::CheckScope { .. }) => {
+                write_frame(&mut peer, ack(frame.id), deadline)
+                    .await
+                    .unwrap();
+            }
+            MessageV1::Response(AuthResponseV1::State {
+                state: RuntimeAuthState::Active,
+                ..
+            }) => {
+                replies.push(frame.id);
+            }
+            _ => panic!("unexpected reply on saturated channel"),
+        }
+    }
+    replies.sort_unstable();
+    assert_eq!(replies, (1..=MAX_PENDING as u64 + 1).collect::<Vec<_>>());
+    assert!(owner.is_connected());
+}
+
+#[tokio::test(start_paused = true)]
+async fn saturated_client_waits_before_dispatch_without_closing_the_channel() {
     let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), false);
-    let (mut peer, socket) = private_socketpair().unwrap();
+    let (mut peer, socket) = tokio::io::duplex(8192);
     let client =
         PrivateRuntimeAuthClient::new(socket, fixture.child.clone(), fixture.local.clone());
     let deadline = Instant::now() + REQUEST_BUDGET;
@@ -1750,19 +1819,45 @@ async fn pending_limit_is_diagnosed_and_still_closes_the_channel() {
     for _ in 0..MAX_PENDING {
         let mut request = Box::pin(client.request(AuthRequestV1::State, deadline));
         poll_pending(request.as_mut()).await;
-        read_frame(&mut peer, deadline).await.unwrap();
-        requests.push(request);
+        let id = read_frame(&mut peer, deadline).await.unwrap().id;
+        requests.push((id, request));
     }
+    let mut abandoned = Box::pin(client.request(AuthRequestV1::State, deadline));
+    poll_pending(abandoned.as_mut()).await;
+    drop(abandoned);
+    assert!(!client.is_channel_closed());
+    let short = Instant::now() + Duration::from_millis(100);
     assert!(matches!(
-        client.request(AuthRequestV1::State, deadline).await,
-        Err(PrivateError::Closed)
+        client.request(AuthRequestV1::State, short).await,
+        Err(PrivateError::Timeout)
     ));
-    drop(requests);
-    assert_eq!(
-        client.wait_for_channel_close().await,
-        "pending_limit_or_duplicate"
-    );
-    assert!(client.check_start_barrier().is_err());
+    assert!(!client.is_channel_closed());
+    let mut queued = Box::pin(client.request(AuthRequestV1::State, deadline));
+    poll_pending(queued.as_mut()).await;
+    let (id, first) = requests.remove(0);
+    write_frame(
+        &mut peer,
+        FrameV1::new(id, MessageV1::Response(AuthResponseV1::Done)),
+        deadline,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(first.await, Ok(AuthResponseV1::Done)));
+    poll_pending(queued.as_mut()).await;
+    let next = read_frame(&mut peer, deadline).await.unwrap();
+    assert_eq!(next.id, (MAX_PENDING + 1) as u64);
+    requests.push((next.id, queued));
+    for (id, request) in requests {
+        write_frame(
+            &mut peer,
+            FrameV1::new(id, MessageV1::Response(AuthResponseV1::Done)),
+            deadline,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(request.await, Ok(AuthResponseV1::Done)));
+    }
+    assert!(!client.is_channel_closed());
 }
 
 #[tokio::test]
@@ -4727,6 +4822,55 @@ impl PrivateBackgroundDispatcher for HeldProvision {
         self.release.notified().await;
         Ok(None)
     }
+}
+
+#[tokio::test]
+async fn android_start_waits_for_inflight_provision_and_rechecks_owner() {
+    for logout in [false, true] {
+        check_start_during_provision(logout).await;
+    }
+}
+
+async fn check_start_during_provision(logout: bool) {
+    use nelomai_client_core::CoreError;
+    let (api, _, server) = logout_panel().await;
+    let provision = Arc::new(HeldProvision::default());
+    let fixture = Fixture::with_background(api, true, Some(provision.clone()));
+    let mut initial = fixture.auth.load().unwrap().unwrap();
+    initial.broker.as_mut().unwrap().confirmed_device_id = Some("device".into());
+    fixture.auth.save(&initial).unwrap();
+    fixture
+        .parent
+        .admit_empty_current(&fixture.broker)
+        .await
+        .unwrap();
+    let access = fixture.client.access(None).await.unwrap();
+    let pending = fixture.client.background(BackgroundAction::Provision);
+    tokio::pin!(pending);
+    tokio::select! {
+        result = &mut pending => panic!("provision completed before release: {result:?}"),
+        _ = provision.entered.notified() => {},
+    }
+    let read = fixture.client.start_bootstrap(&access);
+    tokio::pin!(read);
+    tokio::select! {
+        result = &mut read => panic!("Start returned during provision: {result:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(100)) => {},
+    }
+    if logout {
+        fixture.client.logout().await.unwrap();
+        assert!(matches!(pending.await, Err(PrivateError::Cancelled)));
+        assert!(matches!(
+            read.await,
+            Err(CoreError::StartCancelled | CoreError::SignedOut)
+        ));
+    } else {
+        provision.release.notify_one();
+        pending.await.unwrap();
+        assert!(read.await.unwrap().is_none());
+        assert_eq!(fixture.client.access(None).await.unwrap(), access);
+    }
+    server.abort();
 }
 
 #[tokio::test]

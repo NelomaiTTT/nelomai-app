@@ -8,20 +8,25 @@ import java.util.concurrent.TimeUnit
 
 /** Common-process foreground handoff; it never loads Tauri, auth, or a runtime. */
 class RuntimeRestartActivity : Activity() {
-    private var runtimePid: Int = -1
+    private lateinit var attempt: String
     @Volatile private var ownerReady = false
     private var visible = false
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        runtimePid = intent.getIntExtra(RuntimeRelaunchGate.EXTRA_RUNTIME_PID, -1)
-        if (runtimePid <= 0) {
+        attempt = intent.getStringExtra(RuntimeRelaunchGate.EXTRA_ATTEMPT).orEmpty()
+        if (attempt.isEmpty()) {
             finishAndRemoveTask()
             return
         }
         show("Перезапуск Nelomai…")
         Thread {
-            val released = RuntimeRelaunchGate.awaitRelease(runtimePid, 6, TimeUnit.SECONDS)
+            // The common owner may still be awaiting foreground, VPN Stop,
+            // process exit and the old IPC peer. Do not lose its release while
+            // those bounded steps are still running.
+            val released = RuntimeRelaunchGate.awaitRelease(attempt, 20, TimeUnit.SECONDS)
+            // The old runtime may already have exited before the owner
+            // reports a failed release. Keep the recovery screen available.
             if (!released || !RuntimeOwnerReloadGate.begin()) {
                 showFailure()
                 return@Thread
@@ -49,18 +54,18 @@ class RuntimeRestartActivity : Activity() {
     override fun onResume() {
         super.onResume()
         visible = true
-        RuntimeRelaunchGate.foreground(runtimePid, true)
+        RuntimeRelaunchGate.foreground(attempt, true)
         launchIfReady()
     }
 
     override fun onPause() {
         visible = false
-        RuntimeRelaunchGate.foreground(runtimePid, false)
+        RuntimeRelaunchGate.foreground(attempt, false)
         super.onPause()
     }
 
     override fun onDestroy() {
-        RuntimeRelaunchGate.foreground(runtimePid, false)
+        RuntimeRelaunchGate.foreground(attempt, false)
         super.onDestroy()
     }
 

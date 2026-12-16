@@ -371,12 +371,17 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
             }
             self.refresh();
             if let Err(error) = result {
-                let link_lost = error
+                let cause = error
                     .get_ref()
-                    .and_then(|e| e.downcast_ref::<crate::PairFailure>())
-                    .is_some_and(crate::PairFailure::worker_link_lost);
+                    .and_then(|e| e.downcast_ref::<crate::PairFailure>());
+                let link_lost = cause.is_some_and(crate::PairFailure::worker_link_lost);
+                // The driver has already stopped an unverifiable pair. Only a
+                // terminal receipt lets Status survive a WFP read timeout.
+                let stopped_after_timeout = cause
+                    .is_some_and(crate::PairFailure::worker_wfp_read_timeout)
+                    && self.snapshot.as_ref().is_some_and(terminal);
                 let failure = operation_failed("tick", error);
-                if !link_lost {
+                if !link_lost && !stopped_after_timeout {
                     return Err(failure);
                 }
                 // A failed engine tick terminates the control channel. Keep the
@@ -699,7 +704,14 @@ mod tests {
         fn check_integrity(&mut self) -> io::Result<()> {
             if let Some(origin) = self.0.borrow().integrity_failure {
                 use crate::member_diagnostic::context;
-                let failure = if origin == "exited" {
+                let failure = if origin == "worker_guard_read" {
+                    crate::PairFailure::guard(
+                        origin,
+                        crate::member_guard::GuardError::Native(0x80320012),
+                    )
+                } else if origin == "worker_dns_read" {
+                    context(origin, io::Error::from_raw_os_error(0x8032_0012u32 as i32))
+                } else if origin == "exited" {
                     io::Error::other(crate::member_routes::WorkerExited)
                 } else {
                     context(origin, io::ErrorKind::NotConnected.into())
@@ -1319,6 +1331,23 @@ mod tests {
                     .unwrap(),
                     observed
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn wfp_read_timeout_stops_the_pair_and_keeps_status_only_after_verified_cleanup() {
+        for origin in ["worker_guard_read", "worker_dns_read"] {
+            for failed_close in [false, true] {
+                let (mut actor, world) = setup();
+                actor.redundant(start(scope())).unwrap();
+                world.borrow_mut().integrity_failure = Some(origin);
+                world.borrow_mut().fail_close = failed_close;
+                assert_eq!(actor.tick(0).is_err(), failed_close);
+                let result = actor.redundant(Command::Status { scope: scope() }).unwrap();
+                assert!(result.stalled && !result.primary_ready && !result.standby_ready);
+                assert_eq!(result.cleanup_pending, failed_close);
+                assert_eq!(world.borrow().closed, [scope()]);
             }
         }
     }

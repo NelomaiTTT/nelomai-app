@@ -302,6 +302,8 @@ internal class RedundantConnectionCoordinator(
     @Volatile private var boundStartOperationId: String? = expectedStartOperationId
     private var standbyWorkPending = false
     private var standbyWorkEpoch = 0L
+    private var acquireRetryOperation: String? = null
+    private var acquireTransportAttempt = 0
 
     /** Only the bounded HTTP work leaves the owner gate. Apply against the exact
      * durable snapshot; Stop, role/membership changes and owner teardown fence it. */
@@ -2596,9 +2598,24 @@ internal class RedundantConnectionCoordinator(
         if (error is BackgroundConnectionException && error.code == "operation_id_conflict" &&
             rebaseConsumedAcquireLocked(transaction, canonical)
         ) return
-        val delaySeconds = ConnectionIntentErrorPolicy().retryAfterSeconds(
-            (error as? BackgroundConnectionException)?.retryAfterHeader,
-        )
+        // The first acquire can lose its socket during handoff. Keep the durable
+        // operation id and deadline. Never shorten server throttling, replacement
+        // cooldowns or a candidate commit retry.
+        val header = (error as? BackgroundConnectionException)?.retryAfterHeader
+        val operation = transaction.retry.acquireOperationId
+        val delaySeconds = if (operation != null && header == null &&
+            transaction.retry.acquireReplaceLeaseId == null && transaction.candidateLeaseId == null &&
+            error is BackgroundConnectionException && error.code == "background_transport_unavailable"
+        ) {
+            if (acquireRetryOperation != operation) {
+                acquireRetryOperation = operation
+                acquireTransportAttempt = 0
+            }
+            val delay = RECOVERY_RETRY_DELAYS_SECONDS[acquireTransportAttempt]
+            acquireTransportAttempt = (acquireTransportAttempt + 1).coerceAtMost(RECOVERY_RETRY_DELAYS_SECONDS.lastIndex)
+            runCatching { TunnelLog.info("redundant.standby_transport_retry", mapOf("delay_seconds" to delay)) }
+            delay
+        } else ConnectionIntentErrorPolicy().retryAfterSeconds(header)
         persistExactTransaction(transaction, transaction.copy(retry = transaction.retry.copy(
             nextRetryAtUnix = retryDeadlineUnix(delaySeconds),
         )))

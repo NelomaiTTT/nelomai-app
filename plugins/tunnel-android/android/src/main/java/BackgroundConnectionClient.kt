@@ -1307,6 +1307,8 @@ internal class BackgroundHttpApiTransport(
         if (url.scheme != "https") throw BackgroundConnectionException("background_transport_unavailable")
         val encoded = payload?.toString()?.toByteArray(StandardCharsets.UTF_8)
         var cancelCall: CompletableFuture<Void>? = null
+        val attempt = BackgroundRequestState(ownerProvisionDeadlineNanos)
+        var dispatched = false
         return try {
             val began = System.nanoTime()
             val budget = minOf(
@@ -1314,7 +1316,6 @@ internal class BackgroundHttpApiTransport(
                 ownerProvisionDeadlineNanos?.minus(began) ?: Long.MAX_VALUE,
             )
             fun remainingBudget() = budget - (System.nanoTime() - began)
-            val attempt = BackgroundRequestState(ownerProvisionDeadlineNanos)
             val requestBody = if (encoded != null || method in setOf("POST", "PUT", "PATCH")) {
                 object : RequestBody() {
                     override fun contentType() = if (encoded != null) "application/json".toMediaType() else null
@@ -1401,6 +1402,7 @@ internal class BackgroundHttpApiTransport(
                         val remaining = remainingBudget()
                         if (remaining <= 0) throw SocketTimeoutException("panel request deadline")
                         call.timeout().timeout(remaining, TimeUnit.NANOSECONDS)
+                        dispatched = true
                         val result = call.execute().use(::readResponse)
                         if (ownerProvisionDeadlineNanos != null && remainingBudget() <= 0) {
                             throw SocketTimeoutException("panel request deadline")
@@ -1451,7 +1453,15 @@ internal class BackgroundHttpApiTransport(
         } catch (error: Throwable) {
             recordPhase("failed", error)
             throw BackgroundConnectionException(
-                if (cancellation?.isDone == true) "tunnel_start_cancelled" else "background_transport_unavailable",
+                when {
+                    cancellation?.isDone == true -> "tunnel_start_cancelled"
+                    // Legacy issuance has no operation ID. A lost reply can
+                    // follow a committed rotation, so Start must not replay it.
+                    endpoint == "background/token" && method == "POST" && dispatched &&
+                        (attempt.httpStarted || responseStatus != null || !attempt.tracked) ->
+                        "background_credential_outcome_unknown"
+                    else -> "background_transport_unavailable"
+                },
             )
         } finally {
             cancelCall?.cancel(false)

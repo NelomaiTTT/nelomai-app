@@ -821,8 +821,11 @@ impl SwitchCoordinator {
             || journal.local_stop_receipt.is_none()
             || journal.active_reconcile_operation_id.is_some()
             || journal.supersede_operation_id.is_some()
-            || source.slot != nelomai_contracts::RuntimeSlot::Latest
-            || target.runtime_slot != nelomai_contracts::RuntimeSlot::Stable
+            // Admission can fail after a verified switch in either direction.
+            // Never use this restart for same-slot updates or interrupted installs.
+            || source.slot == target.runtime_slot
+            || (target.runtime_slot == nelomai_contracts::RuntimeSlot::Latest
+                && !self.is_verified_manifest_target(&RuntimeTarget::from_identity(source)))
             || self.installed_target.as_ref() != Some(target)
             || self.status_for(target)?.restart_required()
             || crate::update_barrier_pending(&self.owner)?

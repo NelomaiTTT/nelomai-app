@@ -173,10 +173,36 @@ impl Process {
         }
     }
     fn terminate(&self) -> io::Result<()> {
-        if self.exited()? {
-            return Ok(());
+        self.terminate_with_status(1)
+    }
+
+    // Only the never-resumed donor after successful child creation has
+    // completed its entire job. A premature exit is a launch failure.
+    fn finish_donor(&self) -> io::Result<()> {
+        self.terminate_with_status(0)?;
+        let mut status = 1;
+        if unsafe {
+            windows_sys::Win32::System::Threading::GetExitCodeProcess(
+                self.handle.as_raw_handle(),
+                &mut status,
+            )
+        } == 0
+        {
+            return Err(error());
         }
-        if unsafe { TerminateProcess(self.handle.as_raw_handle(), 1) } == 0 && !self.exited()? {
+        if status != 0 {
+            return Err(blocked());
+        }
+        Ok(())
+    }
+
+    fn terminate_with_status(&self, code: u32) -> io::Result<()> {
+        if self.exited()? {
+            return if code == 0 { Err(blocked()) } else { Ok(()) };
+        }
+        if unsafe { TerminateProcess(self.handle.as_raw_handle(), code) } == 0
+            && (code == 0 || !self.exited()?)
+        {
             return Err(error());
         }
         match unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 10_000) } {
@@ -469,7 +495,7 @@ impl VerifiedRuntime {
             false,
         )?;
         drop(startup);
-        donor.terminate()?;
+        donor.finish_donor()?;
         drop((donor, child_auth, child_native));
         let mut child = VerifiedChild {
             target: nelomai_client_api::RuntimeTarget {
@@ -751,6 +777,8 @@ mod tests {
         )
         .unwrap();
         drop(startup);
+        donor.finish_donor().unwrap();
+        assert!(donor.finish_donor().is_err());
         drop(donor);
         drop((child_auth, child_native));
         let mut auth = NativeStream::from_private_pipe(auth);

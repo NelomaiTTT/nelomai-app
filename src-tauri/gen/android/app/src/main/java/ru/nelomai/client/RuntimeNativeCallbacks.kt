@@ -188,11 +188,11 @@ class RuntimeNativeCallbacks(private val context: RuntimeAuthBrokerService) {
         ownUid = Process.myUid(),
         processes = ::runtimeProcesses,
         foregroundHandoff = foreground@{
-            if (!RuntimeRelaunchGate.begin(runtimePid)) return@foreground false
+            val attempt = RuntimeRelaunchGate.begin(runtimePid) ?: return@foreground false
             val launched = runCatching {
                 context.startActivity(
                     Intent(context, RuntimeRestartActivity::class.java)
-                        .putExtra(RuntimeRelaunchGate.EXTRA_RUNTIME_PID, runtimePid)
+                        .putExtra(RuntimeRelaunchGate.EXTRA_ATTEMPT, attempt)
                         .addFlags(RuntimeRestartLaunchPolicy.handoffFlags()),
                 )
             }.isSuccess
@@ -261,7 +261,7 @@ object RuntimeRelaunchOrder {
         }
         if (!validRuntime() || !foregroundHandoff()) return false
         val ready = runCatching {
-            if (!stopVpn() || !validRuntime()) return@runCatching false
+            if (!stopVpn() || !validRuntime() || !foregroundStillVisible()) return@runCatching false
             kill(runtimePid)
             waitUntilGone(runtimePid) && foregroundStillVisible()
         }.getOrDefault(false)
@@ -271,23 +271,25 @@ object RuntimeRelaunchOrder {
 }
 
 object RuntimeRelaunchGate {
-    const val EXTRA_RUNTIME_PID = "runtime_restart_pid"
+    const val EXTRA_ATTEMPT = "runtime_restart_attempt"
     private data class Handoff(
         val runtimePid: Int,
+        val attempt: String = java.util.UUID.randomUUID().toString(),
         val foreground: CompletableFuture<Unit> = CompletableFuture(),
         val release: CompletableFuture<Boolean> = CompletableFuture(),
         var visible: Boolean = false,
     )
     private var handoff: Handoff? = null
 
-    @Synchronized fun begin(runtimePid: Int): Boolean {
-        if (runtimePid <= 0 || handoff != null) return false
-        handoff = Handoff(runtimePid)
-        return true
+    @Synchronized fun begin(runtimePid: Int): String? {
+        if (runtimePid <= 0 || handoff != null) return null
+        return Handoff(runtimePid).also { handoff = it }.attempt
     }
 
-    @Synchronized fun foreground(runtimePid: Int, visible: Boolean) {
-        val current = handoff?.takeIf { it.runtimePid == runtimePid } ?: return
+    // A failed handoff can leave the same runtime alive. Late callbacks from
+    // its old Activity must not acknowledge or clear the next attempt.
+    @Synchronized fun foreground(attempt: String, visible: Boolean) {
+        val current = handoff?.takeIf { it.attempt == attempt } ?: return
         current.visible = visible
         if (visible) current.foreground.complete(Unit)
     }
@@ -312,8 +314,8 @@ object RuntimeRelaunchGate {
         handoff?.takeIf { it.runtimePid == runtimePid }?.release?.complete(success)
     }
 
-    fun awaitRelease(runtimePid: Int, timeout: Long, unit: TimeUnit): Boolean {
-        val current = synchronized(this) { handoff?.takeIf { it.runtimePid == runtimePid } }
+    fun awaitRelease(attempt: String, timeout: Long, unit: TimeUnit): Boolean {
+        val current = synchronized(this) { handoff?.takeIf { it.attempt == attempt } }
             ?: return false
         val released = runCatching { current.release.get(timeout, unit) }.getOrDefault(false)
         synchronized(this) { if (handoff === current) handoff = null }

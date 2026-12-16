@@ -346,20 +346,34 @@ impl RemoteOwner {
         let owner = self.clone();
         let mut cancel = self.outbox.cancellation();
         tokio::spawn(async move {
-            let slots = Arc::new(Semaphore::new(MAX_PENDING));
+            // The peer can observe a reply before its owner task returns.
+            // Buffer at most one replacement per active request. Never wait
+            // for a slot in the reader: an ACK behind it may free that slot.
+            let mut waiting = std::collections::VecDeque::new();
             let mut operations = tokio::task::JoinSet::new();
             // Accepted owner operations that can intentionally stop runtime
             // must retain bounded cleanup after the resulting peer EOF.
             let mut continuations = tokio::task::JoinSet::new();
             loop {
+                let full = operations.len() + continuations.len() >= MAX_PENDING;
                 let (frame, deadline) = tokio::select! { biased;
                     _ = closed(&mut cancel) => break,
                     Some(_) = operations.join_next(), if !operations.is_empty() => continue,
                     Some(_) = continuations.join_next(), if !continuations.is_empty() => continue,
+                    _ = std::future::ready(()), if !full && !waiting.is_empty() => {
+                        waiting.pop_front().expect("nonempty owner queue")
+                    },
                     frame = incoming.recv() => match frame { Some(frame) => frame, None => break },
                 };
                 if Instant::now() >= deadline {
                     break;
+                }
+                if full && matches!(frame.message, MessageV1::Request(_)) {
+                    if waiting.len() >= MAX_PENDING {
+                        break;
+                    }
+                    waiting.push_back((frame, deadline));
+                    continue;
                 }
                 match frame.message {
                     MessageV1::Ack(ack) => {
@@ -368,14 +382,10 @@ impl RemoteOwner {
                         }
                     }
                     MessageV1::Request(request) => {
-                        let Ok(permit) = slots.clone().try_acquire_owned() else {
-                            break;
-                        };
                         let owns_completion = owns_completion(&request, owner.profile.platform);
                         let owner = owner.clone();
                         let broker = broker.clone();
                         let task = async move {
-                            let _permit = permit;
                             // Logout has durable pending proof and is safe to retry.
                             // Return its timeout while the IPC reply can still be
                             // delivered; sharing the wire deadline would close the
@@ -1177,7 +1187,14 @@ impl RemoteOwner {
             }
             AuthRequestV1::BackgroundCredential { stamp, action } => {
                 let stamp = stamp.ok_or(PrivateError::Cancelled)?;
-                let (current, observation) = if matches!(action, BackgroundAction::Status) {
+                // A background Provision can start after AccessToken but before
+                // ReadStartBootstrap. Its pending ticket temporarily hides the
+                // snapshot. Wait within this request's budget, then validate the
+                // original stamp and child scope against the settled owner.
+                let (current, observation) = if matches!(
+                    action,
+                    BackgroundAction::Status | BackgroundAction::ReadStartBootstrap
+                ) {
                     timeout_at(
                         deadline - AUTH_REPLY_MARGIN,
                         broker.observe_access_stamped(),
@@ -1517,6 +1534,7 @@ type LoginFailureObserver = Box<dyn Fn(PrivateLoginStage, PrivateError) + Send +
 pub struct PrivateRuntimeAuthClient {
     outbox: Arc<Outbox>,
     pending: Arc<Pending<AuthResponseV1>>,
+    request_slots: Semaphore,
     stamp: Mutex<CachedScopeStamp>,
     send_gate: Mutex<()>,
     pub(super) pending_login: Mutex<Option<u64>>,
@@ -1877,6 +1895,7 @@ impl PrivateRuntimeAuthClient {
         Self {
             outbox,
             pending,
+            request_slots: Semaphore::new(MAX_PENDING),
             stamp: Mutex::new(CachedScopeStamp::default()),
             send_gate: Mutex::new(()),
             pending_login: Mutex::new(None),
@@ -1913,6 +1932,20 @@ impl PrivateRuntimeAuthClient {
             .lock()
             .map_err(|_| PrivateError::Closed)?
             .invalidation_generation;
+        // Bound local concurrency before allocating an id or arming cancellation.
+        // A waiter owns no wire operation. Dropping it must not revoke unrelated
+        // grants. Spend at most a quarter of the remaining budget in the queue.
+        let mut cancel = self.outbox.cancellation();
+        let now = Instant::now();
+        let queue_deadline = now + deadline.saturating_duration_since(now) / 4;
+        let _slot = tokio::select! { biased;
+            _ = closed(&mut cancel) => return Err(PrivateError::Closed),
+            result = timeout_at(queue_deadline, self.request_slots.acquire()) =>
+                result.map_err(|_| PrivateError::Timeout)?.map_err(|_| PrivateError::Closed)?,
+        };
+        if Instant::now() >= deadline {
+            return Err(PrivateError::Timeout);
+        }
         let mut lifetime = RequestLifetime {
             outbox: self.outbox.clone(),
             complete: false,
@@ -1921,7 +1954,7 @@ impl PrivateRuntimeAuthClient {
             let _send = self.send_gate.lock().map_err(|_| PrivateError::Closed)?;
             let id = self.outbox.id()?;
             let receiver = self.pending.insert(id).inspect_err(|_| {
-                self.outbox.close_with_reason("pending_limit_or_duplicate");
+                self.outbox.close_with_reason("pending_invariant_failed");
             })?;
             let login_id = if matches!(request, AuthRequestV1::Login { .. }) {
                 let mut pending = self
@@ -1944,7 +1977,6 @@ impl PrivateRuntimeAuthClient {
             pending: &self.pending_login,
             id: login_id,
         };
-        let mut cancel = self.outbox.cancellation();
         let response = tokio::select! { biased;
             _ = closed(&mut cancel) => Err(PrivateError::Closed),
             result = timeout_at(deadline, receiver) => result.map_err(|_| {

@@ -4,6 +4,7 @@ import android.content.Intent
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 class RuntimeDispatcherTest {
     private val selected = RuntimeSelectionV1("latest", "0.2.16", "0.2.16", 7L, null, "launch-1")
@@ -73,6 +74,7 @@ class RuntimeDispatcherTest {
             listOf(
                 "common_foreground",
                 "vpn_stopped",
+                "common_still_foreground",
                 "runtime_killed",
                 "runtime_gone",
                 "common_still_foreground",
@@ -130,6 +132,22 @@ class RuntimeDispatcherTest {
         assertEquals(listOf("common_not_foreground"), events)
     }
 
+    @Test fun losingForegroundWhileStoppingVpnKeepsOldRuntimeAvailable() {
+        val events = mutableListOf<String>()
+        assertFalse(RuntimeRelaunchOrder.run(
+            runtimePid = 42,
+            ownUid = 10001,
+            processes = { mapOf(42 to RuntimeProcessInfo(10001, "ru.nelomai.client:runtime")) },
+            foregroundHandoff = { true },
+            stopVpn = { true },
+            kill = { events += "unexpected_kill" },
+            waitUntilGone = { events += "unexpected_wait"; true },
+            foregroundStillVisible = { false },
+            finishRuntimeStop = { events += "runtime_stop_confirmed:$it" },
+        ))
+        assertEquals(listOf("runtime_stop_confirmed:false"), events)
+    }
+
     @Test fun leavingForegroundAfterOldRuntimeExitDoesNotReleaseBootstrap() {
         val events = mutableListOf<String>()
         assertFalse(RuntimeRelaunchOrder.run(
@@ -140,10 +158,33 @@ class RuntimeDispatcherTest {
             stopVpn = { true },
             kill = { events += "runtime_killed" },
             waitUntilGone = { events += "runtime_gone"; true },
-            foregroundStillVisible = { false },
+            foregroundStillVisible = { "runtime_gone" !in events },
             finishRuntimeStop = { events += "runtime_stop_confirmed:$it" },
         ))
         assertEquals(listOf("runtime_killed", "runtime_gone", "runtime_stop_confirmed:false"), events)
+    }
+
+    @Test fun retryWithSameRuntimeIgnoresTheOldActivity() {
+        val gate = RuntimeRelaunchGate
+        val pid = 123
+        val first = requireNotNull(gate.begin(pid))
+        gate.foreground(first, true)
+        gate.foreground(first, false)
+        gate.complete(pid, false)
+        assertFalse(gate.awaitRelease(first, 0, TimeUnit.SECONDS))
+        val retry = requireNotNull(gate.begin(pid))
+        try {
+            gate.foreground(first, true)
+            assertFalse(gate.awaitForeground(pid, 0, TimeUnit.SECONDS))
+            gate.foreground(retry, true)
+            gate.foreground(first, false)
+            assertTrue(gate.awaitForeground(pid, 0, TimeUnit.SECONDS))
+            gate.complete(pid, true)
+            assertFalse(gate.awaitRelease(first, 0, TimeUnit.SECONDS))
+            assertTrue(gate.awaitRelease(retry, 0, TimeUnit.SECONDS))
+        } finally {
+            gate.abort(pid)
+        }
     }
 
     @Test fun restartHandoffHasAnIsolatedTaskAndClearsTheRuntimeTaskOnlyAfterRelease() {
@@ -161,6 +202,8 @@ class RuntimeDispatcherTest {
             File("src/main/AndroidManifest.xml"),
         ).first { it.isFile }.readText()
         assertTrue(manifest.contains("android:name=\".RuntimeRestartActivity\""))
+        val restart = manifest.substringAfter("android:name=\".RuntimeRestartActivity\"").substringBefore("/>")
+        assertTrue(restart.contains("android:launchMode=\"standard\""))
         assertTrue(manifest.contains("android:exported=\"false\""))
         assertTrue(manifest.contains("android:taskAffinity=\"\${applicationId}.runtime_restart\""))
     }

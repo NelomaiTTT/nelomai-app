@@ -22,6 +22,8 @@ pub(crate) enum Stage {
     Cleanup,
     TunnelReadiness,
     PairReadiness,
+    PairGuardRead,
+    PairDnsRead,
     WorkerIdentity,
     PeerBefore,
     PeerAfter,

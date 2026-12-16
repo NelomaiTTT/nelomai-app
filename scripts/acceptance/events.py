@@ -15,6 +15,7 @@ WEBVIEW = re.compile(
 )
 PROC = re.compile(
     r"(?<![\w.-])(?:ru\.nelomai\.(?:client|tunnel)(?:[.:][\w-]+)*|"
+    r"nelomai-\d{3,}-[a-z0-9]{8}-\d+\.\d+\.\d+(?:\.exe)?|"
     r"nelomai-\d+\.\d+\.\d+-windows-x86_64(?:\.exe)?|nelomai(?:tunnelmanager)?(?:[-_][a-z0-9_-]+)*(?:\.exe|\.service|\.app)?)(?![\w.-])",
     re.IGNORECASE,
 )

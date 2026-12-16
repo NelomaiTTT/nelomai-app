@@ -12,7 +12,7 @@ pub(crate) struct Guard {
     io: Wfp,
     pub current: Model,
     ids: BTreeMap<Key, u64>,
-    failed: bool,
+    failure: Option<GuardError>,
     closed: bool,
     plan: Option<Plan>,
 }
@@ -29,7 +29,7 @@ impl Guard {
             io,
             current: model,
             ids: BTreeMap::new(),
-            failed: false,
+            failure: None,
             closed: false,
             plan: None,
         };
@@ -49,7 +49,7 @@ impl Guard {
         action: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         if let Err(error) = self.io.begin(kind, readonly) {
-            self.failed = true;
+            self.failure = Some(GuardError::Conflict);
             let _ = self.io.close(SessionKind::DynamicPermits);
             return Err(error);
         }
@@ -115,8 +115,11 @@ impl Guard {
         Ok(())
     }
     pub(crate) fn verify(&mut self, authorize: impl FnOnce() -> io::Result<()>) -> Result<()> {
-        if self.closed || self.failed {
+        if self.closed {
             return Err(GuardError::Conflict);
+        }
+        if let Some(error) = self.failure {
+            return Err(error);
         }
         authorize().map_err(denied)?;
         let expected = self.current.snapshot()?;
@@ -127,14 +130,28 @@ impl Guard {
             }
             g.priority(SessionKind::StaticBase, &actual)
         })
+        .inspect_err(|error| {
+            // Metrics and sampling can be the first reader. They cannot return
+            // an integrity error to tick, so retain it on the failed guard.
+            // A failed transition never passes through this read-only path.
+            if self.failure.is_some() {
+                self.failure = Some(*error);
+            }
+        })
     }
+
+    pub(crate) fn read_timed_out(&self) -> bool {
+        !self.closed
+            && self.failure == Some(GuardError::Native(crate::member_diagnostic::FWP_E_TIMEOUT))
+    }
+
     pub(crate) fn transition(
         &mut self,
         mut desired: Model,
         mut save: impl FnMut(&Model, Option<&Plan>) -> io::Result<()>,
         mut authorize: impl FnMut() -> io::Result<()>,
     ) -> Result<()> {
-        if self.closed || self.failed || desired.scope != self.current.scope {
+        if self.closed || self.failure.is_some() || desired.scope != self.current.scope {
             return Err(GuardError::Conflict);
         }
         desired.snapshot()?;
@@ -142,7 +159,7 @@ impl Guard {
             desired.weight = self.current.weight;
         }
         let mut plan = Plan::new(self.current.clone(), desired.clone())?;
-        self.failed = true;
+        self.failure = Some(GuardError::Conflict);
         self.plan = Some(plan.clone());
         save(&self.current, Some(&plan)).map_err(denied)?;
         let mut withdrawn = self.current.clone();
@@ -220,7 +237,7 @@ impl Guard {
         }
         save(&self.current, None).map_err(denied)?;
         self.plan = None;
-        self.failed = false;
+        self.failure = None;
         Ok(())
     }
     pub(crate) fn needs_retirement(&self) -> bool {
@@ -284,7 +301,7 @@ struct WorkerTransaction<'a> {
 impl Drop for WorkerTransaction<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            self.guard.failed = true;
+            self.guard.failure = Some(GuardError::Conflict);
             if self.guard.io.abort(self.kind).is_err() {
                 let _ = self.guard.io.close(self.kind);
             }

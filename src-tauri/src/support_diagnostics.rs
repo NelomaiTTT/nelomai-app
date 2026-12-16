@@ -895,6 +895,9 @@ pub(super) fn safe_event(value: Value) -> Option<Map<String, Value>> {
                     ) && safe_kill_switch_settings_code(code))
                     || (kind.starts_with("kill_switch.")
                         && (nelomai_client_core::is_killswitch_error_code(code)
+                            || nelomai_client_core::is_killswitch_service_code(code)
+                            || (kind == "kill_switch.enable_pair"
+                                && code == "pair_receipt_mismatch")
                             || matches!(
                                 code,
                                 "off"
@@ -1196,6 +1199,9 @@ mod tests {
             ("kill_switch.enable_support", "service_timeout"),
             ("kill_switch.enable_owner", "storage_failed"),
             ("kill_switch.enable_pair", "path_pending"),
+            ("kill_switch.enable_pair", "truncated_frame"),
+            ("kill_switch.enable_pair", "engine_channel_failed"),
+            ("kill_switch.enable_pair", "pair_receipt_mismatch"),
             ("kill_switch.enable_handshake", "tunnel_handshake_timeout"),
             ("kill_switch.enable_status", "missing_killswitch_receipt"),
         ] {

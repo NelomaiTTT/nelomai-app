@@ -456,6 +456,10 @@ pub trait PrivateOwnerCommands: Send + Sync {
         deadline: Instant,
     ) -> Result<HostResponseV1, PrivateError>;
 }
+fn switch_in_progress(gate: &tokio::sync::Semaphore) -> bool {
+    gate.available_permits() == 0
+}
+
 struct HostCommands {
     target: RuntimeTarget,
     coordinator: Arc<SwitchCoordinator>,
@@ -465,7 +469,7 @@ struct HostCommands {
     migration: Option<Arc<dyn MigrationCompletion>>,
     runtime_pid: Option<u32>,
     ui_generation: u64,
-    switch_task: Arc<tokio::sync::Mutex<()>>,
+    switch_task: Arc<tokio::sync::Semaphore>,
 }
 impl HostCommands {
     async fn start_desktop_switch(
@@ -605,7 +609,9 @@ impl HostCommands {
     fn runtime_status(&self) -> Result<crate::RuntimeSwitchStatusV1, PrivateError> {
         // Observe the task before the journal so completion cannot be missed
         // between a stale journal read and releasing the in-memory wait marker.
-        let waiting = self.switch_task.try_lock().is_err();
+        // Polls must never take the permit: Restart, Select and Cancel use
+        // nonblocking admission and would reject a click racing a reader.
+        let waiting = switch_in_progress(&self.switch_task);
         let mut status = self
             .coordinator
             .status_for(&self.target)
@@ -623,10 +629,10 @@ impl HostCommands {
         Ok(status)
     }
 
-    fn try_switch_gate(&self) -> Result<tokio::sync::OwnedMutexGuard<()>, PrivateError> {
+    fn try_switch_gate(&self) -> Result<tokio::sync::OwnedSemaphorePermit, PrivateError> {
         self.switch_task
             .clone()
-            .try_lock_owned()
+            .try_acquire_owned()
             .map_err(|_| PrivateError::RecoveryRequired)
     }
 
@@ -1439,7 +1445,7 @@ struct HostBridge {
     push_gate: Arc<tokio::sync::Mutex<()>>,
     stopped_cancel: Mutex<std::collections::HashSet<String>>,
     #[cfg(not(target_os = "android"))]
-    desktop_switch: Arc<tokio::sync::Mutex<()>>,
+    desktop_switch: Arc<tokio::sync::Semaphore>,
     legacy_records: Option<Box<dyn LegacyRuntimeRecords>>,
 }
 impl HostBridge {
@@ -1794,7 +1800,7 @@ impl CommonHost {
             push_gate: Arc::new(tokio::sync::Mutex::new(())),
             stopped_cancel: Default::default(),
             #[cfg(not(target_os = "android"))]
-            desktop_switch: Default::default(),
+            desktop_switch: Arc::new(tokio::sync::Semaphore::new(1)),
             legacy_records,
         });
         let api = api
@@ -1976,7 +1982,7 @@ impl CommonHost {
 
     #[cfg(not(target_os = "android"))]
     pub fn desktop_switch_in_progress(&self) -> bool {
-        self.bridge.desktop_switch.try_lock().is_err()
+        switch_in_progress(&self.bridge.desktop_switch)
     }
 
     #[cfg(not(target_os = "android"))]
@@ -2315,7 +2321,7 @@ impl CommonHost {
                 migration: self.migration.clone(),
                 runtime_pid: Some(caller_pid),
                 ui_generation,
-                switch_task: Default::default(),
+                switch_task: Arc::new(tokio::sync::Semaphore::new(1)),
             })),
         )
         .map_err(|_| HostError::RecoveryRequired)?;

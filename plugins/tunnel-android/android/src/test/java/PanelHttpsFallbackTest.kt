@@ -34,6 +34,9 @@ import ru.nelomai.testing.PanelTlsFixture
 @ConscryptMode(ConscryptMode.Mode.OFF)
 class PanelHttpsFallbackTest {
     private val credential = BackgroundCredential("11111111-1111-4111-8111-111111111111", "https://nelomai.ru", "synthetic", 1_900_000_000)
+    private val ownerCredential = credential.copy(
+        ownerScope = NativeOwnerScope(1, "test", credential.deviceId, "latest", "0.5.3", "0.5.3", 1, 1),
+    )
     private val loopback = InetAddress.getByName("127.0.0.1")
 
     @Test fun physicalNetworkLossDuringTlsRetriesBeforeAnyGetWasSent() {
@@ -124,7 +127,8 @@ class PanelHttpsFallbackTest {
                 val started = System.nanoTime()
                 val transport = ownerTransport(server, 1_600, watchNetwork = watch)
                 val failure = runCatching { transport.execute(credential, method, endpoint) }.exceptionOrNull()
-                assertEquals("background_transport_unavailable", (failure as BackgroundConnectionException).code)
+                val code = if (method == "POST") "background_credential_outcome_unknown" else "background_transport_unavailable"
+                assertEquals(code, (failure as BackgroundConnectionException).code)
                 assertEquals(expectedRequests, server.requestCount)
                 assertTrue("Exceeded total owner budget", System.nanoTime() - started < TimeUnit.SECONDS.toNanos(3))
             }
@@ -135,8 +139,10 @@ class PanelHttpsFallbackTest {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setBody("{\"ok\":true}"))
             server.start(loopback, 0)
-            val failure = runCatching { ownerTransport(server, 0).execute(credential, "GET", "background/capabilities") }.exceptionOrNull()
-            assertEquals("background_transport_unavailable", (failure as BackgroundConnectionException).code)
+            for ((method, endpoint) in listOf("GET" to "background/capabilities", "POST" to "background/token")) {
+                val failure = runCatching { ownerTransport(server, 0).execute(credential, method, endpoint) }.exceptionOrNull()
+                assertEquals("background_transport_unavailable", (failure as BackgroundConnectionException).code)
+            }
             assertEquals(0, server.requestCount)
         }
     }
@@ -251,6 +257,15 @@ class PanelHttpsFallbackTest {
         assertEquals(1, writes)
     }
 
+    @Test fun legacyConnectionFailureBeforeHttpRemainsRetryable() {
+        val client = backgroundHttpClient.newBuilder().addInterceptor {
+            throw java.net.UnknownHostException("synthetic DNS outage")
+        }.build()
+        val failure = runCatching { BackgroundOperationClient(BackgroundHttpApiTransport(newCall = client::newCall))
+            .legacyTokenWithBearer(ownerCredential) }.exceptionOrNull() as BackgroundConnectionException
+        assertEquals("background_transport_unavailable", failure.code)
+    }
+
     @Test fun failureAfterWritingBodyNeverReplaysEvenIfItLooksLikeHandshakeFailure() {
         for (error in listOf(EOFException(), SocketTimeoutException(), SSLHandshakeException("late"))) {
             var calls = 0
@@ -259,8 +274,9 @@ class PanelHttpsFallbackTest {
                 chain.request().body!!.writeTo(Buffer())
                 throw error
             }.build()
-            assertTrue(runCatching { BackgroundHttpApiTransport(newCall = client::newCall)
-                .execute(credential, "POST", "background/token", JSONObject()) }.isFailure)
+            val failure = runCatching { BackgroundOperationClient(BackgroundHttpApiTransport(newCall = client::newCall))
+                .legacyTokenWithBearer(ownerCredential) }.exceptionOrNull() as BackgroundConnectionException
+            assertEquals("background_credential_outcome_unknown", failure.code)
             assertEquals(1, calls)
         }
     }

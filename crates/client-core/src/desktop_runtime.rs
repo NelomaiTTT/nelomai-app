@@ -1582,11 +1582,7 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
     ) -> impl Fn() -> bool + Send + Sync + 'static {
         let current_epoch = self.start_cancel_epoch.clone();
         let stop_gate = self.local_stop_gate.clone();
-        move || {
-            recovery_allowed()
-                && current_epoch.load(Ordering::SeqCst) == epoch.0
-                && stop_gate.try_lock().is_ok()
-        }
+        move || recovery_allowed() && start_is_current(&stop_gate, &current_epoch, epoch)
     }
 
     #[cfg(target_os = "macos")]

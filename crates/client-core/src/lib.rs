@@ -73,8 +73,30 @@ fn record_killswitch(logger: &dyn CoreLogger, kind: &'static str, code: &str) {
     });
 }
 
+pub fn is_killswitch_service_code(code: &str) -> bool {
+    matches!(
+        code,
+        "truncated_frame"
+            | "frame_too_large"
+            | "missing_redundancy_snapshot"
+            | "invalid_redundant_command"
+            | "redundancy_scope_mismatch"
+            | "engine_channel_failed"
+            | "engine_not_running"
+            | "engine_stopping"
+            | "service_stopping"
+            | "service_outdated"
+            | "tunnel_service_unavailable"
+            | "tunnel_service_timeout"
+            | "missing_service_version"
+            | "udp_rebind_failed"
+            | "udp_rebind_timeout"
+    )
+}
+
 fn killswitch_tunnel_diagnostic_code(code: &str) -> &str {
     if is_killswitch_error_code(code)
+        || is_killswitch_service_code(code)
         || matches!(
             code,
             "service_unavailable"
@@ -204,7 +226,7 @@ pub struct CoreLocalStop<T> {
     runtime_stop_epoch: Arc<AtomicU64>,
     wake: Arc<Notify>,
     writers: Arc<RuntimeWriterGates>,
-    stop_gate: Arc<Mutex<()>>,
+    stop_gate: Arc<tokio::sync::RwLock<()>>,
     killswitch_requested: Arc<AtomicBool>,
     user_stop_pending: Arc<AtomicBool>,
 }
@@ -225,7 +247,7 @@ impl<T: TunnelController> CoreLocalStop<T> {
             runtime_stop_epoch: Arc::new(AtomicU64::new(0)),
             wake: Arc::new(Notify::new()),
             writers: Arc::new(RuntimeWriterGates::default()),
-            stop_gate: Arc::new(Mutex::new(())),
+            stop_gate: Arc::new(tokio::sync::RwLock::new(())),
             killswitch_requested: Arc::new(AtomicBool::new(false)),
             user_stop_pending: Arc::new(AtomicBool::new(false)),
         })
@@ -310,7 +332,7 @@ impl<T: TunnelController> CoreLocalStop<T> {
         // Waiting callers can be cancelled without dispatch. Once dispatched,
         // retain the stop and its ordering gate until the native reply, even if
         // the owner/IPC waiter disappears. A later stop cannot overtake it.
-        let gate = self.stop_gate.clone().lock_owned().await;
+        let gate = self.stop_gate.clone().write_owned().await;
         let tunnel = self.tunnel.clone();
         let state = self.state.clone();
         let current_epoch = self.epoch.clone();
@@ -864,6 +886,17 @@ pub enum StalledDataPlaneRecovery {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StartCancellationEpoch(u64);
+
+// Readers can overlap (Start, split sync, network observers). Only a pending
+// or dispatched local Stop is a writer. Check its epoch under the read guard.
+fn start_is_current(
+    gate: &tokio::sync::RwLock<()>,
+    epoch: &AtomicU64,
+    expected: StartCancellationEpoch,
+) -> bool {
+    gate.try_read()
+        .is_ok_and(|_guard| epoch.load(Ordering::SeqCst) == expected.0)
+}
 
 /// Authorizes a macOS stall observation only while its intent and local route
 /// installation are still current. A repair may restart its own tunnel.
@@ -2190,7 +2223,7 @@ pub struct ClientCore<A, S, T, L> {
     runtime_stop_epoch: Arc<AtomicU64>,
     #[cfg(target_os = "macos")]
     route_restart_epoch: AtomicU64,
-    local_stop_gate: Arc<Mutex<()>>,
+    local_stop_gate: Arc<tokio::sync::RwLock<()>>,
     killswitch_requested: Arc<AtomicBool>,
     start_in_progress: AtomicBool,
     #[cfg(not(target_os = "android"))]
@@ -2370,6 +2403,11 @@ where
         let code = match &error {
             CoreError::Tunnel(code) => killswitch_tunnel_diagnostic_code(code),
             CoreError::Storage => "storage_failed",
+            CoreError::Api(CoreApiError::Rejected { code, .. })
+                if kind == "kill_switch.enable_pair" && code == "invalid_client_api_response" =>
+            {
+                "pair_receipt_mismatch"
+            }
             CoreError::StartCancelled => "cancelled",
             _ => "unclassified_failure",
         };
@@ -5395,9 +5433,11 @@ where
         &self,
         cancel_epoch: StartCancellationEpoch,
     ) -> Result<(), CoreError> {
-        if self.start_cancel_epoch.load(Ordering::SeqCst) == cancel_epoch.0
-            && self.local_stop_gate.try_lock().is_ok()
-        {
+        if start_is_current(
+            &self.local_stop_gate,
+            &self.start_cancel_epoch,
+            cancel_epoch,
+        ) {
             Ok(())
         } else {
             Err(CoreError::StartCancelled)
@@ -9821,8 +9861,7 @@ where
             let stop_gate = self.local_stop_gate.clone();
             let guard =
                 nelomai_client_tunnel::StallRebindGuard::new(deadline.into_std(), move || {
-                    start_epoch.load(Ordering::SeqCst) == cancel_epoch.0
-                        && stop_gate.try_lock().is_ok()
+                    start_is_current(&stop_gate, &start_epoch, cancel_epoch)
                 });
             let guard = match wake_scope {
                 Some(wake) => guard.with_wake(self.stalled_start_guard(cancel_epoch, Some(wake))),
@@ -12187,6 +12226,37 @@ fn redundant_tunnel_start(
 mod tests {
     use super::*;
     use nelomai_client_tunnel::TunnelStatus;
+
+    #[test]
+    fn independent_start_checks_do_not_look_like_a_local_stop() {
+        let gate = tokio::sync::RwLock::new(());
+        let epoch = AtomicU64::new(7);
+        let check = || start_is_current(&gate, &epoch, StartCancellationEpoch(7));
+        let other_reader = gate.try_read().unwrap();
+        assert!(check());
+        drop(other_reader);
+        let stop = gate.try_write().unwrap();
+        assert!(!check());
+        epoch.fetch_add(1, Ordering::SeqCst);
+        drop(stop);
+        assert!(!check());
+    }
+
+    #[test]
+    fn pair_diagnostics_retain_only_recognized_service_failures() {
+        for code in [
+            "truncated_frame",
+            "missing_redundancy_snapshot",
+            "redundancy_scope_mismatch",
+            "engine_channel_failed",
+        ] {
+            assert_eq!(killswitch_tunnel_diagnostic_code(code), code);
+        }
+        assert_eq!(
+            killswitch_tunnel_diagnostic_code("truncated_frame: private"),
+            "unclassified_failure"
+        );
+    }
 
     #[test]
     fn redundant_response_maps_both_members_into_tunnel_start() {

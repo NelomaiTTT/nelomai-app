@@ -3692,25 +3692,35 @@ impl NativePair for Control {
         self.authorize()
             .map_err(|error| crate::member_diagnostic::context("worker_health", error))?;
         if let Some(dns) = &mut self.dns_policy {
-            dns.verify()?;
+            dns.verify().map_err(|error| {
+                let error = crate::member_diagnostic::context("worker_dns_read", error);
+                diagnostics::record_io(Operation::Status, Stage::PairDnsRead, &error);
+                crate::member_diagnostic::context("worker_health", error)
+            })?;
         }
         // The worker can exit between the first authorization and the guard
         // read. Preserve only the callback's own error across GuardError.
         let mut authorization_error = None;
-        let guard = checked(
-            self.guard
-                .as_ref()
-                .ok_or_else(failed)?
-                .borrow_mut()
-                .verify(|| {
-                    self.original.verify_worker(self.ready).map_err(|error| {
-                        authorization_error =
-                            Some(crate::member_diagnostic::context("worker_health", error));
-                        failed()
-                    })
-                }),
-        );
-        authorization_error.map_or(guard, Err)
+        let guard = self
+            .guard
+            .as_ref()
+            .ok_or_else(failed)?
+            .borrow_mut()
+            .verify(|| {
+                self.original.verify_worker(self.ready).map_err(|error| {
+                    authorization_error =
+                        Some(crate::member_diagnostic::context("worker_health", error));
+                    failed()
+                })
+            });
+        if let Some(error) = authorization_error {
+            return Err(error);
+        }
+        guard.map_err(|error| {
+            let error = crate::PairFailure::guard("worker_guard_read", error);
+            diagnostics::record_io(Operation::Status, Stage::PairGuardRead, &error);
+            crate::member_diagnostic::context("worker_health", error)
+        })
     }
     fn sample(&mut self, slot: Slot) -> Option<NativeHealthSample> {
         let index = slot_index(slot);
@@ -3858,6 +3868,14 @@ impl NativePair for Control {
         // Taking the pipe during this call is not a prior shutdown attempt.
         let retrying_worker_shutdown =
             self.rpc.borrow().is_none() && self.original.start_attempted.get();
+        // A guard poisoned by a read timeout refuses both transitions before
+        // any write. Its original failure belongs to the health check. Retire
+        // through the existing cold path, with no DATA withdrawal credit and
+        // all journal, process, filter and interface proofs still required.
+        let guard_read_timeout = self
+            .guard
+            .as_ref()
+            .is_some_and(|guard| guard.borrow().read_timed_out());
         // A worker can exit between commands or after a fail-closed Stop.
         // Read its original handle before trying any operation that requires it live.
         let mut worker_exited =
@@ -4021,7 +4039,7 @@ impl NativePair for Control {
                 match self.guard_transition(deny, false) {
                     Ok(()) => withdrawn = true,
                     Err(e) => {
-                        if !retrying_worker_shutdown {
+                        if !retrying_worker_shutdown && !guard_read_timeout {
                             error = Some(e);
                         }
                         // An unconfirmed guard write cannot prove withdrawal.
@@ -4169,7 +4187,7 @@ impl NativePair for Control {
                 }
             } else if guard.borrow().needs_retirement() {
                 if let Err(e) = self.guard_transition(Model::empty(self.scope.clone()), true) {
-                    if !retrying_worker_shutdown {
+                    if !retrying_worker_shutdown && !guard_read_timeout {
                         error.get_or_insert(e);
                     }
                     if guard.borrow().verify_terminal(true).is_err() {

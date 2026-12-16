@@ -170,7 +170,7 @@ use super::member_carrier_guard::{
     validate_arbitration_keys, EncodedFilter, NAME,
 };
 use crate::{
-    member_carrier_guard::{Key, Snapshot as GuardSnapshot},
+    member_carrier_guard::{GuardError, Key, Snapshot as GuardSnapshot},
     member_dns::DnsPolicy,
 };
 use nelomai_client_tunnel::redundancy::SessionScope;
@@ -183,7 +183,7 @@ pub(crate) struct DnsPolicyOwner {
     app_id: Vec<u8>,
     current: Option<DnsPolicy>,
     ids: BTreeMap<Key, u64>,
-    failed: bool,
+    failure: Option<GuardError>,
 }
 fn dns_status(code: u32) -> io::Result<()> {
     if code == 0 {
@@ -195,9 +195,10 @@ fn dns_status(code: u32) -> io::Result<()> {
 fn dns_checked<T>(
     value: impl Into<std::result::Result<T, crate::member_carrier_guard::GuardError>>,
 ) -> io::Result<T> {
-    value
-        .into()
-        .map_err(|_| io::Error::other("worker_dns_policy_conflict"))
+    value.into().map_err(|error| match error {
+        GuardError::Native(code) => io::Error::from_raw_os_error(code as i32),
+        _ => io::Error::other("worker_dns_policy_conflict"),
+    })
 }
 struct BfeMemory<T>(*mut T);
 impl<T> Drop for BfeMemory<T> {
@@ -250,7 +251,7 @@ impl DnsPolicyOwner {
             app_id,
             current: None,
             ids: BTreeMap::new(),
-            failed: false,
+            failure: None,
         })
     }
     fn handle(&self) -> io::Result<HANDLE> {
@@ -312,7 +313,7 @@ impl DnsPolicyOwner {
         bypasses: &[ipnet::Ipv4Net],
         endpoints: &[(IpAddr, u64)],
     ) -> io::Result<()> {
-        if self.failed {
+        if self.failure.is_some() {
             return Err(io::Error::other("worker_dns_cleanup_pending"));
         }
         let mut desired = crate::member_dns::dns_policy(
@@ -323,7 +324,7 @@ impl DnsPolicyOwner {
             &self.app_id,
         )?;
         let handle = self.handle()?;
-        self.failed = true; // retain original even if any native ACK is lost
+        self.failure = Some(GuardError::Conflict); // retain original even if any native ACK is lost
         dns_status(unsafe { FwpmTransactionBegin0(handle, 0) })?;
         let mut tx = DnsTransaction(handle, false);
         if let Some(current) = &self.current {
@@ -399,20 +400,28 @@ impl DnsPolicyOwner {
         }) {
             return Err(io::Error::other("worker_dns_commit_ack_lost"));
         }
-        self.failed = false;
-        self.verify()
+        self.verify_for_rollback()
     }
     pub(crate) fn verify(&mut self) -> io::Result<()> {
-        if self.failed {
-            return Err(io::Error::other("worker_dns_cleanup_pending"));
+        if let Some(error) = self.failure {
+            return match error {
+                GuardError::Native(code) => Err(io::Error::from_raw_os_error(code as i32)),
+                _ => Err(io::Error::other("worker_dns_cleanup_pending")),
+            };
         }
-        self.verify_for_rollback()
+        // A sample may discard its result. Only remember a native status from
+        // this health read, never from a replacement or its rollback proof.
+        self.verify_for_rollback().inspect_err(|error| {
+            if let Some(status) = error.raw_os_error() {
+                self.failure = Some(GuardError::Native(status as u32));
+            }
+        })
     }
 
     /// The original engine can resume writes only after a fresh read proves
     /// its last committed policy, including exact filter identities.
     pub(crate) fn verify_for_rollback(&mut self) -> io::Result<()> {
-        self.failed = true;
+        self.failure = Some(GuardError::Conflict);
         let handle = self.handle()?;
         dns_status(unsafe { FwpmTransactionBegin0(handle, FWPM_TXN_READ_ONLY) })?;
         let mut tx = DnsTransaction(handle, false);
@@ -424,7 +433,7 @@ impl DnsPolicyOwner {
         )?;
         dns_status(unsafe { FwpmTransactionCommit0(handle) })?;
         tx.1 = true;
-        self.failed = false;
+        self.failure = None;
         Ok(())
     }
     pub(crate) fn close(&mut self) -> io::Result<()> {

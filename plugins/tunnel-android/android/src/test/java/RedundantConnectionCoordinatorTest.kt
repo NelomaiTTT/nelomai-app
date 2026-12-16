@@ -462,6 +462,34 @@ class RedundantConnectionCoordinatorTest {
     }
 
     @Test
+    fun emptyReserveRetriesTransportLossWithSameOperationAndHonorsServerDelay() {
+        var now = 0L
+        val panel = FakePanel(acquireErrors = ArrayDeque(listOf(
+            BackgroundConnectionException("background_transport_unavailable"),
+            BackgroundConnectionException("background_transport_unavailable"),
+            BackgroundConnectionException("background_transport_unavailable", retryAfterHeader = "45"),
+        )))
+        val native = FakeNative()
+        val coordinator = testRedundantCoordinator(emptyStore(), panel, native,
+            epochNowMs = { now }, monotonicMs = { now }, operationId = { "fill-empty" })
+        assertTrue(coordinator.start(transaction().copy(slotBLeaseId = null),
+            mapOf("lease-a" to byteArrayOf(1)), mapOf("lease-a" to probe())))
+        assertTrue(coordinator.tick())
+        assertEquals(2L, coordinator.status()?.retry?.nextRetryAtUnix)
+        now = 1_999
+        assertTrue(coordinator.tick())
+        assertEquals(1, panel.acquireOperationIds.size)
+        now = 2_000
+        assertTrue(coordinator.tick())
+        assertEquals(7L, coordinator.status()?.retry?.nextRetryAtUnix)
+        now = 7_000
+        assertTrue(coordinator.tick())
+        assertEquals(52L, coordinator.status()?.retry?.nextRetryAtUnix)
+        assertEquals(List(3) { "fill-empty" }, panel.acquireOperationIds)
+        assertEquals(listOf("lease-a"), native.started)
+    }
+
+    @Test
     fun coldStartReserveFailureBacksOffWithoutDelayingHealthyPrimary() {
         var now = 0L
         var ready = 0
@@ -4692,6 +4720,7 @@ private class FakePanel(
     private val recoverFailures: ArrayDeque<Boolean> = ArrayDeque(),
     private val recoverErrors: ArrayDeque<BackgroundConnectionException> = ArrayDeque(),
     private val acquireFailures: ArrayDeque<Boolean> = ArrayDeque(),
+    private val acquireErrors: ArrayDeque<BackgroundConnectionException> = ArrayDeque(),
     private val commitFailures: ArrayDeque<Boolean> = ArrayDeque(),
     private val releaseFailures: ArrayDeque<Boolean> = ArrayDeque(),
     private val releaseFailureCodes: ArrayDeque<String> = ArrayDeque(),
@@ -4785,6 +4814,7 @@ private class FakePanel(
         releaseAcquire?.let { check(it.await(3, TimeUnit.SECONDS)) }
         acquireOperationIds += operationId
         acquireReplaceLeaseIds += replaceLeaseId
+        acquireErrors.removeFirstOrNull()?.let { throw it }
         if (acquireFailures.removeFirstOrNull() == true) throw BackgroundConnectionException("offline")
         val configuration = "candidate-config".toByteArray().also(candidateConfigurations::add)
         return BackgroundRedundantCandidate(

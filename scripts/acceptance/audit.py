@@ -15,6 +15,7 @@ import android_exits
 import collect
 import events
 import linux_shutdown
+import macos_guardian
 
 HERE = Path(__file__).resolve().parent
 PACKAGES = {
@@ -283,6 +284,8 @@ def confirmed_termination(platform, start, end, history, interval_end, consumed)
         or type(at) not in (int, float) or not start["at"] <= at <= end["at"]
     ):
         return False
+    if platform == "macos" and proof.get("source") == "es_guardian":
+        return macos_guardian.confirmed(start, end, history, process_at)
     owner_pid = sender if platform == "windows" else proof.get("owner_pid")
     if type(owner_pid) is not int or owner_pid <= 0 or owner_pid == end["pid"]:
         return False
@@ -349,6 +352,10 @@ def desktop_exit_gaps(row, local_events):
             else bool(events.WEBKIT.fullmatch(name))
         )
 
+    if row["platform"] == "macos":
+        for pid, name in row.get("es_webkit_before", {}).items():
+            if live.setdefault(pid, name) != name:
+                gaps.append("ambiguous_webview_pid")
     renderer_pids = {pid for pid, proc in live.items() if renderer(proc)}
     seen = set(live)
     history = {
@@ -560,10 +567,41 @@ def reconcile(plan, row, folder, wait):
             row["errors"].append("desktop_launch_missing")
     if row.get("platform") == "linux":
         linux_shutdown.attach(row)
-    # Recheck even after an earlier PASS. Never lose a previous crash when a
-    # guest or a report is later removed, or the panel goes offline.
     verdict = folder / "result.json"
     previous = read(verdict) if verdict.exists() else {}
+    if row.get("platform") == "macos":
+        # This proof is derived exclusively from the independent ES trace.
+        for item in row.get("observed_exits", []):
+            proof = item.get("termination") if isinstance(item, dict) else None
+            if isinstance(proof, dict) and proof.get("source") == "es_guardian":
+                item.pop("termination")
+        mode = row.get("installation")
+        trace = folder / "macos-es.jsonl"
+        full = mode in ("clean", "upgrade")
+        if full and not trace.exists():
+            # Legacy drivers used one file per installation mode. It is
+            # unambiguous only if no second scenario can write that file.
+            matches = sum(case.get("platform") == "macos" and case.get("installation") == mode
+                          for case in plan.get("cases", {}).values())
+            if matches <= 1:
+                trace = folder.parent.parent / "macos" / (mode + "-es.jsonl")
+        try:
+            digest = sha(trace) if trace.is_file() else None
+            expected = previous.get("macos_signal_sha256", digest)
+            row["macos_signal_sha256"] = expected
+            if digest != expected:
+                row["errors"].append("macos_signal_trace_changed")
+            elif digest:
+                with trace.open() as stream:
+                    row["errors"].extend(macos_guardian.attach(row, (json.loads(line) for line in stream)))
+                if sha(trace) != digest:
+                    row["errors"].append("macos_signal_trace_changed")
+            elif full:
+                row["errors"].append("macos_signal_trace_missing")
+        except ERRORS + (AttributeError, OverflowError):
+            row["errors"].append("invalid_macos_signal_trace")
+    # Recheck even after an earlier PASS. Never lose a previous crash when a
+    # guest or a report is later removed, or the panel goes offline.
     expected_receipt = previous.get("receipt_sha256") or receipt_digest
     observed = set(previous.get("observed_sha256", []))
     last_reports = previous.get("reports", [])
@@ -730,6 +768,19 @@ def run(plan, case, folder, row):
         for event in before.get("stream_events", []):
             if row["begin"] <= event["at"] <= row["end"] and event not in row["events"]:
                 row["events"].append(event)
+        if row.get("platform") == "macos" and "macos_es_finish" in case:
+            # Let the driver close its ES stream and finalize the lifecycle
+            # receipt only after the guest's observation interval has ended.
+            try:
+                command = case["macos_es_finish"]
+                if not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command):
+                    raise ValueError("invalid ES finalizer")
+                subprocess.run(command, cwd=folder.parent.parent, check=True, timeout=60,
+                               env=dict(env, NELOMAI_INTERVAL_END=str(row["end"])))
+            except ERRORS + (KeyboardInterrupt,) as error:
+                if isinstance(error, KeyboardInterrupt):
+                    interrupted = error
+                row["errors"].append("macos_signal_finalize_failed")
         if "proof" in case:
             try:
                 receipt = snapshot_receipt(folder.parent.parent, case["proof"], row)

@@ -31,7 +31,8 @@
         </service>
         <activity android:name=".RuntimeBootstrapActivity" android:exported="false" android:process=":runtime" />
         <activity android:name=".RuntimeRestartActivity" android:exported="false"
-            android:excludeFromRecents="true" android:launchMode="singleTask"
+            android:excludeFromRecents="true" android:launchMode="standard"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|uiMode"
             android:taskAffinity="${applicationId}.runtime_restart" />
         <activity android:name=".RuntimeSwitchConfirmationActivity" android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />

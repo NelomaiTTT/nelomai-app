@@ -640,6 +640,15 @@ class AndroidTermination(unittest.TestCase):
             self.assertEqual(audit.reconcile({}, saved, folder, 0), "INCOMPLETE")
 
 
+def macos_es_sample():
+    return [
+        dict(checkpoint=0, gap=False, time=T-1),
+        dict(kind="exec", pid=8, seq=1, process="nelomai-app", time=T+1),
+        dict(kind="exit", pid=8, seq=2, process="nelomai-app", stat=0, time=T+2),
+        dict(checkpoint=3, gap=False, time=T+5),
+    ]
+
+
 class Desktop(unittest.TestCase):
     def test_concurrent_renderer_starts_and_macos_responsibility(self):
         for platform, name in (("windows", "msedgewebview2.exe"), ("macos", "com.apple.WebKit.GPU")):
@@ -783,6 +792,268 @@ class Desktop(unittest.TestCase):
             else:
                 proof["signal"] = 15
             self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(row, []))
+
+    def test_android_https_retains_late_tls_and_requires_matching_tunnel(self):
+        import android_https
+        from unittest.mock import Mock
+
+        flow = dict(begin=dict(guest_epoch=T+15, ip="192.0.2.1", local_port=40321),
+                    tls_ready=dict(guest_epoch=T+18), finished=dict(guest_epoch=T+23, result="200"))
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            (directory / "packets.log").write_text("trace")
+            (directory / "capture.log").write_text("0 packets dropped by kernel")
+            fixture = Mock(PROBE="qa", TARGETS=("192.0.2.1",))
+            fixture.uid_for.return_value = "10209"
+            fixture.capture.return_value = nullcontext()
+            fixture.probe_phase.return_value = [flow]
+            fixture.handshake_interfaces.return_value = ["tun0"]
+            fixture.matching_packets.return_value = [dict(epoch=T+16, interface="tun0")]
+            result = android_https.confirm(directory, ["tun0"], fixture)
+            self.assertEqual(result[0]["time"], T+23)
+            self.assertGreaterEqual(fixture.capture.call_args.args[2], 27+7)
+            fixture.matching_packets.return_value = [dict(epoch=T+16, interface="wlan0")]
+            with self.assertRaises(ValueError):
+                android_https.confirm(directory, ["tun0"], fixture)
+            fixture.matching_packets.return_value = []
+            with self.assertRaises(ValueError):
+                android_https.confirm(directory, ["tun0"], fixture)
+
+    def test_macos_interval_cannot_claim_es_confirmation_from_the_receipt(self):
+        service = "nelomai-unix-service"
+        start = dict(pid=70, process="amneziawg-go", parent_pid=69, at=T+3)
+        guardian = dict(pid=71, process=service, parent_pid=70, role="guardian", at=T+2)
+        proof = dict(source="es_guardian", sender_pid=71, target_pid=70, at=T+4,
+                     leader_at=T+1, group=70, signal=9)
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "process-audit" / "macos-retry"
+            folder.mkdir(parents=True)
+            row = dict(platform="macos", case="macos-retry", installation="interval",
+                       begin=T, end=T+7, errors=[], artifact_sha256="test",
+                       events=[], driver_exit=0, processes_before={69:service}, processes_after={69:service})
+            audit.save(folder / "receipt.json", dict(
+                artifact_sha256="test", observed_starts=[guardian, start],
+                observed_exits=[dict(start, at=T+5, exit_code=-9, termination=proof),
+                                dict(guardian, at=T+6, exit_code=0)]))
+            reply = dict(receipt=True, reports=[dict(id="1234abcd", sha256="d"*64, trigger="manual", events=[])])
+            with patch.object(audit, "fetch", return_value=reply):
+                self.assertEqual(audit.reconcile({}, row, folder, 0), "INCOMPLETE")
+            self.assertIn("desktop_exit_unexplained", audit.read(folder / "result.json")["gaps"])
+
+    def test_macos_recheck_rejects_replaced_signal_evidence(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "process-audit" / "macos-clean"
+            folder.mkdir(parents=True)
+            trace = Path(root) / "macos" / "clean-es.jsonl"
+            trace.parent.mkdir()
+            trace.write_text("\n".join(map(json.dumps, macos_es_sample())))
+            row = dict(platform="macos", case="macos-clean", installation="clean",
+                       begin=T, end=T+4, errors=[], artifact_sha256="test",
+                       events=[], driver_exit=0, processes_before={}, processes_after={})
+            start = dict(pid=8, process="nelomai-app", at=T+1)
+            audit.save(folder / "receipt.json", dict(artifact_sha256="test",
+                       observed_starts=[start], observed_exits=[dict(start, at=T+2, exit_code=0)]))
+            reply = dict(receipt=True, reports=[dict(id="1234abcd", sha256="d"*64, trigger="manual", events=[])])
+            with patch.object(audit, "fetch", return_value=reply):
+                self.assertEqual(audit.reconcile({}, dict(row, errors=[]), folder, 0), "PASS")
+                trace.write_text('{"checkpoint":5}\n')
+                self.assertEqual(audit.reconcile({}, dict(row, errors=[]), folder, 0), "INCOMPLETE")
+
+    def test_macos_traces_belong_to_one_case_and_report_capture_gaps(self):
+        with tempfile.TemporaryDirectory() as root:
+            plan = {"cases": {name: dict(platform="macos", installation="clean")
+                              for name in ("first", "second", "absent", "empty", "late", "early", "partial", "wrong", "omitted")}}
+            start = dict(pid=8, process="nelomai-app", at=T+1)
+            reply = dict(receipt=True, reports=[dict(id="1234abcd", sha256="d"*64, trigger="manual", events=[])])
+            for name in (*plan["cases"], "first"):
+                folder = Path(root) / "process-audit" / name
+                folder.mkdir(parents=True, exist_ok=True)
+                row = dict(platform="macos", case=name, installation="clean", begin=T, end=T+4,
+                           errors=[], artifact_sha256="test", events=[], driver_exit=0,
+                           processes_before={}, processes_after={})
+                audit.save(folder / "receipt.json", dict(artifact_sha256="test",
+                           observed_starts=[start], observed_exits=[dict(start, at=T+2, exit_code=0)]))
+                if name != "absent":
+                    records = macos_es_sample()
+                    if name == "second":
+                        records[0].update(gap=True, time=T)
+                    elif name == "empty":
+                        del records[1:3]
+                    elif name == "late":
+                        records.pop(0)
+                    elif name == "early":
+                        records.pop()
+                    elif name == "partial":
+                        records.pop(2)
+                    elif name == "wrong":
+                        records[2].update(stat=9)
+                    elif name == "omitted":
+                        records.insert(3, dict(records[2], pid=9, seq=3, stat=9))
+                    (folder / "macos-es.jsonl").write_text("\n".join(map(json.dumps, records)))
+                with patch.object(audit, "fetch", return_value=reply):
+                    status = audit.reconcile(plan, row, folder, 0)
+                self.assertEqual(status, "PASS" if name == "first" else "INCOMPLETE", name)
+
+    def test_staged_windows_installer_is_included_in_exit_history(self):
+        for name in ("Nelomai-053-c2uXDoVu-0.5.1", "nelomai-054-abc31245-0.5.3.exe"):
+            self.assertTrue(events.PROC.fullmatch(name))
+            start = dict(pid=71, process=name, at=T+1)
+            row = dict(platform="windows", begin=T, end=T+5, observed_starts=[start],
+                       observed_exits=[dict(start, at=T+2, exit_code=0)], events=[])
+            self.assertFalse(audit.desktop_exit_gaps(row, []))
+            row["observed_exits"][0]["exit_code"] = 1
+            self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(row, []))
+        self.assertFalse(events.PROC.fullmatch("Nelomai-053-c2uXDoVu-0.5.1.exe.extra"))
+
+    def test_macos_unrelated_process_events_do_not_prove_trace_boundaries(self):
+        row = dict(begin=T, end=T+4, observed_starts=[dict(pid=8, process="nelomai-app", at=T+1)],
+                   observed_exits=[dict(pid=8, process="nelomai-app", at=T+2, exit_code=0)])
+        for missing in ((0,), (-1,), (0, -1)):
+            records = macos_es_sample()
+            for index in missing:
+                mark = records[index]
+                records[index] = dict(seq=mark["checkpoint"], time=mark["time"], kind="exec",
+                                      pid=55, process="other", target_app=False)
+            self.assertIn("macos_signal_trace_truncated", audit.macos_guardian.attach(row, records))
+
+    def test_macos_gap_on_next_checkpoint_can_overlap_the_observation_tail(self):
+        row = dict(begin=T, end=T+4, observed_starts=[dict(pid=8, process="nelomai-app", at=T+1)],
+                   observed_exits=[dict(pid=8, process="nelomai-app", at=T+2, exit_code=0)])
+        for last, affected in [(T+2, True), (T+4, True), (T+5, False)]:
+            records = macos_es_sample()
+            records[-1].update(time=last)
+            records.append(dict(checkpoint=6, time=T+7, gap=True))
+            self.assertEqual("macos_signal_trace_gap" in audit.macos_guardian.attach(row, records), affected)
+
+    def test_macos_es_catches_missing_short_lived_owned_webkit_after_driver_exit(self):
+        for parent, responsible, owned in [(8, 1, True), (1, 8, True), (1, 123, False)]:
+            row = dict(begin=T, end=T+4, observed_starts=[], observed_exits=[],
+                       processes_before={"8": "nelomai-app"})
+            renderer = dict(pid=77, process="com.apple.WebKit.WebContent", target_app=True,
+                            parent_pid=parent, responsible_pid=responsible)
+            records = [dict(checkpoint=0, gap=False, time=T-1),
+                       dict(renderer, kind="exec", seq=1, time=T+1),
+                       dict(kind="exit", seq=2, time=T+2, pid=8, process="nelomai-app", stat=0),
+                       dict(renderer, kind="exit", seq=3, time=T+3, stat=9, parent_pid=1),
+                       dict(checkpoint=4, gap=False, time=T+5)]
+            row["observed_exits"].append(dict(pid=8, process="nelomai-app", at=T+2, exit_code=0))
+            gaps = audit.macos_guardian.attach(row, records)
+            self.assertEqual("macos_signal_history_mismatch" in gaps, owned)
+
+    def test_macos_es_requires_owned_live_webkit_in_the_receipt(self):
+        renderer = "com.apple.WebKit.WebContent"
+        for kind in ("fork", "exec"):
+            row = dict(platform="macos", begin=T, end=T+4, events=[], observed_starts=[],
+                       observed_exits=[], processes_before={"8": "nelomai-app"},
+                       processes_after={"8": "nelomai-app"}, launchd_webkit={"77": renderer})
+            start = dict(pid=77, process=renderer, parent_pid=1, responsible_pid=8, at=T+1)
+            records = [dict(checkpoint=0, gap=False, time=T-1),
+                       dict(start, kind=kind, seq=1, time=T+1, target_app=True),
+                       dict(checkpoint=2, gap=False, time=T+5)]
+            self.assertFalse(audit.desktop_exit_gaps(row, []))
+            self.assertIn("macos_signal_history_mismatch", audit.macos_guardian.attach(row, records))
+            row["observed_starts"] = [start]
+            self.assertFalse(audit.macos_guardian.attach(row, records))
+            self.assertFalse(audit.desktop_exit_gaps(row, []))
+
+    def test_macos_webkit_ownership_survives_launchd_reparenting_before_baseline(self):
+        renderer = "com.apple.WebKit.WebContent"
+        baseline = collect.inventory(f"77 1 {renderer}", "macos")
+        self.assertEqual(baseline, {})
+        row = dict(begin=T, end=T+4, observed_starts=[], observed_exits=[], processes_before=baseline)
+        records = [
+            dict(checkpoint=0, time=T-4, gap=False),
+            dict(kind="exec", seq=1, time=T-3, pid=8, process="nelomai-app"),
+            dict(kind="exec", seq=2, time=T-2, pid=77, process=renderer, parent_pid=1, responsible_pid=8),
+            dict(kind="exit", seq=3, time=T-1, pid=8, process="nelomai-app", stat=0),
+            dict(kind="exit", seq=6, time=T+2, pid=77, process=renderer, parent_pid=1, stat=9),
+            dict(checkpoint=7, time=T+5, gap=False),
+        ]
+        self.assertIn("macos_signal_history_mismatch", audit.macos_guardian.attach(row, records))
+        records[4:4] = [dict(records[4], time=T-0.8, seq=4, stat=0),
+                        dict(records[2], time=T-0.4, seq=5, responsible_pid=999)]
+        self.assertFalse(audit.macos_guardian.attach(row, records))
+
+    def test_macos_es_attributes_an_existing_launchd_renderer_hang(self):
+        renderer = "com.apple.WebKit.WebContent"
+        reports = [f"{T+1}\twebkit:77:/tmp/{renderer}-2026-12-01.hang"]
+        faults = collect.apple("", [], reports, T, T+4)
+        self.assertEqual(len(faults), 1)
+        for responsible in (8, 999):
+            row = dict(platform="macos", begin=T, end=T+4, events=faults, observed_starts=[],
+                       observed_exits=[], processes_before={}, processes_after={},
+                       launchd_webkit={"77":renderer}, errors=[], driver_exit=0)
+            records = [
+                dict(checkpoint=0, time=T-4, gap=False),
+                dict(kind="exec", seq=1, time=T-3, pid=8, process="nelomai-app"),
+                dict(kind="exec", seq=2, time=T-2, pid=77, process=renderer, parent_pid=1,
+                     responsible_pid=responsible),
+                dict(kind="exit", seq=3, time=T-1, pid=8, process="nelomai-app", stat=0),
+                dict(checkpoint=4, time=T+5, gap=False),
+            ]
+            self.assertFalse(audit.macos_guardian.attach(row, records))
+            report = dict(id="1234abcd", sha256="d"*64, trigger="manual", events=[])
+            result = audit.compare(row, dict(receipt=True, reports=[report]))
+            self.assertEqual(result["status"], "FAIL" if responsible == 8 else "PASS")
+            # The owner may be older than ES and still present at baseline.
+            row.update(processes_before={"8": "nelomai-app"}, processes_after={"8": "nelomai-app"})
+            self.assertFalse(audit.macos_guardian.attach(row, [records[0], records[2], records[4]]))
+            result = audit.compare(row, dict(receipt=True, reports=[report]))
+            self.assertEqual(result["status"], "FAIL" if responsible == 8 else "PASS")
+            # A different process reusing the owner's PID is not evidence.
+            later_owner = dict(records[1], time=T-1, seq=3)
+            self.assertFalse(audit.macos_guardian.attach(row, [records[0], records[2], later_owner, records[4]]))
+            self.assertEqual(audit.compare(row, dict(receipt=True, reports=[report]))["status"], "PASS")
+
+    def test_macos_engine_requires_direct_guardian_signal_and_pre_exec_fork(self):
+        service = "nelomai-unix-service"
+        engine = "amneziawg-go"
+        guardian = dict(pid=71, parent_pid=70, process=service, at=T+2, role="guardian")
+        start = dict(pid=70, parent_pid=69, process=engine, at=T+3)
+        end = dict(start, at=T+5, exit_code=-9)
+        orphan = dict(guardian, at=T+6, parent_pid=1, exit_code=-9)
+        row = dict(platform="macos", begin=T, end=T+7, observed_starts=[guardian, start],
+                   observed_exits=[end, orphan], events=[], processes_before={69:service},
+                   processes_after={69:service})
+        es = [
+            dict(kind="fork", pid=70, parent_pid=69, sender_pid=69, process=service),
+            dict(kind="fork", pid=71, parent_pid=70, sender_pid=70, process=service),
+            dict(kind="exec", pid=70, parent_pid=69, sender_pid=70, process=engine),
+            dict(kind="signal", pid=70, parent_pid=69, sender_pid=71, process=engine, signal=9),
+            dict(kind="exit", pid=70, parent_pid=69, sender_pid=70, process=engine, stat=9),
+            dict(kind="exit", pid=71, parent_pid=1, sender_pid=71, process=service, stat=9),
+        ]
+        for n, item in enumerate(es, 1):
+            item.update(time=T+n, seq=n, group=70)
+        # A service which sent a signal and stayed alive has no exit in the interval.
+        live = dict(row, observed_starts=[dict(pid=69, process=service, at=T), start],
+                    observed_exits=[dict(end)], processes_before={})
+        service_signal = [es[0], es[2], dict(es[3], sender_pid=69), es[4]]
+        audit.macos_guardian.attach(live, service_signal)
+        self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(live, []))
+        with self.assertRaises(ValueError):
+            audit.macos_guardian.attach(row, [*es[:2], dict(es[2], seq=1), *es[3:]])
+        for index, change in [(1, dict(group=99)), (3, dict(signal=15)),
+                              (3, dict(sender_pid=69)), (4, dict(stat=0)), (5, dict(time=T+3))]:
+            bad = list(es)
+            bad[index] = dict(es[index], **change)
+            audit.macos_guardian.attach(row, bad)
+            self.assertEqual(audit.desktop_exit_gaps(row, []).count("desktop_exit_unexplained"), 2)
+        # Both exits follow the same group signal. Either may arrive first.
+        earlier = dict(orphan, at=T+5, parent_pid=70)
+        later = dict(end, at=T+6)
+        reverse = dict(row, observed_exits=[earlier, later])
+        reverse_es = [*es[:4], dict(es[5], time=T+5, seq=5, parent_pid=70), dict(es[4], time=T+6, seq=6)]
+        audit.macos_guardian.attach(reverse, reverse_es)
+        self.assertEqual(audit.desktop_exit_gaps(reverse, []), ["desktop_exit_unexplained"])
+        self.assertNotIn("termination", earlier)
+        self.assertEqual(later["termination"]["sender_pid"], 71)
+        audit.macos_guardian.attach(row, es)
+        self.assertEqual(audit.desktop_exit_gaps(row, []), ["desktop_exit_unexplained"])
+        self.assertNotIn("termination", orphan)
+        self.assertEqual(end["termination"]["sender_pid"], 71)
+        end["termination"]["sender_pid"] = 69
+        self.assertEqual(audit.desktop_exit_gaps(row, []).count("desktop_exit_unexplained"), 2)
 
     def test_guardian_signal_matches_the_recorded_leader_and_group(self):
         for platform, name in (("linux", "nelomai-unix-se"), ("macos", "nelomai-unix-service")):
@@ -1122,6 +1393,14 @@ class Suite(unittest.TestCase):
                 "guest": ["ssh", "vm"],
                 "driver": [sys.executable, "-B", "-c", program],
             }
+            if platform == "macos":
+                sample = "\n".join(map(json.dumps, macos_es_sample()))
+                self.config["cases"][platform]["macos_es_finish"] = [
+                    sys.executable, "-B", "-c",
+                    "import os,pathlib; assert int(os.environ['NELOMAI_INTERVAL_END']) >= " + str(T) +
+                    ";pathlib.Path(os.environ['NELOMAI_RECEIPT']).with_name('macos-es.jsonl').write_text("
+                    + repr(sample) + ")",
+                ]
         self.plan.write_text(json.dumps(self.config))
         (self.root / self.config["inventory"]).write_text(
             json.dumps(

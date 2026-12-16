@@ -2637,22 +2637,22 @@ async fn restart_can_recover_an_auth_resuming_switch_after_local_stop_is_durable
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn lost_storage_restarts_only_the_applied_stable_switch_once_across_owner_reopen() {
+async fn admission_restart_is_once_per_applied_switch_in_both_directions() {
     let state = Arc::new(Panel::default());
     let (api, server) = panel(state.clone()).await;
     let store = enrolled_store();
     let root = tempfile::tempdir().unwrap();
     write_test_selection(root.path(), "0.2.16");
     let control = Arc::new(SwitchControl::default());
+    let manifest = manifest_with_optional_stable("0.2.16", "0.2.16", true);
+    let active_stable =
+        RuntimeTarget::from_identity(&manifest.identity(RuntimeSlot::Stable, None).unwrap());
     let reopen = || {
         let owner = Arc::new(ContainerOwnerLock::try_acquire(root.path()).unwrap());
         let broker = Arc::new(AuthBroker::new(api.clone(), store.clone(), Arc::new(Stop)).unwrap());
-        SwitchCoordinator::open(
-            owner,
-            manifest_with_optional_stable("0.2.16", "0.2.16", true),
-        )
-        .unwrap()
-        .attach(broker, control.clone())
+        SwitchCoordinator::open(owner, manifest.clone())
+            .unwrap()
+            .attach(broker, control.clone())
     };
     let unexpected = || -> std::io::Result<()> { panic!("restart not authorized") };
     let latest = reopen();
@@ -2813,6 +2813,40 @@ async fn lost_storage_restarts_only_the_applied_stable_switch_once_across_owner_
         .is_none());
     assert_eq!(state.resume_calls.load(Ordering::SeqCst), 1);
     assert_eq!(state.reconcile_calls.load(Ordering::SeqCst), 1);
+
+    // Return to Latest. A new operation has its own one-shot budget.
+    assert!(recovered.request(RuntimeSlot::Latest).await.is_err());
+    recovered
+        .prepare_runtime_restart(&active_stable)
+        .await
+        .unwrap();
+    drop(recovered);
+    let latest = reopen();
+    control.reject_completion.store(1, Ordering::SeqCst);
+    for attempt in 1..=3 {
+        assert!(latest.recover().await.is_err());
+        if attempt < 3 {
+            assert!(latest
+                .claim_admission_restart(false, unexpected)
+                .unwrap()
+                .is_none());
+        }
+    }
+    let (retry, _) = latest
+        .claim_admission_restart(false, || Ok(()))
+        .unwrap()
+        .unwrap();
+    retry.commit(|| Ok(())).unwrap();
+    drop(latest);
+    let reopened = reopen();
+    assert!(reopened
+        .claim_admission_restart(true, unexpected)
+        .unwrap()
+        .is_none());
+    control.reject_completion.store(0, Ordering::SeqCst);
+    assert_eq!(reopened.recover().await.unwrap(), SwitchProgress::Ready);
+    assert_eq!(state.resume_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(state.reconcile_calls.load(Ordering::SeqCst), 2);
     server.abort();
 }
 

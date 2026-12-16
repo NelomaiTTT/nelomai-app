@@ -4,6 +4,8 @@
 use nelomai_client_tunnel::redundancy::network::WindowsRouteNotRead;
 use std::io;
 
+pub(crate) const FWP_E_TIMEOUT: u32 = 0x8032_0012;
+
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("stage={stage}; origin={origin}; cause={cause}; native_status={status:?}")]
 pub struct PairFailure {
@@ -18,6 +20,12 @@ impl PairFailure {
     // role switch or an unverified journal must still fail the engine tick.
     pub(crate) fn worker_link_lost(&self) -> bool {
         self.stage == "worker_health" && matches!(self.origin, "worker_link_down" | "worker_exited")
+    }
+
+    pub(crate) fn worker_wfp_read_timeout(&self) -> bool {
+        self.stage == "worker_health"
+            && matches!(self.origin, "worker_guard_read" | "worker_dns_read")
+            && self.status.map(|code| code as u32) == Some(FWP_E_TIMEOUT)
     }
 
     #[cfg(windows)]

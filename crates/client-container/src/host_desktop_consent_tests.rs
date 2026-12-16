@@ -464,6 +464,40 @@ async fn wait_until_idle(client: &PrivateRuntimeAuthClient) {
     .unwrap();
 }
 
+#[test]
+fn concurrent_idle_status_polls_never_report_a_switch() {
+    let gate = tokio::sync::Semaphore::new(1);
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..10_000 {
+                    assert!(!switch_in_progress(&gate));
+                }
+            });
+        }
+    });
+}
+
+#[tokio::test]
+async fn status_polling_cannot_take_the_switch_permit() {
+    let fixture = Fixture::new().await;
+    let client = fixture.attach().await;
+    let gate = fixture.host.bridge.desktop_switch.clone();
+    assert_eq!(gate.available_permits(), 1);
+    let permit = gate.clone().try_acquire_owned().unwrap();
+    assert!(fixture.host.desktop_switch_in_progress());
+    assert!(
+        matches!(client.owner_request(HostRequestV1::RuntimeStatus).await,
+        Ok(HostResponseV1::RuntimeStatus { status }) if !status.restart_required())
+    );
+    assert!(gate.clone().try_acquire_owned().is_err());
+    drop(permit);
+    assert!(!fixture.host.desktop_switch_in_progress());
+    assert_eq!(gate.available_permits(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn desktop_runtime_cancel_clears_pending_consent_and_can_retry() {
     let fixture = Fixture::new().await;

@@ -1007,6 +1007,32 @@ fn runtime_readiness_error(error: nelomai_client_container::ipc::PrivateError) -
     }
 }
 
+// An early transport refusal is returned by Common after settling the
+// non-rotating provision ticket. Let the new default route settle once.
+// Never wrap dispatch, auth recovery, or a request with an unknown outcome.
+#[cfg(any(target_os = "android", test))]
+async fn retry_start_provision<F>(
+    provision: impl Fn() -> F,
+    current: impl Fn() -> Result<(), CommandError>,
+) -> Result<(), CommandError>
+where
+    F: std::future::Future<Output = Result<(), CommandError>>,
+{
+    let started = Instant::now();
+    match provision().await {
+        Err(error)
+            if error.code() == "private_timeout"
+                && started.elapsed() < std::time::Duration::from_secs(3) =>
+        {
+            current()?;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            current()?;
+            provision().await
+        }
+        result => result,
+    }
+}
+
 #[cfg(any(target_os = "android", test))]
 async fn android_start_bootstrap<T, F>(
     bootstrap: impl Fn() -> F,
@@ -2556,8 +2582,25 @@ fn record_start_preflight_failure(diagnostics: &AppDiagnostics, stage: &str, err
         "dispatch" => "connection.start.dispatch_failed",
         _ => "connection.start.preflight_failed",
     };
-    let code = match error.code() {
+    diagnostics.record_named(
+        event,
+        None,
+        None,
+        Some(safe_start_preflight_code(error.code())),
+    );
+}
+
+#[cfg(any(target_os = "android", test))]
+fn safe_start_preflight_code(code: &str) -> &str {
+    match code {
         "temporarily_unavailable"
+        | "connection_intent_cancelled"
+        | "auth_refresh_pending"
+        | "signed_out"
+        | "authentication_outcome_unknown"
+        | "quick_plan_preparation_failed"
+        | "runtime_channel_closed"
+        | "recovery_power_deferred"
         | "android_service_status_unavailable"
         | "android_service_dispatch_unavailable"
         | "private_closed"
@@ -2576,10 +2619,9 @@ fn record_start_preflight_failure(diagnostics: &AppDiagnostics, stage: &str, err
         | "access_expired"
         | "update_required"
         | "device_mismatch"
-        | "split_tunnel_policy_unavailable" => error.code(),
+        | "split_tunnel_policy_unavailable" => code,
         _ => "other",
-    };
-    diagnostics.record_named(event, None, None, Some(code));
+    }
 }
 
 fn default_true() -> bool {
@@ -4216,11 +4258,25 @@ pub async fn app_start(
                             let provision_started = Instant::now();
                             ANDROID_UI_START_STOP_COORDINATOR
                                 .run_start_side_effect(android_start_ticket, async {
-                                    provision_android_background_serialized(
-                                        &service_app,
-                                        &rust_application,
-                                        bootstrap,
-                                        true,
+                                    let current = || {
+                                        ANDROID_UI_START_STOP_COORDINATOR
+                                            .ensure_current(android_start_ticket)?;
+                                        rust_application
+                                            .check_start_cancellation(epoch)
+                                            .map_err(CommandError::from)
+                                    };
+                                    let _guard = ANDROID_BACKGROUND_PROVISION_GATE.lock().await;
+                                    current()?;
+                                    retry_start_provision(
+                                        || {
+                                            provision_android_background(
+                                                &service_app,
+                                                &rust_application,
+                                                bootstrap,
+                                                true,
+                                            )
+                                        },
+                                        current,
                                     )
                                     .await?;
                                     ANDROID_UI_START_STOP_COORDINATOR
@@ -6833,6 +6889,19 @@ mod tests {
 
     #[test]
     fn start_preflight_failure_records_stage_and_safe_code_not_error_message() {
+        for code in [
+            "connection_intent_cancelled",
+            "private_timeout",
+            "auth_refresh_pending",
+            "quick_plan_preparation_failed",
+            "runtime_channel_closed",
+        ] {
+            assert_eq!(super::safe_start_preflight_code(code), code);
+        }
+        assert_eq!(
+            super::safe_start_preflight_code("unknown private detail"),
+            "other"
+        );
         let directory = tempfile::tempdir().unwrap();
         let diagnostics = crate::diagnostics::AppDiagnostics::new(
             directory.path().to_owned(),
@@ -6919,6 +6988,45 @@ mod tests {
     fn runtime_selection_boolean_maps_only_to_the_verified_slot_enum() {
         assert_eq!(runtime_slot_for_selection(false), RuntimeSlot::Latest);
         assert_eq!(runtime_slot_for_selection(true), RuntimeSlot::Stable);
+    }
+
+    #[tokio::test]
+    async fn android_retries_only_transient_provision_and_only_before_start() {
+        use std::cell::Cell;
+        for (code, cancelled, persistent, expected) in [
+            ("private_timeout", false, false, 2),
+            ("private_timeout", false, true, 2),
+            ("private_timeout", true, false, 1),
+            ("private_cancelled", false, false, 1),
+            ("private_closed", false, false, 1),
+            ("private_outcome_unknown", false, false, 1),
+            ("private_recovery_required", false, false, 1),
+        ] {
+            let calls = Cell::new(0);
+            let result = retry_start_provision(
+                || async {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 1 || persistent {
+                        Err(CommandError::new(code, "test"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    if cancelled {
+                        Err(CommandError::new("connection_intent_cancelled", "test"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+            assert_eq!(calls.get(), expected);
+            assert_eq!(result.is_ok(), expected == 2 && !persistent);
+            if cancelled {
+                assert_eq!(result.unwrap_err().code(), "connection_intent_cancelled");
+            }
+        }
     }
 
     #[tokio::test]

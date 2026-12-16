@@ -23,8 +23,6 @@ use nelomai_contracts::{
     SplitTunnelAddressRuleUpdate, SplitTunnelApplyResult, SplitTunnelApplyStatus, SplitTunnelMode,
     SplitTunnelPolicy, SplitTunnelRevision, SplitTunnelSelectedPackage, SplitTunnelSettingsUpdate,
 };
-#[cfg(target_os = "macos")]
-use std::sync::atomic::Ordering;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -2534,8 +2532,7 @@ where
         WakeDispatchGuard::new(wake_stamp, move || {
             wake_allowed.as_ref().is_none_or(|allowed| allowed())
                 && !auth.is_channel_closed()
-                && start_epoch.load(Ordering::SeqCst) == epoch.0
-                && stop_gate.try_lock().is_ok()
+                && crate::start_is_current(&stop_gate, &start_epoch, epoch)
         })
     }
 
