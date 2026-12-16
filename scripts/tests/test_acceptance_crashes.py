@@ -668,6 +668,80 @@ class Desktop(unittest.TestCase):
             root["at"] += 1
             self.assertIn("unattributed_webview_process", audit.desktop_exit_gaps(row, []))
 
+    def test_linux_systemd_stop_needs_matching_service_and_signal(self):
+        name = "nelomai-unix-se"
+        proof = dict(source="systemd", sender_pid=1, target_pid=71, signal=15, at=T+2,
+                     unit="nelomai-tunnel.service", stopping_at=T+1, stopped_at=T+4)
+        instance = "a" * 32
+        proof.update(invocation=instance, main_pid=71, sampled_at=T+0.75)
+        end = dict(pid=71, process=name, at=T+3, parent_pid=1, exit_code=-15,
+                   wait_status=15, termination=proof)
+        row = dict(platform="linux", begin=T, end=T+5, processes_before={"71": name},
+                   observed_exits=[end], events=[])
+        self.assertEqual(audit.desktop_exit_gaps(row, []), [])
+        for bad in (dict(main_pid=None), dict(main_pid=72), dict(invocation=""),
+                    dict(sampled_at=T-1), dict(sampled_at=T+1.5)):
+            self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(
+                dict(row, observed_exits=[dict(end, termination=dict(proof, **bad))]), []))
+        second = dict(end, pid=72, termination=dict(proof, main_pid=72, target_pid=72))
+        for duplicate in (second, dict(second, termination=dict(second["termination"], invocation="b"*32))):
+            conflict = dict(row, processes_before={"71": name, "72": name}, observed_exits=[end, duplicate])
+            self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(conflict, []))
+        guardian = dict(pid=71, parent_pid=1, process=name, role="guardian", at=T+0.25)
+        self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(
+            dict(row, processes_before={}, observed_starts=[guardian]), []))
+        start = dict(pid=71, process=name, at=T+0.5, parent_pid=1)
+        launched = dict(row, processes_before={}, observed_starts=[start])
+        self.assertEqual(audit.desktop_exit_gaps(launched, []), [])
+        fault = dict(events.hit(T+3, name, "crash", "journal"), pid=71)
+        report = dict(id="1234abcd", sha256="c" * 64, trigger="tunnel_stopped", events=[])
+        reply = {"receipt": True, "reports": [report]}
+        for source in ("os", "panel"):
+            report["events"] = [fault] if source == "panel" else []
+            observed = dict(row, errors=[], driver_exit=0, events=[fault] if source == "os" else [])
+            self.assertEqual(audit.compare(observed, reply)["status"], "FAIL")
+        delayed = dict(end, at=T+2.0001, termination=dict(proof, stopping_at=T+2.0002))
+        self.assertEqual(audit.desktop_exit_gaps(dict(row, observed_exits=[delayed]), []), [])
+        foreign = dict(end, parent_pid=2, termination=dict(proof, sender_pid=2))
+        self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(dict(row, observed_exits=[foreign]), []))
+        for bad in (dict(sender_pid=2), dict(unit="other.service"), dict(signal=9),
+                    dict(stopped_at=T+2), dict(stopped_at=T+6), dict(stopping_at=T+2.002),
+                    dict(at=T-1), dict(target_pid=72), dict(sender_pid=True)):
+            event = dict(end, termination=dict(proof, **bad))
+            self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(dict(row, observed_exits=[event]), []))
+        for bad in (dict(parent_pid=4), dict(wait_status=143), dict(termination=None)):
+            self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(
+                dict(row, observed_exits=[dict(end, **bad)]), []))
+        for bad in (dict(platform="macos"), dict(observed_starts=[dict(start, parent_pid=7)])):
+            self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(dict(launched, **bad), []))
+
+    def test_linux_runtime_kill_requires_quit_and_same_live_container_exiting_cleanly(self):
+        owner = dict(pid=70, process="nelomai-app", at=T)
+        child = dict(pid=71, process="nelomai-runtime", parent_pid=70, at=T+1)
+        proof = dict(source="container_quit", sender_pid=70, target_pid=71, signal=9,
+                     at=T+2, quit_requested_at=T+1.5)
+        end = dict(child, at=T+2.1, exit_code=-9, wait_status=9, termination=proof)
+        done = dict(owner, at=T+2.2, exit_code=0, wait_status=0)
+        row = dict(platform="linux", begin=T, end=T+8, observed_starts=[owner, child],
+                   observed_exits=[end, done], events=[])
+        self.assertEqual(audit.desktop_exit_gaps(row, []), [])
+        on_time = dict(done, at=T+3.5)
+        self.assertEqual(audit.desktop_exit_gaps(dict(row, observed_exits=[end, on_time]), []), [])
+        for bad in (dict(parent_pid=72), dict(process="other"), dict(at=T+2.01)):
+            changed = dict(row, observed_starts=[owner, dict(child, **bad)])
+            self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(changed, []))
+        for bad in (dict(sender_pid=7), dict(quit_requested_at=T+3), dict(quit_requested_at=None),
+                    dict(at=T+2.2), dict(target_pid=72), dict(signal=15)):
+            x = dict(end, termination=dict(proof, **bad))
+            self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(dict(row, observed_exits=[x, done]), []))
+        for owner_end in (None, dict(done, at=T+1.9), dict(done, at=T+3.501), dict(done, wait_status=9)):
+            exits = [end] if owner_end is None else [end, owner_end]
+            self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(dict(row, observed_exits=exits), []))
+        reused = dict(row, observed_starts=[owner, child, dict(owner, at=T+1.7)],
+                      observed_exits=[dict(done, at=T+1.6), end, done])
+        self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(reused, []))
+        self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(dict(row, platform="macos"), []))
+
     def test_nonzero_desktop_exit_needs_os_termination_evidence(self):
         for platform, name in (("windows", "nelomai-runtime"), ("linux", "nelomai-unix-se"),
                                ("macos", "nelomai-unix-service")):
@@ -1074,6 +1148,118 @@ class Suite(unittest.TestCase):
     def verify(self):
         with patch.object(collect, "capture", return_value={"at": T + 5, "events": []}):
             return audit.main(["verify", str(self.plan)])
+
+    def test_linux_rejects_unbound_or_ambiguous_evidence(self):
+        instance = "a" * 32
+        owner = dict(pid=71, invocation=instance, begin=T+0.1, end=T+0.2)
+        stop = dict(invocation=instance, stopping=True, at=T+1)
+        stopped = dict(stop, stopping=False, at=T+3)
+        signal = dict(process="nelomai-unix-se", target_pid=71, sender_pid=1, at=T+2, signal=15)
+        facts = dict(mains=[owner], journal=[stop, stopped], signals=[signal])
+        event = dict(pid=71, process=signal["process"], at=T+2.1, parent_pid=1, exit_code=-15, wait_status=15)
+        base = dict(platform="linux", begin=T, end=T+4, errors=[], events=[], driver_exit=0,
+                    processes_before={"71": signal["process"]})
+        good = dict(base, linux_shutdown=facts, observed_exits=[dict(event)])
+        audit.linux_shutdown.attach(good)
+        self.assertEqual(audit.compare(good, self.reply)["status"], "PASS")
+        for bad in (
+            dict(mains=[]), dict(mains=[dict(owner, pid=72)]),
+            dict(mains=[owner, dict(owner, pid=72)]), dict(mains=[dict(owner, pid=72), owner]),
+            dict(mains=[dict(owner, invocation="b"*32)]),
+            dict(mains=[dict(owner, end=T+2.1)]),
+            dict(journal=[stop]), dict(journal=[stop, stopped, stopped]),
+            dict(journal=[stopped, stop]), dict(journal=[stop, dict(stopped, invocation="b"*32)]),
+            dict(signals=[]), dict(signals=[signal, signal]),
+        ):
+            with self.subTest(bad=bad):
+                # Even a well-formed proof in the receipt cannot replace an OS snapshot.
+                row = dict(base, linux_shutdown=dict(facts, **bad), observed_exits=[dict(good["observed_exits"][0])])
+                audit.linux_shutdown.attach(row)
+                self.assertEqual(audit.compare(row, self.reply)["status"], "INCOMPLETE")
+
+    def test_linux_rejects_wrong_journal_identity_and_failed_job(self):
+        stopped = dict(_PID="1", UNIT="nelomai-tunnel.service", INVOCATION_ID="c"*32,
+                       MESSAGE_ID=audit.linux_shutdown.STOPPED, JOB_RESULT="done")
+        for change in (dict(_PID="7"), dict(UNIT="wrong.service"), dict(INVOCATION_ID=None),
+                       dict(MESSAGE_ID="unrelated"), dict(JOB_RESULT="failed")):
+            output = []
+            audit.linux_shutdown.journal_entry(dict(stopped, **change), T, output)
+            self.assertFalse(output)
+
+    def test_linux_shutdown_collection_run_then_verify(self):
+        # The driver reports lifetimes and raw kernel records, no termination decisions.
+        name = "nelomai-unix-se"
+        instance = "a" * 32
+        app = dict(pid=80, process="nelomai-app", at=T+3)
+        child = dict(pid=81, process="nelomai-runtime", parent_pid=80, at=T+4)
+        receipt = dict(
+            artifact_sha256=hashlib.sha256(b"linux").hexdigest(), report_id="1234abcd",
+            observed_starts=[app, child],
+            observed_exits=[
+                dict(pid=71, process=name, at=T+2.1, parent_pid=1, exit_code=-15, wait_status=15),
+                dict(child, at=T+6.1, exit_code=-9, wait_status=9),
+                dict(app, at=T+6.2, exit_code=0, wait_status=0),
+            ],
+        )
+        self.config["cases"] = {"linux": self.config["cases"]["linux"]}
+        self.config["cases"]["linux"].update(
+            installation="upgrade", expected_stops=1,
+            driver=[sys.executable, "-B", "-c", "import os,pathlib;"
+                    "pathlib.Path(os.environ['NELOMAI_RECEIPT']).write_text(" + repr(json.dumps(receipt)) + ")"],
+        )
+        audit.save(self.plan, self.config)
+        self.reply["reports"][0]["trigger"] = "tunnel_stopped"
+        folder = self.root / "process-audit/linux"
+        trace = self.root / "linux"
+        trace.mkdir()
+        (trace / "extra.err").touch()
+        (trace / "upgrade-offset").write_text(str(T))
+        (trace / "extra.log").write_text(
+            "K 2000000000 71 1 nelomai-unix-se 15 systemd\n"
+            "K 6000000000 81 80 nelomai-runtime 9 tokio-rt-worker\n"
+        )
+        manager = dict(_PID="1", UNIT="nelomai-tunnel.service", INVOCATION_ID=instance)
+        entries = [
+            dict(__CURSOR="cursor"),
+            dict(manager, MESSAGE_ID="de5b426a63be47a7b6ac3eaac82e2f6f", __REALTIME_TIMESTAMP=(T+1)*10**6),
+            dict(manager, MESSAGE_ID="9d1aaa27d60140bd96365438aad20286", JOB_RESULT="done",
+                 __REALTIME_TIMESTAMP=(T+3)*10**6),
+            dict(SYSLOG_IDENTIFIER="nelomai-qa-quit", _TRANSPORT="journal",
+                 MESSAGE_ID="417f52e3e3da45a498735122b8b01749",
+                 MESSAGE=f"confirmed 80 81 {T+5}.000", __REALTIME_TIMESTAMP=(T+7)*10**6),
+        ]
+        snapshots = iter(["71 1 " + name, "", ""])
+        times = iter([T, T+8, T+9])
+
+        def transport(argv, **kwargs):
+            cmd = argv[-1]
+            if "systemctl show" in cmd:
+                return f"{T}.1\nMainPID=71\nActiveState=active\nInvocationID={instance}\n{T}.2"
+            if "ps -ax" in cmd:
+                return next(snapshots)
+            if "boot_id" in cmd:
+                return "boot"
+            if "date +%s" in cmd:
+                return str(next(times))
+            if "-n 1" in cmd:
+                return json.dumps(entries[0])
+            self.assertIn("INVOCATION_ID", cmd)
+            self.assertIn("--cursor=cursor", cmd)
+            return "\n".join(map(json.dumps, entries))
+
+        with patch.object(collect, "execute", side_effect=transport), patch.object(audit, "fetch", return_value=self.reply):
+            self.assertEqual(audit.main(["run", str(self.plan), "linux"]), 0)
+            self.assertEqual(audit.read(folder / "receipt.json"), receipt)
+            result = audit.read(folder / "result.json")
+            self.assertEqual([e["termination"]["source"] for e in result["observed_exits"][:2]],
+                             ["systemd", "container_quit"])
+            (trace / "extra.log").unlink()
+            # Verify reads the old evidence and still checks for late OS faults.
+            entries.append(dict(MESSAGE="nelomai-runtime[81]: segfault at 12", __REALTIME_TIMESTAMP=(T+6)*10**6))
+            self.assertEqual(audit.main(["verify", str(self.plan)]), 1)
+            result = audit.read(folder / "result.json")
+            self.assertNotIn("desktop_exit_unexplained", result["gaps"])
+            self.assertEqual(result["status"], "FAIL")
 
     def test_only_upgrades_cannot_cover_clean_installations(self):
         for case in self.config["cases"].values():

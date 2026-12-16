@@ -14,6 +14,7 @@ from pathlib import Path
 import android_exits
 import collect
 import events
+import linux_shutdown
 
 HERE = Path(__file__).resolve().parent
 PACKAGES = {
@@ -198,10 +199,82 @@ def process_at(history, pid, when):
     return last[2] if last and last[1] else None
 
 
-def confirmed_termination(platform, start, end, history):
+def linux_shutdown_confirmed(start, end, history, interval_end, consumed):
+    """Match the kernel signal to a service stop or an explicit application quit."""
+    proof = end["termination"]
+    at = proof.get("at")
+    sender = proof.get("sender_pid")
+    pid = end["pid"]
+    lifetime = process_at(history, pid, end["at"])
+    if (
+        lifetime is None or lifetime["process"] != end["process"]
+        or (start is not None and lifetime is not start)
+        or type(sender) is not int or sender <= 0 or sender == pid
+        or type(proof.get("target_pid")) is not int or proof["target_pid"] != pid
+        or type(end.get("parent_pid")) is not int or end["parent_pid"] != sender
+        or type(proof.get("signal")) is not int or type(end.get("wait_status")) is not int
+        or type(at) not in (int, float) or not lifetime["at"] <= at <= end["at"]
+    ):
+        return False
+    if start is not None and (
+        type(start.get("parent_pid")) is not int or start["parent_pid"] != sender
+    ):
+        return False
+    if proof["source"] == "systemd":
+        stopping = proof.get("stopping_at")
+        stopped = proof.get("stopped_at")
+        invocation = proof.get("invocation")
+        sampled = proof.get("sampled_at")
+        if not (
+            sender == 1 and proof.get("unit") == linux_shutdown.UNIT
+            and type(proof.get("main_pid")) is int and proof["main_pid"] == pid
+            and linux_shutdown.valid_invocation(invocation)
+            and lifetime.get("role") != "guardian"
+            and type(sampled) in (int, float) and lifetime["at"] <= sampled <= at
+            and end["process"] in ("nelomai-unix-service", "nelomai-unix-se")
+            and proof["signal"] == end["wait_status"] == 15 and end["exit_code"] == -15
+            and type(stopping) in (int, float) and type(stopped) in (int, float)
+            # Journal receipt of Stopping can lag even sched_process_exit.
+            and sampled <= stopping <= stopped <= interval_end
+            and stopping - 0.001 <= at <= end["at"] <= stopped
+        ):
+            return False
+        # A systemd job has one MainPID, including when PID 1 adopted
+        # several identically named workers before the initial snapshot.
+        if invocation in consumed or (stopping, stopped) in consumed:
+            return False
+        consumed.update((invocation, (stopping, stopped)))
+        return True
+
+    requested = proof.get("quit_requested_at")
+    if not (
+        start and end["process"] == "nelomai-runtime"
+        and proof["signal"] == end["wait_status"] == 9 and end["exit_code"] == -9
+        and type(requested) in (int, float) and start["at"] <= requested <= at
+    ):
+        return False
+    owner = process_at(history, sender, start["at"])
+    if not owner or owner["process"] != "nelomai-app":
+        return False
+    # The parent must reap the child and complete this same quit. A kill
+    # during normal operation or a subsequent PID reuse is not sufficient.
+    return any(
+        field == "observed_exits" and item["process"] == "nelomai-app"
+        and item.get("exit_code") == 0 and type(item.get("wait_status")) is int and item["wait_status"] == 0
+        and end["at"] <= item["at"] <= requested + 2
+        and process_at(history, sender, item["at"]) is owner
+        for field, item in history[str(sender)]
+    )
+
+
+def confirmed_termination(platform, start, end, history, interval_end, consumed):
     """Tie the observed sender to this exact child's lifetime."""
     proof = end.get("termination")
-    if not start or not isinstance(proof, dict):
+    if not isinstance(proof, dict):
+        return False
+    if platform == "linux" and proof.get("source") in ("systemd", "container_quit"):
+        return linux_shutdown_confirmed(start, end, history, interval_end, consumed)
+    if not start:
         return False
     sender = proof.get("sender_pid")
     at = proof.get("at")
@@ -336,6 +409,7 @@ def desktop_exit_gaps(row, local_events):
             yield from pending
 
     started = {}
+    consumed = set()
     for _, field, item in ordered():
         pid, name = str(item["pid"]), item["process"]
         if field == "fault":
@@ -374,7 +448,7 @@ def desktop_exit_gaps(row, local_events):
                 gaps.append("desktop_process_history_incomplete")
             if type(item.get("exit_code")) is not int or (
                 item["exit_code"] != 0
-                and not confirmed_termination(row["platform"], start, item, history)
+                and not confirmed_termination(row["platform"], start, item, history, row["end"], consumed)
             ):
                 gaps.append("desktop_exit_unexplained")
     if row["platform"] == "macos":
@@ -484,6 +558,8 @@ def reconcile(plan, row, folder, wait):
                 row[field] = receipt[field]
         if row.get("installation") in ("clean", "upgrade") and not row.get("observed_starts"):
             row["errors"].append("desktop_launch_missing")
+    if row.get("platform") == "linux":
+        linux_shutdown.attach(row)
     # Recheck even after an earlier PASS. Never lose a previous crash when a
     # guest or a report is later removed, or the panel goes offline.
     verdict = folder / "result.json"
@@ -617,6 +693,14 @@ def run(plan, case, folder, row):
             if after["at"] < row["begin"]:
                 raise ValueError("clock rolled back")
             row.update(end=after["at"], processes_after=after.get("processes", {}))
+            if row["platform"] == "linux":
+                row["linux_shutdown"] = {
+                    "mains": before.get("linux_mains", []),
+                    "journal": after.get("linux_journal", []),
+                    "signals": linux_shutdown.signals(
+                        folder.parent.parent, row.get("installation"), row["begin"], row["end"]
+                    ),
+                }
             if "launchd_webkit" in after:
                 row["launchd_webkit"] = after["launchd_webkit"]
             gaps = set(after.get("errors", []))

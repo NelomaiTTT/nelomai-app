@@ -12,6 +12,7 @@ from pathlib import Path
 
 import android_exits
 import events
+import linux_shutdown
 
 EXIT_POLL_SECONDS = 10
 
@@ -152,7 +153,11 @@ def watch_logcat(guest, before, gaps):
 
 @contextmanager
 def watch_exits(case, before):
-    """Keep only reduced exit records while Android rotates its short history."""
+    """Collect evidence that cannot be reconstructed from the end snapshot."""
+    if case.get("platform") == "linux" and "boot" in before:
+        with linux_shutdown.observe(execute, case["guest"], before):
+            yield
+        return
     if case.get("platform") != "android" or "marker" not in before:
         yield
         return
@@ -257,7 +262,7 @@ def log_records(raw, errors):
             errors.append("invalid_log_record")
 
 
-def journal(raw, cursor, errors=None):
+def journal(raw, cursor, errors=None, *, shutdown=None):
     stream = log_records(raw, errors)
     first = next(stream, {})
     if first.get("__CURSOR") != cursor:
@@ -278,6 +283,8 @@ def journal(raw, cursor, errors=None):
                 raise
             errors.append("journal_time_unknown")
             continue
+        if shutdown is not None:
+            linux_shutdown.journal_entry(row, at, shutdown)
         msg = " ".join(
             str(row.get(k, ""))
             for k in ("_EXE", "_COMM", "_SYSTEMD_UNIT", "COREDUMP_EXE", "COREDUMP_COMM", "MESSAGE")
@@ -593,18 +600,29 @@ def capture(case, before=None):
         if not boot or (before is not None and boot != before["boot"]):
             raise ValueError("Linux guest changed or restarted")
         # Reading the user journal alone would miss the service and kernel.
+        fields = (
+            "MESSAGE,_TRANSPORT,_EXE,_COMM,_SYSTEMD_UNIT,COREDUMP_EXE,COREDUMP_COMM,"
+            "COREDUMP_PID,COREDUMP_TIMESTAMP,_SOURCE_REALTIME_TIMESTAMP"
+        )
         journal_cmd = (
             'if [ "$(id -u)" != 0 ]; then id -Gn | grep -Eq "(^| )(adm|systemd-journal)( |$)" || exit 4; fi; '
-            "journalctl -q --no-pager -o json --output-fields=MESSAGE,_TRANSPORT,_EXE,_COMM,_SYSTEMD_UNIT,COREDUMP_EXE,COREDUMP_COMM,COREDUMP_PID,COREDUMP_TIMESTAMP,_SOURCE_REALTIME_TIMESTAMP "
+            f"journalctl -q --no-pager -o json --output-fields={fields} "
         )
         if before is None:
             at = int(shell("date +%s"))
             row = json.loads(shell(journal_cmd + "-n 1"))
             return {"at": at, "boot": boot, "cursor": row["__CURSOR"], "processes": processes}
-        raw = read_source("journal", journal_cmd + "--cursor=" + shlex.quote(before["cursor"]))
+        # Keep the existing command prefix used by the Linux guest transport.
+        raw = read_source(
+            "journal",
+            journal_cmd + "--cursor=" + shlex.quote(before["cursor"])
+            + f" --output-fields={fields},_PID,UNIT,MESSAGE_ID,INVOCATION_ID,JOB_RESULT,SYSLOG_IDENTIFIER",
+        )
+        shutdown = []
         return {
             "at": int(shell("date +%s")) + 1,
-            "events": journal(raw, before["cursor"], gaps),
+            "events": journal(raw, before["cursor"], gaps, shutdown=shutdown),
+            "linux_journal": shutdown,
             "errors": gaps,
             "processes": processes,
         }
