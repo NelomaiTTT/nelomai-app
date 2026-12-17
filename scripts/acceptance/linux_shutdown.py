@@ -82,7 +82,244 @@ def journal_entry(row, at, output):
             output.append(dict(owner=int(match[1]), target=int(match[2]), requested=float(match[3]), at=at))
 
 
-def signals(root, mode, begin, end):
+def trace_digest(root, mode, offsets, ends=None):
+    """Pin only this interval. A later suite may append to the same logs."""
+    import hashlib
+
+    folder = root / "linux"
+    digest = hashlib.sha256((folder / (mode + "-offset")).read_bytes())
+    sizes = []
+    for index, name in enumerate(("lifecycle", "extra")):
+        path = folder / (name + ".log")
+        begin = offsets[index]
+        end = ends[index] if ends is not None else path.stat().st_size
+        if not 0 <= begin < end:
+            raise ValueError("invalid Linux trace bounds")
+        with path.open("rb") as stream:
+            if ends is None:
+                # The SSH pipe can split a line even with line-buffered
+                # tracing. Finish that record without chasing a moving EOF.
+                import time
+                stream.seek(end - 1)
+                if stream.read(1) != b"\n":
+                    for _ in range(20):
+                        time.sleep(.025)
+                        tail = stream.readline(65536)
+                        if tail.endswith(b"\n"):
+                            end = stream.tell()
+                            break
+                    else:
+                        raise ValueError("partial Linux trace record")
+            sizes.append(end)
+            stream.seek(begin)
+            remaining = end - begin
+            digest.update(f"{name}:{begin}:{end}:".encode())
+            while remaining:
+                chunk = stream.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise ValueError("truncated Linux trace")
+                digest.update(chunk)
+                remaining -= len(chunk)
+    if any((folder / (name+".err")).stat().st_size for name in ("lifecycle", "extra")):
+        raise ValueError("Linux collector reported an error")
+    return dict(offsets=offsets, ends=sizes, sha256=digest.hexdigest())
+
+
+def segment(stream, begin, end):
+    """Use complete records wholly contained in this run's saved byte range."""
+    if begin:
+        stream.seek(begin-1)
+        if stream.read(1) != b"\n":
+            stream.readline(end-begin)
+    while stream.tell() < end:
+        line = stream.readline(min(end-stream.tell(), 65536))
+        if not line.endswith(b"\n"):
+            raise ValueError("partial Linux trace record")
+        yield line
+
+
+def covered_lines(stream, offset, end, epoch, row):
+    last = None
+    for line in segment(stream, offset, end):
+        fields = line.split()
+        if fields and fields[0] == b"H":
+            if len(fields) != 2 or not fields[1].isdigit():
+                raise ValueError("invalid Linux trace heartbeat")
+            stamp = int(fields[1]) / 1e9 + epoch
+            if (last is None and stamp > row["begin"] + 1
+                    or last is not None and not 0 < stamp-last <= 2.5):
+                raise ValueError("Linux trace heartbeat gap")
+            last = stamp
+        elif fields:
+            yield fields
+    if last is None or last < row["end"]:
+        raise ValueError("Linux trace stopped before interval end")
+
+
+def trace_progress(root, row, receipt, offsets, ends=None):
+    """Check process lifetimes against both kernel traces."""
+    import json
+    import os
+
+    directory = root / "linux"
+    epoch = float((directory / (row["installation"]+"-offset")).read_text())
+    observed = json.loads(receipt.read_text(encoding="utf-8-sig"))
+    starts, exits = {}, {}
+    for entry in observed["observed_starts"]:
+        starts.setdefault((entry["pid"], entry["process"]), []).append(entry)
+    for entry in observed["observed_exits"]:
+        exits.setdefault((entry["pid"], entry["process"]), []).append(entry)
+
+    def consume(table, pid, image, stamp):
+        key = pid, image
+        matches = [e for e in table.get(key, ()) if abs(e["at"]-stamp) < 1e-5]
+        if len(matches) != 1:
+            raise ValueError("unmatched Linux lifecycle event")
+        entry = matches[0]
+        table[key].remove(entry)
+        if not table[key]:
+            del table[key]
+        return entry
+
+    launched, retired, wrappers = {}, {}, set()
+    with (directory / "lifecycle.log").open("rb") as stream:
+        end = ends[0] if ends else (directory/"lifecycle.log").stat().st_size
+        for fields in covered_lines(stream, offsets["lifecycle"], end, epoch, row):
+            if fields[0] not in (b"S", b"E"):
+                continue
+            if len(fields) < 6:
+                raise ValueError("partial Linux lifecycle event")
+            stamp = int(fields[1]) / 1e9 + epoch
+            if not row["begin"] <= stamp <= row["end"]:
+                continue
+            pid, parent, image = int(fields[2]), int(fields[3]), fields[4].decode()
+            if fields[0] == b"S":
+                # comm truncates the bootstrap AppImage's name. Track its
+                # complete launch and normal exit independently of the payload.
+                if (re.fullmatch(r"nelomai-\d+\.\d+\.\d+-l", image)
+                        and fields[5].split(b"/")[-1] == (image+"inux-x86_64.AppImage").encode()
+                        and (pid, image) not in wrappers):
+                    wrappers.add((pid, image))
+                    continue
+                entry = consume(starts, pid, image, stamp)
+                if type(entry.get("parent_pid")) is not int or entry["parent_pid"] != parent:
+                    raise ValueError("inconsistent Linux parent")
+                if image == "nelomai-app":
+                    launched.setdefault(pid, []).append(stamp)
+            else:
+                status = int(fields[5])
+                if (pid, image) in wrappers and status == 0:
+                    wrappers.remove((pid, image))
+                    continue
+                entry = consume(exits, pid, image, stamp)
+                if (type(entry.get("parent_pid")) is not int or entry["parent_pid"] != parent
+                        or type(entry.get("wait_status")) is not int or entry["wait_status"] != status
+                        or status < 0 or entry["exit_code"] != os.waitstatus_to_exitcode(status)):
+                    raise ValueError("inconsistent Linux termination")
+                retired.setdefault(pid, []).append(stamp)
+    if wrappers or exits or not launched or any(image == "nelomai-app" for _, image in starts):
+        raise ValueError("incomplete Linux lifecycle trace")
+    fork_seen = False
+    with (directory / "extra.log").open("rb") as stream:
+        end = ends[1] if ends else (directory/"extra.log").stat().st_size
+        for fields in covered_lines(stream, offsets["extra"], end, epoch, row):
+            if fields[0] != b"F":
+                continue
+            if len(fields) != 5:
+                raise ValueError("partial Linux fork record")
+            stamp = int(fields[1]) / 1e9 + epoch
+            pid, child = int(fields[3]), int(fields[2])
+            if not (row["begin"] <= stamp <= row["end"] and child > 1 and child != pid):
+                continue
+            image = fields[4].decode()
+            # sched_process_fork also includes threads and utilities outside
+            # this inventory. A fork alone does not establish an app launch.
+            # A pre-exec guardian has a fork but no independent exec.
+            if any(abs(e["at"]-stamp) < 1e-5 for e in starts.get((child, image), ())):
+                entry = consume(starts, child, image, stamp)
+                if type(entry.get("parent_pid")) is not int or entry["parent_pid"] != pid:
+                    raise ValueError("inconsistent Linux fork parent")
+            if image == "nelomai-app" and any(
+                start <= stamp and not any(start <= end < stamp for end in retired.get(pid, ()))
+                for start in launched.get(pid, ())
+            ):
+                fork_seen = True
+    if starts:
+        raise ValueError("Linux receipt contains unobserved launches")
+    if not fork_seen:
+        raise ValueError("missing correlated Linux launch and fork")
+
+
+def require_monitors(root, previous=None, row=None, receipt=None):
+    """The driver must not install or launch before both trace writers are ready."""
+    import os
+    from pathlib import Path
+
+    writers = []
+    for name in ("lifecycle", "extra"):
+        base = root / "linux" / name
+        pid = int(base.with_suffix(".pid").read_text())
+        if pid <= 1 or base.with_suffix(".err").stat().st_size:
+            raise ValueError(f"{name} monitor failed")
+        path = base.with_suffix(".log")
+        with path.open("rb") as stream:
+            if b"ready" not in stream.read(1024).splitlines():
+                raise ValueError(f"{name} not ready")
+        # A stale PID file plus yesterday's "ready" is not sufficient.
+        if Path("/proc/self/fd").is_dir():
+            info = Path(f"/proc/{pid}/fdinfo/1").read_text()
+            flags = re.search(r"^flags:\s+([0-7]+)$", info, re.M)
+            active = (flags and int(flags[1], 8) & os.O_ACCMODE in (os.O_WRONLY, os.O_RDWR)
+                      and os.path.samefile(f"/proc/{pid}/fd/1", path))
+        else:
+            result = subprocess.run(
+                ["lsof", "-a", "-p", str(pid), "-d", "1", "-Fa", str(path.resolve())],
+                stdout=subprocess.PIPE, timeout=5, check=False,
+            )
+            active = result.returncode == 0 and bool({b"aw", b"au"}.intersection(result.stdout.splitlines()))
+        if not active:
+            raise ValueError(f"{name} writer unavailable")
+        info = path.stat()
+        key = (pid, info.st_dev, info.st_ino)
+        if previous is not None:
+            original, offset = previous[len(writers)]
+            if key != original or info.st_size <= offset:
+                raise ValueError(f"{name} monitor changed or stalled")
+            writers.append((key, offset))
+        else:
+            writers.append((key, info.st_size))
+    first, second = (writer[0] for writer in writers)
+    if first[0] == second[0] or first[1:] == second[1:]:
+        raise ValueError("two independent Linux trace writers required")
+    if previous is None:
+        # Wait for both producers, not just the SSH processes. Keep these
+        # ticks inside the hashed range so they cover the baseline as well.
+        import time
+
+        deadline = time.monotonic() + 2.5
+        for name, (key, offset) in zip(("lifecycle", "extra"), writers):
+            with (root / "linux" / (name+".log")).open("rb") as stream:
+                info = os.fstat(stream.fileno())
+                if (info.st_dev, info.st_ino) != key[1:]:
+                    raise ValueError(f"{name} file replaced")
+                stream.seek(offset)
+                while time.monotonic() < deadline:
+                    line = stream.readline(65536)
+                    if re.fullmatch(rb"H [0-9]+\n", line):
+                        break
+                    if not line:
+                        time.sleep(.05)
+                else:
+                    raise ValueError(f"{name} heartbeat missing")
+    else:
+        offsets = [entry[1] for entry in writers]
+        evidence = trace_digest(root, row["installation"], offsets)
+        trace_progress(root, row, receipt, dict(lifecycle=offsets[0], extra=offsets[1]), evidence["ends"])
+        row["linux_trace"] = evidence
+    return writers
+
+
+def signals(root, mode, begin, end, evidence):
     """Read only the relevant signal_generate rows from the driver's fork/kill trace."""
     if mode not in ("clean", "upgrade"):
         return []
@@ -92,11 +329,11 @@ def signals(root, mode, begin, end):
         offset = float((folder / (mode + "-offset")).read_text())
         if (folder / "extra.err").stat().st_size:
             return []
-        with (folder / "extra.log").open() as stream:
-            for line in stream:
-                if not line.startswith("K "):
+        with (folder / "extra.log").open("rb") as stream:
+            for line in segment(stream, evidence["offsets"][1], evidence["ends"][1]):
+                if not line.startswith(b"K "):
                     continue
-                fields = line.split()
+                fields = line.decode().split()
                 if len(fields) < 7:
                     return []
                 # Do not duplicate the large fork/guardian trace in the audit.

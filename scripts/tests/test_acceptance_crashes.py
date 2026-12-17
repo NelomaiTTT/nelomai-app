@@ -398,6 +398,125 @@ class AndroidTermination(unittest.TestCase):
             self.verdict(self.log + fatal(PACKAGE + ":vpn", f"{T}.200"), self.raw)["status"], "FAIL"
         )
 
+    def test_suspended_vpn_exit_counts_only_awake_time(self):
+        module = collect.android_exits
+        name = PACKAGE + ":vpn"
+        lines = [
+            f"{T}.100 567 600 I am_proc_start: [0,51,10005,{name},service]",
+            f"{T}.200 51 51 I NelomaiTunnel: service.process_recycled",
+            f"{T}.200 567 601 I am_freeze: [51,{name}]",
+            f"{T+85}.615 567 602 I am_unfreeze: [51,{name},6]",
+            f"{T+85}.617 51 51 I Process: Sending signal. PID: 51 SIG: 9",
+            f"{T+85}.621 567 601 I am_proc_died: [0,51,{name}]",
+        ]
+        def verdict(log):
+            history = [dict(pid=51, process=name, at=T+85.620, reason=2, status=9)]
+            clean = module.merge_lifecycle([], "\n".join(log))
+            return module.correlate(clean, T, T+90, 0, {}, {}, history, [])[0]["kind"]
+        self.assertEqual(verdict(lines), "expected_exit")
+        earlier = [lines[2].replace(".200", ".120"), lines[3].replace(f"{T+85}.615", f"{T}.150")]
+        self.assertEqual(verdict(lines[:1]+earlier+lines[1:]), "expected_exit")
+        history = [dict(pid=51, process=name, at=T+85.620, reason=2, status=9)]
+        prior = module.merge_lifecycle([], "\n".join(lines))
+        found = module.correlate(prior, T+.15, T+90, 0, {51:name}, {}, history, [])
+        self.assertEqual(found[0]["kind"], "expected_exit")
+        for idx, change in [(2,""), (3,""), (3,lines[3].replace("567","568")),
+                            (2,lines[2].replace("51,", "52,")),
+                            (3,lines[3].replace("615","617").replace(str(T+85),str(T+84))),
+                            (4,lines[4].replace("51 51", "51 81"))]:
+            self.assertEqual(verdict(lines[:idx]+[change]+lines[idx+1:]), "unexplained_exit")
+
+    def test_webview_alive_at_baseline_requires_a_matching_surviving_launch(self):
+        service = "org.chromium.content.app.SandboxedProcessService0:0"
+        image = "com.google.android.webview:sandboxed_process0:" + service
+        start = f"{T-5}.010 567 600 I am_proc_start: [0,51,99003,{image},,{{unrelated.app/{service}}}]"
+        death = f"{T-2}.134 567 600 I am_proc_died: [0,51,{image}]"
+        def baseline(raw):
+            return collect.android_exits.baseline_launches(raw, T, {51:image})
+        lines = baseline(start)
+        self.assertEqual(len(lines), 1)
+        self.assertNotIn("unrelated.app", lines[0])
+        self.assertFalse(baseline(start+"\n"+death))
+        self.assertFalse(baseline(start+"\n"+start.replace(str(T-5), str(T-1)).replace(image,"other")))
+        self.assertFalse(baseline(start.replace(str(T-5),str(T+1))))
+        gone = death.replace(str(T-2), str(T+1))
+        for owner, expected in [("unrelated.app","PASS"), (PACKAGE,"INCOMPLETE")]:
+            log = baseline(start.replace("unrelated.app",owner))
+            out = self.verdict(self.marker, "PROCESS EXIT INFO", initial={51:image}, final={},
+                               lifecycle=log+[collect.android_exits.lifecycle_line(gone)])
+            self.assertEqual(out["status"], expected)
+
+    def test_legacy_switch_needs_a_unique_os_cohort_and_shared_sender(self):
+        def logged(role, importance):
+            return dict(kind="startup.android.previous_process_exit", process=role,
+                        timestamp_unix=T+1, exit_timestamp_unix=T, importance=importance,
+                        exit_reason="signaled", exit_status=9)
+
+        records = [logged("vpn", 300), logged("ui", 100)]
+        history = [dict(pid=51, process=PACKAGE+":vpn", reason=2, status=9, at=T+.1, importance=300),
+                   dict(pid=52, process=PACKAGE+":runtime", reason=2, status=9, at=T+.2, importance=100)]
+        local = [dict(r, source="exit-info", kind="expected_exit", sender=PACKAGE,
+                      sender_pid=42, signal=9) for r in history]
+
+        def check(entries=records, exits=history, findings=local, repeat=False):
+            remote = events.report({"application_log":"\n".join(map(json.dumps, entries))}, "android", T, T+2, 0)
+            report = dict(id="deadbeef", sha256="d"*64, trigger="tunnel_stopped", events=remote)
+            return audit.compare(dict(platform="android", events=findings, exit_history=exits,
+                                      errors=[], driver_exit=0), dict(receipt=True, reports=[report] + (
+                                          [dict(report, id="abcdefff", sha256="e"*64,
+                                                events=[dict(x) for x in remote[:1 if repeat=="partial" else None]])]
+                                          if repeat else [])))
+
+        good = check()
+        self.assertEqual(good["status"], "PASS")
+        self.assertEqual(len(good["legacy_cohorts"]), 2)
+        self.assertFalse(good["matched"])
+        repeated = check(repeat=True)
+        self.assertFalse(repeated["local_only"])
+        partial = check(repeat="partial")
+        self.assertEqual(partial["status"], "PASS")
+        self.assertEqual(partial["legacy_cohorts"][0]["report_ids"], ["deadbeef", "abcdefff"])
+        self.assertEqual(len(repeated["legacy_cohorts"]), 2)
+        self.assertEqual(repeated["legacy_cohorts"][0]["report_ids"], ["deadbeef", "abcdefff"])
+        precise = [dict(x, pid=r["pid"], process=role, exit_timestamp_unix_ms=int(r["at"]*1000))
+                   for x,r,role in zip(records,history,("vpn","runtime"))]
+        mixed = check(records+precise)
+        self.assertEqual(len(mixed["matched"]), 2)
+        self.assertFalse(mixed["legacy_cohorts"])
+        across = [dict(records[0], elapsed_ms=110), dict(records[1], timestamp_unix=T+2, elapsed_ms=113)]
+        self.assertEqual(check(across)["status"], "PASS")
+        self.assertEqual(check([across[0], dict(across[1], elapsed_ms=2)])["status"], "INCOMPLETE")
+        reset = [dict(records[0], elapsed_ms=110), dict(records[1], elapsed_ms=2)]
+        self.assertEqual(check(reset)["status"], "INCOMPLETE")
+        repeated_snapshot = [dict(x, timestamp_unix=T+2) for x in records]
+        for bad in (check(records[:1]), check([*records, records[0]]), check(records+repeated_snapshot),
+                    check(exits=history+[dict(history[0], pid=55)]),
+                    check([records[0],dict(records[1], importance=300)]),
+                    check([records[0],dict(records[1], pid=52)]),
+                    check(findings=[local[0], dict(local[1], sender_pid=43)])):
+            self.assertEqual(bad["status"], "INCOMPLETE")
+        self.assertEqual(check(findings=[local[0],dict(local[1],kind="crash")])["status"],"FAIL")
+
+    def test_android_late_history_preserves_additional_possible_exit_on_recheck(self):
+        item = dict(pid=51, process=PACKAGE+":vpn", reason=2, status=9, at=T+.1, importance=300)
+        second = dict(item, pid=52, at=T+.2)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            audit.save(folder/"baseline.json", dict(at=T))
+            partial = {k:v for k,v in item.items() if k != "importance"}
+            for current in ([item, second], [partial]):
+                row = dict(platform="android", begin=T, end=T+1, errors=[], events=[],
+                           processes_before={}, processes_after={}, exit_history=[partial])
+                with patch.object(collect, "capture", return_value=dict(at=T+1, events=[], exit_history=current)):
+                    audit.refresh_guest(dict(platform="android"), folder, row)
+                self.assertEqual(row["exit_history"], [item, second])
+                self.assertFalse(row["errors"])
+            with patch.object(collect, "capture", return_value=dict(
+                at=T+1, events=[], exit_history=[dict(item, importance=100)]
+            )):
+                audit.refresh_guest(dict(platform="android"), folder, row)
+            self.assertIn("exit_info_conflict",row["errors"])
+
     def test_exact_second_is_not_enough_without_reported_milliseconds(self):
         raw = self.raw.replace(f"{T}120", f"{T + 1}000")
         payload = dict(
@@ -724,6 +843,212 @@ class Desktop(unittest.TestCase):
         for bad in (dict(platform="macos"), dict(observed_starts=[dict(start, parent_pid=7)])):
             self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(dict(launched, **bad), []))
 
+    def test_linux_install_cannot_start_without_active_trace(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(collect, "capture") as capture:
+            folder = Path(tmp)/"process-audit"/"linux-clean"
+            with self.assertRaises(FileNotFoundError):
+                audit.run({}, {}, folder, dict(platform="linux", installation="clean"))
+            with self.assertRaises(FileNotFoundError):
+                audit.run({}, dict(linux_trace_ready=[sys.executable, "-B", "-c", "print('life extra')"]),
+                          folder, dict(platform="linux", installation="clean"))
+            capture.assert_not_called()
+            self.assertFalse(folder.exists())
+
+    @unittest.skipIf(sys.platform == "win32", "Unix collector host")
+    def test_linux_monitors_cannot_share_a_single_writer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root/"linux"
+            logs.mkdir()
+            with (logs/"lifecycle.log").open("w") as out:
+                proc = subprocess.Popen([sys.executable, "-B", "-c",
+                                         "import sys;print('ready');print('H 1',flush=True);sys.stderr.write('ok\\n');sys.stderr.flush();sys.stdin.read()"],
+                                        stdout=out, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    self.assertEqual(proc.stderr.readline().strip(), b"ok")
+                    (logs/"extra.log").hardlink_to(logs/"lifecycle.log")
+                    for name in ("extra", "lifecycle"):
+                        (logs/(name+".pid")).write_text(str(proc.pid))
+                        (logs/(name+".err")).touch()
+                    with self.assertRaises(ValueError):
+                        audit.linux_shutdown.require_monitors(root)
+                finally:
+                    proc.communicate(timeout=5)
+
+    @unittest.skipIf(sys.platform == "win32", "Unix collector host")
+    def test_linux_idle_or_read_only_descriptors_are_not_live_traces(self):
+        for mode in ("r", "a"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                logs = root/"linux"
+                logs.mkdir()
+                writers = []
+                try:
+                    for name in ("extra", "lifecycle"):
+                        path = logs/(name+".log")
+                        path.write_text("ready\nH 1\n")
+                        with path.open(mode) as stream:
+                            p = subprocess.Popen([sys.executable, "-B", "-c", "import sys;sys.stdin.read()"],
+                                                 stdin=subprocess.PIPE, stdout=stream)
+                        writers.append(p)
+                        (logs/(name+".pid")).write_text(str(p.pid))
+                        (logs/(name+".err")).touch()
+                    if mode == "r":
+                        with self.assertRaises(ValueError):
+                            audit.linux_shutdown.require_monitors(root)
+                    else:
+                        with self.assertRaises(ValueError):
+                            audit.linux_shutdown.require_monitors(root)
+                finally:
+                    for writer in writers:
+                        writer.communicate(timeout=5)
+
+    def test_linux_trace_progress_needs_a_matching_launch_and_later_fork(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root/"linux"
+            logs.mkdir()
+            (logs/"clean-offset").write_text(str(T))
+            start = "H 0\nS 1000000000 81 70 nelomai-app /usr/bin/nelomai-app\nH 1000000000\nH 2000000000\n"
+            fork = "H 0\nH 1000000000\nF 1200000000 90 81 nelomai-app\nH 2000000000\n"
+            (logs/"lifecycle.log").write_text(start)
+            receipt = root/"receipt.json"
+            audit.save(receipt,dict(observed_exits=[],observed_starts=[dict(pid=81, parent_pid=70, process="nelomai-app", at=T+1)]))
+            def check(line):
+                (logs/"extra.log").write_text(line)
+                audit.linux_shutdown.trace_progress(root, dict(begin=T, end=T+2, installation="clean"),
+                                                    receipt, dict(lifecycle=0,extra=0))
+            check(fork)
+            child_start = "S 1300000000 90 81 nelomai-runtime /usr/bin/nelomai-runtime\n"
+            child_exit = "E 1500000000 90 81 nelomai-runtime 9\n"
+            (logs/"lifecycle.log").write_text(start+child_start+child_exit)
+            with self.assertRaises(ValueError):
+                check(fork)
+            observed = audit.read(receipt)
+            observed["observed_starts"].append(dict(pid=90,process="nelomai-runtime",at=T+1.3,parent_pid=81))
+            exit_item = dict(pid=90,parent_pid=81,process="nelomai-runtime",at=T+1.5,exit_code=-9,wait_status=9)
+            audit.save(receipt,dict(observed,observed_exits=[exit_item]))
+            check(fork)
+            for mutation in (dict(exit_code=0),dict(parent_pid=999)):
+                audit.save(receipt,dict(observed,observed_exits=[dict(exit_item, **mutation)]))
+                with self.assertRaises(ValueError):
+                    check(fork)
+            audit.save(receipt,dict(observed_exits=[],observed_starts=observed["observed_starts"][:1]))
+            (logs/"lifecycle.log").write_text(start)
+            for bad in (fork+"truncated",fork.rsplit("H ",1)[0],fork.replace("81","82"),fork.replace("1200","3500"),
+                        fork.replace("1200","900"),fork.replace("nelomai-app","other"),"F \n"):
+                with self.assertRaises(ValueError):
+                    check(bad)
+            (logs/"lifecycle.log").write_text(start.replace("nelomai-app","nelomai-unix-se"))
+            audit.save(receipt,dict(observed_exits=[],observed_starts=[dict(pid=81, process="nelomai-unix-se", at=T+1),
+                                                     dict(pid=82, process="nelomai-app", at=T+1.1)]))
+            with self.assertRaises(ValueError):
+                check(fork.replace("nelomai-app","nelomai-unix-se"))
+
+    def test_linux_signal_must_be_inside_digest_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root/"linux"
+            logs.mkdir()
+            (logs/"clean-offset").write_text(str(T))
+            (logs/"extra.err").touch()
+            record = b"K 1200000000 81 80 nelomai-runtime 9 tokio-rt-worker\n"
+            content = record+b"F 1100000000 81 80 nelomai-app\n"
+            (logs/"extra.log").write_bytes(content+record)
+            sealed = dict(offsets=[0,len(record)],ends=[1,len(content)])
+            self.assertEqual(audit.linux_shutdown.signals(root,"clean",T,T+2,sealed),[])
+            sealed["offsets"][1] = 0
+            self.assertEqual(len(audit.linux_shutdown.signals(root,"clean",T,T+2,sealed)),1)
+
+    def test_linux_seal_waits_for_inflight_ssh_line_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root/"linux"
+            logs.mkdir()
+            (logs/"clean-offset").write_text("123.0")
+            for name in ("extra","lifecycle"):
+                (logs/(name+".log")).write_bytes(b"ready\nH 10\n")
+                (logs/(name+".err")).touch()
+            with (logs/"extra.log").open("ab",buffering=0) as writer:
+                writer.write(b"H 11")
+                with patch("time.sleep",side_effect=lambda _:writer.write(b"\nH 12")):
+                    evidence = audit.linux_shutdown.trace_digest(root,"clean",[6,6])
+            self.assertEqual(evidence["ends"][1],len(b"ready\nH 10\nH 11\n"))
+            self.assertEqual(evidence,audit.linux_shutdown.trace_digest(root,"clean",[6,6],evidence["ends"]))
+
+    def test_linux_verify_rejects_lost_trace_segments_and_allows_append(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root/"process-audit"/"linux-clean"
+            folder.mkdir(parents=True)
+            audit.save(folder/"baseline.json",dict(at=T))
+            logs = root/"linux"
+            logs.mkdir()
+            (logs/"clean-offset").write_text("123.0")
+            for name in ("extra","lifecycle"):
+                (logs/(name+".log")).write_bytes(b"ready\ninitial\n")
+                (logs/(name+".err")).touch()
+            sealed = audit.linux_shutdown.trace_digest(root, "clean", [6,6])
+            def check():
+                row = dict(platform="linux", installation="clean", begin=T, end=T+1,
+                           events=[], errors=[], linux_trace=sealed)
+                with patch.object(collect,"capture",return_value=dict(at=T+1,events=[])):
+                    audit.refresh_guest(dict(platform="linux"),folder,row)
+                return row["errors"]
+            (logs/"extra.log").write_bytes(b"ready\ninitial\nappended")
+            self.assertFalse(check())
+            (logs/"lifecycle.err").write_text("Lost 2 events")
+            self.assertIn("linux_trace_changed",check())
+            (logs/"lifecycle.err").write_text("")
+            (logs/"extra.log").write_bytes(b"ready\nchanged\nappended")
+            self.assertIn("linux_trace_changed",check())
+            (logs/"extra.log").unlink()
+            self.assertIn("linux_trace_changed",check())
+
+    def test_linux_driver_can_close_history_after_settle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)/"process-audit"/"linux-clean"
+            row = dict(platform="linux", installation="clean")
+            capture = []
+            def run(cmd, env, **kwargs):
+                capture.append((cmd, env.get("NELOMAI_INTERVAL_END")))
+                return subprocess.CompletedProcess(cmd,0)
+            case = dict(platform="linux", driver=["driver"], linux_trace_finish=["finalize"])
+            with (patch.object(collect, "capture", side_effect=[dict(at=T),dict(at=T+2,events=[])]),
+                  patch.object(audit.linux_shutdown, "require_monitors", side_effect=[(),ValueError()]),
+                  patch.object(audit.time, "sleep"),patch.object(audit.subprocess,"run",side_effect=run),
+                  patch.object(audit, "reconcile")):
+                audit.run(dict(settle=0),case,folder,row)
+            self.assertEqual(capture,[(["driver"],None),(["finalize"],str(T+2))])
+
+    def test_linux_interruption_during_final_check_retains_os_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)/"process-audit"/"linux-clean"
+            row = dict(platform="linux", installation="clean")
+            crash = events.hit(T+1, "nelomai-app", "crash", "journal")
+            with (patch.object(collect, "capture", side_effect=[dict(at=T),dict(at=T+2,events=[crash])]),
+                  patch.object(audit.linux_shutdown, "require_monitors", return_value=()),
+                  patch.object(audit.time, "sleep", side_effect=[None,KeyboardInterrupt]),
+                  patch.object(audit.subprocess,"run",return_value=subprocess.CompletedProcess([],0)),
+                  self.assertRaises(KeyboardInterrupt)):
+                audit.run(dict(settle=0),dict(platform="linux",driver=["driver"]),folder,row)
+            saved = audit.read(folder/"local.json")
+            self.assertIn("linux_trace_interrupted", saved["errors"])
+            self.assertEqual(saved["events"], [crash])
+
+    def test_linux_monitors_must_survive_the_interval(self):
+        for end in (OSError("lost writer"), ("replacement",)):
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)/"process-audit"/"linux-clean"
+                row = dict(platform="linux", installation="clean")
+                case = dict(platform="linux", driver=["driver"])
+                with (patch.object(collect, "capture", side_effect=[dict(at=T),dict(at=T+2,events=[])]),
+                      patch.object(audit.linux_shutdown, "require_monitors", side_effect=[("original",),end]),
+                      patch.object(audit.subprocess,"run",return_value=subprocess.CompletedProcess([],0)),
+                      patch.object(audit,"reconcile")):
+                    audit.run(dict(settle=0),case,folder,row)
+                self.assertIn("linux_trace_interrupted", row["errors"])
+
     def test_linux_runtime_kill_requires_quit_and_same_live_container_exiting_cleanly(self):
         owner = dict(pid=70, process="nelomai-app", at=T)
         child = dict(pid=71, process="nelomai-runtime", parent_pid=70, at=T+1)
@@ -750,6 +1075,28 @@ class Desktop(unittest.TestCase):
                       observed_exits=[dict(done, at=T+1.6), end, done])
         self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(reused, []))
         self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(dict(row, platform="macos"), []))
+
+    def test_windows_legacy_tree_does_not_invent_the_terminator(self):
+        starts = [dict(pid=8, process="nelomai-app", at=T),
+                  dict(pid=9, process="nelomai-runtime", parent_pid=8, at=T+1),
+                  dict(pid=10, process="nelomai-runtime", parent_pid=9, at=T+1)]
+        exits = [dict(starts[1], at=T+1, exit_code=1), dict(starts[2], at=T+4, exit_code=1),
+                 dict(starts[0], at=T+5, exit_code=0)]
+        row = dict(platform="windows", installation="upgrade", begin=T, end=T+6, events=[],
+                   observed_starts=starts, observed_exits=exits, processes_before={}, processes_after={})
+        self.assertEqual(audit.desktop_exit_gaps(row, []).count("desktop_exit_unexplained"), 2)
+        self.assertEqual(row["windows_runtime_trees"][0]["short_lived_parent"], 9)
+        self.assertEqual([e["pid"] for e in row["unconfirmed_exits"]], [9, 10])
+        damaged = dict(row, errors=[], driver_exit=0,
+                       observed_starts=starts+[dict(pid=10,parent_pid=9,process="nelomai-runtime")])
+        crash = events.hit(T+3,"nelomai-runtime","crash","helper_log")
+        report = dict(id="11223344",sha256="b"*64,events=[crash],trigger="manual")
+        result = audit.compare(damaged,dict(receipt=True,reports=[report]))
+        self.assertIn("invalid_desktop_event", result["gaps"])
+        self.assertEqual(result["status"], "FAIL")
+        starts[2]["parent_pid"] = 8
+        audit.desktop_exit_gaps(row, [])
+        self.assertFalse(row["windows_runtime_trees"])
 
     def test_nonzero_desktop_exit_needs_os_termination_evidence(self):
         for platform, name in (("windows", "nelomai-runtime"), ("linux", "nelomai-unix-se"),
@@ -1055,6 +1402,110 @@ class Desktop(unittest.TestCase):
         end["termination"]["sender_pid"] = 69
         self.assertEqual(audit.desktop_exit_gaps(row, []).count("desktop_exit_unexplained"), 2)
 
+    def test_macos_preexisting_service_replacement_requires_covered_prior_exec(self):
+        service = "nelomai-unix-service"
+        es = [
+            dict(checkpoint=0, gap=False, time=T-2),
+            dict(kind="exec", pid=8, seq=1, time=T-1, parent_pid=1, process=service, target_app=True),
+            dict(kind="signal", pid=8, seq=2, time=T+1, sender_pid=1, signal=15, process=service, target_app=True),
+            dict(kind="exit", pid=8, seq=3, time=T+1.1, stat=15, process=service, target_app=True),
+            dict(kind="exec", pid=9, seq=4, time=T+1.2, parent_pid=1, process=service, target_app=True),
+            dict(checkpoint=5, gap=False, time=T+3),
+        ]
+        for records, confirmed in [(es, True), (es[:1]+es[2:], False),
+                                   ([dict(es[0],time=T-.5)]+es[1:], False)]:
+            row = dict(platform="macos", installation="upgrade", begin=T, end=T+2, events=[],
+                       processes_before={"8":service}, processes_after={"9":service},
+                       observed_starts=[dict(pid=9, process=service, at=T+1.2, parent_pid=1)],
+                       observed_exits=[dict(pid=8, process=service, at=T+1.1, exit_code=-15)])
+            action = dict(kind="replace_service", owner_pid=8, successor_pid=9,
+                          requested_at=T+.5, completed_at=T+1.5)
+            audit.macos_guardian.attach(row, records, actions=[action])
+            self.assertEqual(not audit.desktop_exit_gaps(row, []), confirmed)
+
+    def test_macos_snapshot_receipt_preserves_actions(self):
+        action = dict(kind="quit", owner_pid=8, requested_at=T+.5, completed_at=T+1.5)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)/"process-audit"/"macos"
+            row = dict(platform="macos", artifact_sha256="b"*64)
+            def driver(cmd, env, cwd, check):
+                audit.save(Path(env["NELOMAI_RECEIPT"]), dict(macos_actions=[action], observed_starts=[],
+                           observed_exits=[], owner=999))
+                return subprocess.CompletedProcess(cmd, 0)
+            with (patch.object(collect, "capture", side_effect=[dict(at=T),dict(at=T+2,events=[])]),
+                  patch.object(audit.subprocess,"run",side_effect=driver),
+                  patch.object(audit,"snapshot_receipt",return_value=dict(owner=1)),
+                  patch.object(audit,"reconcile")):
+                audit.run(dict(settle=0),dict(platform="macos", driver=["driver"],proof={}),folder,row)
+            receipt = audit.read(folder/"receipt.json")
+            self.assertEqual(receipt["owner"], 1)
+            self.assertEqual(receipt["macos_actions"], [action])
+
+    def test_macos_switch_requires_launchd_signal_and_a_completed_relaunch(self):
+        app, web = "nelomai-app", "com.apple.WebKit.Networking"
+        es = [
+            dict(checkpoint=0, gap=False, time=T-1),
+            dict(kind="exec", pid=8, parent_pid=1, process=app),
+            dict(kind="exec", pid=9, parent_pid=1, process=web, responsible_pid=8),
+            dict(kind="signal", pid=9, sender_pid=1, signal=9, process=web),
+            dict(kind="exit", pid=9, process=web, stat=9),
+            dict(kind="exit", pid=8, process=app, stat=0),
+            dict(kind="exec", pid=10, parent_pid=1, process=app),
+            dict(checkpoint=7, gap=False, time=T+8),
+        ]
+        for n, item in enumerate(es[1:-1], 1):
+            item.update(time=T+n*.1, seq=n, target_app=True)
+        request = dict(kind="switch", owner_pid=8, successor_pid=10, requested_at=T+.25,
+                       completed_at=T+1, phase="complete", to="stable", **{"from":"latest"})
+
+        def check(action, trace=es):
+            row = dict(platform="macos", begin=T, end=T+7, events=[],
+                       processes_before={}, processes_after={"10":app},
+                       observed_starts=[dict(pid=r["pid"], process=r["process"], at=r["time"],
+                                             parent_pid=1, responsible_pid=r.get("responsible_pid"))
+                                        for r in (es[1], es[2], es[6])],
+                       observed_exits=[dict(pid=9, process=web, at=T+.4, exit_code=-9),
+                                       dict(pid=8, process=app, at=T+.5, exit_code=0)])
+            return audit.macos_guardian.attach(row, trace, actions=[action])+audit.desktop_exit_gaps(row, [])
+        self.assertFalse(check(request))
+        for bad in (dict(phase="pending"), dict(owner_pid=7), dict(successor_pid=8), dict(requested_at=T+.31)):
+            self.assertIn("desktop_exit_unexplained", check(dict(request, **bad)))
+        self.assertIn("desktop_exit_unexplained", check(request, es[:3]+[dict(es[3],sender_pid=5)]+es[4:]))
+        self.assertIn("desktop_exit_unexplained", check(request, es[:6]+[dict(es[6],parent_pid=42)]+es[7:]))
+
+    def test_macos_guardian_uses_successful_group_syscall_after_leader_exit(self):
+        service = "nelomai-unix-service"
+        es = [
+            dict(checkpoint=0, gap=False, time=T-1),
+            dict(kind="fork", pid=70, parent_pid=69, sender_pid=69),
+            dict(kind="fork", pid=71, parent_pid=70, sender_pid=70),
+            dict(kind="exec", pid=70, parent_pid=69, sender_pid=70),
+            dict(kind="exit", pid=70, parent_pid=69, sender_pid=70, stat=0),
+            dict(kind="exit", pid=71, parent_pid=1, sender_pid=71, stat=9),
+            dict(checkpoint=6, gap=False, time=T+7),
+        ]
+        for n, item in enumerate(es[1:-1], 1):
+            item.update(time=T+n, seq=n, group=70, target_app=True, process=service)
+        def utc(n):
+            return dt.datetime.fromtimestamp(T+n, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fUTC")
+        call = dict(pid=71, threadid="123", debugid=67895445, args=["0","9"], walltime=utc(4.99))
+        done = dict(call, debugid=67895446, args=["0","0"], walltime=utc(4.991))
+
+        def verdict(calls, trace=es):
+            row = dict(platform="macos", begin=T, end=T+6, events=[],
+                       processes_before={"69":service}, processes_after={"69":service},
+                       observed_starts=[dict(pid=71, process=service, parent_pid=70, at=T+2, role="guardian"),
+                                        dict(pid=70, process=service, parent_pid=69, at=T+3)],
+                       observed_exits=[dict(pid=70, process=service, at=T+4, exit_code=0),
+                                       dict(pid=71, process=service, at=T+5, exit_code=-9)])
+            return audit.macos_guardian.attach(row, trace, calls) + audit.desktop_exit_gaps(row, [])
+        self.assertFalse(verdict([call, done]))
+        for bad in ([call], [call, dict(done, args=["1","0"])], [dict(call, args=["70","9"]),done],
+                    [call,dict(done, threadid="124")], [call,dict(done, walltime=utc(5.1))],
+                    [call, done, call], [dict(call, pid=72),done]):
+            self.assertIn("desktop_exit_unexplained", verdict(bad))
+        self.assertIn("desktop_exit_unexplained", verdict([call, done], es[:2]+[dict(es[2],group=99)]+es[3:]))
+
     def test_guardian_signal_matches_the_recorded_leader_and_group(self):
         for platform, name in (("linux", "nelomai-unix-se"), ("macos", "nelomai-unix-service")):
             leader = dict(pid=69, process=name, at=T+0.5, parent_pid=70)
@@ -1359,6 +1810,21 @@ class CrossCheck(unittest.TestCase):
 
 class Suite(unittest.TestCase):
     def setUp(self):
+        # This suite simulates all four guest transports. Monitor integration
+        # and kernel records are tested separately with real descriptors.
+        def simulated_writers(root, previous=None, row=None, receipt=None):
+            if row is not None:
+                path = root/"linux"/"extra.log"
+                row["linux_trace"] = dict(offsets=[0,0], ends=[1, path.stat().st_size if path.exists() else 1],
+                                          sha256="test")
+            return ()
+        digest = patch.object(audit.linux_shutdown, "trace_digest",
+                              side_effect=lambda root, mode, offsets, ends: dict(offsets=offsets, ends=ends, sha256="test"))
+        digest.start()
+        self.addCleanup(digest.stop)
+        monitors = patch.object(audit.linux_shutdown, "require_monitors", side_effect=simulated_writers)
+        monitors.start()
+        self.addCleanup(monitors.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)

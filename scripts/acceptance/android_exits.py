@@ -21,6 +21,8 @@ class Process:
     died: float | None = None
     recycled: float | None = None
     exit_tid: str | None = None
+    manager: int | None = None
+    freezes: list = field(default_factory=list)
     signals: list = field(default_factory=list)
     exits: list = field(default_factory=list)
 
@@ -48,8 +50,19 @@ class Process:
         }
         if sender.name == events.PACKAGE:
             return proof
-        if sender is self and recycled is not None and 0 <= at - recycled < 1:
-            return dict(proof, recycled_at=recycled)
+        if sender is self and recycled is not None and recycled <= at:
+            if at - recycled < 1:
+                return dict(proof, recycled_at=recycled)
+            # ActivityManager can suspend a cached process between the marker
+            # and killProcess. Only subtract a complete, same-lifetime pair.
+            pauses = [entry for entry in self.freezes if recycled <= entry[1] <= at]
+            if len(pauses) == 2:
+                (first, paused, manager), (last, resumed, other) = pauses
+                if (first == "am_freeze" and last == "am_unfreeze"
+                        and manager == other == self.manager and manager != self.pid
+                        and recycled <= paused < resumed <= at
+                        and paused - recycled + (at - resumed) < 1):
+                    return dict(proof, recycled_at=recycled, frozen_at=paused, resumed_at=resumed)
         return None
 
 
@@ -85,6 +98,11 @@ def lifecycle_line(line):
             if owner:
                 service = events.WEBVIEW.fullmatch(name)[1]
                 body = f"[0,{parts[1]},{uid},{name},,{{{owner}/{service}}}]"
+    elif tag in ("am_freeze", "am_unfreeze"):
+        parts = body.strip("[]").split(",")
+        if len(parts) < 2 or not parts[0].isdigit() or parts[1] not in (VPN, RUNTIME):
+            return None
+        body = f"[{parts[0]},{parts[1]}]"
     elif not (
         (tag == "Process" and re.fullmatch(r"Sending signal\. PID: \d+ SIG: 9", body))
         or (tag == "NelomaiTunnel" and body == "service.process_recycled")
@@ -95,6 +113,27 @@ def lifecycle_line(line):
     ):
         return None
     return f"{stamp} {pid} {tid} I {tag}: {body}"
+
+
+def baseline_launches(raw, begin, initial):
+    """Keep only the last still-live launch for a PID present at the marker."""
+    live = {}
+    for raw_line in raw.splitlines():
+        line = lifecycle_line(raw_line)
+        if not line:
+            continue
+        stamp, _, _, tag, body = events.LOG_LINE.match(line).groups()
+        if tag not in ("am_proc_start", "am_proc_died") or not re.fullmatch(r"\d{10}\.\d+", stamp) or float(stamp) >= begin:
+            continue
+        parts = body.strip("[]").split(",")
+        if len(parts) < 3:
+            continue
+        pid = int(parts[1])
+        live.pop(pid, None)
+        if (tag == "am_proc_start" and initial.get(pid) == parts[3]
+                and (parts[3] in (VPN, RUNTIME) or webview_owner(parts))):
+            live[pid] = line
+    return list(live.values())
 
 
 def merge_lifecycle(stream, dump):
@@ -119,15 +158,25 @@ def lifetimes(log, begin, end, offset, initial, gaps):
     # process name. A foreign start also terminates the prior PID assignment.
     active = {int(pid): Process(int(pid), name, begin) for pid, name in initial.items()}
     processes = list(active.values())
+    if any(p.name in (VPN, RUNTIME) or events.WEBVIEW.fullmatch(p.name) for p in processes):
+        # A rotated dump may still contain pre-marker PID reuse or death.
+        for line in baseline_launches(log, begin, {p.pid: p.name for p in processes}):
+            parts = events.LOG_LINE.match(line)[5].strip("[]").split(",")
+            old = active[int(parts[1])]
+            old.uid = parts[2]
+            old.manager = int(events.LOG_LINE.match(line)[2])
+            old.foreign = len(parts) == 6 and webview_owner(parts) == "other"
     for line in log.splitlines():
         match = events.LOG_LINE.match(line)
         if not match:
             continue
         stamp, pid, tid, tag, body = match.groups()
         when = events.log_time(stamp, begin, offset)
-        if when is None or not begin <= when <= end:
+        if when is None or when > end:
             continue
         tag = tag.strip()
+        if when < begin:
+            continue
         sender = active.get(int(pid))
         if tag in ("am_proc_start", "am_proc_died"):
             fields = body.strip("[]").split(",")
@@ -147,7 +196,7 @@ def lifetimes(log, begin, end, offset, initial, gaps):
                     # An unrecognized service may still be our renderer. Keep
                     # the lifetime until there is independent ownership proof.
                     uid = fields[2] if owner or events.APP.fullmatch(name) else None
-                    active[target] = Process(target, name, when, uid, foreign=owner == "other")
+                    active[target] = Process(target, name, when, uid, foreign=owner == "other", manager=int(pid))
                     processes.append(active[target])
             elif old and old.name == name and old.died is None:
                 old.died = when
@@ -163,6 +212,12 @@ def lifetimes(log, begin, end, offset, initial, gaps):
             ):
                 sender.recycled = when
                 sender.exit_tid = tid
+        elif tag in ("am_freeze", "am_unfreeze"):
+            parts = body.strip("[]").split(",")
+            if len(parts) >= 2 and parts[0].isdigit():
+                target = active.get(int(parts[0]))
+                if target and target.died is None and target.name == parts[1]:
+                    target.freezes.append((tag, when, int(pid)))
         elif tag == "Process":
             signal = re.fullmatch(r"Sending signal\. PID: (\d+) SIG: 9", body.strip())
             if signal:
@@ -202,6 +257,94 @@ def owned_faults(findings, processes):
                     yield dict(item, reported_kind=item["kind"], kind="unattributed")
                 continue
         yield dict(item, reported_kind=item["kind"], kind="unattributed")
+
+
+def legacy_cohorts(row, reports):
+    """Corroborate a whole legacy switch, never infer a PID from a rounded timestamp."""
+    groups_found = []
+    snapshots = {}
+    for report in reports:
+        groups = []
+        for event in report["events"]:
+            if "legacy_snapshot" not in event:
+                continue
+            # record() reads the wall clock for every line. Only join consecutive
+            # seconds when elapsedRealtime confirms the same short write burst.
+            if groups:
+                first, previous = groups[-1][0], groups[-1][-1]
+                delta = event["legacy_snapshot"] - first["legacy_snapshot"]
+                untimed = "legacy_elapsed_ms" not in first and "legacy_elapsed_ms" not in event
+                if (delta == 0 and untimed) or (
+                    delta in (0, 1) and "legacy_elapsed_ms" in first and "legacy_elapsed_ms" in previous
+                    and first["legacy_elapsed_ms"] <= previous["legacy_elapsed_ms"]
+                    <= event.get("legacy_elapsed_ms", -1) <= first["legacy_elapsed_ms"] + 100
+                ):
+                    groups[-1].append(event)
+                    continue
+            groups.append([event])
+        for group in groups:
+            pairs = []
+            for remote in group:
+                vpn = remote["process"] == VPN
+                signal = remote.get("signal")
+                # Include *all* matching OS records before requiring an expected
+                # exit. A second possible lifetime must keep the group unresolved.
+                possible = [
+                    r for r in row.get("exit_history", ())
+                    if int(r["at"]) == remote["at"] and (r["process"] == VPN) == vpn
+                    and (r["reason"], r["status"]) == ((2, 9) if signal == 9 else (13, 0))
+                ]
+                if len(possible) != 1 or possible[0].get("importance") != remote["importance"]:
+                    break
+                record = possible[0]
+                local = [e for e in row["events"] if e["source"] == "exit-info"
+                         and e["at"] == record["at"] and e.get("pid") == record["pid"]
+                         and e["process"] == record["process"]]
+                if len(local) != 1 or local[0]["kind"] != "expected_exit":
+                    break
+                item = local[0]
+                if signal == 9:
+                    if (item.get("signal") != 9 or item.get("sender") != events.PACKAGE
+                            or item["process"] not in (VPN, RUNTIME) or not item.get("sender_pid")):
+                        break
+                elif vpn or not item.get("isolated") or record.get("subreason") != 17:
+                    break
+                pairs.append(dict(local=item, panel=remote, report_id=report["id"]))
+            else:
+                signals = [p["local"] for p in pairs if p["local"].get("signal") == 9]
+                if (sum(e["process"] == RUNTIME for e in signals) == 1
+                        and any(e["process"] == VPN for e in signals)
+                        and len({e["sender_pid"] for e in signals}) == 1
+                        and len({p["local"]["pid"] for p in pairs}) == len(group)
+                        and max(p["local"]["at"] for p in pairs)
+                        - min(p["local"]["at"] for p in pairs) < 1):
+                    groups_found.append(pairs)
+                    for pair in pairs:
+                        e = pair["local"]
+                        source = pair["panel"]
+                        snapshots.setdefault((e["pid"], e["at"]), set()).add(
+                            (source["legacy_snapshot"], source.get("legacy_elapsed_ms"))
+                        )
+    # The same immutable snapshot can occur in many uploads. Two different
+    # startups claiming a lifetime are not independent confirmations.
+    matches = [
+        pair for group in groups_found
+        if all(len(snapshots[p["local"]["pid"], p["local"]["at"]]) == 1 for p in group)
+        for pair in group
+    ]
+    # A shorter log tail can repeat just one line from an independently
+    # proven snapshot. Do not equate conflicting rows or duplicates in a log.
+    complete = {id(pair["panel"]) for pair in matches}
+    original = list(matches)
+    for report in reports:
+        for event in report["events"]:
+            if ("legacy_snapshot" not in event or id(event) in complete
+                    or report["events"].count(event) != 1):
+                continue
+            copy = next((p for p in original if p["panel"] == event), None)
+            if copy:
+                matches.append(dict(copy, panel=event, report_id=report["id"]))
+    return matches
 
 
 def correlate(log, begin, end, offset, initial, final, history, gaps, faults=()):

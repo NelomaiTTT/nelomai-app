@@ -203,6 +203,9 @@ def exit_records(raw, begin, end, offset):
                 uid = re.search(r"\brealUid=(\d+)\b", block)
                 sub = re.search(r"\bsubreason=(\d+)\b", block)
                 extra = {"uid": uid[1] if uid else None, "subreason": int(sub[1]) if sub else None}
+            importance = re.search(r"\bimportance=(\d+)\b", block)
+            if importance:
+                extra["importance"] = int(importance[1])
             yield {
                 **extra,
                 "at": when,
@@ -349,6 +352,21 @@ def report(body, platform, begin, end, offset):
                         if reason == "signaled" or j.get("exit_reason_code") == 2:
                             event["signal"] = j.get("exit_status")
                         event["precise"] = type(j.get("exit_timestamp_unix_ms")) is int
+                        # Older startup logs collapse runtime and WebView to "ui".
+                        # Preserve the snapshot identity separately from exact PID matches.
+                        recorded = j.get("timestamp_unix")
+                        if (
+                            name == "startup.android.previous_process_exit"
+                            and src == "application_log" and j.get("process") in ("ui", "vpn")
+                            and all(k not in j for k in ("pid", "exit_timestamp_unix_ms", "exit_reason_code"))
+                            and type(recorded) is int and type(stamp) is int and 0 <= recorded - stamp <= 3
+                            and type(j.get("importance")) is int and j["importance"] > 0
+                            and type(j.get("exit_status")) is int
+                            and (reason, j["exit_status"]) in (("other", 0), ("signaled", 9))
+                        ):
+                            event.update(legacy_snapshot=recorded, importance=j["importance"])
+                            if type(j.get("elapsed_ms")) is int and j["elapsed_ms"] >= 0:
+                                event["legacy_elapsed_ms"] = j["elapsed_ms"]
                         # StartupDiagnostics maps every non-package image to
                         # "unknown". Only the OS can establish WebView ownership.
                         if (

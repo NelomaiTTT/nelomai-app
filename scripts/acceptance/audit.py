@@ -165,6 +165,8 @@ def same_event(a, b, *, duplicate=False):
                 a["kind"] == b["kind"]
                 and a.get("precise") == b.get("precise")
                 and a.get("isolated") == b.get("isolated")
+                and a.get("legacy_snapshot") == b.get("legacy_snapshot")
+                and a.get("importance") == b.get("importance")
             )
         return b["kind"] == "unexplained_exit" and bool(a.get("pid")) and b.get("precise")
     if a["kind"] != b["kind"] or ("pid" in a and "pid" in b and a["pid"] != b["pid"]):
@@ -286,6 +288,14 @@ def confirmed_termination(platform, start, end, history, interval_end, consumed)
         return False
     if platform == "macos" and proof.get("source") == "es_guardian":
         return macos_guardian.confirmed(start, end, history, process_at)
+    if platform == "macos" and proof.get("source") == "es_shutdown":
+        owner = proof["owner_pid"]
+        parent = process_at(history, owner, at)
+        return bool(
+            parent and parent is process_at(history, owner, start["at"])
+            and proof["target_pid"] == end["pid"] and proof["signal"] == -end["exit_code"]
+            and parent["process"] == ("nelomai-unix-service" if proof["action"] == "replace_service" else "nelomai-app")
+        )
     owner_pid = sender if platform == "windows" else proof.get("owner_pid")
     if type(owner_pid) is not int or owner_pid <= 0 or owner_pid == end["pid"]:
         return False
@@ -334,6 +344,44 @@ def confirmed_termination(platform, start, end, history, interval_end, consumed)
     # EOF on the dispatcher's pipe leads to kill(0, SIGKILL) in the
     # guardian. A signal to an individual PID is not proof of this path.
     return sender == end["pid"] and proof.get("signal_group") == leader and proof.get("group") == leader
+
+
+def windows_baseline_review(row, history):
+    """Describe the pre-update process tree without treating WMI parentage as a kill."""
+    if row["platform"] != "windows" or row.get("installation") != "upgrade":
+        return []
+    def lifetime(pid):
+        records = history.get(str(pid), ())
+        if len(records) != 2 or [k for k, _ in records] != ["observed_starts", "observed_exits"]:
+            return None
+        start, end = [e for _, e in records]
+        if (start.get("pid") == end["pid"] and start["at"] <= end["at"]
+                and start["process"] == end["process"]):
+            return start, end
+        return None
+
+    review = []
+    runtime_names = ("nelomai-runtime", "nelomai-runtime.exe")
+    for pid in history:
+        runtime = lifetime(pid)
+        if not runtime or runtime[0]["process"] not in runtime_names:
+            continue
+        start = runtime[0]
+        donor = lifetime(start.get("parent_pid"))
+        if not donor or donor[0]["process"] not in runtime_names:
+            continue
+        owner = lifetime(donor[0].get("parent_pid"))
+        if not owner or owner[0]["process"] not in ("nelomai-app", "nelomai-app.exe"):
+            continue
+        if not (donor[1].get("exit_code") == runtime[1].get("exit_code") == 1
+                and owner[1].get("exit_code") == 0
+                and owner[0]["at"] <= donor[0]["at"] <= start["at"] <= donor[1]["at"]
+                < runtime[1]["at"] <= owner[1]["at"]
+                and donor[1]["at"] - donor[0]["at"] < 2 and owner[1]["at"] - runtime[1]["at"] < 2):
+            continue
+        review.append(dict(controller=owner[1]["pid"], short_lived_parent=donor[1]["pid"],
+                           runtime=runtime[1]["pid"], evidence="observed_tree_only"))
+    return review
 
 
 def desktop_exit_gaps(row, local_events):
@@ -415,6 +463,9 @@ def desktop_exit_gaps(row, local_events):
                 pending = deferred
             yield from pending
 
+    row["unconfirmed_exits"] = []
+    if row["platform"] == "windows":
+        row["windows_runtime_trees"] = windows_baseline_review(row, history)
     started = {}
     consumed = set()
     for _, field, item in ordered():
@@ -451,6 +502,10 @@ def desktop_exit_gaps(row, local_events):
                 renderer_pids.add(pid)
         else:
             start = started.pop(pid, None)
+            proof = item.get("termination")
+            if (not start and row["platform"] == "macos" and pid not in reused
+                    and isinstance(proof, dict) and proof.get("source") == "es_shutdown"):
+                start = process_at(history, item["pid"], row["begin"])
             if live.pop(pid, None) != name:
                 gaps.append("desktop_process_history_incomplete")
             if type(item.get("exit_code")) is not int or (
@@ -458,6 +513,7 @@ def desktop_exit_gaps(row, local_events):
                 and not confirmed_termination(row["platform"], start, item, history, row["end"], consumed)
             ):
                 gaps.append("desktop_exit_unexplained")
+                row["unconfirmed_exits"].append({k: item.get(k) for k in ("pid", "process", "at", "exit_code")})
     if row["platform"] == "macos":
         # ps shows launchd, not the responsible app. Only the exact renderer
         # already attributed by the driver's events can confirm survival.
@@ -499,7 +555,9 @@ def compare(row, reply):
     if any(r["trigger"] == "tunnel_interrupted" for r in reports):
         gaps.append("interruption_requires_review")
     local = distinct(local_events)
-    remote = [e for r in reports for e in r["events"]]
+    cohorts = android_exits.legacy_cohorts(row, reports) if row.get("platform") == "android" else []
+    corroborated = {id(pair["panel"]) for pair in cohorts}
+    remote = [e for r in reports for e in r["events"] if id(e) not in corroborated]
     if row.get("platform") == "android" and any(events.WEBVIEW.fullmatch(e["process"]) for e in remote):
         # An attached Logcat can contain other applications' sandboxes.
         # Attribute its faults against the independently collected OS stream.
@@ -522,6 +580,21 @@ def compare(row, reply):
             matched.append({"local": a, "panel": match})
     # The OS verdict applies only to its exact report match. An unexplained
     # local exit remains unexplained even when the panel saw it too.
+    grouped = {}
+    for pair in cohorts:
+        e = pair["local"]
+        key = (e["pid"], e["at"], e["process"])
+        item = grouped.setdefault(key, dict(local=e, panel=pair["panel"], report_ids=[]))
+        if pair["report_id"] not in item["report_ids"]:
+            item["report_ids"].append(pair["report_id"])
+        if e in local:
+            local.remove(e)
+    for match in matched:
+        e = match["local"]
+        if e["kind"] == "expected_exit":
+            copy = grouped.pop((e["pid"], e["at"], e["process"]), None)
+            if copy:
+                match["legacy_report_ids"] = copy["report_ids"]
     observed = local_events + remote
     if any(item["kind"] == "unattributed" for item in observed):
         gaps.append("event_time_unknown")
@@ -540,6 +613,7 @@ def compare(row, reply):
         "local_only": local,
         "panel_only": remote,
         "matched": matched,
+        "legacy_cohorts": list(grouped.values()),
         "reports": reports,
     }
 
@@ -573,7 +647,7 @@ def reconcile(plan, row, folder, wait):
         # This proof is derived exclusively from the independent ES trace.
         for item in row.get("observed_exits", []):
             proof = item.get("termination") if isinstance(item, dict) else None
-            if isinstance(proof, dict) and proof.get("source") == "es_guardian":
+            if isinstance(proof, dict) and proof.get("source") in ("es_guardian", "ktrace_group", "es_shutdown"):
                 item.pop("termination")
         mode = row.get("installation")
         trace = folder / "macos-es.jsonl"
@@ -592,8 +666,20 @@ def reconcile(plan, row, folder, wait):
             if digest != expected:
                 row["errors"].append("macos_signal_trace_changed")
             elif digest:
+                calls = folder / "macos-kill.jsonl"
+                kernel = calls.read_bytes() if calls.is_file() else None
+                actual = hashlib.sha256(kernel).hexdigest() if kernel is not None else None
+                pinned = previous.get("macos_kill_sha256") if previous else actual
+                row["macos_kill_sha256"] = pinned
+                if actual != pinned:
+                    row["errors"].append("macos_kill_trace_changed")
+                    kernel = None
                 with trace.open() as stream:
-                    row["errors"].extend(macos_guardian.attach(row, (json.loads(line) for line in stream)))
+                    row["errors"].extend(macos_guardian.attach(
+                        row, (json.loads(line) for line in stream),
+                        (json.loads(line) for line in (kernel or b"").splitlines()),
+                        receipt.get("macos_actions", []),
+                    ))
                 if sha(trace) != digest:
                     row["errors"].append("macos_signal_trace_changed")
             elif full:
@@ -638,7 +724,11 @@ def reconcile(plan, row, folder, wait):
         elif observed - current:
             errors.append("panel_evidence_lost")
         observed.update(current)
-        result = compare({**row, "errors": errors}, reply or {"receipt": False, "reports": reports})
+        current_row = {**row, "errors": errors}
+        result = compare(current_row, reply or {"receipt": False, "reports": reports})
+        for key in ("windows_runtime_trees", "unconfirmed_exits"):
+            if key in current_row:
+                result[key] = current_row[key]
         result["observed_sha256"] = sorted(observed)
         if previous.get("status") == "FAIL":
             result["status"] = "FAIL"
@@ -693,7 +783,17 @@ def in_interval(event, row, gaps):
     return False
 
 
+def finish_trace(command, folder, env, end):
+    if not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command):
+        raise ValueError("invalid trace finalizer")
+    subprocess.run(command, cwd=folder.parent.parent, check=True, timeout=60,
+                   env=dict(env, NELOMAI_INTERVAL_END=str(end)))
+
+
 def run(plan, case, folder, row):
+    linux_install = row.get("platform") == "linux" and row.get("installation") in ("clean", "upgrade")
+    if linux_install:
+        initial_writers = linux_shutdown.require_monitors(folder.parent.parent)
     folder.mkdir(mode=0o700, parents=True, exist_ok=False)
     save(folder / "started.json", row)
     # The guest can emit its marker before the baseline read returns.
@@ -735,9 +835,7 @@ def run(plan, case, folder, row):
                 row["linux_shutdown"] = {
                     "mains": before.get("linux_mains", []),
                     "journal": after.get("linux_journal", []),
-                    "signals": linux_shutdown.signals(
-                        folder.parent.parent, row.get("installation"), row["begin"], row["end"]
-                    ),
+                    "signals": [],
                 }
             if "launchd_webkit" in after:
                 row["launchd_webkit"] = after["launchd_webkit"]
@@ -761,6 +859,29 @@ def run(plan, case, folder, row):
                     e for e in before["history"].values() if row["begin"] <= e["at"] <= row["end"]
                 ]
                 row["events"].extend(events.exit_findings(row["exit_history"]))
+        if linux_install:
+            try:
+                # The guest end timestamp is rounded up. Allow the next
+                # one-second tick and a short SSH flush before sealing.
+                time.sleep(2.5)
+                if "linux_trace_finish" in case:
+                    finish_trace(case["linux_trace_finish"], folder, env, row["end"])
+                if linux_shutdown.require_monitors(
+                    folder.parent.parent, initial_writers, row, folder / "receipt.json"
+                ) != initial_writers:
+                    row["errors"].append("linux_trace_interrupted")
+                else:
+                    proof = row["linux_trace"]
+                    row["linux_shutdown"]["signals"] = linux_shutdown.signals(
+                        folder.parent.parent, row["installation"], row["begin"], row["end"], proof
+                    )
+                    if linux_shutdown.trace_digest(folder.parent.parent, row["installation"],
+                                                    proof["offsets"], proof["ends"]) != proof:
+                        row["errors"].append("linux_trace_changed")
+            except ERRORS + (KeyboardInterrupt,) as error:
+                if isinstance(error, KeyboardInterrupt):
+                    interrupted = error
+                row["errors"].append("linux_trace_interrupted")
         if "lifecycle" in before:
             row["lifecycle"] = before["lifecycle"]
         if "logcat_stream" in before:
@@ -772,11 +893,7 @@ def run(plan, case, folder, row):
             # Let the driver close its ES stream and finalize the lifecycle
             # receipt only after the guest's observation interval has ended.
             try:
-                command = case["macos_es_finish"]
-                if not isinstance(command, list) or not command or not all(isinstance(arg, str) for arg in command):
-                    raise ValueError("invalid ES finalizer")
-                subprocess.run(command, cwd=folder.parent.parent, check=True, timeout=60,
-                               env=dict(env, NELOMAI_INTERVAL_END=str(row["end"])))
+                finish_trace(case["macos_es_finish"], folder, env, row["end"])
             except ERRORS + (KeyboardInterrupt,) as error:
                 if isinstance(error, KeyboardInterrupt):
                     interrupted = error
@@ -789,6 +906,8 @@ def run(plan, case, folder, row):
                     history = read(path)
                     for key in ("observed_starts", "observed_exits"):
                         receipt[key] = history.get(key) if isinstance(history, dict) else None
+                    if row["platform"] == "macos" and isinstance(history, dict) and "macos_actions" in history:
+                        receipt["macos_actions"] = history["macos_actions"]
                 save(path, receipt)
             except ERRORS + (KeyboardInterrupt,) as error:
                 if isinstance(error, KeyboardInterrupt):
@@ -802,6 +921,14 @@ def run(plan, case, folder, row):
 
 def refresh_guest(case, folder, row):
     """Re-read the original OS interval without discarding earlier evidence."""
+    if case["platform"] == "linux" and row.get("installation") in ("clean", "upgrade"):
+        try:
+            proof = row["linux_trace"]
+            if linux_shutdown.trace_digest(folder.parent.parent, row["installation"],
+                                            proof["offsets"], proof["ends"]) != proof:
+                row["errors"].append("linux_trace_changed")
+        except ERRORS + (OverflowError,):
+            row["errors"].append("linux_trace_changed")
     try:
         evidence = folder / "late-os.json"
         late = read(evidence) if evidence.exists() else {"events": [], "errors": []}
@@ -814,10 +941,11 @@ def refresh_guest(case, folder, row):
             raise ValueError("wrong baseline")
         if case["platform"] == "android":
             before["processes"] = {int(k): v for k, v in row["processes_before"].items()}
-            before["history"] = {
-                (e["pid"], e["process"], e["at"], e["reason"], e["status"]): e
-                for e in row.get("exit_history", [])
-            }
+            history = {}
+            collect.merge_exits(history, row.get("exit_history", []), late["errors"])
+            collect.merge_exits(history, late.get("exit_history", []), late["errors"])
+            before["history"] = history
+            row["exit_history"] = list(history.values())
             before["lifecycle"] = row.get("lifecycle")
             before["logcat_stream"] = row.get("logcat_stream")
             before["verify_end"] = row["end"]
@@ -828,6 +956,9 @@ def refresh_guest(case, folder, row):
         after = collect.capture(case, before)
         if after["at"] < row["end"]:
             raise ValueError("guest clock rolled back")
+        if case["platform"] == "android":
+            collect.merge_exits(history, after.get("exit_history", []), late["errors"])
+            row["exit_history"] = late["exit_history"] = list(history.values())
         gaps = set(late["errors"]) | set(after.get("errors", []))
         for event in after["events"]:
             if in_interval(event, row, gaps) and event not in row["events"]:

@@ -7,7 +7,7 @@ from collections import defaultdict
 import events
 
 
-def attach(row, records):
+def attach(row, records, kills=(), actions=()):
     starts = defaultdict(list)
     exits = defaultdict(list)
     trace = defaultdict(list)
@@ -118,6 +118,26 @@ def attach(row, records):
     expected_exits = {(e["pid"], e["process"], e["at"], e["exit_code"]) for e in row.get("observed_exits", [])}
     if expected_starts != launches or expected_exits != owned_exits:
         errors.append("macos_signal_history_mismatch")
+    if not errors:
+        attach_groups(trace, starts, exits, kills)
+        # A service or WebKit process may have started before the first
+        # snapshot. Only import a covered ES exec with no intervening reuse.
+        origins = dict(starts)
+        initial = {**row.get("processes_before", {}), **row.get("es_webkit_before", {})}
+        for key, name in initial.items():
+            pid = int(key)
+            pre = [e for e in trace[pid] if e["kind"] in ("fork", "exec", "exit")]
+            if starts.get(pid) or not pre or [e["kind"] for e in pre] not in (
+                ["exec", "exit"], ["fork", "exec", "exit"]
+            ):
+                continue
+            image = pre[-2]
+            at = events.instant(image["time"])
+            if (first_checkpoint <= at < begin <= events.instant(pre[-1]["time"])
+                    and image.get("target_app") is True and image["process"] == name
+                    and not any(lo <= begin and hi >= at for lo, hi in gaps)):
+                origins[pid] = [dict(image, at=at)]
+        attach_shutdowns(row, trace, origins, exits, actions)
     for pid, ends in exits.items():
         if len(ends) != 1 or len(starts[pid]) != 1:
             continue
@@ -198,3 +218,148 @@ def confirmed(start, end, history, process_at):
         and fork <= guardian["at"] <= start["at"]
         and process_at(history, owner, start["at"]) is parent
     )
+
+
+def group_calls(records):
+    """Match successful Darwin kill(0, SIGKILL) calls, not individual PID kills."""
+    calls = defaultdict(list)
+    for record in records:
+        pid = record["pid"]
+        if type(pid) is not int or pid <= 1 or not record["walltime"].endswith("UTC"):
+            raise ValueError("invalid kernel trace")
+        calls[pid].append(record)
+    for pid, pair in calls.items():
+        if len(pair) != 2:
+            continue
+        enter, leave = pair
+        if not (enter["debugid"] == 0x040C0095 and leave["debugid"] == 0x040C0096
+                and enter["threadid"] == leave["threadid"] and int(enter["threadid"]) > 0
+                and enter["args"] == ["0", "9"] and leave["args"] == ["0", "0"]):
+            continue
+        start, end = (events.instant(e["walltime"][:-3] + "Z") for e in pair)
+        if start is not None and end is not None and start <= end:
+            yield pid, start, end
+
+
+def attach_groups(trace, starts, exits, records):
+    for pid, call, returned in group_calls(records):
+        if len(starts[pid]) != 1 or len(exits[pid]) != 1:
+            continue
+        start, end = starts[pid][0], exits[pid][0]
+        if (start.get("role") != "guardian" or end.get("termination") is not None
+                or [e["kind"] for e in trace[pid]] != ["fork", "exit"]):
+            continue
+        child, gone = trace[pid]
+        leader = child["parent_pid"]
+        tree = trace[leader]
+        if [e["kind"] for e in tree] not in (
+            ["fork", "exec", "exit"], ["fork", "exec", "signal", "exit"]
+        ):
+            continue
+        fork, image, death = tree[0], tree[1], tree[-1]
+        owner = fork["parent_pid"]
+        service = "nelomai-unix-service"
+        if not (fork["sender_pid"] == owner and len({owner, leader, pid}) == 3
+                and start["parent_pid"] == child["sender_pid"] == image["sender_pid"] == leader
+                and image["parent_pid"] == owner
+                and all(e.get("target_app") is True for e in (*tree, child, gone))
+                and all(e["group"] == leader for e in (*tree[1:], child, gone))
+                and fork["process"] == child["process"] == gone["process"] == service
+                and (image["process"] == service or events.TUNNEL_CHILD.fullmatch(image["process"]))
+                and death["process"] == image["process"] and gone["stat"] == 9
+                and fork["seq"] < child["seq"] < image["seq"] < min(death["seq"], gone["seq"])
+                and events.instant(fork["time"]) <= events.instant(child["time"]) == start["at"]
+                and start["at"] <= events.instant(image["time"]) <= call <= returned
+                and returned <= events.instant(gone["time"]) == end["at"] and end["at"] - call < 1):
+            continue
+        if death["stat"] == 0:
+            if events.instant(death["time"]) > call:
+                continue
+        elif not (death["stat"] == 9 and len(tree) == 4 and tree[2]["sender_pid"] == pid
+                  and tree[2]["signal"] == 9 and call <= events.instant(tree[2]["time"]) <= returned):
+            continue
+        end["termination"] = dict(source="ktrace_group", sender_pid=pid, at=call,
+                                  owner_pid=owner, leader_pid=leader, leader_at=events.instant(fork["time"]),
+                                  signal=9, group=leader, signal_group=leader)
+
+
+def attach_shutdowns(row, trace, starts, exits, actions):
+    """Use only the driver action as intent. Resolve identities and signals from ES."""
+    def unique(table, pid):
+        rows = table.get(pid, ())
+        return rows[0] if len(rows) == 1 else {}
+
+    def verified_exec(pid, start):
+        images = [e for e in trace[pid] if e["kind"] == "exec"]
+        return (len(images) == 1 and images[0].get("target_app") is True
+                and images[0]["process"] == start["process"]
+                and images[0]["parent_pid"] == start["parent_pid"]
+                and events.instant(images[0]["time"]) == start["at"])
+
+    for action in actions:
+        kind, owner = action["kind"], action["owner_pid"]
+        before, after = action["requested_at"], action["completed_at"]
+        if not (type(owner) is int and owner > 1 and type(before) in (float, int)
+                and type(after) in (float, int) and row["begin"] <= before < after <= row["end"]
+                and after - before <= 60):
+            continue
+        service = kind == "replace_service"
+        app = "nelomai-unix-service" if service else "nelomai-app"
+        origin, retired = unique(starts, owner), unique(exits, owner)
+        if not (origin.get("process") == app == retired.get("process") and verified_exec(owner, origin)
+                and origin["at"] <= before <= retired["at"] <= after
+                and retired.get("exit_code") == (-15 if service else 0)):
+            continue
+        if kind in ("switch", "replace_service"):
+            new = action["successor_pid"]
+            successor = unique(starts, new)
+            if not (type(new) is int and new > 1 and new != owner and successor.get("process") == app
+                    and successor.get("parent_pid") == 1 and verified_exec(new, successor)
+                    and retired["at"] <= successor["at"] <= after):
+                continue
+            if service:
+                if row.get("installation") != "upgrade" or origin.get("parent_pid") != 1:
+                    continue
+            elif (action.get("phase") != "complete"
+                  or (action.get("from"), action.get("to")) not in (("latest", "stable"), ("stable", "latest"))):
+                continue
+        elif kind != "quit":
+            continue
+        for pid, items in exits.items():
+            first = unique(starts, pid)
+            if len(items) != 1 or not first or items[0].get("termination") is not None:
+                continue
+            end = items[0]
+            if not (first["at"] <= before <= end["at"] <= retired["at"]
+                    and retired["at"] - end["at"] < 1 and end["exit_code"] == (-15 if service else -9)):
+                continue
+            if kind == "switch":
+                if not (events.WEBKIT.fullmatch(first["process"]) and first.get("responsible_pid") == owner
+                        and first.get("parent_pid") == 1):
+                    continue
+            elif service:
+                if pid != owner:
+                    continue
+            elif first["process"] != "Nelomai" or first.get("parent_pid") != owner:
+                continue
+            lifetime = [e for e in trace[pid] if e["kind"] != "signal" or e["signal"] != 0]
+            if not lifetime or [e["kind"] for e in lifetime] not in (
+                ["exec", "signal", "exit"], ["fork", "exec", "signal", "exit"]
+            ):
+                continue
+            image, signal, death = lifetime[-3:]
+            at = events.instant(signal["time"])
+            if not (
+                image["process"] == signal["process"] == death["process"] == first["process"] == end["process"]
+                and image["parent_pid"] == first["parent_pid"]
+                and (kind != "switch" or image.get("responsible_pid") == owner)
+                and all(e.get("target_app") is True for e in lifetime)
+                and image["seq"] < signal["seq"] < death["seq"]
+                and events.instant(image["time"]) == first["at"]
+                and before <= at <= events.instant(death["time"]) == end["at"]
+                and end["at"] - at < 1 and death["stat"] == signal["signal"] == -end["exit_code"]
+                and signal["sender_pid"] == (owner if kind == "quit" else 1)
+            ):
+                continue
+            end["termination"] = dict(source="es_shutdown", action=kind, at=at, target_pid=pid,
+                                      owner_pid=owner, sender_pid=signal["sender_pid"], signal=signal["signal"])

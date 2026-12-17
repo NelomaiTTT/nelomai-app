@@ -25,11 +25,21 @@ def execute(command, *, stdin=None, timeout=60):
     return result.stdout.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
 
 
+def merge_exits(history, records, gaps):
+    """Late dumps can fill optional fields without introducing a second lifetime."""
+    for item in records:
+        key = (item["pid"], item["process"], item["at"], item["reason"], item["status"])
+        old = history.get(key, {})
+        changes = {k: v for k, v in item.items() if v is not None}
+        if any(old.get(k) is not None and old[k] != value for k, value in changes.items()):
+            gaps.append("exit_info_conflict")
+            continue
+        history[key] = {**item, **old, **changes}
+
+
 def add_exits(history, exits, begin, end, offset, gaps):
     try:
-        for item in events.exit_records(exits, begin, end, offset):
-            key = (item["pid"], item["process"], item["at"], item["reason"], item["status"])
-            history[key] = item
+        merge_exits(history, events.exit_records(exits, begin, end, offset), gaps)
     except (ValueError, TypeError):
         gaps.append("exit_info_unavailable")
 
@@ -49,6 +59,8 @@ LOGCAT_ARGS = [
     "Process:I",
     "am_proc_start:I",
     "am_proc_died:I",
+    "am_freeze:I",
+    "am_unfreeze:I",
     "NelomaiTunnel:I",
     "NelomaiExit:I",
     "AndroidRuntime:E",
@@ -82,7 +94,7 @@ def watch_logcat(guest, before, gaps):
     ready = threading.Event()
     complete = threading.Event()
     lines = []
-    lifecycle = before["lifecycle"] = []
+    lifecycle = before["lifecycle"] = list(before.get("initial_launches", []))
 
     def drain():
         for line in stream.stdout:
@@ -502,15 +514,23 @@ def capture(case, before=None):
             offset = (int(zone[1:3]) * 3600 + int(zone[3:]) * 60) * (1 if zone[0] == "+" else -1)
             # ExitInfo and panel events must use the same subsecond boundary
             # as logcat, not the preceding date command rounded to seconds.
-            baseline = execute([*guest, "logcat", "-d", "-T", f"{int(stamp)}.000", *LOGCAT_ARGS])
+            initial = inventory(snapshot, platform, include_webview=True)
+            # A sandbox may belong to a different app and predate the marker.
+            # Retain only the redacted launch, never the older log itself.
+            existing = any(image in (android_exits.VPN, android_exits.RUNTIME) or events.WEBVIEW.fullmatch(image)
+                           for image in initial.values())
+            since = [] if existing else ["-T", f"{int(stamp)}.000"]
+            baseline = execute([*guest, "logcat", "-d", *since, *LOGCAT_ARGS])
             _, marked_at = log_marker(baseline, marker)
             if marked_at is None or marked_at < int(stamp):
                 raise ValueError("Android baseline unavailable")
+            launches = android_exits.baseline_launches(baseline, marked_at, initial) if existing else []
             return {
+                "initial_launches": launches,
                 "at": marked_at,
                 "offset": offset,
                 "marker": marker,
-                "processes": inventory(snapshot, platform, include_webview=True),
+                "processes": initial,
             }
         end = int(shell("date +%s")) + 1
         end = min(end, before.get("stream_end", end))
