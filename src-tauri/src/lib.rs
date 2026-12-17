@@ -509,7 +509,20 @@ fn start_automatic_diagnostics_scheduler(
         let mut interval = tokio::time::interval(AUTOMATIC_DIAGNOSTICS_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            interval.tick().await;
+            // A Stop arriving during rate limiting consumes its notification.
+            // Wake again at the saved deadline without changing the observation tick.
+            let delay = diagnostics
+                .automatic_upload_delay(current_unix_time())
+                .filter(|delay| *delay <= AUTOMATIC_DIAGNOSTICS_POLL_INTERVAL);
+            let upload_only = tokio::select! {
+                _ = interval.tick() => false,
+                _ = diagnostics.stop_report_ready.notified() => true,
+                _ = tokio::time::sleep(delay.unwrap_or_default()), if delay.is_some() => true,
+            };
+            if upload_only {
+                upload_automatic_diagnostics_once(&application, &diagnostics, &tunnel).await;
+                continue;
+            }
             let now = current_unix_time();
             let context = application.connection_metrics_context().await;
             let status = tunnel.status().await.ok();
@@ -555,20 +568,10 @@ fn start_automatic_diagnostics_scheduler(
                             identity_after.as_ref(),
                         ),
                     ) {
-                        Ok(true) => diagnostics.record_named(
-                            "diagnostics.automatic_report_queued",
-                            Some(&seal.session_id),
-                            Some(&seal.report_id),
-                            Some(&seal.trigger),
-                        ),
+                        Ok(true) => diagnostics.record_automatic_queue_result(&seal, None),
                         Ok(false) => {}
                         Err(error) => {
-                            diagnostics.record_named(
-                                "diagnostics.automatic_report_queue_failed",
-                                Some(&seal.session_id),
-                                None,
-                                Some(&error.kind().to_string()),
-                            );
+                            diagnostics.record_automatic_queue_result(&seal, Some(&error));
                             continue;
                         }
                     }
@@ -612,7 +615,21 @@ pub(crate) async fn upload_automatic_diagnostics_once(
     diagnostics: &diagnostics::AppDiagnostics,
     tunnel: &platform::PlatformTunnelController,
 ) {
+    let _gate = diagnostics.upload_gate.lock().await;
     let _ = upload_automatic_diagnostics(application, diagnostics, tunnel, false).await;
+}
+
+#[cfg(desktop)]
+pub(crate) async fn flush_shutdown_diagnostics(
+    application: &NativeApplication,
+    diagnostics: &diagnostics::AppDiagnostics,
+    tunnel: &platform::PlatformTunnelController,
+) {
+    // The existing shutdown timeout includes any HTTP request already running.
+    // Only skip spacing after success, never the persistent failure backoff.
+    let _gate = diagnostics.upload_gate.lock().await;
+    let latest = diagnostics.automatic_success_cooldown(current_unix_time());
+    let _ = upload_automatic_diagnostics(application, diagnostics, tunnel, latest).await;
 }
 
 #[cfg(desktop)]
@@ -622,7 +639,13 @@ async fn upload_automatic_diagnostics(
     tunnel: &platform::PlatformTunnelController,
     latest: bool,
 ) -> bool {
-    if application.current_access_token().await.is_err() {
+    let Ok(registration) = diagnostics.automatic_registration() else {
+        return false;
+    };
+    let Ok(access) = application.current_access_token().await else {
+        return false;
+    };
+    if diagnostics.automatic_registration().ok() != Some(registration) {
         return false;
     }
     let now = current_unix_time();
@@ -641,7 +664,7 @@ async fn upload_automatic_diagnostics(
                 None,
                 Some(&error.kind().to_string()),
             );
-            let _ = diagnostics.automatic_upload_failed(now);
+            let _ = diagnostics.automatic_upload_failed_for(registration, now);
             return true;
         }
     };
@@ -658,10 +681,13 @@ async fn upload_automatic_diagnostics(
             #[cfg(target_os = "macos")]
             if candidate.report.trigger == "tunnel_stopped" {
                 // Retry from the durable queue before any HTTP dispatch.
-                let _ = diagnostics.automatic_upload_failed(now);
+                let _ = diagnostics.automatic_upload_failed_for(registration, now);
                 return true;
             }
         }
+    }
+    if diagnostics.automatic_registration().ok() != Some(registration) {
+        return false;
     }
     let expected_report_id = candidate.report.report_id.clone();
     diagnostics.record_named(
@@ -671,7 +697,9 @@ async fn upload_automatic_diagnostics(
         None,
     );
     let upload_started = std::time::Instant::now();
-    let upload_result = application.upload_diagnostics(&candidate.report).await;
+    let upload_result = application
+        .upload_diagnostics_for_session(&candidate.report, &access)
+        .await;
     let upload_duration = upload_started.elapsed();
     match upload_result {
         Ok(response) if Some(response.report_id.as_str()) == expected_report_id.as_deref() => {
@@ -684,7 +712,8 @@ async fn upload_automatic_diagnostics(
                     upload_duration,
                 ),
                 Err(error) => {
-                    let _ = diagnostics.automatic_upload_failed(current_unix_time());
+                    let _ =
+                        diagnostics.automatic_upload_failed_for(registration, current_unix_time());
                     diagnostics.record_named(
                         "diagnostics.automatic_sent_archive_failed",
                         candidate.report.tunnel_session_id.as_deref(),
@@ -695,7 +724,7 @@ async fn upload_automatic_diagnostics(
             }
         }
         Ok(_) => {
-            let _ = diagnostics.automatic_upload_failed(current_unix_time());
+            let _ = diagnostics.automatic_upload_failed_for(registration, current_unix_time());
             diagnostics.record_timed_named(
                 "diagnostics.automatic_upload_failed",
                 candidate.report.tunnel_session_id.as_deref(),
@@ -705,7 +734,7 @@ async fn upload_automatic_diagnostics(
             );
         }
         Err(error) => {
-            let _ = diagnostics.automatic_upload_failed(current_unix_time());
+            let _ = diagnostics.automatic_upload_failed_for(registration, current_unix_time());
             diagnostics.record_timed_named(
                 "diagnostics.automatic_upload_failed",
                 candidate.report.tunnel_session_id.as_deref(),

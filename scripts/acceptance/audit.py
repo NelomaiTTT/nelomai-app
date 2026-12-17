@@ -126,6 +126,7 @@ def fetch(plan, row, receipt, timeout):
         "begin": row["begin"],
         "end": row["end"],
         "offset": row["offset"],
+        "queued_stops": row.get("queued_stops", []),
         "receipt": {
             k: receipt[k]
             for k in ("device_id", "report_id", "report_sha256", "owner")
@@ -188,7 +189,13 @@ def missing_stops(row, reports):
     stops = {
         r["sha256"] for r in reports if r.get("trigger") == "tunnel_stopped" and r.get("sha256")
     }
-    return len(stops) < row.get("expected_stops", 0)
+    delivered = {r.get("id_hash") for r in reports
+                 if r.get("trigger") == "tunnel_stopped" and not r.get("invalid")}
+    queued = set(row.get("queued_stops", ()))
+    prior = {r.get("id_hash") for r in reports if r.get("prior_stop") and not r.get("invalid")}
+    minimum = row.get("expected_stops", 0)
+    return (len(stops) < minimum or not queued.issubset(delivered | prior)
+            or ("queued_stops" in row and (not delivered.issubset(queued) or len(queued & delivered) < minimum)))
 
 
 def process_at(history, pid, when):
@@ -540,6 +547,11 @@ def compare(row, reply):
         gaps.append("invalid_panel_record")
     if not reply["receipt"] or not reports:
         gaps.append("missing_panel_receipt")
+    if row.get("platform") == "windows" and "installation" in row:
+        if "stop_profile" not in row or "queued_stops" not in row:
+            gaps.append("stop_queue_unavailable")
+        elif row.get("expected_stops") and not row["queued_stops"]:
+            gaps.append("stop_queue_empty")
     if missing_stops(row, reports):
         gaps.append("missing_stop_report")
     if any(r.get("missing_stop_logcat") for r in reports):
@@ -842,6 +854,13 @@ def run(plan, case, folder, row):
             gaps = set(after.get("errors", []))
             row["events"] = [e for e in after["events"] if in_interval(e, row, gaps)]
             row["errors"].extend(sorted(gaps))
+            if row["platform"] == "windows":
+                try:
+                    row["stop_profile"], row["queued_stops"] = collect.windows_stops(
+                        case["guest"], row["begin"], row["end"], row["version"]
+                    )
+                except ERRORS:
+                    row["errors"].append("stop_queue_unavailable")
             if "exit_history" in after:
                 row["exit_history"] = after["exit_history"]
         except ERRORS + (KeyboardInterrupt,) as error:
@@ -953,6 +972,24 @@ def refresh_guest(case, folder, row):
                 before["verify_processes"] = {int(k): v for k, v in row["processes_after"].items()}
             elif "incomplete_guest_capture" not in row["errors"]:
                 row["errors"].append("incomplete_guest_capture")
+        if case["platform"] == "windows" and "stop_profile" in row:
+            known = set(row["queued_stops"]) | set(late.get("queued_stops", ()))
+            row["queued_stops"] = sorted(known)
+            # A missing original profile cannot be substituted with the current
+            # console user. An unavailable queue must never suppress WER evidence.
+            try:
+                _, latest = collect.windows_stops(
+                    case["guest"], row["begin"], row["end"], row["version"], row["stop_profile"]
+                )
+                row["queued_stops"] = late["queued_stops"] = sorted(known | set(latest))
+            except ERRORS:
+                row["errors"].append("late_stop_queue_unavailable")
+                if "late_stop_queue_unavailable" not in late["errors"]:
+                    late["errors"].append("late_stop_queue_unavailable")
+            try:
+                save(evidence, late)
+            except ERRORS:
+                row["errors"].append("late_stop_evidence_write_failed")
         after = collect.capture(case, before)
         if after["at"] < row["end"]:
             raise ValueError("guest clock rolled back")

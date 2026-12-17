@@ -6,6 +6,7 @@ retention and SHA-256. No report contents are written to the acceptance host.
 """
 
 import datetime as dt
+import hashlib
 import json
 import re
 
@@ -36,10 +37,18 @@ def read_reports(rows, load, device, user_id, request, decode, start, end, check
             during = start <= row.generated_at <= end and (
                 row.app_version == request["version"] or trigger == "tunnel_interrupted"
             )
-            if during or findings:
+            # A Stop sealed before the interval can be queued during it.
+            # Prove delivery by exact ID without counting it as a new Stop.
+            id_hash = hashlib.sha256(row.id.lower().encode()).hexdigest()
+            prior_stop = (request["platform"] == "windows" and trigger == "tunnel_stopped"
+                          and row.app_version == request["version"] and row.generated_at < start
+                          and id_hash in request.get("queued_stops", ()))
+            if during or findings or prior_stop:
                 reports.append(
                     {
                         "id": row.id[:8],
+                        "id_hash": id_hash,
+                        "prior_stop": prior_stop,
                         "sha256": row.sha256,
                         "trigger": trigger
                         if during and trigger in ("tunnel_interrupted", "tunnel_stopped", "manual")

@@ -283,6 +283,28 @@ def legacy_cohorts(row, reports):
                     continue
             groups.append([event])
         for group in groups:
+            # StartupDiagnostics retains the newest three records, in ascending
+            # order. A fourth, older VPN exit can share the same Unix second.
+            # Only use this bound with a complete snapshot AND independently
+            # confirmed exits. Never resolve a tie at the truncation boundary.
+            truncated = False
+            history = row.get("exit_history", ())
+            if len(group) == 3 and all("legacy_elapsed_ms" in e for e in group):
+                last = max(e["at"] for e in group)
+                recent = sorted((r for r in history if int(r["at"]) <= last),
+                                key=lambda r: r["at"], reverse=True)
+                if (len(recent) > 3 and recent[3]["at"] < recent[2]["at"]
+                        and group[0]["process"] == VPN
+                        and group[0]["at"] < group[0]["legacy_snapshot"]
+                        and [int(r["at"]) for r in reversed(recent[:3])] == [e["at"] for e in group]
+                        and all(r["process"] == VPN and r["reason"] == 2 and r["status"] == 9
+                                and any(e["source"] == "exit-info" and e["at"] == r["at"]
+                                        and e.get("pid") == r["pid"] and e["process"] == VPN
+                                        and e["kind"] == "expected_exit" and e.get("sender") == events.PACKAGE
+                                        and e.get("signal") == 9 for e in row["events"])
+                                for r in recent[3:] if int(r["at"]) >= group[0]["at"])):
+                    history = recent[:3]
+                    truncated = True
             pairs = []
             for remote in group:
                 vpn = remote["process"] == VPN
@@ -290,7 +312,7 @@ def legacy_cohorts(row, reports):
                 # Include *all* matching OS records before requiring an expected
                 # exit. A second possible lifetime must keep the group unresolved.
                 possible = [
-                    r for r in row.get("exit_history", ())
+                    r for r in history
                     if int(r["at"]) == remote["at"] and (r["process"] == VPN) == vpn
                     and (r["reason"], r["status"]) == ((2, 9) if signal == 9 else (13, 0))
                 ]
@@ -311,6 +333,8 @@ def legacy_cohorts(row, reports):
                     break
                 pairs.append(dict(local=item, panel=remote, report_id=report["id"]))
             else:
+                if truncated and any(a["local"]["at"] > b["local"]["at"] for a, b in zip(pairs, pairs[1:])):
+                    continue
                 signals = [p["local"] for p in pairs if p["local"].get("signal") == 9]
                 if (sum(e["process"] == RUNTIME for e in signals) == 1
                         and any(e["process"] == VPN for e in signals)

@@ -13,7 +13,10 @@ const PENDING_DIRECTORY: &str = "pending";
 const SENT_DIRECTORY: &str = "sent";
 const REPORT_SUFFIX: &str = ".json";
 const CHECKPOINT_SECONDS: i64 = 6 * 60 * 60;
-const SUCCESS_UPLOAD_SPACING_SECONDS: i64 = 65;
+// The panel permits 12 reports per minute by default. Leave room for
+// manual reports while draining a burst of Stop events before logout.
+// Network failures keep their independent, persistent backoff.
+const SUCCESS_UPLOAD_SPACING_SECONDS: i64 = 6;
 const MAX_SENT_REPORTS: usize = 3;
 pub(crate) const MAX_REPORT_BYTES: usize = 512 * 1024;
 const RETRY_DELAYS_SECONDS: [i64; 4] = [5 * 60, 30 * 60, 2 * 60 * 60, 6 * 60 * 60];
@@ -57,6 +60,7 @@ pub(crate) struct PendingSeal {
 }
 
 pub(crate) struct UploadCandidate {
+    registration: u64,
     pub name: String,
     pub report: DiagnosticUploadRequest,
     _lease: UploadLease,
@@ -86,6 +90,13 @@ struct AutomaticSession {
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 struct AutomaticState {
+    // In-flight callbacks cannot outlive this process.
+    #[serde(skip)]
+    registration: u64,
+    // A previous process may have exited after owner logout but before
+    // clearing its local device. Only this process's bootstrap can confirm it.
+    #[serde(skip)]
+    registration_confirmed: bool,
     current_device_id: Option<String>,
     session: Option<AutomaticSession>,
     pending_seal: Option<PendingSeal>,
@@ -94,7 +105,36 @@ struct AutomaticState {
     last_attempted_report: Option<String>,
 }
 
+impl AutomaticState {
+    fn change_device(&mut self, device: Option<String>) {
+        // A logout invalidates callbacks immediately. A subsequent login may
+        // still reuse the same device and its durable retry cursor.
+        if let Some(next) = device.as_deref() {
+            let previous = self
+                .current_device_id
+                .as_deref()
+                .or_else(|| self.last_attempted_report.as_deref().and_then(report_scope));
+            if previous != Some(next) {
+                self.retry_attempt = 0;
+                self.next_upload_at = 0;
+                self.last_attempted_report = None;
+            }
+        }
+        self.registration_confirmed = device.is_some();
+        self.current_device_id = device;
+        self.registration = self.registration.wrapping_add(1);
+    }
+}
+
 impl DesktopAutomaticDiagnostics {
+    pub(crate) fn registration(&self) -> io::Result<u64> {
+        let state = self.lock_state()?;
+        if !state.registration_confirmed {
+            return Err(io::Error::other("diagnostic registration not confirmed"));
+        }
+        Ok(state.registration)
+    }
+
     pub(crate) fn new(directory: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(directory.join(PENDING_DIRECTORY))?;
         fs::create_dir_all(directory.join(SENT_DIRECTORY))?;
@@ -121,15 +161,18 @@ impl DesktopAutomaticDiagnostics {
         validate_scope(device_id)?;
         let mut state = self.lock_state()?;
         if state.current_device_id.as_deref() != Some(device_id) {
-            state.current_device_id = Some(device_id.to_string());
+            state.change_device(Some(device_id.to_string()));
             self.save_state(&state)?;
+        } else {
+            state.registration_confirmed = true;
         }
         Ok(())
     }
 
     pub(crate) fn clear_current_device(&self) -> io::Result<()> {
         let mut state = self.lock_state()?;
-        if state.current_device_id.take().is_some() {
+        if state.current_device_id.is_some() {
+            state.change_device(None);
             self.save_state(&state)?;
         }
         Ok(())
@@ -317,7 +360,8 @@ impl DesktopAutomaticDiagnostics {
             return Ok(None);
         }
         match self.upload_candidate_inner(now, latest) {
-            Ok(Some((name, report))) => Ok(Some(UploadCandidate {
+            Ok(Some((name, report, registration))) => Ok(Some(UploadCandidate {
+                registration,
                 name,
                 report,
                 _lease: UploadLease {
@@ -339,7 +383,7 @@ impl DesktopAutomaticDiagnostics {
         &self,
         now: i64,
         latest: bool,
-    ) -> io::Result<Option<(String, DiagnosticUploadRequest)>> {
+    ) -> io::Result<Option<(String, DiagnosticUploadRequest, u64)>> {
         let mut state = self.lock_state()?;
         if !latest && now < state.next_upload_at {
             return Ok(None);
@@ -363,7 +407,19 @@ impl DesktopAutomaticDiagnostics {
         state.last_attempted_report = Some(name.clone());
         self.save_state(&state)?;
         let report = read_report(&self.pending_directory().join(&name))?;
-        Ok(Some((name, report)))
+        Ok(Some((name, report, state.registration)))
+    }
+
+    pub(crate) fn success_cooldown(&self, now: i64) -> bool {
+        self.lock_state()
+            .is_ok_and(|state| state.retry_attempt == 0 && now < state.next_upload_at)
+    }
+
+    pub(crate) fn upload_delay(&self, now: i64) -> Option<std::time::Duration> {
+        let state = self.lock_state().ok()?;
+        let delay = state.next_upload_at.saturating_sub(now);
+        (delay > 0 && state.current_device_id.is_some())
+            .then(|| std::time::Duration::from_secs(delay as u64))
     }
 
     pub(crate) fn upload_succeeded(&self, candidate: &UploadCandidate, now: i64) -> io::Result<()> {
@@ -375,18 +431,14 @@ impl DesktopAutomaticDiagnostics {
             sync_directory(&self.sent_directory())?;
 
             let mut state = self.lock_state()?;
-            let more_pending = state
-                .current_device_id
-                .as_deref()
-                .map(|device_id| self.pending_reports_for(device_id))
-                .transpose()?
-                .is_some_and(|reports| !reports.is_empty());
+            if state.registration != candidate.registration {
+                drop(state);
+                let _ = self.prune_sent();
+                return Ok(());
+            }
             state.retry_attempt = 0;
-            state.next_upload_at = if more_pending {
-                now.saturating_add(SUCCESS_UPLOAD_SPACING_SECONDS)
-            } else {
-                0
-            };
+            // Another Stop may arrive immediately after the queue empties.
+            state.next_upload_at = now.saturating_add(SUCCESS_UPLOAD_SPACING_SECONDS);
             self.save_state(&state)?;
             drop(state);
             let _ = self.prune_sent();
@@ -410,9 +462,17 @@ impl DesktopAutomaticDiagnostics {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn upload_failed(&self, now: i64) -> io::Result<i64> {
+        self.upload_failed_for(self.registration()?, now)
+    }
+
+    pub(crate) fn upload_failed_for(&self, registration: u64, now: i64) -> io::Result<i64> {
         (|| {
             let mut state = self.lock_state()?;
+            if state.registration != registration {
+                return Ok(0);
+            }
             let delay =
                 RETRY_DELAYS_SECONDS[state.retry_attempt.min(RETRY_DELAYS_SECONDS.len() - 1)];
             state.retry_attempt = state
@@ -981,6 +1041,123 @@ mod tests {
         let candidate = queue.upload_candidate(third_attempt).unwrap().unwrap();
 
         assert_eq!(candidate.report.report_id, Some(seals[2].report_id.clone()));
+    }
+
+    #[test]
+    fn logout_preserves_failure_deadline_only_for_the_returning_device() {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || DesktopAutomaticDiagnostics::new(directory.path().to_path_buf()).unwrap();
+        let queue = open();
+        queue.set_current_device("device-1").unwrap();
+        queue.observe(Some("connection"), true, 10).unwrap();
+        queue.observe(None, false, 11).unwrap();
+        let seal = queue.pending_seal().unwrap().unwrap();
+        queue.materialize(&seal, &report(&seal)).unwrap();
+        drop(queue.upload_candidate(12).unwrap().unwrap());
+        queue.upload_failed(12).unwrap();
+        queue.clear_current_device().unwrap();
+        drop(queue);
+        let reopened = open();
+        reopened.set_current_device("device-1").unwrap();
+        assert!(reopened.upload_candidate(311).unwrap().is_none());
+        drop(reopened.upload_candidate(312).unwrap().unwrap());
+        assert_eq!(
+            reopened.upload_failed(312).unwrap(),
+            RETRY_DELAYS_SECONDS[1]
+        );
+        reopened.clear_current_device().unwrap();
+        reopened.set_current_device("device-2").unwrap();
+        assert_eq!(reopened.upload_delay(313), None);
+    }
+
+    #[test]
+    fn restart_after_owner_logout_does_not_authorize_the_old_queue() {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || DesktopAutomaticDiagnostics::new(directory.path().to_path_buf()).unwrap();
+        let queue = open();
+        queue.set_current_device("device-1").unwrap();
+        queue.observe(Some("connection"), true, 10).unwrap();
+        queue.observe(None, false, 11).unwrap();
+        let seal = queue.pending_seal().unwrap().unwrap();
+        queue.materialize(&seal, &report(&seal)).unwrap();
+        drop(queue);
+        let reopened = open();
+        assert!(reopened.registration().is_err());
+        reopened.set_current_device("device-2").unwrap();
+        assert!(reopened.registration().is_ok());
+        assert!(reopened.upload_candidate(12).unwrap().is_none());
+        assert_eq!(reopened.pending_reports_for("device-1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn late_upload_cannot_reschedule_a_new_registration() {
+        for success in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let queue = DesktopAutomaticDiagnostics::new(directory.path().to_path_buf()).unwrap();
+            let record_stop = |t| {
+                queue.observe(Some("connection"), true, t).unwrap();
+                queue.observe(None, false, t + 1).unwrap();
+                let seal = queue.pending_seal().unwrap().unwrap();
+                queue.materialize(&seal, &report(&seal)).unwrap();
+                seal.report_id
+            };
+            queue.set_current_device("device-1").unwrap();
+            record_stop(10);
+            let old = queue.upload_candidate(12).unwrap().unwrap();
+            queue.clear_current_device().unwrap();
+            queue.set_current_device("device-2").unwrap();
+            let new_id = record_stop(15);
+            if success {
+                queue.upload_succeeded(&old, 17).unwrap();
+            } else {
+                assert_eq!(queue.upload_failed_for(old.registration, 17).unwrap(), 0);
+            }
+            drop(old);
+            assert_eq!(
+                queue
+                    .upload_candidate(18)
+                    .unwrap()
+                    .unwrap()
+                    .report
+                    .report_id,
+                Some(new_id)
+            );
+        }
+    }
+
+    #[test]
+    fn stop_backlog_survives_restart_and_drains_without_waiting_a_minute() {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || DesktopAutomaticDiagnostics::new(directory.path().to_path_buf()).unwrap();
+        let queue = open();
+        queue.set_current_device("device-1").unwrap();
+        for now in [10, 20] {
+            queue.observe(Some("session-1"), true, now).unwrap();
+            queue.observe(None, false, now + 1).unwrap();
+            let seal = queue.pending_seal().unwrap().unwrap();
+            queue.materialize(&seal, &report(&seal)).unwrap();
+        }
+        let first = queue.upload_candidate(22).unwrap().unwrap();
+        queue.upload_succeeded(&first, 23).unwrap();
+        drop(first);
+        drop(queue);
+        let reopened = open();
+        assert!(reopened.registration().is_err());
+        reopened.set_current_device("device-1").unwrap();
+        assert!(reopened.registration().is_ok());
+        assert_eq!(
+            reopened.upload_delay(28),
+            Some(std::time::Duration::from_secs(1))
+        );
+        assert_eq!(reopened.upload_delay(29), None);
+        assert!(reopened.success_cooldown(28));
+        assert!(reopened.upload_candidate(28).unwrap().is_none());
+        let next = reopened.upload_candidate(29).unwrap().unwrap();
+        assert_eq!(next.report.trigger, "tunnel_stopped");
+        reopened.upload_failed(30).unwrap();
+        drop(next);
+        assert!(!reopened.success_cooldown(36));
+        assert!(reopened.upload_candidate(36).unwrap().is_none());
     }
 
     #[test]

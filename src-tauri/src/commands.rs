@@ -1868,19 +1868,14 @@ async fn queue_desktop_tunnel_stopped(app: &AppHandle) {
         helper_log,
         identity,
     ) {
-        Ok(true) => diagnostics.record_named(
-            "diagnostics.automatic_report_queued",
-            Some(&seal.session_id),
-            Some(&seal.report_id),
-            Some(&seal.trigger),
-        ),
+        Ok(true) => {
+            diagnostics.record_automatic_queue_result(&seal, None);
+            // Wake the existing uploader while this login is still active.
+            // Stop must not wait for HTTP or race a second queue consumer.
+            diagnostics.stop_report_ready.notify_one();
+        }
         Ok(false) => {}
-        Err(error) => diagnostics.record_named(
-            "diagnostics.automatic_report_queue_failed",
-            Some(&seal.session_id),
-            None,
-            Some(&error.kind().to_string()),
-        ),
+        Err(error) => diagnostics.record_automatic_queue_result(&seal, Some(&error)),
     }
 }
 

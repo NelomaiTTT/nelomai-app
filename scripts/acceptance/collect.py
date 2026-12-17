@@ -425,6 +425,32 @@ def windows(row, before, errors=None):
     return found
 
 
+def windows_stops(guest, begin, end, version, sid=""):
+    import hashlib
+    script = Path(__file__).with_name("windows-stops.ps1").read_text()
+    if not re.fullmatch(r"[0-9]+(?:[.][0-9]+){2}", version):
+        raise ValueError("invalid version")
+    profile = r"S-1-5-21-(?:[0-9]+-){3}[0-9]+"
+    if sid and not re.fullmatch(profile, sid):
+        raise ValueError("invalid guest profile")
+    script = script.replace("CANDIDATE_VERSION", version).replace("PROFILE_SID", sid)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "stops.ps1"
+        path.write_text(script.replace("BEGIN_SECOND", str(int(begin))).replace("END_SECOND", str(int(end))))
+        snapshot = json.loads(execute([*guest, str(path)]))
+    if not isinstance(snapshot, dict) or not re.fullmatch(profile, str(snapshot.get("sid"))) or (
+        sid and sid != snapshot["sid"]
+    ):
+        raise ValueError("unexpected guest profile")
+    ids = snapshot.get("ids")
+    if not isinstance(ids, list) or not all(
+        isinstance(r, str) and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", r)
+        for r in ids
+    ):
+        raise ValueError("invalid Windows Stop queue")
+    return snapshot["sid"], sorted({hashlib.sha256(r.encode()).hexdigest() for r in ids})
+
+
 def windows_snapshot(guest, before):
     template = Path(__file__).with_name("windows.ps1").read_text()
     script = template.replace("APP_RECORD", str(int(before.get("application", 0)))).replace(

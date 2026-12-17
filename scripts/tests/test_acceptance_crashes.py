@@ -20,6 +20,7 @@ import audit
 import collect
 import events
 import panel
+import linux_stop_https
 
 T = int(dt.datetime(2026, 12, 11, 18, 13, 13, tzinfo=dt.timezone.utc).timestamp())
 PACKAGE = "ru.nelomai.client"
@@ -497,6 +498,27 @@ class AndroidTermination(unittest.TestCase):
             self.assertEqual(bad["status"], "INCOMPLETE")
         self.assertEqual(check(findings=[local[0],dict(local[1],kind="crash")])["status"],"FAIL")
 
+    def test_legacy_three_record_limit_with_two_vpn_exits_in_one_second(self):
+        def event(pid, fraction, process, importance):
+            isolated = process.startswith("com.google.android.webview")
+            return dict(pid=pid, at=T+fraction, process=process, importance=importance,
+                        reason=13 if isolated else 2, subreason=17 if isolated else None,
+                        status=0 if isolated else 9)
+        history = [event(10, .1, PACKAGE+":vpn", 230), event(11, .8, PACKAGE+":vpn", 230),
+                   event(12, .85, "com.google.android.webview:sandboxed_process0", 300),
+                   event(13, .86, PACKAGE+":runtime", 100)]
+        def check(rows):
+            local = [dict(e, kind="expected_exit", source="exit-info", sender=PACKAGE,
+                          sender_pid=42, signal=e["status"], isolated=e["reason"] == 13) for e in rows]
+            remote = [dict(kind="unexplained_exit", process=PACKAGE+(":vpn" if v==230 else ""),
+                           importance=v, signal=None if v==300 else 9, at=T, legacy_snapshot=T+1,
+                           legacy_elapsed_ms=3, source="application_log") for v in [230,300,100]]
+            return audit.android_exits.legacy_cohorts(dict(events=local, exit_history=rows),
+                                                       [dict(events=remote,id="12345678")])
+        self.assertEqual([p["local"]["pid"] for p in check(history)], [11,12,13])
+        self.assertFalse(check([dict(history[0],at=T+.8), *history[1:]]))
+        self.assertFalse(check([history[0], *history[2:], dict(history[1], at=T+.95)]))
+
     def test_android_late_history_preserves_additional_possible_exit_on_recheck(self):
         item = dict(pid=51, process=PACKAGE+":vpn", reason=2, status=9, at=T+.1, importance=300)
         second = dict(item, pid=52, at=T+.2)
@@ -769,6 +791,20 @@ def macos_es_sample():
 
 
 class Desktop(unittest.TestCase):
+    def test_windows_queue_requires_every_exact_stop_even_when_minimum_met(self):
+        first, second = "a"*64, "b"*64
+        row = dict(expected_stops=1, queued_stops=[first,second])
+        one = dict(trigger="tunnel_stopped", id_hash=first, sha256="d"*64)
+        two = dict(trigger="tunnel_stopped", id_hash=second, sha256="e"*64)
+        for other in (one, dict(two,trigger="manual"), dict(two,invalid=True)):
+            self.assertTrue(audit.missing_stops(row,[one,other]))
+        self.assertFalse(audit.missing_stops(row,[one,two]))
+        self.assertTrue(audit.missing_stops(dict(queued_stops=[]), [one]))
+        rid = "01234567-aaaa-bbbb-cccc-0123456789ab"
+        with patch.object(collect,"execute",return_value=json.dumps(dict(ids=[rid,rid],sid="S-1-5-21-1-2-3-4"))):
+            self.assertEqual(collect.windows_stops(["guest"],T,T+5,"0.5.3"),
+                             ("S-1-5-21-1-2-3-4", [hashlib.sha256(rid.encode()).hexdigest()]))
+
     def test_concurrent_renderer_starts_and_macos_responsibility(self):
         for platform, name in (("windows", "msedgewebview2.exe"), ("macos", "com.apple.WebKit.GPU")):
             root = dict(pid=7, process="nelomai-app", at=T)
@@ -1473,6 +1509,62 @@ class Desktop(unittest.TestCase):
         self.assertIn("desktop_exit_unexplained", check(request, es[:3]+[dict(es[3],sender_pid=5)]+es[4:]))
         self.assertIn("desktop_exit_unexplained", check(request, es[:6]+[dict(es[6],parent_pid=42)]+es[7:]))
 
+    def test_macos_networking_quit_requires_confirmed_runtime_exit(self):
+        app, web = "nelomai-app", "com.apple.WebKit.Networking"
+        es = [
+            dict(checkpoint=0, gap=False, time=T-1),
+            dict(kind="exec", pid=8, parent_pid=1, process=app),
+            dict(kind="exec", pid=9, parent_pid=1, process=web, responsible_pid=8),
+            dict(kind="exec", pid=10, parent_pid=8, process="Nelomai"),
+            dict(kind="signal", pid=10, sender_pid=8, signal=9, process="Nelomai"),
+            dict(kind="exit", pid=10, process="Nelomai", stat=9),
+            dict(kind="signal", pid=9, sender_pid=1, signal=9, process=web),
+            dict(kind="exit", pid=9, process=web, stat=9),
+            dict(kind="exit", pid=8, process=app, stat=0),
+            dict(checkpoint=9, gap=False, time=T+8),
+        ]
+        for n, item in enumerate(es[1:-1], 1):
+            item.update(time=T+n*.1, seq=n, target_app=True)
+        for sender in (8, 77):
+            es[4]["sender_pid"] = sender
+            web_exit = dict(pid=9, process=web, at=es[7]["time"], exit_code=-9)
+            row = dict(platform="macos", begin=T, end=T+7, events=[],
+                       processes_before={}, processes_after={},
+                       observed_starts=[dict(r, at=r["time"]) for r in es[1:4]],
+                       observed_exits=[web_exit, dict(pid=8, process=app, at=es[8]["time"], exit_code=0),
+                                       dict(pid=10, process="Nelomai", at=es[5]["time"], exit_code=-9)])
+            action = dict(kind="quit", owner_pid=8, requested_at=T+.35, completed_at=T+1, phase="complete")
+            self.assertFalse(audit.macos_guardian.attach(row, es, actions=[action]))
+            self.assertEqual("termination" in web_exit, sender == 8)
+
+    def test_linux_stop_waits_for_direct_route_and_matching_https_source(self):
+        def answer(output):
+            return subprocess.CompletedProcess([], 0, stdout=output)
+        physical = answer('[{"dev":"eth0","prefsrc":"192.0.2.1"}]')
+        with (patch.object(linux_stop_https.subprocess, "run", side_effect=[
+                subprocess.TimeoutExpired(["ip"], 2),
+                answer('[{"dev":"nlm-wga","prefsrc":"10.0.0.1"}]'),
+                physical, answer("200 10.0.0.1 2234"), physical, answer("200 192.0.2.1 5678")]) as run,
+              patch.object(linux_stop_https.time, "sleep")):
+            result = linux_stop_https.measure("93.184.216.34", "eth0")
+            self.assertEqual(result["status"], 200)
+            self.assertEqual(result["local_port"], 5678)
+            self.assertIn("443", run.call_args_list[0].args[0])
+            self.assertEqual([x.args[0][0] for x in run.call_args_list], ["ip","ip","ip","curl","ip","curl"])
+        with self.assertRaises(TimeoutError):
+            linux_stop_https.measure("93.184.216.34", "eth0", 0)
+
+    def test_macos_drift_needs_consistent_bracketing_signals(self):
+        adjust = audit.macos_guardian.group_time
+        anchors = [(T, .09999, .10001), (T+2, .09999, .10001)]
+        call = T+1.09
+        done = call+.0001
+        self.assertAlmostEqual(adjust(anchors, T+1, call, done, None)[0], call-.1)
+        for insufficient in ([], anchors[:1], anchors[1:], [anchors[0],(T+2,.2,.201)],
+                             [anchors[0],(T+60,.09999,.10001)]):
+            self.assertEqual(adjust(insufficient,T+1,call,done,None), (call,done))
+        self.assertEqual(adjust(anchors,T+1,call,done,T+.5), (call,done))
+
     def test_macos_guardian_uses_successful_group_syscall_after_leader_exit(self):
         service = "nelomai-unix-service"
         es = [
@@ -1885,6 +1977,11 @@ class Suite(unittest.TestCase):
             "receipt": True,
             "reports": [{"id": "1234abcd", "sha256": "c" * 64, "events": [], "trigger": "manual"}],
         }
+
+        queue = patch.object(collect, "windows_stops", return_value=("S-1-5-21-1-2-3-4", ["a"*64]))
+        self.stop_queue = queue.start()
+        self.addCleanup(queue.stop)
+        self.reply["reports"][0]["id_hash"] = "a"*64
 
     def run_case(self, key):
         with patch.object(collect, "capture", side_effect=[{"at": T}, {"at": T + 3, "events": []}]):
@@ -2562,6 +2659,22 @@ class Suite(unittest.TestCase):
         self.assertFalse(scan(r"uninstall.exe C:\Users\qa\AppData\Local\Other\uninstall.exe"))
         self.assertFalse(scan(r"explorer.exe C:\Users\qa\AppData\Local\Nelomai\uninstall.exe"))
 
+    def test_windows_prior_seal_can_confirm_delivery_but_never_meet_the_minimum(self):
+        old = SimpleNamespace(id="1234abcd", sha256="d"*64, app_version="0.5.3", user_id=4, generated_at=T-1)
+        key = hashlib.sha256(old.id.encode()).hexdigest()
+        request = dict(platform="windows", begin=T, end=T+3, offset=0, version="0.5.3", queued_stops=[key])
+        audit.save(self.root / old.id, dict(device=dict(id="dev", platform="windows", app_version="0.5.3"),
+                   report_id=old.id, trigger="tunnel_stopped", application_log="{}"))
+        reports = panel.read_reports([old], self.root.joinpath, "dev", 4, request,
+                                     events.report, T, T+3, events.has_stop_logcat)
+        self.assertFalse(audit.missing_stops(request, reports))
+        request["expected_stops"] = 1
+        self.assertTrue(audit.missing_stops(request, reports))
+        reports.append(dict(trigger="tunnel_stopped", sha256="e"*64, id_hash="a"*64))
+        self.assertTrue(audit.missing_stops(request, reports))
+        request["queued_stops"].append("a"*64)
+        self.assertFalse(audit.missing_stops(request, reports))
+
     def test_android_stop_needs_attached_logcat_and_preserves_independent_crashes(self):
         row = SimpleNamespace(
             id="1234abcd", sha256="d" * 64, app_version="0.5.3", user_id=4, generated_at=T
@@ -2708,7 +2821,47 @@ class Suite(unittest.TestCase):
                         audit.refresh_guest({"platform": "windows"}, folder, row)
                     self.assertIn(gap, audit.compare(row, self.reply)["gaps"])
 
+    def test_windows_late_stop_survives_rotation_and_next_verify(self):
+        sid = "S-1-5-21-1-2-3-4"
+        row = dict(begin=T, end=T+3, version="0.5.3", stop_profile=sid,
+                   queued_stops=["a"*64], events=[], errors=[])
+        case = dict(platform="windows", guest=["guest"])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            collect, "capture", return_value=dict(at=T+5, events=[])
+        ):
+            folder = Path(tmp)
+            audit.save(folder/"baseline.json", dict(at=T))
+            for current in (["b"*64], []):
+                self.stop_queue.return_value = (sid, current)
+                updated = dict(row)
+                audit.refresh_guest(case, folder, updated)
+                self.assertEqual(updated["queued_stops"], ["a"*64, "b"*64])
+                self.stop_queue.assert_called_with(["guest"], T, T+3, "0.5.3", sid)
+
+    def test_windows_stop_queue_failure_still_collects_late_wer(self):
+        row = dict(begin=T, end=T+3, version="0.5.3", stop_profile="S-1-5-21-1-2-3-4",
+                   queued_stops=[], events=[], errors=[])
+        crash = events.hit(T+2, "nelomai-worker", "crash", "windows")
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            collect, "capture", return_value=dict(at=T+5, events=[crash])
+        ):
+            folder = Path(tmp)
+            audit.save(folder/"baseline.json", dict(at=T))
+            self.stop_queue.side_effect = ValueError()
+            audit.refresh_guest(dict(platform="windows", guest=["guest"]), folder, row)
+            self.assertIn("late_stop_queue_unavailable", row["errors"])
+            self.assertIn(crash, audit.read(folder/"late-os.json")["events"])
+            self.stop_queue.side_effect = None
+            repeated = dict(row, errors=[], events=[])
+            audit.refresh_guest(dict(platform="windows", guest=["guest"]), folder, repeated)
+            self.assertIn("late_stop_queue_unavailable", repeated["errors"])
+
+    def test_windows_interval_requires_delivery_even_without_expected_stops(self):
+        with patch.object(audit, "fetch", return_value=self.reply):
+            self.assertNotEqual(self.run_case("windows"), 0)
+
     def test_late_os_failure_survives_verify(self):
+        self.stop_queue.return_value = ("S-1-5-21-1-2-3-4", [])
         with patch.object(audit, "fetch", return_value=self.reply):
             self.assertEqual(self.run_case("windows"), 0)
             late = {
@@ -3422,6 +3575,7 @@ class FullRun(unittest.TestCase):
 
             with (
                 patch.object(audit, "fetch", side_effect=panel),
+                patch.object(collect, "windows_stops", return_value=("S-1-5-21-1-2-3-4", [])),
                 patch.object(collect, "capture", side_effect=guest),
             ):
                 self.assertEqual(audit.main(["run", str(path)]), 1)

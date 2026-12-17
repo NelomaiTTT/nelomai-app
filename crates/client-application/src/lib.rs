@@ -1318,13 +1318,42 @@ where
         &self,
         request: &DiagnosticUploadRequest,
     ) -> Result<DiagnosticUploadResponse, ApplicationError> {
-        let access_token = self.access_token().await?;
+        let access = self.access_token().await?;
+        self.send_diagnostics(request, access).await
+    }
+
+    pub async fn upload_diagnostics_for_session(
+        &self,
+        request: &DiagnosticUploadRequest,
+        expected: &AccessSnapshot,
+    ) -> Result<DiagnosticUploadResponse, ApplicationError> {
+        let access = self.access_token().await?;
+        if access.family() != expected.family()
+            || access.auth_epoch() != expected.auth_epoch()
+            || access.identity() != expected.identity()
+        {
+            return Err(CoreApiError::Unauthorized.into());
+        }
+        self.send_diagnostics(request, access).await
+    }
+
+    async fn send_diagnostics(
+        &self,
+        request: &DiagnosticUploadRequest,
+        access_token: AccessSnapshot,
+    ) -> Result<DiagnosticUploadResponse, ApplicationError> {
         match self.api.upload_diagnostics(&access_token, request).await {
             Ok(response) => Ok(response),
             Err(CoreApiError::Unauthorized) => {
-                let access_token = self.core.refresh_access_token(&access_token).await?;
+                let refreshed = self.core.refresh_access_token(&access_token).await?;
+                if refreshed.family() != access_token.family()
+                    || refreshed.auth_epoch() != access_token.auth_epoch()
+                    || refreshed.identity() != access_token.identity()
+                {
+                    return Err(CoreApiError::Unauthorized.into());
+                }
                 self.api
-                    .upload_diagnostics(&access_token, request)
+                    .upload_diagnostics(&refreshed, request)
                     .await
                     .map_err(Into::into)
             }

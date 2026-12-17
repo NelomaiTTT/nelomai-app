@@ -582,11 +582,7 @@ pub fn quit_application(app: AppHandle) {
                 let tunnel = app.state::<Arc<crate::platform::PlatformTunnelController>>();
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
-                    crate::upload_automatic_diagnostics_once(
-                        &application,
-                        &diagnostics,
-                        tunnel.inner(),
-                    ),
+                    crate::flush_shutdown_diagnostics(&application, &diagnostics, tunnel.inner()),
                 )
                 .await;
                 if let Ok(owner) = crate::runtime::native() {

@@ -1,5 +1,6 @@
 """Correlate a direct Endpoint Security signal with a pre-exec guardian."""
 
+import bisect
 import math
 import os
 from collections import defaultdict
@@ -119,6 +120,19 @@ def attach(row, records, kills=(), actions=()):
     if expected_starts != launches or expected_exits != owned_exits:
         errors.append("macos_signal_history_mismatch")
     if not errors:
+        # eslogger can publish an exec immediately after an already delivered
+        # signal. Only normalize that adjacent inversion for a proven runtime
+        # engine when independent event timestamps establish strict ordering.
+        for lifetime in trace.values():
+            if [r["kind"] for r in lifetime] != ["fork", "signal", "exec", "exit"]:
+                continue
+            fork, signal, image, death = lifetime
+            if (events.TUNNEL_CHILD.fullmatch(image["process"])
+                    and signal["seq"] + 1 == image["seq"]
+                    and signal["process"] == image["process"] == death["process"]
+                    and events.instant(fork["time"]) < events.instant(image["time"])
+                    < events.instant(signal["time"]) <= events.instant(death["time"])):
+                lifetime[1:3] = [image, signal]
         attach_groups(trace, starts, exits, kills)
         # A service or WebKit process may have started before the first
         # snapshot. Only import a covered ES exec with no intervening reuse.
@@ -165,7 +179,10 @@ def attach(row, records, kills=(), actions=()):
         # A group signal precedes both exits, without ordering them.
         edges = ((0, 1), (1, 2), (2, 3), (3, 4), (3, 5))
         if death["seq"] == gone["seq"] or not all(
-            sequence[i]["seq"] < sequence[j]["seq"] and stamps[i] <= stamps[j]
+            (sequence[i]["seq"] < sequence[j]["seq"]
+             or (i == 2 and j == 3 and image["seq"] == signal["seq"] + 1
+                 and stamps[2] < stamps[3] and not errors))
+            and stamps[i] <= stamps[j]
             for i, j in edges
         ):
             continue
@@ -241,7 +258,63 @@ def group_calls(records):
             yield pid, start, end
 
 
+def clock_anchors(trace, records):
+    """Bound ktrace minus ES clock offset using independently paired group signals."""
+    signals = defaultdict(list)
+    for lifetime in trace.values():
+        for event in lifetime:
+            if (event["kind"] == "signal" and event.get("signal") == 9
+                    and event.get("process") == "nelomai-unix-service" and event.get("target_app")
+                    and event.get("group", 0) > 1):
+                signals[event["sender_pid"], event["group"]].append(events.instant(event["time"]))
+    calls = defaultdict(list)
+    anchors = []
+    for r in records:
+        if r["debugid"] not in (0x040C0095, 0x040C0096):
+            continue
+        key = r["pid"], r["threadid"]
+        if r["debugid"] == 0x040C0095:
+            calls[key].append(r)
+            continue
+        if not calls[key]:
+            continue
+        first = calls[key].pop()
+        if (r["args"] != ["0", "0"] or len(first["args"]) != 2 or first["args"][1] != "9"
+                or not first["args"][0].isdigit()):
+            continue
+        group = (1 << 32) - int(first["args"][0])
+        times = signals.get((r["pid"], group), ())
+        if len(times) != 1:
+            continue
+        stamp = times[0]
+        a, b = [events.instant(x["walltime"][:-3]+"Z") for x in (first, r)]
+        if a <= b <= a+.005 and abs(a-stamp) < .5:
+            anchors.append((stamp, a-stamp, b-stamp))
+    return sorted(anchors)
+
+
+def group_time(anchors, death, call, returned, signal):
+    # Wall clocks can drift during a VM run. Require independent samples on
+    # BOTH sides, and retain the original wall time for the audit trail.
+    i = bisect.bisect_left(anchors, (death,))
+    if not i or i == len(anchors):
+        return call, returned
+    left, right = anchors[i-1:i+1]
+    lo, hi = min(left[1], right[1]), max(left[2], right[2])
+    if death-left[0] > 30 or right[0]-death > 30 or hi-lo > .002:
+        return call, returned
+    if signal is not None:
+        # The ES delivery to the leader must fall inside this exact syscall.
+        lo, hi = max(lo, call-signal), min(hi, returned-signal)
+    if lo > hi:
+        return call, returned
+    delta = (lo+hi)/2
+    return call-delta, returned-delta
+
+
 def attach_groups(trace, starts, exits, records):
+    records = list(records)
+    anchors = clock_anchors(trace, records)
     for pid, call, returned in group_calls(records):
         if len(starts[pid]) != 1 or len(exits[pid]) != 1:
             continue
@@ -257,6 +330,9 @@ def attach_groups(trace, starts, exits, records):
         ):
             continue
         fork, image, death = tree[0], tree[1], tree[-1]
+        raw_call = call
+        call, returned = group_time(anchors, end["at"], call, returned,
+                                    events.instant(tree[2]["time"]) if len(tree) == 4 and tree[2]["sender_pid"] == pid else None)
         owner = fork["parent_pid"]
         service = "nelomai-unix-service"
         if not (fork["sender_pid"] == owner and len({owner, leader, pid}) == 3
@@ -272,13 +348,19 @@ def attach_groups(trace, starts, exits, records):
                 and start["at"] <= events.instant(image["time"]) <= call <= returned
                 and returned <= events.instant(gone["time"]) == end["at"] and end["at"] - call < 1):
             continue
-        if death["stat"] == 0:
-            if events.instant(death["time"]) > call:
+        # A leader already exiting normally may still receive the group
+        # signal before ES publishes its exit. Require the exact sender.
+        if death["stat"] == 0 and events.instant(death["time"]) <= call:
+            pass
+        elif len(tree) == 4:
+            signal = tree[2]
+            if not (death["stat"] in (0, 9) and signal["sender_pid"] == pid
+                    and signal["signal"] == 9 and signal["group"] == leader
+                    and call <= events.instant(signal["time"]) <= returned):
                 continue
-        elif not (death["stat"] == 9 and len(tree) == 4 and tree[2]["sender_pid"] == pid
-                  and tree[2]["signal"] == 9 and call <= events.instant(tree[2]["time"]) <= returned):
+        else:
             continue
-        end["termination"] = dict(source="ktrace_group", sender_pid=pid, at=call,
+        end["termination"] = dict(source="ktrace_group", sender_pid=pid, at=call, raw_at=raw_call,
                                   owner_pid=owner, leader_pid=leader, leader_at=events.instant(fork["time"]),
                                   signal=9, group=leader, signal_group=leader)
 
@@ -325,7 +407,15 @@ def attach_shutdowns(row, trace, starts, exits, actions):
                 continue
         elif kind != "quit":
             continue
-        for pid, items in exits.items():
+        # A quit can terminate the runtime and then its launchd-owned
+        # networking process. Resolve the direct child first regardless of
+        # receipt order. Never infer a renderer exit from proximity alone.
+        def networking(pid):
+            return unique(starts, pid).get("process") == "com.apple.WebKit.Networking"
+
+        runtime_exit = None
+        for pid in sorted(exits, key=networking):
+            items = exits[pid]
             first = unique(starts, pid)
             if len(items) != 1 or not first or items[0].get("termination") is not None:
                 continue
@@ -333,7 +423,8 @@ def attach_shutdowns(row, trace, starts, exits, actions):
             if not (first["at"] <= before <= end["at"] <= retired["at"]
                     and retired["at"] - end["at"] < 1 and end["exit_code"] == (-15 if service else -9)):
                 continue
-            if kind == "switch":
+            quit_network = kind == "quit" and networking(pid)
+            if kind == "switch" or quit_network:
                 if not (events.WEBKIT.fullmatch(first["process"]) and first.get("responsible_pid") == owner
                         and first.get("parent_pid") == 1):
                     continue
@@ -352,14 +443,17 @@ def attach_shutdowns(row, trace, starts, exits, actions):
             if not (
                 image["process"] == signal["process"] == death["process"] == first["process"] == end["process"]
                 and image["parent_pid"] == first["parent_pid"]
-                and (kind != "switch" or image.get("responsible_pid") == owner)
+                and (not (kind == "switch" or quit_network) or image.get("responsible_pid") == owner)
+                and (not quit_network or (runtime_exit is not None and runtime_exit <= at))
                 and all(e.get("target_app") is True for e in lifetime)
                 and image["seq"] < signal["seq"] < death["seq"]
                 and events.instant(image["time"]) == first["at"]
                 and before <= at <= events.instant(death["time"]) == end["at"]
                 and end["at"] - at < 1 and death["stat"] == signal["signal"] == -end["exit_code"]
-                and signal["sender_pid"] == (owner if kind == "quit" else 1)
+                and signal["sender_pid"] == (owner if kind == "quit" and not quit_network else 1)
             ):
                 continue
+            if kind == "quit" and not quit_network:
+                runtime_exit = end["at"]
             end["termination"] = dict(source="es_shutdown", action=kind, at=at, target_pid=pid,
                                       owner_pid=owner, sender_pid=signal["sender_pid"], signal=signal["signal"])

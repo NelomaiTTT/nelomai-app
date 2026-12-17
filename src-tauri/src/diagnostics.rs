@@ -19,6 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const CURRENT_LOG: &str = "application.jsonl";
+const WRITE_GAP: &str = "application.write-gap";
 const PREVIOUS_LOG: &str = "application.previous.jsonl";
 const ROTATE_AT_BYTES: u64 = 256 * 1024;
 const MAX_APPLICATION_REPORT_BYTES: usize = 320 * 1024;
@@ -307,10 +308,14 @@ pub struct AppDiagnostics {
     directory: PathBuf,
     #[cfg(desktop)]
     update_log_directory: Option<PathBuf>,
-    write_gate: Mutex<()>,
+    write_gate: Mutex<Option<i64>>,
     resource_baseline: ResourceSnapshot,
     #[cfg(desktop)]
     automatic: DesktopAutomaticDiagnostics,
+    #[cfg(desktop)]
+    pub(crate) stop_report_ready: tokio::sync::Notify,
+    #[cfg(desktop)]
+    pub(crate) upload_gate: tokio::sync::Mutex<()>,
     #[cfg(desktop)]
     automatic_resource_baseline: Mutex<Option<AutomaticResourceBaseline>>,
     #[cfg(desktop)]
@@ -407,6 +412,10 @@ impl AppDiagnostics {
     pub fn new(directory: PathBuf, resource_baseline: ResourceSnapshot) -> io::Result<Self> {
         fs::create_dir_all(&directory)?;
         restrict_directory_permissions(&directory)?;
+        #[cfg(windows)]
+        let first_journal = !directory.join("automatic").try_exists().unwrap_or(true)
+            && !directory.join(CURRENT_LOG).try_exists().unwrap_or(true)
+            && !directory.join(PREVIOUS_LOG).try_exists().unwrap_or(true);
         #[cfg(desktop)]
         let automatic = DesktopAutomaticDiagnostics::new(directory.join("automatic"))?;
         #[cfg(desktop)]
@@ -416,9 +425,24 @@ impl AppDiagnostics {
         #[cfg(desktop)]
         let network_incident_startup_warning =
             network_incidents.startup_warning().map(str::to_string);
+        // Preserve the onset of a failed append across a process restart.
+        // An unreadable marker cannot prove when the loss began.
+        let gap = if cfg!(windows) {
+            match fs::read_to_string(directory.join(WRITE_GAP)) {
+                Ok(value) => Some(value.parse::<i64>().unwrap_or_default()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(_) => Some(0),
+            }
+        } else {
+            None
+        };
         let diagnostics = Self {
             #[cfg(desktop)]
             automatic,
+            #[cfg(desktop)]
+            stop_report_ready: tokio::sync::Notify::new(),
+            #[cfg(desktop)]
+            upload_gate: tokio::sync::Mutex::new(()),
             #[cfg(desktop)]
             automatic_resource_baseline: Mutex::new(None),
             #[cfg(desktop)]
@@ -426,10 +450,14 @@ impl AppDiagnostics {
             directory,
             #[cfg(desktop)]
             update_log_directory: None,
-            write_gate: Mutex::new(()),
+            write_gate: Mutex::new(gap),
             resource_baseline,
         };
-        diagnostics.record_named("application.started", None, None, None);
+        #[cfg(windows)]
+        let initial = first_journal.then_some("initial_journal");
+        #[cfg(not(windows))]
+        let initial = None;
+        diagnostics.record_named("application.started", None, None, initial);
         #[cfg(desktop)]
         if let Some(warning) = automatic_startup_warning {
             diagnostics.record_named("diagnostics.sent_prune_failed", None, None, Some(&warning));
@@ -482,6 +510,25 @@ impl AppDiagnostics {
         }
         let application = tail_string(&application, MAX_APPLICATION_REPORT_BYTES - update.len());
         format!("{application}{update}")
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn record_automatic_queue_result(
+        &self,
+        seal: &PendingSeal,
+        error: Option<&io::Error>,
+    ) {
+        // Materialization may resume after a restart. The diagnostic window
+        // belongs to the original seal even if the journal write is later.
+        self.append_serialized(&serde_json::json!({
+            "kind": if error.is_some() { "diagnostics.automatic_report_queue_failed" }
+                    else { "diagnostics.automatic_report_queued" },
+            "timestamp_unix": now_unix(),
+            "sealed_at_unix": seal.ended_at,
+            "operation_id": seal.session_id,
+            "request_id": seal.report_id,
+            "code": error.map(|e| e.kind().to_string()).unwrap_or_else(|| seal.trigger.clone()),
+        }));
     }
 
     pub fn record_named(
@@ -756,21 +803,51 @@ impl AppDiagnostics {
             return;
         };
         encoded.push(b'\n');
-        let Ok(_guard) = self.write_gate.lock() else {
+        let Ok(mut lost_write) = self.write_gate.lock() else {
             return;
         };
         let current = self.directory.join(CURRENT_LOG);
         let previous = self.directory.join(PREVIOUS_LOG);
-        if current
-            .metadata()
-            .map(|metadata| metadata.len().saturating_add(encoded.len() as u64) > ROTATE_AT_BYTES)
-            .unwrap_or(false)
-        {
+        let length = current.metadata().map(|m| m.len()).unwrap_or_default();
+        let mut rotated = false;
+        if length.saturating_add(encoded.len() as u64) > ROTATE_AT_BYTES {
             let _ = fs::remove_file(&previous);
-            let _ = fs::rename(&current, &previous);
+            rotated = fs::rename(&current, &previous).is_ok();
         }
-        if let Ok(mut file) = open_private_append(&current) {
-            let _ = file.write_all(&encoded);
+        let result = open_private_append(&current).and_then(|mut file| {
+            if cfg!(windows) {
+                // A missing file recreated by append must not look like a
+                // rotation. Keep the link to the previous file in the new one.
+                if rotated {
+                    writeln!(file, "{}", serde_json::json!({
+                        "timestamp_unix": now_unix(), "kind": "diagnostics.journal_rotated",
+                        "previous_bytes": length,
+                    }))?;
+                }
+                if let Some(since) = *lost_write {
+                    writeln!(file, "{}", serde_json::json!({
+                        "timestamp_unix": now_unix(), "kind": "diagnostics.journal_write_failed",
+                        "since_unix": since,
+                    }))?;
+                }
+            }
+            file.write_all(&encoded)
+        });
+        if cfg!(windows) {
+            if result.is_err() {
+                let since = *lost_write.get_or_insert_with(now_unix);
+                // No diagnostic failure may block user actions or propagate
+                // into the tunnel operation. Retry if the volume was full.
+                if let Ok(mut marker) = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(self.directory.join(WRITE_GAP))
+                {
+                    let _ = write!(marker, "{since}");
+                }
+            } else if lost_write.take().is_some() {
+                let _ = fs::remove_file(self.directory.join(WRITE_GAP));
+            }
         }
     }
 
@@ -1130,6 +1207,16 @@ impl AppDiagnostics {
     }
 
     #[cfg(desktop)]
+    pub(crate) fn automatic_success_cooldown(&self, now: i64) -> bool {
+        self.automatic.success_cooldown(now)
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn automatic_upload_delay(&self, now: i64) -> Option<std::time::Duration> {
+        self.automatic.upload_delay(now)
+    }
+
+    #[cfg(desktop)]
     pub fn automatic_upload_candidate(&self, now: i64) -> io::Result<Option<UploadCandidate>> {
         self.automatic.upload_candidate(now)
     }
@@ -1163,6 +1250,21 @@ impl AppDiagnostics {
         self.automatic.retain_helper_log(candidate, Some(combined))
     }
 
+    #[cfg(desktop)]
+    pub(crate) fn automatic_registration(&self) -> io::Result<u64> {
+        self.automatic.registration()
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn automatic_upload_failed_for(
+        &self,
+        registration: u64,
+        now: i64,
+    ) -> io::Result<i64> {
+        self.automatic.upload_failed_for(registration, now)
+    }
+
+    #[cfg(test)]
     #[cfg(desktop)]
     pub fn automatic_upload_failed(&self, now: i64) -> io::Result<i64> {
         self.automatic.upload_failed(now)
@@ -1876,6 +1978,46 @@ mod tests {
             serde_json::to_value(unknown).unwrap(),
             serde_json::json!({})
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_journal_links_rotation_and_marks_a_failed_append() {
+        let directory = tempfile::tempdir().unwrap();
+        let diagnostics = AppDiagnostics::new(
+            directory.path().into(),
+            ResourceSnapshot::capture_for_test(),
+        )
+        .unwrap();
+        let path = directory.path().join(CURRENT_LOG);
+        let first = fs::read_to_string(&path).unwrap();
+        let marker: serde_json::Value =
+            serde_json::from_str(first.lines().next().unwrap()).unwrap();
+        assert_eq!(marker["code"], "initial_journal");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        diagnostics.record_named("test.failure", None, None, None);
+        let gap = directory.path().join(WRITE_GAP);
+        let since: i64 = fs::read_to_string(&gap).unwrap().parse().unwrap();
+        drop(diagnostics);
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, vec![b'x'; ROTATE_AT_BYTES as usize]).unwrap();
+        let _reopened = AppDiagnostics::new(
+            directory.path().into(),
+            ResourceSnapshot::capture_for_test(),
+        )
+        .unwrap();
+        assert!(!gap.exists());
+        let rows: Vec<serde_json::Value> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows[0]["kind"], "diagnostics.journal_rotated");
+        assert_eq!(rows[0]["previous_bytes"], ROTATE_AT_BYTES);
+        assert_eq!(rows[1]["kind"], "diagnostics.journal_write_failed");
+        assert_eq!(rows[1]["since_unix"], since);
+        assert_eq!(rows[2]["kind"], "application.started");
     }
 
     #[cfg(desktop)]
