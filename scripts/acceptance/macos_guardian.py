@@ -302,7 +302,21 @@ def group_time(anchors, death, call, returned, signal):
     left, right = anchors[i-1:i+1]
     lo, hi = min(left[1], right[1]), max(left[2], right[2])
     if death-left[0] > 30 or right[0]-death > 30 or hi-lo > .002:
-        return call, returned
+        # A descheduled syscall gives a wide interval, not a clock jump.
+        # Use corroborating calls on BOTH sides only for a tight local burst.
+        # Require a nearby pair, a bounded opposite pair and consistent drift.
+        if i < 2 or i+2 > len(anchors):
+            return call, returned
+        bounds = []
+        for first, last in (anchors[i-2:i], anchors[i:i+2]):
+            low, high = max(first[1], last[1]), min(first[2], last[2])
+            if last[0] - first[0] > .25 or first[0] == last[0] or low > high:
+                return call, returned
+            bounds.append((low, high))
+        lo, hi = min(v[0] for v in bounds), max(v[1] for v in bounds)
+        if (min(death-left[0], right[0]-death) > .25
+                or right[0]-left[0] > 31 or hi-lo > .002):
+            return call, returned
     if signal is not None:
         # The ES delivery to the leader must fall inside this exact syscall.
         lo, hi = max(lo, call-signal), min(hi, returned-signal)
@@ -414,14 +428,37 @@ def attach_shutdowns(row, trace, starts, exits, actions):
             return unique(starts, pid).get("process") == "com.apple.WebKit.Networking"
 
         runtime_exit = None
-        for pid in sorted(exits, key=networking):
+        runtime_signal = None
+        for pid in sorted(exits, key=lambda p: unique(starts, p).get("process") != "Nelomai"):
             items = exits[pid]
             first = unique(starts, pid)
             if len(items) != 1 or not first or items[0].get("termination") is not None:
                 continue
             end = items[0]
             if not (first["at"] <= before <= end["at"] <= retired["at"]
-                    and retired["at"] - end["at"] < 1 and end["exit_code"] == (-15 if service else -9)):
+                    and retired["at"] - end["at"] < 1):
+                continue
+            if (runtime_signal and first["process"] == "com.apple.WebKit.GPU"
+                    and first.get("responsible_pid") == owner and first.get("parent_pid") == 1
+                    and end["exit_code"] == 1 and verified_exec(pid, first)):
+                # Exit 1 is not a SIGKILL. Require the renderer's own XPC
+                # shutdown message naming the runtime killed by this quit.
+                client, sent = runtime_signal
+                messages = sorted((m for m in row.get("webkit_xpc", [])
+                                   if m["pid"] == pid and m["process"] == first["process"]
+                                   and sent <= m["at"] <= end["at"]), key=lambda m: m["at"])
+                lifetime = [e for e in trace[pid] if e["kind"] != "signal" or e["signal"]]
+                if ([m["client"] for m in messages] == [client, None]
+                        and messages[0]["at"] <= messages[1]["at"] <= runtime_exit <= end["at"]
+                        and [e["kind"] for e in lifetime] == ["exec", "signal", "exit"]
+                        and lifetime[0].get("responsible_pid") == owner
+                        and lifetime[1]["sender_pid"] == 1 and lifetime[1]["signal"] == 9
+                        and runtime_exit <= events.instant(lifetime[1]["time"]) <= end["at"]
+                        and lifetime[2]["stat"] == 256 and end["at"] - sent < 1):
+                    end["termination"] = dict(source="webkit_xpc", sender_pid=client, owner_pid=owner,
+                                              target_pid=pid, at=messages[1]["at"])
+                continue
+            if end["exit_code"] != (-15 if service else -9):
                 continue
             quit_network = kind == "quit" and networking(pid)
             if kind == "switch" or quit_network:
@@ -455,5 +492,6 @@ def attach_shutdowns(row, trace, starts, exits, actions):
                 continue
             if kind == "quit" and not quit_network:
                 runtime_exit = end["at"]
+                runtime_signal = pid, at
             end["termination"] = dict(source="es_shutdown", action=kind, at=at, target_pid=pid,
                                       owner_pid=owner, sender_pid=signal["sender_pid"], signal=signal["signal"])

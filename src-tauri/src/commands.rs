@@ -1820,19 +1820,13 @@ async fn cancel_desktop_connection_intent(_app: &AppHandle) -> bool {
 }
 
 #[cfg(desktop)]
-fn begin_desktop_tunnel_diagnostics(app: &AppHandle, session_id: &str) {
+pub(crate) fn begin_desktop_tunnel_diagnostics(app: &AppHandle, session_id: &str) {
     use tauri::Manager;
 
-    let diagnostics = app.state::<Arc<AppDiagnostics>>();
-    let now = now_unix();
-    if let Ok(observation) = diagnostics.observe_automatic_tunnel(Some(session_id), true, now) {
-        if observation.interval_started.is_some() {
-            diagnostics.begin_automatic_resource_interval(
-                &observation,
-                crate::resource_usage::ResourceSnapshot::capture(app),
-            );
-        }
-    }
+    app.state::<Arc<AppDiagnostics>>()
+        .begin_desktop_session(session_id, now_unix(), || {
+            crate::resource_usage::ResourceSnapshot::capture(app)
+        });
 }
 
 #[cfg(desktop)]
@@ -1845,11 +1839,14 @@ async fn queue_desktop_tunnel_stopped(app: &AppHandle) {
         .inner()
         .clone();
     let now = now_unix();
-    let queued = diagnostics
-        .observe_automatic_tunnel(None, false, now)
-        .is_ok_and(|observation| observation.seal_pending);
-    if !queued {
-        return;
+    if let Err(error) = diagnostics.observe_automatic_tunnel(None, false, now) {
+        diagnostics.record_named(
+            "diagnostics.automatic_observation_failed",
+            None,
+            None,
+            Some(&error.kind().to_string()),
+        );
+        // A full backlog must not prevent materializing its existing head.
     }
     let Ok(Some(seal)) = diagnostics.pending_automatic_seal() else {
         return;
@@ -3290,11 +3287,9 @@ pub(crate) async fn quick_toggle(
                 }
                 Phase::Ready | Phase::Error | Phase::ServerUnavailable => {
                     #[cfg(not(target_os = "android"))]
-                    let connection = app
-                        .state::<Arc<crate::connection_intent::DesktopConnectionIntent>>()
+                    app.state::<Arc<crate::connection_intent::DesktopConnectionIntent>>()
                         .start_or_resume_quick_toggle(skip_probe_refresh, now_unix())
-                        .await?
-                        .connection;
+                        .await?;
                     #[cfg(target_os = "android")]
                     let connection: Option<Connection> = {
                         let _ = skip_probe_refresh;
@@ -3349,10 +3344,6 @@ pub(crate) async fn quick_toggle(
                         })?;
                         None
                     };
-                    #[cfg(desktop)]
-                    if let Some(connection) = &connection {
-                        begin_desktop_tunnel_diagnostics(app, &connection.lease_id);
-                    }
                     #[cfg(not(desktop))]
                     let _ = connection;
                 }
@@ -4545,13 +4536,7 @@ pub async fn app_start(
     })
     .await;
     match start_result {
-        Ok(response) => {
-            #[cfg(desktop)]
-            if let Some(connection) = &response.connection {
-                begin_desktop_tunnel_diagnostics(&app, &connection.lease_id);
-            }
-            Ok(response)
-        }
+        Ok(response) => Ok(response),
         Err(command_error) => {
             schedule_start_failure_diagnostics(
                 app,

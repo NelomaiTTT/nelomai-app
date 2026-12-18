@@ -439,18 +439,35 @@ impl<R: RowIo, I: IdentityCheck> NetworkSystem for MemberRoutes<R, I> {
         after: Option<&NetworkValue>,
         prepare: Option<&mut dyn FnMut() -> io::Result<()>>,
     ) -> Result<(), RouteRefreshError> {
-        self.prepare_exchange(key, before, prepare)?;
-        if let (Some(before), None) = (before, after) {
-            return self.delete_owned(key, before);
-        }
-        let (None, Some(after)) = (before, after) else {
+        if before.is_some() == after.is_some() {
+            self.prepare_exchange(key, before, prepare)?;
             return self
                 .compare_exchange(key, before, after)
                 .map_err(Into::into);
-        };
+        }
+        // Check before writing a new intent. The typed read below already
+        // checks the row and its identity after that write. When the journal
+        // was prepared by the caller, there is no intervening write at all.
+        if let Some(prepare) = prepare {
+            if self
+                .read(key)
+                .map_err(RouteRefreshError::Unchanged)?
+                .as_ref()
+                != before
+            {
+                return Err(RouteRefreshError::Unchanged(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    nelomai_client_tunnel::redundancy::network::NetworkPreconditionChanged,
+                )));
+            }
+            prepare().map_err(RouteRefreshError::Unchanged)?;
+        }
+        if let Some(before) = before {
+            return self.delete_owned(key, before);
+        }
         let absent = RouteRefreshError::Unchanged;
         let (destination, index) = route_key(key).map_err(absent)?;
-        let desired = route_value(Some(after), destination, index)
+        let desired = route_value(after, destination, index)
             .map_err(absent)?
             .ok_or_else(|| absent(conflict()))?;
         let (proof, current) = self.read_proven(destination, index, None).map_err(absent)?;
@@ -1175,12 +1192,12 @@ mod tests {
             owner.select(Slot::A, vec![value(&bypass)]).unwrap();
             let (_, saved) = owner.into_parts();
             let record = saved.record.clone().unwrap();
-            // Prepare and the inner read each bracket one FIB observation.
+            // The delete intent is durable before the first bracketed FIB read.
             // The write verifies immediately before its final read and after dispatch.
             let exit_check = match exit {
                 Exit::AfterUnread | Exit::AfterReplacement => 2,
-                Exit::BeforeFinalRead => 5,
-                Exit::AfterDelete => 6,
+                Exit::BeforeFinalRead => 3,
+                Exit::AfterDelete => 4,
             };
             let mut checks = 0;
             let stopping = MemberRoutes::new(rows.clone(), |i| {
@@ -2910,6 +2927,41 @@ mod tests {
     }
 
     #[test]
+    fn prepared_mutations_bracket_the_journal_and_keep_the_final_fib_check() {
+        let v = value(&route(false));
+        let (mut owner, rows) = setup(None);
+        let mut checkpoint = || {
+            rows.0.borrow_mut().events.push("save");
+            Ok(())
+        };
+        owner
+            .compare_exchange_prepared(&v.key(), None, Some(&v), Some(&mut checkpoint))
+            .unwrap();
+        assert_eq!(
+            rows.0.borrow().events,
+            ["read", "save", "read", "read", "create"]
+        );
+        rows.0.borrow_mut().events.clear();
+        owner
+            .compare_exchange_prepared(&v.key(), Some(&v), None, None)
+            .unwrap();
+        assert_eq!(rows.0.borrow().events, ["read", "read", "delete"]);
+        let mut competing_writer = || {
+            rows.0
+                .borrow_mut()
+                .rows
+                .push(Row::static_route(route(false), PROOF));
+            Ok(())
+        };
+        rows.0.borrow_mut().events.clear();
+        assert!(owner
+            .compare_exchange_prepared(&v.key(), None, Some(&v), Some(&mut competing_writer))
+            .is_err());
+        assert_eq!(rows.0.borrow().events, ["read", "read"]);
+        assert_eq!(rows.0.borrow().rows.len(), 1);
+    }
+
+    #[test]
     fn final_interface_check_does_not_hide_a_concurrent_route_replacement() {
         let original = route(false);
         let old = value(&original);
@@ -2936,8 +2988,7 @@ mod tests {
             let observed = rows.clone();
             let mut routes = MemberRoutes::new(rows.clone(), move |_| {
                 let mut state = observed.0.borrow_mut();
-                let reads = if prepared { 2 } else { 1 };
-                if state.events.iter().filter(|&&e| e == "read").count() == reads
+                if state.events.iter().filter(|&&e| e == "read").count() == 1
                     && state.events.ends_with(&["read", "verify"])
                 {
                     state.rows = vec![foreign.clone()];

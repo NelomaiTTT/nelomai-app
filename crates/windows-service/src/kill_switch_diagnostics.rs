@@ -140,10 +140,54 @@ pub fn project(log: &str) -> Vec<Event> {
     events
 }
 
+// Only the service section and exact, bounded worker duration schemas may
+// accompany Kill Switch evidence. Never forward a free-form service message.
+#[cfg(any(windows, test))]
+fn timing(line: &str) -> Option<String> {
+    use std::fmt::Write as _;
+    let (stamp, rest) = line.trim_start_matches('\u{feff}').split_once(' ')?;
+    let (stage, fields) = rest.split_once(": ")?;
+    let names = match stage {
+        "worker source" => "pin_ms",
+        "worker primary" => "prepare_ms adapter_ms guard_address_dns_ms routes_ms attach_switch_ms",
+        "worker closed" => "prepare_and_guard_ms dns_policy_ms routes_ms dns_restore_ms address_and_exit_ms retirement_ms",
+        "worker stop deferred" => "prepare_and_guard_ms dns_policy_ms routes_ms dns_restore_ms address_ms",
+        _ => return None,
+    };
+    let mut result = format!("{} {stage}:", stamp.parse::<u64>().ok()?);
+    let mut fields = fields.split_whitespace();
+    for name in names.split_whitespace() {
+        let n = fields
+            .next()?
+            .strip_prefix(name)?
+            .strip_prefix('=')?
+            .parse::<u32>()
+            .ok()?;
+        write!(result, " {name}={n}").ok()?;
+    }
+    fields.next().is_none().then_some(result)
+}
+
 #[cfg(any(windows, test))]
 pub(crate) fn projected_log(log: &str) -> String {
     use std::fmt::Write as _;
     let mut result = String::new();
+    let service = log.trim_start_matches('\u{feff}');
+    let service = service
+        .strip_prefix("[nelomai.service]\n")
+        .unwrap_or(service);
+    let recent: Vec<_> = service
+        .split("\n[")
+        .next()
+        .unwrap_or_default()
+        .lines()
+        .rev()
+        .filter_map(timing)
+        .take(6)
+        .collect();
+    for line in recent.iter().rev() {
+        let _ = writeln!(result, "{line}");
+    }
     for event in project(log).into_iter().rev() {
         if let Ok(payload) = serde_json::to_string(&event.record) {
             let _ = writeln!(result, "{} {MARKER}{payload}", event.timestamp_unix);
@@ -306,6 +350,23 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_typed_worker_timings_from_service_are_exported() {
+        let row = "12 worker primary: prepare_ms=1 adapter_ms=2 guard_address_dns_ms=3 routes_ms=4 attach_switch_ms=5";
+        let input = format!("[nelomai.service]\n{row}\n{row} secret\n13 worker source: pin_ms=bad\n14 worker source: pin_ms=12\n[other]\n15 worker source: pin_ms=3");
+        assert_eq!(
+            projected_log(&input),
+            format!("{row}\n14 worker source: pin_ms=12\n")
+        );
+        assert_eq!(
+            projected_log(&format!("{row}\n").repeat(10))
+                .lines()
+                .count(),
+            6
+        );
+        assert!(project(&input).is_empty());
+    }
 
     #[test]
     fn reports_distinguish_peer_and_route_failure_causes_at_the_same_stage() {

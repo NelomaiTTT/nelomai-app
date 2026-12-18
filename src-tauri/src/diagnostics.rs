@@ -317,7 +317,11 @@ pub struct AppDiagnostics {
     #[cfg(desktop)]
     pub(crate) upload_gate: tokio::sync::Mutex<()>,
     #[cfg(desktop)]
-    automatic_resource_baseline: Mutex<Option<AutomaticResourceBaseline>>,
+    automatic_resource_baseline: Mutex<Vec<AutomaticResourceBaseline>>,
+    #[cfg(desktop)]
+    automatic_writer: Mutex<()>,
+    #[cfg(desktop)]
+    accepted_sessions: Mutex<std::collections::VecDeque<(String, i64)>>,
     #[cfg(desktop)]
     network_incidents: NetworkIncidentRecorder,
 }
@@ -444,7 +448,11 @@ impl AppDiagnostics {
             #[cfg(desktop)]
             upload_gate: tokio::sync::Mutex::new(()),
             #[cfg(desktop)]
-            automatic_resource_baseline: Mutex::new(None),
+            automatic_resource_baseline: Mutex::new(Vec::new()),
+            #[cfg(desktop)]
+            automatic_writer: Mutex::new(()),
+            #[cfg(desktop)]
+            accepted_sessions: Mutex::new(std::collections::VecDeque::new()),
             #[cfg(desktop)]
             network_incidents,
             directory,
@@ -992,6 +1000,75 @@ impl AppDiagnostics {
         }
     }
 
+    // Called with the connection coordinator locked. Never take the queue
+    // writer or touch the filesystem here. Stop can claim the observation if
+    // it runs between publication and the background flush.
+    #[cfg(desktop)]
+    pub(crate) fn accept_desktop_session(&self, lease: &str, now: i64) {
+        if let Ok(mut pending) = self.accepted_sessions.lock() {
+            if pending.back().is_none_or(|(last, _)| last != lease) {
+                pending.push_back((lease.to_owned(), now));
+            }
+        }
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn flush_desktop_sessions(&self) {
+        let Ok(_writer) = self.automatic_writer.lock() else {
+            return;
+        };
+        self.drain_desktop_sessions();
+    }
+
+    #[cfg(desktop)]
+    fn drain_desktop_sessions(&self) {
+        let Ok(mut pending) = self.accepted_sessions.lock() else {
+            return;
+        };
+        let accepted = std::mem::take(&mut *pending);
+        drop(pending);
+        for (lease, now) in accepted {
+            self.begin_desktop_session(&lease, now, ResourceSnapshot::capture_process_snapshot);
+        }
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn begin_desktop_session(
+        &self,
+        lease: &str,
+        now: i64,
+        snapshot: impl FnOnce() -> ResourceSnapshot,
+    ) {
+        match self.automatic.begin_session(lease, now) {
+            Ok(observation) if observation.interval_started.is_some() => {
+                self.begin_automatic_resource_interval(&observation, snapshot());
+            }
+            Ok(_) => {}
+            Err(error) => self.record_named(
+                "diagnostics.automatic_observation_failed",
+                None,
+                None,
+                Some(&error.kind().to_string()),
+            ),
+        }
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn automatic_observation_revision(&self) -> io::Result<u64> {
+        self.automatic.observation_revision()
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn observe_automatic_poll(
+        &self,
+        revision: u64,
+        id: Option<&str>,
+        running: bool,
+        now: i64,
+    ) -> io::Result<AutomaticObservation> {
+        self.automatic.observe_poll(revision, id, running, now)
+    }
+
     #[cfg(desktop)]
     pub fn observe_automatic_tunnel(
         &self,
@@ -999,6 +1076,14 @@ impl AppDiagnostics {
         tunnel_may_be_running: bool,
         now: i64,
     ) -> io::Result<AutomaticObservation> {
+        if session_id.is_none() && !tunnel_may_be_running {
+            let _writer = self
+                .automatic_writer
+                .lock()
+                .map_err(|_| io::Error::other("automatic report writer poisoned"))?;
+            self.drain_desktop_sessions();
+            return self.automatic.observe(None, false, now);
+        }
         self.automatic
             .observe(session_id, tunnel_may_be_running, now)
     }
@@ -1015,7 +1100,12 @@ impl AppDiagnostics {
         let Ok(mut baseline) = self.automatic_resource_baseline.lock() else {
             return;
         };
-        *baseline = Some(AutomaticResourceBaseline {
+        // A warm lease may belong to a different diagnostic session. Never
+        // carry the previous detector across this boundary or reset it on a
+        // late completion. Retain the old sample until its own seal is written.
+        self.reset_network_incident_detector();
+        baseline.retain(|b| b.session_id != interval.session_id);
+        baseline.push(AutomaticResourceBaseline {
             session_id: interval.session_id.clone(),
             interval_started_at: interval.started_at,
             snapshot,
@@ -1101,6 +1191,12 @@ impl AppDiagnostics {
         helper_override: Option<String>,
         identity: DiagnosticRuntimeIdentity,
     ) -> io::Result<bool> {
+        // The next writer must see the completed checkpoint baseline. No
+        // network request or asynchronous helper capture holds this lock.
+        let _writer = self
+            .automatic_writer
+            .lock()
+            .map_err(|_| io::Error::other("automatic report writer poisoned"))?;
         let Some(frozen_seal) = self.automatic.freeze_identity(seal, identity)? else {
             return Ok(false);
         };
@@ -1109,12 +1205,16 @@ impl AppDiagnostics {
         let application_log =
             include_refresh_log(&self.directory, self.application_log_snapshot()?);
         let application_log = self.include_update_log(application_log);
+        let resource_snapshot = self
+            .automatic
+            .interval_end(&seal.report_id)?
+            .unwrap_or(resource_snapshot);
         let resource_usage = self
             .automatic_resource_baseline
             .lock()
             .map_err(|_| io::Error::other("automatic resource baseline lock poisoned"))?
-            .as_ref()
-            .filter(|baseline| {
+            .iter()
+            .find(|baseline| {
                 baseline.session_id == seal.session_id
                     && baseline.interval_started_at == seal.started_at
             })
@@ -1169,9 +1269,6 @@ impl AppDiagnostics {
                 );
             }
         }
-        if !seal.tunnel_running {
-            self.reset_network_incident_detector();
-        }
         self.finish_automatic_resource_interval(seal, resource_snapshot)?;
         Ok(true)
     }
@@ -1186,22 +1283,25 @@ impl AppDiagnostics {
             .automatic_resource_baseline
             .lock()
             .map_err(|_| io::Error::other("automatic resource baseline lock poisoned"))?;
-        // The queue lock has already been released after saving the report.
-        // Compare and update under the baseline lock so a late completion
-        // cannot clear another session or roll back a newer checkpoint.
-        if baseline.as_ref().is_some_and(|current| {
-            current.session_id != seal.session_id || current.interval_started_at != seal.started_at
-        }) {
-            return Ok(());
-        }
-        if seal.tunnel_running {
-            *baseline = Some(AutomaticResourceBaseline {
+        if let Some(index) = baseline
+            .iter()
+            .position(|b| b.session_id == seal.session_id)
+        {
+            if baseline[index].interval_started_at != seal.started_at {
+                return Ok(());
+            }
+            if seal.tunnel_running {
+                baseline[index].interval_started_at = seal.ended_at;
+                baseline[index].snapshot = resource_snapshot;
+            } else {
+                baseline.remove(index);
+            }
+        } else if seal.tunnel_running && baseline.is_empty() {
+            baseline.push(AutomaticResourceBaseline {
                 session_id: seal.session_id.clone(),
                 interval_started_at: seal.ended_at,
                 snapshot: resource_snapshot,
             });
-        } else {
-            *baseline = None;
         }
         Ok(())
     }
@@ -2818,7 +2918,7 @@ mod tests {
                     .unwrap();
                 let baseline = diagnostics.automatic_resource_baseline.lock().unwrap();
                 let baseline = baseline
-                    .as_ref()
+                    .last()
                     .expect("old completion must preserve new baseline");
                 assert_eq!(baseline.session_id, new_session);
                 assert_eq!(baseline.interval_started_at, 30000);
@@ -2860,7 +2960,7 @@ mod tests {
             {
                 let baseline = diagnostics.automatic_resource_baseline.lock().unwrap();
                 let baseline = baseline
-                    .as_ref()
+                    .last()
                     .expect("checkpoint must establish next baseline even after restart");
                 assert_eq!(baseline.session_id, checkpoint.session_id);
                 assert_eq!(baseline.interval_started_at, 21610);
@@ -2876,7 +2976,7 @@ mod tests {
                 .automatic_resource_baseline
                 .lock()
                 .unwrap()
-                .is_none());
+                .is_empty());
         }
     }
 
@@ -2910,10 +3010,10 @@ mod tests {
             .unwrap());
         let baseline = diagnostics.automatic_resource_baseline.lock().unwrap();
         assert_eq!(
-            baseline.as_ref().unwrap().session_id,
+            baseline.last().unwrap().session_id,
             observation.interval_started.unwrap().session_id
         );
-        assert_eq!(baseline.as_ref().unwrap().interval_started_at, 30);
+        assert_eq!(baseline.last().unwrap().interval_started_at, 30);
     }
 
     #[cfg(desktop)]
@@ -2940,6 +3040,45 @@ mod tests {
         let candidate = diagnostics.automatic_upload_candidate(20).unwrap().unwrap();
 
         assert!(candidate.report.resource_usage.is_none());
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn delayed_checkpoint_uses_the_observed_boundary_before_the_next_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let d = AppDiagnostics::new(
+            directory.path().to_path_buf(),
+            ResourceSnapshot::capture_for_test(),
+        )
+        .unwrap();
+        d.set_automatic_device("device");
+        d.begin_desktop_session("a", 10, ResourceSnapshot::capture_for_test);
+        d.observe_automatic_tunnel(Some("a"), true, 21610).unwrap();
+        let checkpoint = d.pending_automatic_seal().unwrap().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        d.observe_automatic_tunnel(None, false, 22000).unwrap();
+        d.begin_desktop_session("b", 22001, ResourceSnapshot::capture_for_test);
+        assert!(d
+            .materialize_automatic_report(&checkpoint, ResourceSnapshot::capture_for_test(), None)
+            .unwrap());
+        let stop = d.pending_automatic_seal().unwrap().unwrap();
+        assert!(d
+            .materialize_automatic_report(&stop, ResourceSnapshot::capture_for_test(), None)
+            .unwrap());
+        let candidate = d.automatic_latest_upload_candidate(22002).unwrap().unwrap();
+        assert_eq!(
+            candidate.report.report_id.as_deref(),
+            Some(stop.report_id.as_str())
+        );
+        assert!(
+            candidate
+                .report
+                .resource_usage
+                .as_ref()
+                .unwrap()
+                .session_duration_ms
+                > 0
+        );
     }
 
     #[cfg(desktop)]

@@ -11,6 +11,7 @@ import sys
 import time
 from pathlib import Path
 
+import action_timings
 import android_exits
 import collect
 import events
@@ -193,7 +194,7 @@ def missing_stops(row, reports):
                  if r.get("trigger") == "tunnel_stopped" and not r.get("invalid")}
     queued = set(row.get("queued_stops", ()))
     prior = {r.get("id_hash") for r in reports if r.get("prior_stop") and not r.get("invalid")}
-    minimum = row.get("expected_stops", 0)
+    minimum = max(row.get("expected_stops", 0), row.get("measured_stops", 0))
     return (len(stops) < minimum or not queued.issubset(delivered | prior)
             or ("queued_stops" in row and (not delivered.issubset(queued) or len(queued & delivered) < minimum)))
 
@@ -295,6 +296,14 @@ def confirmed_termination(platform, start, end, history, interval_end, consumed)
         return False
     if platform == "macos" and proof.get("source") == "es_guardian":
         return macos_guardian.confirmed(start, end, history, process_at)
+    if platform == "macos" and proof.get("source") == "webkit_xpc":
+        client = process_at(history, sender, at)
+        return bool(
+            client and client["process"] == "Nelomai" and end["exit_code"] == 1
+            and start["process"] == "com.apple.WebKit.GPU" and start.get("parent_pid") == 1
+            and client.get("parent_pid") == start.get("responsible_pid") == proof["owner_pid"]
+            and proof["target_pid"] == end["pid"] and end["at"] - at < 1
+        )
     if platform == "macos" and proof.get("source") == "es_shutdown":
         owner = proof["owner_pid"]
         parent = process_at(history, owner, at)
@@ -655,11 +664,21 @@ def reconcile(plan, row, folder, wait):
         linux_shutdown.attach(row)
     verdict = folder / "result.json"
     previous = read(verdict) if verdict.exists() else {}
+    # A short recovered connection can end before a periodic observer sees it.
+    # Do not let a missing queue entry lower the count required by actual taps.
+    measured = 0
+    for attempt in (folder / "actions").glob("*.json"):
+        try:
+            if "stop" in read(attempt):
+                measured += 1
+        except (OSError, ValueError, TypeError):
+            row["errors"].append("invalid_action_record")
+    row["measured_stops"] = max(measured, previous.get("measured_stops", 0))
     if row.get("platform") == "macos":
-        # This proof is derived exclusively from the independent ES trace.
+        # Reconstruct proofs from the OS evidence, never from a driver's verdict.
         for item in row.get("observed_exits", []):
             proof = item.get("termination") if isinstance(item, dict) else None
-            if isinstance(proof, dict) and proof.get("source") in ("es_guardian", "ktrace_group", "es_shutdown"):
+            if isinstance(proof, dict) and proof.get("source") in ("es_guardian", "ktrace_group", "es_shutdown", "webkit_xpc"):
                 item.pop("termination")
         mode = row.get("installation")
         trace = folder / "macos-es.jsonl"
@@ -851,6 +870,7 @@ def run(plan, case, folder, row):
                 }
             if "launchd_webkit" in after:
                 row["launchd_webkit"] = after["launchd_webkit"]
+                row["webkit_xpc"] = after.get("webkit_xpc", [])
             gaps = set(after.get("errors", []))
             row["events"] = [e for e in after["events"] if in_interval(e, row, gaps)]
             row["errors"].extend(sorted(gaps))
@@ -954,6 +974,11 @@ def refresh_guest(case, folder, row):
         for event in late["events"]:
             if event not in row["events"]:
                 row["events"].append(event)
+        if case["platform"] == "macos":
+            evidence_xpc = row.setdefault("webkit_xpc", [])
+            for message in late.get("webkit_xpc", []):
+                if row["begin"] <= message["at"] <= row["end"] and message not in evidence_xpc:
+                    evidence_xpc.append(message)
         row["errors"].extend(late["errors"])
         before = read(folder / "baseline.json")
         if before["at"] != row["begin"]:
@@ -996,6 +1021,11 @@ def refresh_guest(case, folder, row):
         if case["platform"] == "android":
             collect.merge_exits(history, after.get("exit_history", []), late["errors"])
             row["exit_history"] = late["exit_history"] = list(history.values())
+        if case["platform"] == "macos":
+            for message in after.get("webkit_xpc", []):
+                if row["begin"] <= message["at"] <= row["end"] and message not in evidence_xpc:
+                    evidence_xpc.append(message)
+                    late.setdefault("webkit_xpc", []).append(message)
         gaps = set(late["errors"]) | set(after.get("errors", []))
         for event in after["events"]:
             if in_interval(event, row, gaps) and event not in row["events"]:
@@ -1130,17 +1160,26 @@ def check_cases(args, plan, output):
         else ("PASS" if not missing and set(statuses.values()) == {"PASS"} else "INCOMPLETE")
     )
     if args.action == "verify":
+        timings = None
+        if not missing:
+            timings = action_timings.summarize(output, cases, sha(args.plan))
+            save(output / "action-timings.json", timings)
+            print("Action timings", timings["status"], "missing series", len(timings["missing"]),
+                  "invalid attempts", len(timings["invalid"]))
+            if status == "PASS" and timings["status"] != "PASS":
+                status = "INCOMPLETE"
         save(
             summary,
             {
                 "status": status,
                 "cases": statuses,
+                "action_timings": timings["status"] if timings else None,
                 "missing": missing,
                 "verification_errors": verification_errors,
                 "plan_sha256": sha(args.plan),
             },
         )
-        print("Process and panel audit", status, "missing scenarios", missing)
+        print("Acceptance audit", status, "missing scenarios", missing)
     return {"PASS": 0, "FAIL": 1, "INCOMPLETE": 2}[status]
 
 

@@ -483,12 +483,19 @@ pub(crate) fn trace_native(step: &'static str, error: &crate::member_carrier::Ca
         });
     }
 }
+thread_local! {
+    static SOURCE_AUTHENTICATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn trace_step(step: &str) {
     if INPUTS.with(|inputs| inputs.borrow().is_some()) {
         match step {
             "runtime current check" => {
                 RUNTIME_CURRENT_CHECKS.with(|count| count.set(count.get() + 1));
                 return;
+            }
+            "source begin installed payload authentication" => {
+                SOURCE_AUTHENTICATIONS.with(|count| count.set(count.get() + 1));
             }
             "source current check" => {
                 SOURCE_CURRENT_CHECKS.with(|count| count.set(count.get() + 1));
@@ -1176,7 +1183,10 @@ fn worker_cleanup_source_authenticates_staged_helper_without_engine_rights() {
     use crate::install_recovery::RecoveryExecutable;
     let fixture = Fixture::with_selected_runtime(None, true).unwrap();
     let owner = Arc::new(MutationGuard::at(&fixture.root.join("engine-owner.lock")).unwrap());
+    SOURCE_AUTHENTICATIONS.with(|count| count.set(0));
     let engine = WorkerSource::new(&fixture.root, owner.clone(), None).unwrap();
+    // One inventory, still authenticated before AND after pinning.
+    SOURCE_AUTHENTICATIONS.with(|count| assert_eq!(count.get(), 2));
     assert_eq!(engine.identity(), &fixture.identity);
     assert_eq!(
         std::fs::canonicalize(engine.path().unwrap()).unwrap(),

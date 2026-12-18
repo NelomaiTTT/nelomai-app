@@ -22,9 +22,11 @@ $ids = @()
 if (!(Test-Path -LiteralPath (Join-Path $logs 'application.jsonl'))) { throw 'No candidate journal' }
 $stateFile = Join-Path $logs 'automatic\state.json'
 if (Test-Path -LiteralPath $stateFile) {
-    $seal = (Read-SharedText $stateFile | ConvertFrom-Json).pending_seal
-    if ($seal.trigger -eq 'tunnel_stopped' -and $seal.ended_at -ge BEGIN_SECOND -and $seal.ended_at -le END_SECOND) {
-        $ids += [guid]::ParseExact($seal.report_id,'D').ToString('D')
+    $state = Read-SharedText $stateFile | ConvertFrom-Json
+    foreach ($seal in (@($state.pending_seal) + @($state.waiting_stops))) {
+        if ($null -ne $seal -and $seal.trigger -eq 'tunnel_stopped' -and $seal.ended_at -ge BEGIN_SECOND -and $seal.ended_at -le END_SECOND) {
+            $ids += [guid]::ParseExact($seal.report_id,'D').ToString('D')
+        }
     }
 }
 # Rotation can evict an older queued event. Pending files remain until the

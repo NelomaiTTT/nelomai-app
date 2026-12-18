@@ -3166,8 +3166,13 @@ where
             || previous_intent.as_ref().is_some_and(|(epoch, previous)| {
                 *epoch == observation.epoch
                     && intent.is_some_and(|intent| {
+                        // Android's redundant Stop disarms the current generation.
+                        // A new Start must advance it. Never let a late Running
+                        // snapshot rearm a generation after its Stop.
                         intent.generation < previous.generation
-                            || (intent.generation == previous.generation && intent != *previous)
+                            || (intent.generation == previous.generation
+                                && !previous.desired_active
+                                && intent.desired_active)
                     })
             })
         {

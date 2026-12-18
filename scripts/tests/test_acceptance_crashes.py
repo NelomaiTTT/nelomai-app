@@ -1554,6 +1554,54 @@ class Desktop(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             linux_stop_https.measure("93.184.216.34", "eth0", 0)
 
+    def test_macos_clock_fallback_requires_consistent_pairs_on_both_sides(self):
+        adjust = audit.macos_guardian.group_time
+        anchors = [(T+t, .10, .1001) for t in (-.20, -.10, 30.1, 30.2)]
+        call = T + .099
+        self.assertLess(adjust(anchors, T, call, call+.0001, None)[1], T)
+        for insufficient in (anchors[1:], anchors[:-1], [*anchors[:3], (T+30.2, .11, .12)],
+                             [*anchors[:2], (T+32, .1, .1001), (T+32.1, .1, .1001)]):
+            self.assertEqual(adjust(insufficient, T, call, call+.0001, None)[0], call)
+        slow = [(T-.2, .10, .1001), (T-.1, .10, .104), (T+.1, .10, .1001), (T+.2, .10, .1001)]
+        self.assertLess(adjust(slow, T, call, call+.0001, None)[1], T)
+        self.assertEqual(adjust(slow, T, call, call+.0001, T-.5)[0], call)
+
+    def test_macos_gpu_exit_one_requires_runtime_and_renderer_xpc_evidence(self):
+        app, web = "nelomai-app", "com.apple.WebKit.GPU"
+        es = [
+            dict(checkpoint=0, gap=False, time=T-1),
+            dict(kind="exec", pid=8, parent_pid=1, process=app),
+            dict(kind="exec", pid=9, parent_pid=1, process=web, responsible_pid=8),
+            dict(kind="exec", pid=10, parent_pid=8, process="Nelomai"),
+            dict(kind="signal", pid=10, sender_pid=8, signal=9, process="Nelomai"),
+            dict(kind="exit", pid=10, process="Nelomai", stat=9),
+            dict(kind="signal", pid=9, sender_pid=1, signal=9, process=web),
+            dict(kind="exit", pid=9, process=web, stat=256),
+            dict(kind="exit", pid=8, process=app, stat=0),
+            dict(checkpoint=9, gap=False, time=T+8),
+        ]
+        for n, item in enumerate(es[1:-1], 1):
+            item.update(time=T+n*.1, seq=n, target_app=True)
+        for client, renderer, expected in ((10, 9, True), (11, 9, False), (10, 11, False)):
+            notices = []
+            lines = [
+                dict(timestamp=T+.41, processID=9, processImagePath=web,
+                     eventMessage=f"[0x1234] invalidated because the client process (pid {client}) either cancelled the connection or exited"),
+                dict(timestamp=T+.42, processID=renderer, processImagePath=web,
+                     eventMessage="Exiting: Received XPC event type: XPC_ERROR_CONNECTION_INVALID"),
+            ]
+            collect.apple("\n".join(map(json.dumps, lines)), [], [], T, T+2, xpc=notices)
+            web_exit = dict(pid=9, process=web, at=es[7]["time"], exit_code=1)
+            row = dict(platform="macos", begin=T, end=T+7, events=[], webkit_xpc=notices,
+                       processes_before={}, processes_after={},
+                       observed_starts=[dict(r, at=r["time"]) for r in es[1:4]],
+                       observed_exits=[web_exit, dict(pid=8, process=app, at=es[8]["time"], exit_code=0),
+                                       dict(pid=10, process="Nelomai", at=es[5]["time"], exit_code=-9)])
+            action = dict(kind="quit", owner_pid=8, requested_at=T+.35, completed_at=T+1)
+            self.assertFalse(audit.macos_guardian.attach(row, es, actions=[action]))
+            self.assertEqual("termination" in web_exit, expected)
+            self.assertEqual("desktop_exit_unexplained" not in audit.desktop_exit_gaps(row, []), expected)
+
     def test_macos_drift_needs_consistent_bracketing_signals(self):
         adjust = audit.macos_guardian.group_time
         anchors = [(T, .09999, .10001), (T+2, .09999, .10001)]
@@ -1987,6 +2035,34 @@ class Suite(unittest.TestCase):
         with patch.object(collect, "capture", side_effect=[{"at": T}, {"at": T + 3, "events": []}]):
             return audit.main(["run", str(self.plan), key])
 
+    def add_action_samples(self):
+        # Each synthetic cycle must have a distinct delivered Stop.
+        reports = self.reply["reports"]
+        reports.extend(dict(reports[0], id=f"{n:08x}", sha256=f"{n:064x}",
+                            id_hash=f"{100+n:064x}") for n in range(1, 24))
+        self.stop_queue.return_value = (self.stop_queue.return_value[0], [r["id_hash"] for r in reports])
+        # These process-only test drivers operate inside a three-second synthetic guest interval.
+        for name, case in self.config["cases"].items():
+            if case.get("installation") != "upgrade":
+                continue
+            folder = self.root / "process-audit" / name
+            identity = audit.read(folder / "started.json")
+            directory = folder / "actions"
+            directory.mkdir()
+            platform = case["platform"]
+            nic = {"android": "tun0", "linux": "nlm-wg0", "macos": "utun3", "windows": "nelomai"}[platform]
+            for i, (layer, source, reserve) in enumerate(audit.action_timings.matrix(platform)):
+                for j in range(3):
+                    at = T * 1000 + (8*j+i) * 100
+                    audit.save(directory / f"{i}-{j}.json", dict(
+                        identity, layer=layer, source=source, reserve=reserve, complete=True,
+                        start=dict(input_ms=at, request_ms=at+10, https_ms=at+20, source=source,
+                                   layer=layer, reserve=reserve, interface=nic, panel_primary_id=28, http_status=200, confirmed=True),
+                        before=dict(at_ms=at+30, action="stop", enabled=True, visible=True),
+                        stop=dict(input_ms=at+40, source=source),
+                        samples=[dict(at_ms=at+50, action="start", enabled=True, visible=True)],
+                    ))
+
     def verify(self):
         with patch.object(collect, "capture", return_value={"at": T + 5, "events": []}):
             return audit.main(["verify", str(self.plan)])
@@ -2122,6 +2198,15 @@ class Suite(unittest.TestCase):
         for reports in ([manual], [manual, stop, stop], [manual, stop, extra]):
             verdict = audit.compare(row, {"receipt": True, "reports": reports})
             self.assertEqual(verdict["status"], "PASS" if extra in reports else "INCOMPLETE")
+
+    def test_measured_stop_missing_before_queue_is_still_required(self):
+        stop = dict(trigger="tunnel_stopped", sha256="d" * 64, id_hash="first")
+        row = dict(expected_stops=1, measured_stops=2, queued_stops=["first"])
+        self.assertTrue(audit.missing_stops(row, [stop, stop]))
+        row["queued_stops"].append("second")
+        self.assertFalse(audit.missing_stops(row, [stop, dict(stop, sha256="e"*64, id_hash="second")]))
+        row["expected_stops"] = 3
+        self.assertTrue(audit.missing_stops(row, [stop, dict(stop, sha256="e"*64, id_hash="second")]))
 
     def test_wait_for_stop_must_keep_the_original_receipt_after_transport_retry(self):
         self.config["wait"] = 60
@@ -2301,10 +2386,15 @@ class Suite(unittest.TestCase):
             patch.object(collect, "capture", side_effect=capture),
             patch.object(audit, "fetch", side_effect=during_matrix),
         ):
-            self.assertEqual(audit.main(["run", str(self.plan)]), 0)
+            # The synthetic process drivers have no user action evidence.
+            self.assertEqual(audit.main(["run", str(self.plan)]), 2)
         self.assertEqual(contenders, [2, 2, 2, 2])
         summary = audit.read(self.root / "process-audit/summary.json")
         self.assertEqual(summary["cases"], dict.fromkeys(self.config["cases"], "PASS"))
+        self.assertEqual(summary["status"], "INCOMPLETE")
+        self.assertEqual(summary["action_timings"], "INCOMPLETE")
+        timings = audit.read(self.root / "process-audit/action-timings.json")
+        self.assertEqual(len(timings["missing"]), 32)
 
     def test_overlapping_verify_cannot_overwrite_a_late_failure(self):
         self.config["cases"] = {"android": self.config["cases"]["android"]}
@@ -2341,6 +2431,7 @@ class Suite(unittest.TestCase):
         with patch.object(audit, "fetch", return_value=self.reply):
             for name in self.config["cases"]:
                 self.assertEqual(self.run_case(name), 0)
+            self.add_action_samples()
             self.assertEqual(self.verify(), 0)
             self.assertEqual(audit.read(folder / "summary.json")["status"], "PASS")
             with patch.object(
@@ -2838,6 +2929,20 @@ class Suite(unittest.TestCase):
                 self.assertEqual(updated["queued_stops"], ["a"*64, "b"*64])
                 self.stop_queue.assert_called_with(["guest"], T, T+3, "0.5.3", sid)
 
+    def test_late_webkit_evidence_stays_in_original_interval_and_survives_recheck(self):
+        first = dict(pid=8, at=T+1, process="com.apple.WebKit.GPU", client=7)
+        second = dict(first, at=T+2, client=None)
+        case = dict(platform="macos", guest=["guest"])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(collect, "capture") as capture:
+            folder = Path(tmp)
+            audit.save(folder/"baseline.json", dict(at=T))
+            for messages in ([first, second, second, dict(first, at=T+4)], []):
+                row = dict(begin=T, end=T+3, events=[], errors=[], webkit_xpc=[first])
+                capture.return_value = dict(at=T+5, events=[], webkit_xpc=messages)
+                audit.refresh_guest(case, folder, row)
+                self.assertEqual(row["errors"], [])
+                self.assertEqual(row["webkit_xpc"], [first, second])
+
     def test_windows_stop_queue_failure_still_collects_late_wer(self):
         row = dict(begin=T, end=T+3, version="0.5.3", stop_profile="S-1-5-21-1-2-3-4",
                    queued_stops=[], events=[], errors=[])
@@ -2886,6 +2991,12 @@ class Suite(unittest.TestCase):
                 self.assertEqual(self.run_case(name), 0)
             self.assertNotEqual(self.verify(), 0)
             self.assertEqual(self.run_case("windows"), 0)
+            self.add_action_samples()
+            missing = self.reply["reports"].pop()
+            self.assertEqual(self.verify(), 2)
+            result = audit.read(self.root / "process-audit/linux/result.json")
+            self.assertIn("missing_stop_report", result["gaps"])
+            self.reply["reports"].append(missing)
             self.assertEqual(self.verify(), 0)
             self.reply["reports"][0]["events"] = [
                 events.hit(T + 1, "nelomai-worker", "crash", "helper_log")

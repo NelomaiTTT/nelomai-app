@@ -15730,6 +15730,49 @@ async fn foreground_snapshot_finishes_while_configuration_restore_is_stalled() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn foreground_tile_stop_retires_the_same_generation_without_bootstrap() {
+    let api = Arc::new(MockApi::new(0));
+    api.bootstrap_binding_without_connection
+        .store(true, Ordering::SeqCst);
+    let tunnel = Arc::new(MemoryTunnel::default());
+    let core = support::core(
+        api,
+        Arc::new(MemoryStore::new(auth())),
+        tunnel.clone(),
+        Arc::new(MemoryLogger::default()),
+    );
+    core.bootstrap(1_700_000_000).await.unwrap();
+    // AndroidRecoveryStore.fenceRedundantStop preserves the generation until
+    // the next start. Local closure and the durable Stop can arrive either way.
+    for (generation, desired_active, status, expected) in [
+        (3, true, TunnelStatus::Running, Phase::Connected),
+        (3, false, TunnelStatus::Running, Phase::Stopping),
+        (3, false, TunnelStatus::Stopping, Phase::Stopping),
+        (3, false, TunnelStatus::Stopped, Phase::Ready),
+        (3, true, TunnelStatus::Running, Phase::Ready),
+        (4, true, TunnelStatus::Running, Phase::Connected),
+        (3, false, TunnelStatus::Stopped, Phase::Connected),
+        (4, false, TunnelStatus::Stopped, Phase::Ready),
+    ] {
+        *tunnel.status.lock().unwrap() = status;
+        let observation = core.begin_foreground_observation().await;
+        let state = core
+            .foreground_state(
+                observation,
+                Some(NativeConnectionIntent {
+                    generation,
+                    desired_active,
+                }),
+            )
+            .await;
+        assert_eq!(
+            state.phase, expected,
+            "generation={generation}, active={desired_active}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn foreground_rejects_reordered_intent_and_old_generation() {
     let api = Arc::new(MockApi::new(0));
     api.bootstrap_binding_without_connection
@@ -21271,6 +21314,40 @@ async fn cancelled_desktop_start_survives_an_unavailable_native_service() {
     assert!(stored.pending_start.is_none());
     assert!(stored.pinned_connection.is_none());
     assert_eq!(stored.saved_connection, Some(unrelated));
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(start_paused = true)]
+async fn pair_stop_at_readiness_deadline_does_not_dispatch_another_status() {
+    let (core, _, _, tunnel) = desktop_pair_fixture();
+    tunnel.hold_primary_start.store(true, Ordering::SeqCst);
+    let epoch = core.begin_start_attempt();
+    let start = core.desktop_connection_intent_attempt_with_cancellation_epoch(
+        options(),
+        1_700_000_000,
+        true,
+        epoch,
+    );
+    tokio::pin!(start);
+    // Poll up to the readiness sleep, then make the wake and timer ready
+    // together before giving the Start future control again.
+    tokio::select! {
+        result = &mut start => panic!("unexpected early result {result:?}"),
+        _ = tunnel.primary_start_entered.notified() => {}
+    }
+    tunnel.release_primary_start.notify_one();
+    tokio::select! {
+        biased;
+        result = &mut start => panic!("unexpected early result {result:?}"),
+        _ = tokio::task::yield_now() => {}
+    }
+    tokio::time::advance(std::time::Duration::from_millis(101)).await;
+    let (_, _waiting) = core.begin_foreground_stop();
+    assert!(matches!(start.await, Err(CoreError::StartCancelled)));
+    core.finish_start_attempt();
+    assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+    let commands = tunnel.commands.lock().unwrap();
+    assert!(!commands.iter().any(|c| c == "status"), "{commands:?}");
 }
 
 #[cfg(not(target_os = "android"))]

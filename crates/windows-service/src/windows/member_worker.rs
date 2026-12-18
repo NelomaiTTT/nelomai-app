@@ -1988,7 +1988,12 @@ pub(crate) fn prepare(
     files: NativeSessionFiles,
     scope: SessionScope,
 ) -> io::Result<(Control, Store)> {
+    let pin_started = Instant::now();
     let source = Rc::new(checked(WorkerSource::new(root, owner.clone(), None))?);
+    record_worker_timing(
+        "worker source",
+        format!("pin_ms={}", pin_started.elapsed().as_millis()),
+    );
     if source.identity().slot != scope.runtime {
         return Err(failed());
     }
@@ -2808,6 +2813,11 @@ impl Control {
                 }
             }
         }
+        // The FIB entries remain distinct. Consecutive exclusions commonly
+        // resolve through the identical default route. Persist its full proof
+        // only once per run of equal rows, just as on member attachment.
+        paths.dedup();
+        common_physical.dedup();
         Ok(WorkerRoutePlan {
             values,
             physical: paths,

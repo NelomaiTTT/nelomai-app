@@ -326,7 +326,7 @@ def journal(raw, cursor, errors=None, *, shutdown=None):
     return found
 
 
-def apple(log, previous, current, begin, end, errors=None):
+def apple(log, previous, current, begin, end, errors=None, xpc=None):
     found = []
     for name in set(current) - set(previous):
         stamp, sep, path = name.partition("\t")
@@ -385,7 +385,18 @@ def apple(log, previous, current, begin, end, errors=None):
             errors.append("unified_log_time_unknown")
             continue
         if begin <= at <= end:
-            msg = str(row.get("processImagePath", "")) + " " + str(row["eventMessage"])
+            image = str(row.get("processImagePath", ""))
+            if xpc is not None and events.WEBKIT.fullmatch(Path(image).name):
+                pid = row.get("processID")
+                message = str(row["eventMessage"])
+                invalid = re.fullmatch(
+                    r"(?:\[0x[0-9a-fA-F]+\] )?invalidated because the client process "
+                    r"\(pid (\d+)\) either cancelled the connection or exited", message,
+                )
+                if type(pid) is int and (invalid or message == "Exiting: Received XPC event type: XPC_ERROR_CONNECTION_INVALID"):
+                    xpc.append(dict(pid=pid, at=at, process=Path(image).name,
+                                    client=int(invalid[1]) if invalid else None))
+            msg = image + " " + str(row["eventMessage"])
             found.extend(events.native("macos", "unified-log", 0, msg, at))
     return found
 
@@ -725,12 +736,14 @@ def capture(case, before=None):
             "unified_log",
             "/usr/bin/log show --style ndjson --start "
             + shlex.quote(before["local"])
-            + """ --predicate 'eventMessage CONTAINS[c] "nelomai" OR processImagePath CONTAINS[c] "nelomai" OR eventMessage CONTAINS[c] "amneziawg-go" OR eventMessage CONTAINS[c] "wireguard-go"' """,
+            + """ --predicate 'eventMessage CONTAINS[c] "nelomai" OR processImagePath CONTAINS[c] "nelomai" OR eventMessage CONTAINS[c] "amneziawg-go" OR eventMessage CONTAINS[c] "wireguard-go" OR (processImagePath CONTAINS "com.apple.WebKit." AND (eventMessage CONTAINS "invalidated because the client process" OR eventMessage == "Exiting: Received XPC event type: XPC_ERROR_CONNECTION_INVALID"))' """,
         )
         end = int(at) + 1
+        xpc = []
         return {
             "at": end,
-            "events": apple(raw, before["files"], files.splitlines(), before["at"], end, gaps),
+            "events": apple(raw, before["files"], files.splitlines(), before["at"], end, gaps, xpc),
+            "webkit_xpc": xpc,
             "launchd_webkit": launchd_webkit,
             "errors": gaps,
             "processes": processes,

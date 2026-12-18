@@ -1489,6 +1489,8 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
         }
         stored.desktop_redundancy = Some(pair.clone());
         self.store.save(&stored).map_err(|_| CoreError::Storage)?;
+        #[cfg(windows)]
+        let dispatch_started = Instant::now();
         let dispatched = if allowed() {
             self.ensure_start_not_cancelled(epoch)?;
             #[cfg(target_os = "macos")]
@@ -1518,6 +1520,16 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
             self.store.save(&stored).map_err(|_| CoreError::Storage)?;
             return Err(CoreError::RecoveryDeferred);
         };
+        #[cfg(windows)]
+        self.logger.record_timed(
+            CoreLogEvent {
+                kind: "connection.windows_primary_dispatch",
+                operation_id: Some(operation_id.to_owned()),
+                request_id: None,
+                code: None,
+            },
+            elapsed_millis(dispatch_started),
+        );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             self.ensure_start_not_cancelled(epoch)?;
@@ -1533,10 +1545,14 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
             if tokio::time::Instant::now() >= deadline {
                 return Err(CoreError::Tunnel("tunnel_start_timeout".into()));
             }
-            tokio::select! {
-                _=self.start_retry_wake.notified()=>self.ensure_start_not_cancelled(epoch)?,
-                _=tokio::time::sleep(Duration::from_millis(100))=>(),
-            }
+            // Register before checking the epoch and recheck when the timer
+            // fires. A Stop racing this delay must not queue another service
+            // exchange. Already-dispatched native mutations still finish.
+            self.await_with_start_cancellation(
+                Some(epoch),
+                tokio::time::sleep(Duration::from_millis(100)),
+            )
+            .await?;
             snapshot = self
                 .tunnel
                 .desktop_redundancy_command(Command::Status {

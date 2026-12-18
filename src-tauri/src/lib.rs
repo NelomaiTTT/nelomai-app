@@ -523,6 +523,9 @@ fn start_automatic_diagnostics_scheduler(
                 upload_automatic_diagnostics_once(&application, &diagnostics, &tunnel).await;
                 continue;
             }
+            let Ok(revision) = diagnostics.automatic_observation_revision() else {
+                continue;
+            };
             let now = current_unix_time();
             let context = application.connection_metrics_context().await;
             let status = tunnel.status().await.ok();
@@ -530,7 +533,8 @@ fn start_automatic_diagnostics_scheduler(
                 context.as_ref().map(|context| context.session_id.as_str()),
                 status,
             );
-            let observation = match diagnostics.observe_automatic_tunnel(
+            let observation = match diagnostics.observe_automatic_poll(
+                revision,
                 session_id,
                 tunnel_may_be_running,
                 now,
@@ -543,7 +547,8 @@ fn start_automatic_diagnostics_scheduler(
                         None,
                         Some(&error.kind().to_string()),
                     );
-                    continue;
+                    // A saturated queue still needs its oldest report written.
+                    automatic_diagnostics::AutomaticObservation::default()
                 }
             };
             if observation.interval_started.is_some() {

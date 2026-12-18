@@ -65,6 +65,11 @@ impl ResourceSnapshot {
 
     #[cfg(test)]
     pub fn capture_for_test() -> Self {
+        Self::capture_process_snapshot()
+    }
+
+    #[cfg(any(test, desktop))]
+    pub(crate) fn capture_process_snapshot() -> Self {
         Self {
             captured_at: Instant::now(),
             process: capture_process(),

@@ -482,7 +482,7 @@ pub(crate) mod native {
     /// Actual original Wintun source; preserves the existing opaque API.
     pub(crate) struct WorkerSource {
         worker: LibrarySource,
-        wintun: LibrarySource,
+        wintun: PinnedPayload,
         digest: String,
     }
     impl WorkerSource {
@@ -493,13 +493,20 @@ pub(crate) mod native {
             owner: Arc<MutationGuard>,
             cleanup: Option<(&RecoveryExecutable, RuntimeSlot)>,
         ) -> Result<Self> {
-            let worker = LibrarySource::new(root, owner.clone(), LibraryKind::Worker, cleanup)?;
-            let wintun = LibrarySource::new(root, owner, LibraryKind::Wintun, cleanup)?;
-            if worker.identity != wintun.identity || worker.directory != wintun.directory {
-                return Err(Error::Conflict);
-            }
-            let digest =
-                read_signed_entry(&worker.directory, &worker.identity, LibraryKind::Wintun)?.sha256;
+            // The pinned installation already covers the signed inventory of
+            // both slots, including the worker and its exact Wintun sibling.
+            // Keep individual payload pins, but authenticate that inventory once.
+            let worker = LibrarySource::new(root, owner, LibraryKind::Worker, cleanup)?;
+            let entry =
+                read_signed_entry(&worker.directory, &worker.identity, LibraryKind::Wintun)?;
+            let path = worker
+                .installed
+                .layout()
+                .engine_path()
+                .with_file_name(LibraryKind::Wintun.path());
+            let wintun = pin_runtime_payload(&path, entry.size_bytes, &entry.sha256)
+                .map_err(|_| Error::Conflict)?;
+            let digest = entry.sha256;
             let source = Self {
                 worker,
                 wintun,
@@ -509,8 +516,18 @@ pub(crate) mod native {
             Ok(source)
         }
         pub(crate) fn verify(&self) -> Result<()> {
-            self.worker.verify()?;
-            self.wintun.verify()
+            if self
+                .worker
+                .installed
+                .layout()
+                .engine_path()
+                .with_file_name(LibraryKind::Wintun.path())
+                != self.wintun.path()
+            {
+                return Err(Error::Conflict);
+            }
+            self.wintun.verify_original().map_err(|_| Error::Conflict)?;
+            self.worker.verify()
         }
         pub(crate) fn path(&self) -> Result<&Path> {
             if let Some((_, execution)) = &self.worker.installed.cleanup {

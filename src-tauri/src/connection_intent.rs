@@ -298,6 +298,12 @@ impl DesktopConnectionIntent {
             match disposition {
                 StartDisposition::Connected(connection) => {
                     if connection_matches_core_state(&core_state, &connection) {
+                        self.diagnostics.accept_desktop_session(
+                            &connection.lease_id,
+                            crate::current_unix_time(),
+                        );
+                        drop(state);
+                        self.flush_accepted_sessions();
                         return Ok(StartCommandResponse::connected(connection));
                     }
                     if !state.coordinator.cancel_intent(previous_generation) {
@@ -1455,6 +1461,11 @@ impl DesktopConnectionIntent {
             .await
     }
 
+    fn flush_accepted_sessions(&self) {
+        let diagnostics = self.diagnostics.clone();
+        tauri::async_runtime::spawn_blocking(move || diagnostics.flush_desktop_sessions());
+    }
+
     async fn finish_connected(
         &self,
         generation: IntentGeneration,
@@ -1485,6 +1496,10 @@ impl DesktopConnectionIntent {
                 state.attempt_kind = AttemptKind::Start;
                 state.retry_count = 0;
                 state.owned_lease_id = Some(connection.lease_id.clone());
+                // Both the initial command and a later retry can win here. Publish
+                // the interval before cancel() can let Stop seal this connection.
+                self.diagnostics
+                    .accept_desktop_session(&connection.lease_id, crate::current_unix_time());
                 state.initial_preflight = None;
                 state.pending_redundant_recovery = None;
                 #[cfg(target_os = "macos")]
@@ -1495,6 +1510,7 @@ impl DesktopConnectionIntent {
             (decision, recovered)
         };
         if decision == RecoveryDecision::Accept {
+            self.flush_accepted_sessions();
             if recovered {
                 record_recovery_success(&self.diagnostics, &connection.lease_id, None);
             }
@@ -3624,6 +3640,92 @@ mod tests {
             ),
             None,
         );
+    }
+
+    #[test]
+    fn immediate_stop_claims_accepted_session_before_late_flush() {
+        let directory = tempfile::tempdir().unwrap();
+        let d = AppDiagnostics::new(
+            directory.path().to_path_buf(),
+            ResourceSnapshot::capture_for_test(),
+        )
+        .unwrap();
+        d.set_automatic_device("device");
+        d.accept_desktop_session("lease", 10);
+        d.accept_desktop_session("lease", 11);
+        assert!(
+            d.observe_automatic_tunnel(None, false, 12)
+                .unwrap()
+                .seal_pending
+        );
+        d.flush_desktop_sessions();
+        let stop = d.pending_automatic_seal().unwrap().unwrap();
+        assert_eq!((stop.started_at, stop.ended_at), (10, 12));
+        assert!(d
+            .materialize_automatic_report(&stop, ResourceSnapshot::capture_for_test(), None)
+            .unwrap());
+        assert!(
+            !d.observe_automatic_tunnel(None, false, 13)
+                .unwrap()
+                .seal_pending
+        );
+    }
+
+    #[test]
+    fn short_recovery_while_previous_stop_is_pending() {
+        for stop_before_write in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let diagnostics = AppDiagnostics::new(
+                directory.path().to_path_buf(),
+                ResourceSnapshot::capture_for_test(),
+            )
+            .unwrap();
+            diagnostics.set_automatic_device("device");
+            diagnostics.begin_desktop_session("first", 10, ResourceSnapshot::capture_for_test);
+            diagnostics
+                .observe_automatic_tunnel(None, false, 20)
+                .unwrap();
+            let first = diagnostics.pending_automatic_seal().unwrap().unwrap();
+            diagnostics.begin_desktop_session("second", 21, ResourceSnapshot::capture_for_test);
+            if stop_before_write {
+                diagnostics
+                    .observe_automatic_tunnel(None, false, 22)
+                    .unwrap();
+            }
+            assert!(diagnostics
+                .materialize_automatic_report(&first, ResourceSnapshot::capture_for_test(), None)
+                .unwrap());
+            diagnostics
+                .observe_automatic_tunnel(None, false, 23)
+                .unwrap();
+            let candidate = diagnostics.automatic_upload_candidate(24).unwrap().unwrap();
+            assert!(candidate.report.resource_usage.is_some());
+            let second = diagnostics.pending_automatic_seal().unwrap().unwrap();
+            assert_eq!(second.connection_id.as_deref(), Some("second"));
+            assert_eq!(second.started_at, 21);
+            assert_eq!(second.ended_at, if stop_before_write { 22 } else { 23 });
+            assert_ne!(first.session_id, second.session_id);
+        }
+    }
+
+    #[test]
+    fn short_recovery_is_sealed_without_a_scheduler_tick() {
+        let directory = tempfile::tempdir().unwrap();
+        let diagnostics = AppDiagnostics::new(
+            directory.path().to_path_buf(),
+            ResourceSnapshot::capture_for_test(),
+        )
+        .unwrap();
+        diagnostics.set_automatic_device("device");
+        diagnostics.begin_desktop_session("lease", 10, ResourceSnapshot::capture_for_test);
+        diagnostics.begin_desktop_session("lease", 11, || panic!("duplicate interval"));
+        assert!(
+            diagnostics
+                .observe_automatic_tunnel(None, false, 11)
+                .unwrap()
+                .seal_pending
+        );
+        assert!(diagnostics.pending_automatic_seal().unwrap().is_some());
     }
 
     #[test]

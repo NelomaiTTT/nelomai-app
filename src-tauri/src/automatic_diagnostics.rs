@@ -1,3 +1,4 @@
+use crate::resource_usage::ResourceSnapshot;
 use nelomai_client_api::{DiagnosticRuntimeIdentity, DiagnosticUploadRequest};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -97,15 +98,58 @@ struct AutomaticState {
     // clearing its local device. Only this process's bootstrap can confirm it.
     #[serde(skip)]
     registration_confirmed: bool,
+    #[serde(skip)]
+    observation_revision: u64,
     current_device_id: Option<String>,
     session: Option<AutomaticSession>,
     pending_seal: Option<PendingSeal>,
+    #[serde(skip_serializing_if = "std::collections::VecDeque::is_empty")]
+    waiting_stops: std::collections::VecDeque<PendingSeal>,
+    // Process counters cannot be compared across a restart.
+    #[serde(skip)]
+    interval_ends: std::collections::HashMap<String, ResourceSnapshot>,
     retry_attempt: usize,
     next_upload_at: i64,
     last_attempted_report: Option<String>,
 }
 
 impl AutomaticState {
+    // The head may be in the middle of helper-log capture. Keep it immutable,
+    // including across a crash, and queue later stops in observation order.
+    fn finish_session(&mut self, now: i64) -> io::Result<()> {
+        let Some(mut current) = self.session.clone() else {
+            return Ok(());
+        };
+        if let Some(head) = &self.pending_seal {
+            if head.session_id == current.session_id {
+                if !head.tunnel_running {
+                    self.session = None;
+                    return Ok(());
+                }
+                current.sequence = head.sequence;
+                current.interval_started_at = head.ended_at;
+            }
+            if self.waiting_stops.len() >= 32 {
+                return Err(io::Error::other("automatic diagnostics stop backlog full"));
+            }
+            let stop = seal(&current, "tunnel_stopped", false, now);
+            self.interval_ends.insert(
+                stop.report_id.clone(),
+                ResourceSnapshot::capture_process_snapshot(),
+            );
+            self.waiting_stops.push_back(stop);
+        } else {
+            let stop = seal(&current, "tunnel_stopped", false, now);
+            self.interval_ends.insert(
+                stop.report_id.clone(),
+                ResourceSnapshot::capture_process_snapshot(),
+            );
+            self.pending_seal = Some(stop);
+        }
+        self.session = None;
+        Ok(())
+    }
+
     fn change_device(&mut self, device: Option<String>) {
         // A logout invalidates callbacks immediately. A subsequent login may
         // still reuse the same device and its durable retry cursor.
@@ -123,6 +167,7 @@ impl AutomaticState {
         self.registration_confirmed = device.is_some();
         self.current_device_id = device;
         self.registration = self.registration.wrapping_add(1);
+        self.observation_revision = self.observation_revision.wrapping_add(1);
     }
 }
 
@@ -178,29 +223,72 @@ impl DesktopAutomaticDiagnostics {
         Ok(())
     }
 
+    pub(crate) fn begin_session(&self, id: &str, now: i64) -> io::Result<AutomaticObservation> {
+        self.observe_inner(Some(id), true, now, true, None)
+    }
+
     pub(crate) fn observe(
         &self,
         session_id: Option<&str>,
         tunnel_may_be_running: bool,
         now: i64,
     ) -> io::Result<AutomaticObservation> {
-        let mut state = self.lock_state()?;
-        if state.pending_seal.is_some() {
-            return Ok(AutomaticObservation {
-                seal_pending: true,
-                interval_started: None,
-            });
-        }
+        self.observe_inner(session_id, tunnel_may_be_running, now, false, None)
+    }
 
+    pub(crate) fn observation_revision(&self) -> io::Result<u64> {
+        Ok(self.lock_state()?.observation_revision)
+    }
+
+    pub(crate) fn observe_poll(
+        &self,
+        revision: u64,
+        session_id: Option<&str>,
+        running: bool,
+        now: i64,
+    ) -> io::Result<AutomaticObservation> {
+        self.observe_inner(session_id, running, now, false, Some(revision))
+    }
+
+    fn observe_inner(
+        &self,
+        session_id: Option<&str>,
+        tunnel_may_be_running: bool,
+        now: i64,
+        accepted: bool,
+        expected: Option<u64>,
+    ) -> io::Result<AutomaticObservation> {
+        let mut state = self.lock_state()?;
+        if expected.is_some_and(|revision| revision != state.observation_revision) {
+            return Ok(AutomaticObservation::default());
+        }
+        if expected.is_none() {
+            state.observation_revision = state.observation_revision.wrapping_add(1);
+        }
         let mut interval_started = None;
-        match (state.session.as_ref(), session_id) {
-            (None, Some(session_id)) => {
-                let Some(device_id) = state.current_device_id.clone() else {
-                    return Ok(AutomaticObservation::default());
-                };
+        let mut changed = false;
+        // A poll can lag behind Stop. Only an accepted Start may open a
+        // new interval while the predecessor is still being materialized.
+        if let Some(id) = session_id.filter(|_| accepted || state.pending_seal.is_none()) {
+            let Some(device_id) = state.current_device_id.clone() else {
+                return Ok(AutomaticObservation {
+                    seal_pending: state.pending_seal.is_some(),
+                    interval_started,
+                });
+            };
+            let same = state.session.as_ref().is_some_and(|s| {
+                s.connection_id == id
+                    && s.device_id == device_id
+                    && !state
+                        .pending_seal
+                        .as_ref()
+                        .is_some_and(|head| !head.tunnel_running && head.session_id == s.session_id)
+            });
+            if !same {
+                state.finish_session(now)?;
                 let session = AutomaticSession {
                     current_process: true,
-                    connection_id: session_id.to_string(),
+                    connection_id: id.to_string(),
                     session_id: Uuid::new_v4().to_string(),
                     device_id,
                     sequence: 0,
@@ -208,43 +296,38 @@ impl DesktopAutomaticDiagnostics {
                 };
                 interval_started = Some(AutomaticInterval {
                     session_id: session.session_id.clone(),
-                    started_at: session.interval_started_at,
+                    started_at: now,
                 });
                 state.session = Some(session);
-                self.save_state(&state)?;
+                changed = true;
+            } else if let Some(session) = state.session.as_ref() {
+                if state.pending_seal.is_none()
+                    && now.saturating_sub(session.interval_started_at) >= CHECKPOINT_SECONDS
+                {
+                    let checkpoint = seal(session, "six_hour_checkpoint", true, now);
+                    state.interval_ends.insert(
+                        checkpoint.report_id.clone(),
+                        ResourceSnapshot::capture_process_snapshot(),
+                    );
+                    state.pending_seal = Some(checkpoint);
+                    changed = true;
+                }
             }
-            (Some(session), Some(session_id)) if session.connection_id != session_id => {
-                state.pending_seal = Some(seal(session, "tunnel_stopped", false, now));
-                self.save_state(&state)?;
-                return Ok(AutomaticObservation {
-                    seal_pending: true,
-                    interval_started: None,
-                });
-            }
-            (Some(session), None) if !tunnel_may_be_running => {
-                state.pending_seal = Some(seal(session, "tunnel_stopped", false, now));
-                self.save_state(&state)?;
-                return Ok(AutomaticObservation {
-                    seal_pending: true,
-                    interval_started: None,
-                });
-            }
-            (Some(session), Some(_))
-                if now.saturating_sub(session.interval_started_at) >= CHECKPOINT_SECONDS =>
-            {
-                state.pending_seal = Some(seal(session, "six_hour_checkpoint", true, now));
-                self.save_state(&state)?;
-                return Ok(AutomaticObservation {
-                    seal_pending: true,
-                    interval_started: None,
-                });
-            }
-            _ => {}
+        } else if session_id.is_none() && !tunnel_may_be_running && state.session.is_some() {
+            state.finish_session(now)?;
+            changed = true;
+        }
+        if changed {
+            self.save_state(&state)?;
         }
         Ok(AutomaticObservation {
-            seal_pending: false,
+            seal_pending: state.pending_seal.is_some(),
             interval_started,
         })
+    }
+
+    pub(crate) fn interval_end(&self, id: &str) -> io::Result<Option<ResourceSnapshot>> {
+        Ok(self.lock_state()?.interval_ends.get(id).cloned())
     }
 
     pub(crate) fn pending_seal(&self) -> io::Result<Option<PendingSeal>> {
@@ -296,17 +379,22 @@ impl DesktopAutomaticDiagnostics {
             write_json_atomically(&destination, report, MAX_REPORT_BYTES)?;
         }
 
-        if seal.tunnel_running {
-            let session = state
-                .session
-                .as_mut()
-                .ok_or_else(|| io::Error::other("automatic diagnostics session is unavailable"))?;
-            session.sequence = seal.sequence;
-            session.interval_started_at = seal.ended_at;
-        } else {
-            state.session = None;
+        // A successor may already own the current interval. Old state files
+        // also retain the stopped session until its report is written.
+        if let Some(session) = state
+            .session
+            .as_mut()
+            .filter(|s| s.session_id == seal.session_id)
+        {
+            if seal.tunnel_running {
+                session.sequence = seal.sequence;
+                session.interval_started_at = seal.ended_at;
+            } else {
+                state.session = None;
+            }
         }
-        state.pending_seal = None;
+        state.interval_ends.remove(&seal.report_id);
+        state.pending_seal = state.waiting_stops.pop_front();
         self.save_state(&state)?;
         Ok(true)
     }
@@ -833,6 +921,69 @@ mod tests {
                 "must preserve {field}"
             );
         }
+    }
+
+    #[test]
+    fn saturated_stop_queue_can_drain_and_retry_after_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || DesktopAutomaticDiagnostics::new(directory.path().to_path_buf()).unwrap();
+        let queue = open();
+        queue.set_current_device("device-1").unwrap();
+        for n in 0..33 {
+            queue.begin_session("a", n * 2).unwrap();
+            queue.observe(None, false, n * 2 + 1).unwrap();
+        }
+        queue.begin_session("last", 100).unwrap();
+        assert!(queue.observe(None, false, 101).is_err());
+        let first = queue.pending_seal().unwrap().unwrap();
+        drop(queue);
+        let reopened = open();
+        let head = reopened.pending_seal().unwrap().unwrap();
+        assert_eq!(first.report_id, head.report_id);
+        assert!(reopened.materialize(&head, &report(&head)).unwrap());
+        reopened.observe(None, false, 102).unwrap();
+        let state = reopened.lock_state().unwrap();
+        assert!(state.session.is_none());
+        assert_eq!(state.waiting_stops.len(), 32);
+        assert_eq!(
+            state.waiting_stops.back().unwrap().connection_id.as_deref(),
+            Some("last")
+        );
+    }
+
+    #[test]
+    fn stopped_sessions_wait_in_order_across_restart_and_ignore_a_stale_poll() {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || DesktopAutomaticDiagnostics::new(directory.path().to_path_buf()).unwrap();
+        let queue = open();
+        queue.set_current_device("device-1").unwrap();
+        queue.begin_session("a", 10).unwrap();
+        queue
+            .observe(Some("a"), true, 10 + CHECKPOINT_SECONDS)
+            .unwrap();
+        queue.observe(None, false, 22000).unwrap();
+        let stale = queue.observation_revision().unwrap();
+        queue.begin_session("b", 22001).unwrap();
+        queue.observe_poll(stale, None, false, 22002).unwrap();
+        queue.observe(None, false, 22003).unwrap();
+        queue.observe(None, false, 22004).unwrap();
+        queue.begin_session("b", 22005).unwrap();
+        drop(queue);
+        let reopened = open();
+        reopened.set_current_device("device-1").unwrap();
+        for (lease, sequence, end) in [
+            ("a", 1, 10 + CHECKPOINT_SECONDS),
+            ("a", 2, 22000),
+            ("b", 1, 22003),
+        ] {
+            let item = reopened.pending_seal().unwrap().unwrap();
+            assert_eq!(item.connection_id.as_deref(), Some(lease));
+            assert_eq!((item.sequence, item.ended_at), (sequence, end));
+            assert!(reopened.materialize(&item, &report(&item)).unwrap());
+        }
+        assert!(reopened.pending_seal().unwrap().is_none());
+        reopened.observe(None, false, 22006).unwrap();
+        assert_eq!(reopened.pending_seal().unwrap().unwrap().started_at, 22005);
     }
 
     #[test]
