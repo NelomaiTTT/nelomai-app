@@ -833,6 +833,7 @@ async fn native_macos_start_fits_the_client_ipc_deadline() {
     // Individual bypasses distributed across the full-tunnel address space
     // reproduce the large route plan without reaching those destinations.
     let options = DesktopTunnelOptions {
+        protect_start: false,
         excluded_ipv4_cidrs: (0..40)
             .map(|i| format!("{}.1.2.3/32", 11 + 4 * i))
             .collect(),
