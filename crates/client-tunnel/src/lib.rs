@@ -157,6 +157,8 @@ impl fmt::Debug for TunnelConfiguration {
 }
 
 pub struct TunnelStartRequest {
+    /// Require the native firewall before publishing desktop routes.
+    pub protect_start: bool,
     pub configuration: TunnelConfiguration,
     pub options: TunnelOptions,
     pub quick_reconnect: QuickReconnect,
@@ -208,11 +210,21 @@ pub struct RedundantTunnelStart {
 impl TunnelStartRequest {
     pub fn full_tunnel(configuration: TunnelConfiguration) -> Self {
         Self {
+            protect_start: false,
             configuration,
             options: TunnelOptions::default(),
             quick_reconnect: QuickReconnect::Disabled,
             quick_connection: None,
             redundancy: None,
+        }
+    }
+}
+
+impl TunnelStartRequest {
+    pub fn desktop_options(&self) -> DesktopTunnelOptions {
+        DesktopTunnelOptions {
+            protect_start: self.protect_start,
+            ..DesktopTunnelOptions::from_tunnel_options(&self.options)
         }
     }
 }
@@ -343,6 +355,9 @@ impl TunnelOptions {
 #[derive(Clone, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopTunnelOptions {
+    /// Ephemeral Start requirement. Never inferred from split-tunnel settings.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protect_start: bool,
     pub excluded_ipv4_cidrs: Vec<String>,
     pub exclude_local_networks: bool,
     pub policy_hash: Option<String>,
@@ -357,6 +372,7 @@ impl DesktopTunnelOptions {
             };
         }
         Self {
+            protect_start: false,
             excluded_ipv4_cidrs: options.excluded_ipv4_cidrs.clone(),
             exclude_local_networks: options.exclude_local_networks,
             policy_hash: options.policy_hash.clone(),
@@ -916,6 +932,7 @@ mod tests {
     #[test]
     fn tunnel_start_request_debug_redacts_configuration_packages_and_cidrs() {
         let request = TunnelStartRequest {
+            protect_start: false,
             configuration: TunnelConfiguration::new(
                 "[Interface]\nPrivateKey = never-log-this\n".to_string(),
             ),
@@ -1042,6 +1059,7 @@ mod tests {
     #[test]
     fn desktop_options_are_redacted_and_require_canonical_unique_cidrs() {
         let options = DesktopTunnelOptions {
+            protect_start: false,
             excluded_ipv4_cidrs: vec!["203.0.113.0/24".to_string()],
             exclude_local_networks: true,
             policy_hash: Some("sha256:secret-policy".to_string()),

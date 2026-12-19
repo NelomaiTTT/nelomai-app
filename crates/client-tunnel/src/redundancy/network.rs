@@ -1725,6 +1725,20 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         let previous_active = self.journal.active;
         let mut attempted = 0;
         let result = (|| -> Result<(), RouteRefreshError> {
+            if starting_windows_routes
+                && active.is_some()
+                && self.journal.owned.is_empty()
+                && self.journal.route_intents.is_empty()
+                && !self.journal.stopping
+                && changes.len() > 1
+                && changes.iter().all(|change| {
+                    change.key.is_windows_route()
+                        && change.before.is_none()
+                        && change.after.is_some()
+                })
+            {
+                self.create_windows_routes(&changes, &mut attempted, deadline)?;
+            }
             loop {
                 check_deadline(deadline)?;
                 if linux_routes && staged != 0 && attempted == staged {
@@ -1875,6 +1889,32 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             .map(|entry| entry.current.clone())
             .collect();
         self.verify_owned_routes(&expected, true).is_ok()
+    }
+
+    // The full plan was checked for absence. Publish one intent at a time,
+    // combining it with the preceding verified receipt. A crash can leave at
+    // most one uncertain row. Never issue the next CAS before this save.
+    fn create_windows_routes(
+        &mut self,
+        changes: &[Change],
+        attempted: &mut usize,
+        deadline: Option<Instant>,
+    ) -> Result<(), RouteRefreshError> {
+        for change in changes {
+            let after = change.after.as_ref();
+            self.journal
+                .route_intents
+                .push(RouteIntent::new(None, after));
+            if let Err(error) = self.store.save(&self.journal) {
+                self.journal.clear_route_intent(&change.key);
+                return Err(error.into());
+            }
+            check_deadline(deadline)?;
+            self.apply_route_change(&change.key, None, after, true)?;
+            *attempted += 1;
+        }
+        self.store.save(&self.journal)?;
+        Ok(())
     }
 
     fn apply_route_batch(

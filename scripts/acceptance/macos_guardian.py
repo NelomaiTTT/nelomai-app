@@ -392,6 +392,8 @@ def attach_shutdowns(row, trace, starts, exits, actions):
                 and images[0]["parent_pid"] == start["parent_pid"]
                 and events.instant(images[0]["time"]) == start["at"])
 
+    web_exits = []
+    replacements = []
     for action in actions:
         kind, owner = action["kind"], action["owner_pid"]
         before, after = action["requested_at"], action["completed_at"]
@@ -438,16 +440,34 @@ def attach_shutdowns(row, trace, starts, exits, actions):
             if not (first["at"] <= before <= end["at"] <= retired["at"]
                     and retired["at"] - end["at"] < 1):
                 continue
-            if (runtime_signal and first["process"] == "com.apple.WebKit.GPU"
+            if (runtime_signal and first["process"] in ("com.apple.WebKit.GPU", "com.apple.WebKit.WebContent")
                     and first.get("responsible_pid") == owner and first.get("parent_pid") == 1
                     and end["exit_code"] == 1 and verified_exec(pid, first)):
                 # Exit 1 is not a SIGKILL. Require the renderer's own XPC
                 # shutdown message naming the runtime killed by this quit.
                 client, sent = runtime_signal
                 messages = sorted((m for m in row.get("webkit_xpc", [])
-                                   if m["pid"] == pid and m["process"] == first["process"]
+                                   if "launchd" not in m and m["pid"] == pid and m["process"] == first["process"]
                                    and sent <= m["at"] <= end["at"]), key=lambda m: m["at"])
                 lifetime = [e for e in trace[pid] if e["kind"] != "signal" or e["signal"]]
+                # WebContent may return 1 before the killed client's ES exit
+                # is delivered. Require the exact client-service link from
+                # RunningBoard and a normal wait status from both sources.
+                links = [m for m in row.get("webkit_xpc", [])
+                         if "launchd" in m and m["pid"] == pid and m["process"] == first["process"]]
+                if (kind == "quit" and row.get("installation") == "upgrade"
+                        and first["process"] == "com.apple.WebKit.WebContent"
+                        and len(links) == 1 and links[0]["client"] == client
+                        and links[0]["launchd"] == [0, 0, 256]
+                        and sent <= end["at"] < sent + 1
+                        and end["at"] - .001 <= links[0]["at"] <= min(after, end["at"] + 1)
+                        and unique(starts, client)["at"] <= first["at"]
+                        and [m["client"] for m in messages] == [client, None]
+                        and [e["kind"] for e in lifetime] == ["exec", "exit"]
+                        and all(e.get("target_app") is True for e in lifetime)
+                        and lifetime[0].get("responsible_pid") == owner
+                        and lifetime[1]["stat"] == 256 and events.instant(lifetime[1]["time"]) == end["at"]):
+                    web_exits.append((end, owner, client, sent, after, links[0]["at"]))
                 if ([m["client"] for m in messages] == [client, None]
                         and messages[0]["at"] <= messages[1]["at"] <= runtime_exit <= end["at"]
                         and [e["kind"] for e in lifetime] == ["exec", "signal", "exit"]
@@ -490,8 +510,15 @@ def attach_shutdowns(row, trace, starts, exits, actions):
                 and signal["sender_pid"] == (owner if kind == "quit" and not quit_network else 1)
             ):
                 continue
+            if service:
+                replacements.append(before)
             if kind == "quit" and not quit_network:
                 runtime_exit = end["at"]
                 runtime_signal = pid, at
             end["termination"] = dict(source="es_shutdown", action=kind, at=at, target_pid=pid,
                                       owner_pid=owner, sender_pid=signal["sender_pid"], signal=signal["signal"])
+
+    for end, owner, client, sent, completed, reported in web_exits:
+        if len(replacements) == 1 and completed < replacements[0]:
+            end["termination"] = dict(source="webkit_quit", sender_pid=client, owner_pid=owner,
+                                      target_pid=end["pid"], at=sent, reported_at=reported)

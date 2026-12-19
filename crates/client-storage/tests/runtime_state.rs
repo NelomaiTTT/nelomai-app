@@ -327,6 +327,7 @@ fn exact_cleanup_snapshot_is_sanitized_and_fences_late_runtime_writes() {
     .unwrap();
     legacy.pending_compensation_stop =
         Some(nelomai_client_storage::StoredPendingCompensationStop {
+            restore_killswitch_off: false,
             background_cleanup: false,
             start_operation_id: None,
             inferred_release: false,

@@ -74,7 +74,11 @@ def journal_entry(row, at, output):
         message = row.get("MESSAGE_ID")
         if valid_invocation(instance) and message in (STOPPING, STOPPED):
             if message == STOPPING or row.get("JOB_RESULT") == "done":
-                output.append(dict(invocation=instance, at=at, stopping=message == STOPPING))
+                entry = dict(invocation=instance, at=at, stopping=message == STOPPING)
+                mono = row.get("__MONOTONIC_TIMESTAMP")
+                if isinstance(mono, str) and re.fullmatch(r"[0-9]{1,19}", mono):
+                    entry["mono_us"] = int(mono)
+                output.append(entry)
     if (row.get("SYSLOG_IDENTIFIER") == "nelomai-qa-quit" and row.get("_TRANSPORT") == "journal"
             and row.get("MESSAGE_ID") == "417f52e3e3da45a498735122b8b01749"):
         match = re.fullmatch(r"confirmed (\d+) (\d+) (\d+\.\d+)", str(row.get("MESSAGE")))
@@ -343,8 +347,26 @@ def signals(root, mode, begin, end, evidence):
                     continue
                 at = offset + int(fields[1]) / 1e9
                 if begin <= at <= end:
-                    result.append(dict(at=at, target_pid=int(fields[2]), sender_pid=int(fields[3]),
+                    result.append(dict(at=at, mono_ns=int(fields[1]), trace_offset=offset,
+                                       target_pid=int(fields[2]), sender_pid=int(fields[3]),
                                        process=fields[4], signal=int(fields[5])))
+            # Keep only forks of service processes actually signalled by PID 1.
+            targets = {s["target_pid"]: [] for s in result if s["signal"] == 15 and s["sender_pid"] == 1}
+            if targets:
+                stream.seek(0)
+                for line in segment(stream, evidence["offsets"][1], evidence["ends"][1]):
+                    if not line.startswith(b"F "):
+                        continue
+                    fields = line.split()
+                    if len(fields) < 5:
+                        return []
+                    pid = int(fields[2])
+                    if pid in targets:
+                        targets[pid].append((offset + int(fields[1])/1e9, int(fields[3])))
+                for signal in result:
+                    forks = targets.get(signal["target_pid"], [])
+                    if len(forks) == 1:
+                        signal["fork_at"], signal["fork_parent"] = forks[0]
     except (OSError, ValueError, OverflowError):
         return []
     return result
@@ -359,16 +381,26 @@ def service_proof(signal, evidence):
         related = [e for e in evidence["journal"] if e.get("invocation") == instance]
         if len(related) != 2 or related[0] is not stop or related[1]["stopping"]:
             continue
-        if not stop["at"] - 0.001 <= signal["at"] <= related[1]["at"]:
+        first, last = stop["at"], related[1]["at"]
+        if first > last:
+            continue
+        # The driver timestamps exits using a fixed boot offset. Compare
+        # systemd and BPF in that same domain even after a guest clock step.
+        if "mono_ns" in signal and all("mono_us" in e for e in related):
+            offset = signal.get("trace_offset", signal["at"] - signal["mono_ns"] / 1e9)
+            first, last = (offset + e["mono_us"] / 1e6 for e in related)
+        if not first <= last or not first - 0.001 <= signal["at"] <= last:
             continue
         samples = [s for s in evidence["mains"] if s["invocation"] == instance]
-        if {s["pid"] for s in samples} != {signal["target_pid"]}:
+        if len({s["pid"] for s in samples}) != 1:
             continue
-        eligible = [s for s in samples if s["end"] <= min(signal["at"], stop["at"])]
+        if samples[0]["pid"] != signal["target_pid"] and "fork_parent" not in signal:
+            continue
+        eligible = [s for s in samples if s["end"] <= min(signal["at"], stop["at"], first)]
         if eligible:
             candidates.append(dict(source="systemd", unit=UNIT, invocation=instance,
                                    main_pid=eligible[-1]["pid"], sampled_at=eligible[-1]["begin"],
-                                   stopping_at=stop["at"], stopped_at=related[1]["at"]))
+                                   stopping_at=first, stopped_at=last))
     return candidates
 
 
@@ -388,11 +420,22 @@ def attach(row):
         matches = [s for s in evidence["signals"] if s["target_pid"] == end.get("pid")
                    and s["process"] == end.get("process") and s["signal"] == -end["exit_code"]
                    and 0 <= end["at"] - s["at"] <= 2]
-        if len(matches) != 1:
+        if not matches:
             continue
         signal = matches[0]
         if signal["signal"] == 15:
             candidates = service_proof(signal, evidence)
+            if len(matches) > 1:
+                # systemd may signal a worker again after reparenting.
+                # Require distinct kernel records in the very same stop.
+                stamps = [s.get("mono_ns") for s in matches]
+                if (any(type(t) is not int for t in stamps)
+                        or stamps != sorted(set(stamps))
+                        or any(s["sender_pid"] != 1 or service_proof(s, evidence) != candidates
+                               for s in matches)):
+                    continue
+        elif len(matches) != 1:
+            continue
         else:
             candidates = [dict(source="container_quit", quit_requested_at=q["requested"])
                           for q in evidence["journal"] if q.get("owner") == signal["sender_pid"]

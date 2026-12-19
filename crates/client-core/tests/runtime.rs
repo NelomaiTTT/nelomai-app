@@ -277,6 +277,7 @@ struct MemoryLogger(Mutex<Vec<CoreLogEvent>>);
 async fn native_owner_appearing_after_status_read_is_fenced_at_stop_execution() {
     let mut saved = auth();
     saved.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        restore_killswitch_off: false,
         background_cleanup: false,
         start_operation_id: None,
         inferred_release: false,
@@ -340,6 +341,7 @@ async fn old_stop_journal_cannot_stop_a_new_native_owner_or_guess_unreadable_own
     for unreadable in [false, true] {
         let mut saved = auth();
         saved.pending_compensation_stop = Some(StoredPendingCompensationStop {
+            restore_killswitch_off: false,
             background_cleanup: false,
             start_operation_id: None,
             inferred_release: false,
@@ -682,6 +684,9 @@ impl TunnelController for MemoryTunnel {
     }
 
     async fn start(&self, request: TunnelStartRequest) -> Result<(), TunnelError> {
+        if request.protect_start {
+            self.killswitch_enforced.store(true, Ordering::SeqCst);
+        }
         self.starts.fetch_add(1, Ordering::SeqCst);
         *self.quick_connection.lock().unwrap() = request.quick_connection.clone();
         *self.quick_reconnect.lock().unwrap() = request.quick_reconnect;
@@ -7839,6 +7844,159 @@ async fn killswitch_cancelled_disable_preserves_guard_if_the_overtaking_stop_fai
     );
 }
 
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn killswitch_failed_release_replays_after_restart() {
+    let store = Arc::new(MemoryStore::new(auth()));
+    let tunnel = Arc::new(MemoryTunnel::default());
+    tunnel.killswitch_supported.store(true, Ordering::SeqCst);
+    tunnel.fail_next_starts.store(1, Ordering::SeqCst);
+    tunnel.fail_killswitch_release.store(true, Ordering::SeqCst);
+    let api = Arc::new(MockApi::new(0));
+    let build = || {
+        support::core(
+            api.clone(),
+            store.clone(),
+            tunnel.clone(),
+            Arc::new(MemoryLogger::default()),
+        )
+        .with_retry_policy(RetryPolicy::new(Vec::new()))
+    };
+    let core = build();
+    core.set_killswitch_preference(true);
+    assert!(core.start(options(), 1_700_000_000).await.is_err());
+    assert!(
+        store
+            .load()
+            .unwrap()
+            .unwrap()
+            .pending_compensation_stop
+            .unwrap()
+            .restore_killswitch_off
+    );
+    assert!(tunnel.killswitch_enforced.load(Ordering::SeqCst));
+    drop(core);
+    assert_eq!(tunnel.stops.load(Ordering::SeqCst), 1);
+    tunnel.fail_next_stops.store(1, Ordering::SeqCst);
+    assert!(build()
+        .reconcile_pending_operation_for_retry()
+        .await
+        .is_err());
+    assert!(tunnel.killswitch_enforced.load(Ordering::SeqCst));
+    let resumed = build();
+    resumed
+        .reconcile_pending_operation_for_retry()
+        .await
+        .unwrap();
+    assert!(!tunnel.killswitch_enforced.load(Ordering::SeqCst));
+    assert!(store
+        .load()
+        .unwrap()
+        .unwrap()
+        .pending_compensation_stop
+        .is_none());
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn killswitch_offline_cleanup_failure_leaves_retryable_stop() {
+    let mut stored = auth();
+    stored.saved_connection = Some(StoredConnection {
+        lease_id: "11111111-1111-4111-8111-111111111111".to_string(),
+        pool_id: None,
+        layer: Layer::Stray,
+        tic_connection_mode: TicConnectionMode::Dynamic,
+        route_mode: RouteMode::Standalone,
+        egress_mode: EgressMode::Ipv4,
+        probe_url: Some("https://5a.example.test/probe".to_string()),
+        kind: StoredConnectionKind::DynamicWarm,
+        configuration: "[Interface]\nPrivateKey = offline-secret\n".to_string(),
+        valid_until_unix: Some(1_700_000_100),
+    });
+    for fail_stop in [true, false] {
+        let tunnel = Arc::new(MemoryTunnel::default());
+        tunnel.killswitch_supported.store(true, Ordering::SeqCst);
+        tunnel.fail_next_starts.store(1, Ordering::SeqCst);
+        tunnel
+            .fail_next_stops
+            .store(usize::from(fail_stop), Ordering::SeqCst);
+        tunnel
+            .fail_killswitch_release
+            .store(!fail_stop, Ordering::SeqCst);
+        let store = Arc::new(MemoryStore::new(stored.clone()));
+        let api = Arc::new(MockApi::new(0));
+        let build = || {
+            support::core(
+                api.clone(),
+                store.clone(),
+                tunnel.clone(),
+                Arc::new(MemoryLogger::default()),
+            )
+        };
+        let core = build();
+        core.set_killswitch_preference(true);
+        assert!(core.start_saved_stray_offline(1_700_000_000).await.is_err());
+        assert_eq!(core.state().await.phase, Phase::Stopping);
+        assert!(tunnel.killswitch_enforced.load(Ordering::SeqCst));
+        assert!(core.has_pending_stop_cleanup().unwrap());
+        drop(core);
+        let resumed = build();
+        resumed.retry_pending_stop_cleanup().await.unwrap();
+        assert!(!resumed.has_pending_stop_cleanup().unwrap());
+        assert!(!tunnel.killswitch_enforced.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+async fn killswitch_pre_route_guard_restores_previous_state_on_cancel_or_failure() {
+    for retained in [false, true] {
+        for cancel in [true, false] {
+            let tunnel = Arc::new(MemoryTunnel::default());
+            tunnel.killswitch_supported.store(true, Ordering::SeqCst);
+            tunnel.killswitch_enforced.store(retained, Ordering::SeqCst);
+            tunnel.block_start.store(true, Ordering::SeqCst);
+            tunnel
+                .fail_next_starts
+                .store(usize::from(!cancel), Ordering::SeqCst);
+            let core = Arc::new(
+                support::core(
+                    Arc::new(MockApi::new(0)),
+                    Arc::new(MemoryStore::new(auth())),
+                    tunnel.clone(),
+                    Arc::new(MemoryLogger::default()),
+                )
+                .with_retry_policy(RetryPolicy::new(Vec::new())),
+            );
+            core.set_killswitch_preference(true);
+            let epoch = core.begin_start_attempt();
+            let running = core.clone();
+            let attempt = tokio::spawn(async move {
+                running
+                    .start_with_cancellation_epoch(options(), 1_700_000_000, epoch)
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while tunnel.starts.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(tunnel.killswitch_enforced.load(Ordering::SeqCst));
+            if cancel {
+                assert!(core.signal_start_cancellation());
+            }
+            tunnel.start_release.notify_one();
+            let error = attempt.await.unwrap().unwrap_err();
+            assert_eq!(matches!(error, CoreError::StartCancelled), cancel);
+            core.finish_start_attempt();
+            assert_eq!(*tunnel.status.lock().unwrap(), TunnelStatus::Stopped);
+            assert_eq!(tunnel.killswitch_enforced.load(Ordering::SeqCst), retained);
+        }
+    }
+}
+
 #[cfg(not(target_os = "android"))]
 #[tokio::test]
 async fn killswitch_rolls_back_first_arm_when_the_native_receipt_is_lost() {
@@ -10270,6 +10428,7 @@ async fn explicit_stop_finishes_failed_start_compensation_with_the_same_stop_id(
 async fn pending_cancelled_start_without_connection_reports_local_close_during_cleanup() {
     let mut stored = auth();
     stored.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        restore_killswitch_off: false,
         background_cleanup: false,
         inferred_release: false,
         start_operation_id: None,
@@ -10310,6 +10469,7 @@ async fn pending_cancelled_start_without_connection_reports_local_close_during_c
 async fn reconstructed_core_without_authoritative_bootstrap_replays_failed_start_compensation() {
     let mut stored_auth = auth();
     stored_auth.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        restore_killswitch_off: false,
         background_cleanup: false,
         start_operation_id: None,
         inferred_release: false,
@@ -10352,6 +10512,7 @@ async fn reconstructed_core_without_authoritative_bootstrap_replays_failed_start
 async fn reconstructed_core_replays_recovery_v2_compensation_without_legacy_stop() {
     let mut stored_auth = auth();
     stored_auth.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        restore_killswitch_off: false,
         background_cleanup: false,
         start_operation_id: None,
         inferred_release: false,
@@ -10423,6 +10584,7 @@ async fn reconstructed_legacy_pinned_compensation_migrates_before_exact_replay()
         valid_until_unix: None,
     });
     stored_auth.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        restore_killswitch_off: false,
         background_cleanup: false,
         start_operation_id: None,
         inferred_release: false,
@@ -10491,6 +10653,7 @@ async fn reconstructed_legacy_pinned_compensation_migrates_before_exact_replay()
 async fn unrelated_dynamic_connection_cannot_migrate_a_legacy_fixed_compensation() {
     let mut stored_auth = auth();
     stored_auth.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        restore_killswitch_off: false,
         background_cleanup: false,
         start_operation_id: None,
         inferred_release: false,
@@ -10535,6 +10698,7 @@ async fn unrelated_dynamic_connection_cannot_migrate_a_legacy_fixed_compensation
 async fn reconstructed_terminal_compensation_does_not_accept_a_warm_personal_response() {
     let mut stored_auth = auth();
     stored_auth.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        restore_killswitch_off: false,
         background_cleanup: false,
         start_operation_id: None,
         inferred_release: false,
@@ -13494,6 +13658,7 @@ async fn reconstructed_stop_replays_exact_receipt_after_bootstrap_projects_reuse
         (Some(new_session), false, true),
     ] {
         let pending = StoredPendingCompensationStop {
+            restore_killswitch_off: false,
             background_cleanup: false,
             start_operation_id: None,
             inferred_release: false,
@@ -13720,6 +13885,7 @@ async fn reconstructed_stop_closes_the_original_pair_after_bootstrap() {
 async fn passive_stop_of_previous_session_yields_during_http_and_replays_its_original_id() {
     let mut state = auth();
     let pending = StoredPendingCompensationStop {
+        restore_killswitch_off: true,
         background_cleanup: false,
         start_operation_id: None,
         inferred_release: false,
@@ -13737,6 +13903,8 @@ async fn passive_stop_of_previous_session_yields_during_http_and_replays_its_ori
     successor.session_id = Some("new-session".into());
     *api.bootstrap_connection.lock().unwrap() = Some(successor.clone());
     let tunnel = Arc::new(MemoryTunnel::default());
+    tunnel.killswitch_supported.store(true, Ordering::SeqCst);
+    tunnel.killswitch_enforced.store(true, Ordering::SeqCst);
     let core = Arc::new(support::core(
         api.clone(),
         store.clone(),
@@ -13792,6 +13960,7 @@ async fn passive_stop_of_previous_session_yields_during_http_and_replays_its_ori
         .is_none());
     assert_eq!(core.state().await.connection, Some(successor));
     assert_eq!(tunnel.stops.load(Ordering::SeqCst), 0);
+    assert!(!tunnel.killswitch_enforced.load(Ordering::SeqCst));
     let requests = api.redundant_stop_requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
     assert!(requests
@@ -13805,6 +13974,7 @@ async fn reconstructed_stop_reconciles_a_legacy_blocking_receipt_for_reused_leas
     for (reported_scope, verified) in [(None, true), (Some("new-session"), true), (None, false)] {
         let mut state = auth();
         let pending = StoredPendingCompensationStop {
+            restore_killswitch_off: false,
             background_cleanup: false,
             start_operation_id: None,
             inferred_release: false,
@@ -13907,6 +14077,7 @@ async fn reconstructed_stop_recovers_with_a_distinct_live_panel_lease() {
     for background_cleanup in [true, false] {
         let mut stored = auth();
         stored.pending_compensation_stop = Some(StoredPendingCompensationStop {
+            restore_killswitch_off: false,
             background_cleanup,
             start_operation_id: None,
             inferred_release: false,
@@ -14092,6 +14263,7 @@ async fn explicit_stop_adopts_the_exact_inferred_release_for_unconditional_retry
         let mut old = connection("old-lease");
         old.session_id = session_id.map(str::to_owned);
         let pending = StoredPendingCompensationStop {
+            restore_killswitch_off: false,
             background_cleanup: false,
             start_operation_id: None,
             inferred_release: true,
@@ -14118,6 +14290,7 @@ async fn explicit_stop_adopts_the_exact_inferred_release_for_unconditional_retry
         assert_eq!(
             store.load().unwrap().unwrap().pending_compensation_stop,
             Some(StoredPendingCompensationStop {
+                restore_killswitch_off: false,
                 background_cleanup: false,
                 start_operation_id: None,
                 inferred_release: false,
@@ -14156,6 +14329,7 @@ async fn adopted_singleton_stop_rejects_foreign_lease_and_session_before_exact_r
     let mut saved = auth();
     saved.pending_start = Some(pending_explicit_start());
     saved.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        restore_killswitch_off: false,
         background_cleanup: false,
         start_operation_id: None,
         inferred_release: true,
@@ -14252,6 +14426,7 @@ async fn redundant_compensation_rejects_foreign_stop_results_after_bootstrap() {
     ] {
         let mut saved = auth();
         let journal = StoredPendingCompensationStop {
+            restore_killswitch_off: false,
             background_cleanup: false,
             start_operation_id: None,
             inferred_release: false,
@@ -14317,6 +14492,7 @@ async fn inactive_projection_cannot_bypass_native_stop_confirmation_or_legacy_sc
     ] {
         let mut saved = auth();
         let journal = StoredPendingCompensationStop {
+            restore_killswitch_off: false,
             background_cleanup: false,
             start_operation_id: None,
             inferred_release: false,

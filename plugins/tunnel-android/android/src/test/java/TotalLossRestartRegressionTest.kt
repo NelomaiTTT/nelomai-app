@@ -32,8 +32,9 @@ class TotalLossRestartRegressionTest {
     }
     private class Panel(private val state: String) : AndroidConnectionIntentPanel {
         var starts = 0
+        var reconciles = 0
         override fun reconcile(transaction: AndroidLeaseTransaction, cancelIfAbsent: Boolean) =
-            BackgroundReconcileResult(state, false, null, null, 0, null)
+            BackgroundReconcileResult(state, false, null, null, 0, null).also { reconciles++ }
         override fun start(template: AndroidIntentTemplate, transaction: AndroidLeaseTransaction, alreadyIssued: Boolean, cancellation: CompletableFuture<Unit>): BackgroundStartResult {
             starts++
             throw BackgroundConnectionException("connection_already_active")
@@ -45,6 +46,26 @@ class TotalLossRestartRegressionTest {
         override fun start(result: BackgroundStartResult, operationId: String, isCurrent: () -> Boolean) = error("unexpected native start")
         override fun stop() = true
         override fun isRunning() = false
+    }
+
+    @Test fun onlyFirstQuickDispatchCanSkipReconcile() {
+        for (reserve in listOf(false, true)) for (restore in listOf(false, true)) {
+            val backend = Backend()
+            val journal = store(backend)
+            val owner = AndroidConnectionIntentCoordinator(journal)
+            val template = AndroidIntentTemplate("11111111-1111-4111-8111-111111111111", "account-scope",
+                "stray", "dynamic", "standalone", "ipv4", true, reserveEnabled = reserve)
+            assertTrue(owner.beginDispatched(template, journal.read().value().intent.generation,
+                { true }, fromQuickToggle = true) is AndroidCoordinatorResult.Accepted)
+            val panel = Panel("applying")
+            val active = if (restore) AndroidConnectionIntentCoordinator(store(backend)) else owner
+            active.runOnce(panel, runtime)
+            assertEquals(if (restore) 1 else 0, panel.reconciles)
+            assertEquals(if (restore) 0 else 1, panel.starts)
+            active.runOnce(panel, runtime)
+            assertEquals(if (restore) 2 else 1, panel.reconciles)
+            assertEquals(if (restore) 0 else 1, panel.starts)
+        }
     }
 
     @Test fun conflictAfterNetworkRestartRetriesAndSurvivesProcessRecreation() {

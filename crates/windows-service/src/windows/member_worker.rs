@@ -3164,12 +3164,14 @@ impl PairControl for Control {
         let _validated = uapi(member.configuration.expose(), params.mtu)?;
         // An existing policy remains installed across recovery. Keep its split
         // exclusions while the replacement adapter and route plan are staged.
-        if self.killswitch.is_some() && killswitch::present_for(Operation::Publish)? {
+        if options.protect_start
+            || (self.killswitch.is_some() && killswitch::present_for(Operation::Publish)?)
+        {
             self.update_killswitch(
                 false,
                 || crate::split_bypasses::resolve_windows(options).map_err(io::Error::other),
                 Some(&params),
-                false,
+                options.protect_start,
             )?;
         }
         let session = u64::from_be_bytes(

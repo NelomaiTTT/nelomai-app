@@ -53,7 +53,7 @@ const COMMAND_SIZES: &[(&str, usize, bool)] = &[
     command!(app_login, return_size_7, true),
     command!(app_bootstrap, return_size_6, true),
     command!(app_peer_options, return_size_1, true),
-    command!(app_bind_peer, return_size_2, true),
+    command!(app_bind_peer, return_size_3, true),
     command!(app_unbind_peer, return_size_2, true),
     command!(app_refresh_probes, return_size_3, true),
     command!(app_prepare_tunnel, return_size_3, true),

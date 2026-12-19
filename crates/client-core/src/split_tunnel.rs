@@ -906,6 +906,7 @@ pub fn validate_split_tunnel_policy(
         }
     }
     DesktopTunnelOptions {
+        protect_start: false,
         excluded_ipv4_cidrs: policy.excluded_ipv4_cidrs.clone(),
         exclude_local_networks: policy.exclude_local_networks,
         policy_hash: Some(policy.policy_hash.clone()),
@@ -1682,6 +1683,7 @@ where
             .await
             .admit_local_restart(route.connection);
         let request = TunnelStartRequest {
+            protect_start: cfg!(any(target_os = "linux", windows)) && self.killswitch_requested(),
             configuration: TunnelConfiguration::new(route.configuration.to_owned()),
             options: options.clone(),
             quick_reconnect: QuickReconnect::Disabled,
@@ -2362,6 +2364,8 @@ where
                         .await
                         .admit_local_restart(&restart.connection);
                     let request = TunnelStartRequest {
+                        protect_start: cfg!(any(target_os = "linux", windows))
+                            && self.killswitch_requested(),
                         configuration: TunnelConfiguration::new(
                             restart.configuration.expose().to_owned(),
                         ),

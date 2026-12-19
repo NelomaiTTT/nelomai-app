@@ -5418,7 +5418,8 @@ class NelomaiVpnService(
                                     quickTemplate,
                                     dispatch.ticket,
                                     admissionTicket,
-                                    queuedRequest,
+                                    expectedQuickStart = queuedRequest,
+                                    fromQuickToggle = true,
                                 )
                             }
                         },
@@ -6616,6 +6617,7 @@ class NelomaiVpnService(
         template: AndroidIntentTemplate,
         ticket: AndroidConnectionIntentDispatchTicket,
         admissionTicket: Long,
+        fromQuickToggle: Boolean = false,
         expectedQuickStart: AndroidPendingQuickStart? = null,
     ): AndroidCoordinatorResult = beginObservedConnectionIntent(
         coordinator = connectionIntentCoordinator,
@@ -6627,6 +6629,7 @@ class NelomaiVpnService(
         },
         expectedGeneration = ticket.expectedGeneration,
         expectedQuickStart = expectedQuickStart,
+        fromQuickToggle = fromQuickToggle,
         canCommitNewIntent = {
             vpnAuthorityCurrent() && connectionIntentDispatch.isCurrent(ticket) &&
                 connectionIntentAdmission.isCurrent(admissionTicket) &&
@@ -7333,6 +7336,7 @@ internal fun beginObservedConnectionIntent(
     canCommitNewIntent: () -> Boolean = { true },
     ownerCurrent: () -> Boolean = { true },
     automaticLan: (() -> Boolean)? = null,
+    fromQuickToggle: Boolean = false,
     expectedQuickStart: AndroidPendingQuickStart? = null,
     onStarted: (Long) -> Unit,
 ): AndroidCoordinatorResult = (if (expectedGeneration == null) {
@@ -7346,6 +7350,7 @@ internal fun beginObservedConnectionIntent(
         validateNewIntent = validateNewIntent,
         automaticLan = automaticLan,
         expectedQuickStart = expectedQuickStart,
+        fromQuickToggle = fromQuickToggle,
     )
 }).also { result ->
     if (result is AndroidCoordinatorResult.Accepted) {
@@ -8405,6 +8410,8 @@ internal class AndroidConnectionIntentCoordinator(
     private val diagnostics: AndroidConnectionIntentDiagnosticsObserver =
         AndroidConnectionIntentDiagnosticsObserver {},
 ) {
+    // Never persist this proof: a restored journal may already have reached the panel.
+    private val freshQuickStart = AtomicReference<AndroidStartReplay?>()
     private val operationGate = AtomicBoolean(false)
     private data class PendingStartRequest(
         val operationId: String,
@@ -8435,6 +8442,7 @@ internal class AndroidConnectionIntentCoordinator(
         ownerCurrent: () -> Boolean = { true },
         validateNewIntent: (AndroidIntentTemplate) -> Unit = {},
         automaticLan: (() -> Boolean)? = null,
+        fromQuickToggle: Boolean = false,
         expectedQuickStart: AndroidPendingQuickStart? = null,
     ): AndroidCoordinatorResult = beginInternal(
         template,
@@ -8443,6 +8451,7 @@ internal class AndroidConnectionIntentCoordinator(
         canCommitNewIntent,
         ownerCurrent,
         automaticLan,
+        fromQuickToggle,
         expectedQuickStart,
     )
 
@@ -8453,6 +8462,7 @@ internal class AndroidConnectionIntentCoordinator(
         canCommitNewIntent: () -> Boolean,
         ownerCurrent: () -> Boolean,
         automaticLan: (() -> Boolean)? = null,
+        fromQuickToggle: Boolean = false,
         expectedQuickStart: AndroidPendingQuickStart? = null,
     ): AndroidCoordinatorResult {
         if (!canCommitNewIntent()) {
@@ -8518,6 +8528,9 @@ internal class AndroidConnectionIntentCoordinator(
                 newTemplate, measured, newTemplate.reserveEnabled,
             ),
         )
+        // Publish before the journal becomes observable to a concurrent runOnce.
+        // Losing a marker can only cause an extra reconcile.
+        if (fromQuickToggle && replay.contractVersion == 2) freshQuickStart.set(replay)
         val saved = if (current.isTerminalConnectionIntent()) {
             store.restartTerminal(current.intent.generation, newTemplate, replay, operationId(), expectedQuickStart, ownerCurrent)
         } else {
@@ -9188,18 +9201,23 @@ internal class AndroidConnectionIntentCoordinator(
     ): AndroidCoordinatorStep {
         require(transaction.leaseId == null)
         if (!envelope.intent.desiredActive) return cleanup(panel, runtime)
-        val reconciled = panel.reconcile(transaction, cancelIfAbsent = false)
+        val fresh = freshQuickStart.getAndSet(null)
+        val state = if (fresh == transaction.replay && transaction.phase == LeasePhase.START_PENDING) {
+            "not_found"
+        } else {
+            panel.reconcile(transaction, cancelIfAbsent = false).state
+        }
         fun stillDesired(): Boolean {
             val current = store.read().coordinatorEnvelopeOrThrow()
             return current.intent.desiredActive && current.intent.generation == transaction.generation
         }
         if (!stillDesired()) return cleanup(panel, runtime)
         if (!canStart()) return AndroidCoordinatorStep.BUSY
-        when (reconciled.state) {
+        when (state) {
             "applying", "compensating" ->
                 return recordDirectRetry("operation_reconcile_pending")
             "terminal", "cancelled" -> return closeAuthoritativePendingStartAndRetry(
-                envelope, transaction, "operation_reconcile_${reconciled.state}",
+                envelope, transaction, "operation_reconcile_${state}",
             )
             // PENDING is a deferred operation awaiting exact client replay.
             // Merely polling it cannot advance allocation on the panel.
@@ -9207,12 +9225,12 @@ internal class AndroidConnectionIntentCoordinator(
             else -> return recordTerminalFailure("invalid_background_response")
         }
         val template = requireNotNull(envelope.intent.template)
-        if (reconciled.state == "not_found" && template.syncBindingPreferences) {
+        if (state == "not_found" && template.syncBindingPreferences) {
             panel.syncBindingPreferences(template)
             if (!stillDesired()) return cleanup(panel, runtime)
             if (!canStart()) return AndroidCoordinatorStep.BUSY
         }
-        val result = requestStart(panel, template, transaction, alreadyIssued = reconciled.state == "applied",
+        val result = requestStart(panel, template, transaction, alreadyIssued = state == "applied",
             canStart = canStart) ?: return AndroidCoordinatorStep.BUSY
         try {
             if (!stillDesired()) return cleanup(panel, runtime)

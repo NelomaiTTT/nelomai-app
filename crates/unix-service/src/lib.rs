@@ -1803,7 +1803,7 @@ fn prepare_start_request(mut request: TunnelStartRequest) -> Result<Request, Tun
         .map_err(|error| TunnelError::Backend(error.to_string()))?;
     Ok(Request::start_with_options(
         request.configuration.expose().to_string(),
-        DesktopTunnelOptions::from_tunnel_options(&request.options),
+        request.desktop_options(),
     ))
 }
 

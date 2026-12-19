@@ -109,9 +109,7 @@ pub struct Event {
     record: Record,
 }
 
-/// Read only bounded, typed records. Engine diagnostics can contain other
-/// sources below the service section; never treat those as service events.
-pub fn project(log: &str) -> Vec<Event> {
+fn service_events(log: &str) -> impl Iterator<Item = Event> + '_ {
     let log = log.trim_start_matches('\u{feff}');
     let service = log
         .strip_prefix("[nelomai.service]\n")
@@ -119,25 +117,36 @@ pub fn project(log: &str) -> Vec<Event> {
         .split("\n[")
         .next()
         .unwrap_or_default();
-    let mut events: Vec<Event> = service
-        .lines()
-        .rev()
-        .filter_map(|line| {
-            let (time, payload) = line.trim_start_matches('\u{feff}').split_once(' ')?;
-            let payload = payload.strip_prefix(MARKER)?;
-            if payload.len() > MAX_RECORD_BYTES {
-                return None;
-            }
-            Some(Event {
-                timestamp_unix: time.parse().ok()?,
-                record: serde_json::from_str(payload).ok()?,
-            })
+    service.lines().rev().filter_map(|line| {
+        let (time, payload) = line.trim_start_matches('\u{feff}').split_once(' ')?;
+        let payload = payload.strip_prefix(MARKER)?;
+        if payload.len() > MAX_RECORD_BYTES {
+            return None;
+        }
+        Some(Event {
+            timestamp_unix: time.parse().ok()?,
+            record: serde_json::from_str(payload).ok()?,
         })
-        .collect();
+    })
+}
+
+/// Read only bounded, typed records. Engine diagnostics can contain other
+/// sources below the service section; never treat those as service events.
+pub fn project(log: &str) -> Vec<Event> {
+    let mut events: Vec<_> = service_events(log).collect();
     events.sort_by(|a, b| b.timestamp_unix.cmp(&a.timestamp_unix));
-    events.dedup();
-    events.truncate(MAX_EVENTS);
-    events
+    // The journal and recent buffer can interleave equal-second events.
+    // Keep the newest occurrence of each full event before applying the cap.
+    let mut unique = Vec::with_capacity(events.len().min(MAX_EVENTS));
+    for event in events {
+        if !unique.contains(&event) {
+            unique.push(event);
+            if unique.len() == MAX_EVENTS {
+                break;
+            }
+        }
+    }
+    unique
 }
 
 // Only the service section and exact, bounded worker duration schemas may
@@ -199,8 +208,25 @@ pub(crate) fn projected_log(log: &str) -> String {
 #[cfg(any(windows, test))]
 fn merge_events<'a>(log: &str, events: impl Iterator<Item = &'a Event>) -> String {
     use std::fmt::Write as _;
-    let mut lines = String::new();
+    // Stop carries the raw service log, without a final project() pass.
+    // Compare the bounded pending buffer against the entire service section.
+    let mut missing = Vec::new();
     for event in events {
+        if !missing.contains(&event) {
+            missing.push(event);
+        }
+    }
+    for recorded in service_events(log) {
+        missing.retain(|event| **event != recorded);
+        if missing.is_empty() {
+            break;
+        }
+    }
+    if missing.is_empty() {
+        return log.to_owned();
+    }
+    let mut lines = String::new();
+    for event in missing {
         if let Ok(payload) = serde_json::to_string(&event.record) {
             let _ = writeln!(lines, "{} {MARKER}{payload}", event.timestamp_unix);
         }
@@ -229,7 +255,9 @@ mod native {
         let Ok(recent) = RECENT.lock() else {
             return log.to_owned();
         };
-        merge_events(log, recent.iter())
+        let snapshot = recent.clone();
+        drop(recent);
+        merge_events(log, snapshot.iter())
     }
 
     pub(crate) fn record(operation: Operation, stage: Stage, result: Outcome) {
@@ -410,6 +438,67 @@ mod tests {
         let events = project(&format!("{written_first}\n{written_late}\n"));
         assert_eq!(events[0].timestamp_unix, 20);
         assert_eq!(events[1].timestamp_unix, 10);
+    }
+
+    #[test]
+    fn interleaved_pending_copies_do_not_displace_older_events() {
+        let arm = r#"100 killswitch: {"operation":"arm","stage":"complete","result":"enforced"}"#;
+        let status = arm.replace("arm", "status");
+        let mut log = String::from("[nelomai.service]");
+        for stamp in 1..MAX_EVENTS - 1 {
+            log.push_str(&format!("\n{}", arm.replacen("100", &stamp.to_string(), 1)));
+        }
+        log.push_str(&format!("\n{arm}\n{status}"));
+        let expected = project(&log);
+        assert_eq!(expected.len(), MAX_EVENTS);
+        assert_eq!(expected[0].record.operation, Operation::Status);
+        assert_eq!(expected[1].record.operation, Operation::Arm);
+        let merged = merge_events(&log, expected[..2].iter().rev());
+        assert_eq!(project(&merged), expected);
+        assert_eq!(project(&projected_log(&merged)), expected);
+    }
+
+    #[test]
+    fn same_second_failures_keep_distinct_details() {
+        let a = r#"10 killswitch: {"operation":"arm","stage":"wfp_begin","result":"failed","native_status":5}"#;
+        let b = a.replace(":5", ":6");
+        let events = project(&format!("{a}\n{b}\n{a}"));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].record.native_status, Some(5));
+        assert_eq!(events[1].record.native_status, Some(6));
+    }
+
+    #[test]
+    fn stop_log_merges_only_missing_facts_before_the_next_section() {
+        let arm = r#"100 killswitch: {"operation":"arm","stage":"complete","result":"enforced"}"#;
+        let status = arm.replace("arm", "status");
+        let failure = r#"100 killswitch: {"operation":"status","stage":"wfp_begin","result":"failed","native_status":5}"#;
+        let log = format!("[nelomai.service]\nworker data\n{arm}\n{status}\n[ring]\n{failure}");
+        let pending = project(&format!("{failure}\n{arm}\n{status}"));
+        let merged = merge_events(&log, pending.iter().chain(pending.iter()));
+        let service = merged.split_once("\n[ring]").unwrap();
+        assert_eq!(service.0.lines().filter(|l| l.contains(MARKER)).count(), 3);
+        assert!(service
+            .0
+            .starts_with(&format!("[nelomai.service]\nworker data\n{arm}\n{status}")));
+        assert!(service.0.contains(failure));
+        assert_eq!(service.1, format!("\n{failure}"));
+        assert_eq!(merge_events(&merged, pending.iter()), merged);
+    }
+
+    #[test]
+    fn stop_log_checks_the_entire_journal_before_the_projection_limit() {
+        let line = r#"1 killswitch: {"operation":"status","stage":"complete","result":"off"}"#;
+        let mut log = line.to_owned();
+        for stamp in 2..=MAX_EVENTS + 1 {
+            log.push_str(&format!(
+                "\n{}",
+                line.replacen("1 ", &format!("{stamp} "), 1)
+            ));
+        }
+        let pending = project(line);
+        assert!(!project(&log).contains(&pending[0]));
+        assert_eq!(merge_events(&log, pending.iter()), log);
     }
 
     #[test]

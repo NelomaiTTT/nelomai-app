@@ -587,6 +587,7 @@ async fn verify_passive_tick_during_logout(journaled: bool, already_reading: boo
 
 fn pending_stop() -> StoredPendingCompensationStop {
     StoredPendingCompensationStop {
+        restore_killswitch_off: false,
         operation_id: "30000000-0000-4000-8000-000000000007".into(),
         lease_id: pair().connection.lease_id,
         recovery_contract_version: Some(2),
@@ -986,6 +987,7 @@ async fn project_successor_with_pending_receipt(app: &App, store: &Store, api: &
         start.issued_lease_id = Some(successor.lease_id.clone());
         start.native_start_attempted = Some(true);
         let pending = StoredPendingCompensationStop {
+            restore_killswitch_off: false,
             operation_id: "30000000-0000-4000-8000-000000000007".into(),
             lease_id: successor.lease_id.clone(),
             recovery_contract_version: Some(2),

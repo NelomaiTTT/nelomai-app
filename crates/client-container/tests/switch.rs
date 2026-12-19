@@ -517,6 +517,7 @@ fn actual_runtime_record_projects_known_and_legacy_unknown_cleanup_without_secre
         cancel_operation_id: None,
     });
     legacy.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        restore_killswitch_off: false,
         background_cleanup: false,
         start_operation_id: None,
         inferred_release: false,

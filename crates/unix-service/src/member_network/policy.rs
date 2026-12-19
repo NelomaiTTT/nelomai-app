@@ -184,6 +184,7 @@ mod tests {
     }
     fn options() -> DesktopTunnelOptions {
         DesktopTunnelOptions {
+            protect_start: false,
             excluded_ipv4_cidrs: vec!["203.0.113.0/24".into()],
             exclude_local_networks: true,
             policy_hash: Some("authenticated-policy".into()),

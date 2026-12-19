@@ -79,6 +79,9 @@ git -C $amneziaSource remote add origin https://github.com/amnezia-vpn/amneziawg
 git -C $amneziaSource fetch --depth 1 origin $AmneziaWgWindowsCommit
 git -C $amneziaSource checkout --detach FETCH_HEAD
 Apply-EmbeddedFirewallPatch $amneziaSource
+$amneziaPreferredPatch = Join-Path $root "patches/amneziawg-windows-ipv4-preferred.patch"
+git -C $amneziaSource -c core.whitespace=cr-at-eol apply --ignore-space-change $amneziaPreferredPatch
+if ($LASTEXITCODE -ne 0) { throw "Pinned AmneziaWG IPv4 address patch no longer applies" }
 $amneziaBuild = Join-Path $amneziaSource "build.cmd"
 $amneziaBuildText = Get-Content -LiteralPath $amneziaBuild -Raw
 $amneziaBuildOriginal = $amneziaBuildText

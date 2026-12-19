@@ -2642,3 +2642,78 @@ fn timed_stop_advances_through_legacy_intents_past_an_unresolved_batch() {
     owner.cleanup().unwrap();
     assert!(!owner.has_resources());
 }
+
+#[test]
+fn windows_initial_exclusions_checkpoint_each_ack_with_next_intent() {
+    let routes: Vec<_> = (1..=73)
+        .map(|i| NetworkValue::Route(windows_route(&format!("192.0.2.{i}/32"))))
+        .collect();
+    let mut owner = NetworkOwner::fresh(System::default(), Journal::default());
+    owner.select(Slot::A, routes.clone()).unwrap();
+    let (system, store) = owner.into_parts();
+    assert_eq!(system.values.len(), routes.len());
+    assert!(store.saves <= routes.len() + 3, "{} saves", store.saves);
+    let durable = store.saved.clone().unwrap();
+    let mut recovered = NetworkOwner::recover(system, store, durable).unwrap();
+    recovered.cleanup().unwrap();
+    assert!(recovered.system_mut().values.is_empty());
+}
+
+#[test]
+fn windows_initial_route_chain_stops_before_failed_checkpoint_and_retries() {
+    let routes: Vec<_> = (1..=5)
+        .map(|i| NetworkValue::Route(windows_route(&format!("192.0.2.{i}/32"))))
+        .collect();
+    for at in 2..=7 {
+        for lost_ack in [false, true] {
+            let disk = Journal {
+                reject_at: (!lost_ack).then_some(at),
+                lose_ack_at: lost_ack.then_some(at),
+                ..Default::default()
+            };
+            let mut owner = NetworkOwner::fresh(System::default(), disk);
+            assert!(owner.select(Slot::A, routes.clone()).is_err());
+            let (system, disk) = owner.into_parts();
+            let saved = disk.saved.clone().unwrap();
+            let mut recovered = NetworkOwner::recover(system, disk, saved).unwrap();
+            recovered.cleanup().unwrap();
+            assert!(recovered.system_mut().values.is_empty());
+            let (sys, store) = recovered.into_parts();
+            let mut next = NetworkOwner::fresh(sys, store);
+            next.select(Slot::A, routes.clone()).unwrap();
+            next.cleanup().unwrap();
+            assert!(next.system_mut().values.is_empty());
+        }
+    }
+}
+
+#[test]
+fn windows_interrupted_chain_only_reclaims_confirmed_rows() {
+    let routes: Vec<_> = (1..=4)
+        .map(|i| NetworkValue::Route(windows_route(&format!("192.0.2.{i}/32"))))
+        .collect();
+    let mut owner = NetworkOwner::fresh(
+        System {
+            // A foreign writer installs a future row as the owner loses its
+            // acknowledgement for the third native mutation.
+            halt_after_write: Some((3, routes[3].clone())),
+            ..Default::default()
+        },
+        Journal::default(),
+    );
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        owner.select(Slot::A, routes.clone()).unwrap();
+    }))
+    .is_err());
+    let (system, disk) = owner.into_parts();
+    assert_eq!(system.writes, 3);
+    let mut recovered =
+        NetworkOwner::recover(system, Journal::default(), disk.saved.unwrap()).unwrap();
+    assert!(recovered.cleanup().is_err());
+    for (i, r) in routes.iter().enumerate() {
+        assert_eq!(
+            recovered.system_mut().read(&r.key()).unwrap().as_ref(),
+            (i >= 2).then_some(r)
+        );
+    }
+}

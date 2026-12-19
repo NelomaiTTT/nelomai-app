@@ -1,0 +1,67 @@
+diff --git a/tunnel/winipcfg/luid.go b/tunnel/winipcfg/luid.go
+--- a/tunnel/winipcfg/luid.go
++++ b/tunnel/winipcfg/luid.go
+@@ -102,6 +102,11 @@ func (luid LUID) AddIPAddress(address net.IPNet) error {
+ 	if err != nil {
+ 		return err
+ 	}
++	// Match WireGuard's optimistic DAD for the tunnel IPv4 address.
++	// Keep duplicate detection enabled and leave IPv6 unchanged.
++	if address.IP.To4() != nil {
++		row.DadState = DadStatePreferred
++	}
+ 	ones, _ := address.Mask.Size()
+ 	row.OnLinkPrefixLength = uint8(ones)
+ 	return row.Create()
+diff --git a/addressconfig.go b/addressconfig.go
+index 1c48e63..aef13f0 100644
+--- a/addressconfig.go
++++ b/addressconfig.go
+@@ -103,14 +103,19 @@ func configureInterface(family winipcfg.AddressFamily, conf *conf.Config, tun *t
+ 		}
+ 	}
+ 
+-	err := luid.SetIPAddressesForFamily(family, addresses)
+-	if err == windows.ERROR_OBJECT_ALREADY_EXISTS {
+-		cleanupAddressesOnDisconnectedInterfaces(family, addresses)
+-		err = luid.SetIPAddressesForFamily(family, addresses)
+-	}
+-	if err != nil {
++	setAddresses := func() error {
++		err := luid.SetIPAddressesForFamily(family, addresses)
++		if err == windows.ERROR_OBJECT_ALREADY_EXISTS {
++			cleanupAddressesOnDisconnectedInterfaces(family, addresses)
++			err = luid.SetIPAddressesForFamily(family, addresses)
++		}
+ 		return err
+ 	}
++	if family != windows.AF_INET {
++		if err := setAddresses(); err != nil {
++			return err
++		}
++	}
+ 
+ 	deduplicatedRoutes := make([]*winipcfg.RouteData, 0, len(routes))
+ 	sort.Slice(routes, func(i, j int) bool {
+@@ -139,12 +144,20 @@ func configureInterface(family winipcfg.AddressFamily, conf *conf.Config, tun *t
+ 	}
+ 
+ 	if !conf.Interface.TableOff {
+-		err = luid.SetRoutesForFamily(family, deduplicatedRoutes)
++		err := luid.SetRoutesForFamily(family, deduplicatedRoutes)
+ 		if err != nil {
+ 			return err
+ 		}
+ 	}
+ 
++	// Preferred IPv4 creates the local host route synchronously.
++	// SetRoutesForFamily flushes that route, so assign IPv4 afterwards.
++	if family == windows.AF_INET {
++		if err := setAddresses(); err != nil {
++			return err
++		}
++	}
++
+ 	ipif, err := luid.IPInterface(family)
+ 	if err != nil {
+ 		return err

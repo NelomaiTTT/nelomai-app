@@ -210,24 +210,60 @@ def process_at(history, pid, when):
     return last[2] if last and last[1] else None
 
 
+def service_worker(start, end, history):
+    """Walk unique fork lifetimes up to the independently audited MainPID."""
+    proof = end["termination"]
+    main = proof["main_pid"]
+    seen = set()
+    child_fork = None
+    while end["pid"] != main:
+        pid = end["pid"]
+        if pid in seen or len(history.get(str(pid), ())) != 2 or not start:
+            return False
+        seen.add(pid)
+        current = end.get("termination")
+        if not isinstance(current, dict) or current.get("sender_pid") != 1:
+            return False
+        parent = current.get("fork_parent")
+        fork = current.get("fork_at")
+        if not (
+            all(current.get(k) == proof[k] for k in ("source", "invocation", "main_pid", "stopping_at", "stopped_at"))
+            and type(parent) is int and parent > 1 and start.get("parent_pid") == parent
+            and end.get("parent_pid") in (parent, 1)
+            and type(fork) in (int, float) and fork <= start["at"] <= current["at"] <= end["at"]
+            and (child_fork is None or fork <= child_fork <= current["at"])
+        ):
+            return False
+        records = history.get(str(parent), ())
+        if [k for k, _ in records] != ["observed_starts", "observed_exits"]:
+            return False
+        start, end = (item for _, item in records)
+        child_fork = fork
+    root = end.get("termination")
+    return (isinstance(root, dict) and root.get("sender_pid") == 1
+            and all(root.get(k) == proof[k] for k in ("source", "invocation", "main_pid", "stopping_at", "stopped_at"))
+            and start["at"] <= child_fork <= root["at"])
+
+
 def linux_shutdown_confirmed(start, end, history, interval_end, consumed):
     """Match the kernel signal to a service stop or an explicit application quit."""
     proof = end["termination"]
     at = proof.get("at")
     sender = proof.get("sender_pid")
     pid = end["pid"]
+    worker = proof["source"] == "systemd" and proof.get("main_pid") != pid
     lifetime = process_at(history, pid, end["at"])
     if (
         lifetime is None or lifetime["process"] != end["process"]
         or (start is not None and lifetime is not start)
         or type(sender) is not int or sender <= 0 or sender == pid
         or type(proof.get("target_pid")) is not int or proof["target_pid"] != pid
-        or type(end.get("parent_pid")) is not int or end["parent_pid"] != sender
+        or type(end.get("parent_pid")) is not int or (not worker and end["parent_pid"] != sender)
         or type(proof.get("signal")) is not int or type(end.get("wait_status")) is not int
         or type(at) not in (int, float) or not lifetime["at"] <= at <= end["at"]
     ):
         return False
-    if start is not None and (
+    if not worker and start is not None and (
         type(start.get("parent_pid")) is not int or start["parent_pid"] != sender
     ):
         return False
@@ -238,10 +274,10 @@ def linux_shutdown_confirmed(start, end, history, interval_end, consumed):
         sampled = proof.get("sampled_at")
         if not (
             sender == 1 and proof.get("unit") == linux_shutdown.UNIT
-            and type(proof.get("main_pid")) is int and proof["main_pid"] == pid
+            and type(proof.get("main_pid")) is int and proof["main_pid"] > 1
             and linux_shutdown.valid_invocation(invocation)
             and lifetime.get("role") != "guardian"
-            and type(sampled) in (int, float) and lifetime["at"] <= sampled <= at
+            and type(sampled) in (int, float) and (worker or lifetime["at"] <= sampled) and sampled <= at
             and end["process"] in ("nelomai-unix-service", "nelomai-unix-se")
             and proof["signal"] == end["wait_status"] == 15 and end["exit_code"] == -15
             and type(stopping) in (int, float) and type(stopped) in (int, float)
@@ -250,6 +286,8 @@ def linux_shutdown_confirmed(start, end, history, interval_end, consumed):
             and stopping - 0.001 <= at <= end["at"] <= stopped
         ):
             return False
+        if worker:
+            return service_worker(start, end, history)
         # A systemd job has one MainPID, including when PID 1 adopted
         # several identically named workers before the initial snapshot.
         if invocation in consumed or (stopping, stopped) in consumed:
@@ -296,11 +334,11 @@ def confirmed_termination(platform, start, end, history, interval_end, consumed)
         return False
     if platform == "macos" and proof.get("source") == "es_guardian":
         return macos_guardian.confirmed(start, end, history, process_at)
-    if platform == "macos" and proof.get("source") == "webkit_xpc":
+    if platform == "macos" and proof.get("source") in ("webkit_xpc", "webkit_quit"):
         client = process_at(history, sender, at)
         return bool(
             client and client["process"] == "Nelomai" and end["exit_code"] == 1
-            and start["process"] == "com.apple.WebKit.GPU" and start.get("parent_pid") == 1
+            and start["process"] in ("com.apple.WebKit.GPU", "com.apple.WebKit.WebContent") and start.get("parent_pid") == 1
             and client.get("parent_pid") == start.get("responsible_pid") == proof["owner_pid"]
             and proof["target_pid"] == end["pid"] and end["at"] - at < 1
         )
@@ -362,12 +400,82 @@ def confirmed_termination(platform, start, end, history, interval_end, consumed)
     return sender == end["pid"] and proof.get("signal_group") == leader and proof.get("group") == leader
 
 
+def windows_termination(row, start, end, owner, installer, action=None):
+    """Match the controller request to a unique WMI lifetime and final exit code."""
+    matching = []
+    for event in row.get("windows_exits", []):
+        if not isinstance(event, dict):
+            return False
+        fields = event.get("values")
+        kind = event.get("kind")
+        if not isinstance(fields, list) or not all(isinstance(v, str) for v in fields):
+            return False
+        if kind == 3000 and len(fields) == 4:
+            target = fields[3]
+        elif kind == 3001 and len(fields) == 6:
+            target = fields[4]
+        else:
+            return False
+        if target == str(end["pid"]):
+            # A later process can reuse the PID. A late record for the
+            # original creation time still counts against this lifetime.
+            ticks = fields[-2 if kind == 3000 else -3]
+            if (type(event.get("at")) in (int, float) and event["at"] >= installer
+                    and re.fullmatch(r"[0-9a-fA-F]{16}", ticks)
+                    and installer <= (int(ticks, 16) - 116444736000000000) / 1e7 <= event["at"]):
+                continue
+            matching.append(event)
+    external = [e for e in matching if e["kind"] == 3001]
+    if len(external) != 1 or len(matching) > 2:
+        return False
+    event = external[0]
+    image, caller, code, ticks, target, sender = event["values"]
+    if not re.fullmatch(r"[0-9a-fA-F]{16}", ticks):
+        return False
+    created = (int(ticks, 16) - 116444736000000000) / 1e7
+    when = event.get("at")
+    if type(when) not in (int, float):
+        return False
+    if len(matching) == 2:
+        # A concurrent ExitProcess(0) can be logged after TerminateProcess(1).
+        # Only accept this for a confirmed Quit, never for a suspended donor.
+        own = next(e for e in matching if e["kind"] == 3000)
+        first, second = event.get("record"), own.get("record")
+        at = own.get("at")
+        if not (action is not None and end["exit_code"] == 1
+                and own["values"] == [image, "0", ticks, target]
+                and type(first) is int and type(second) is int and 0 < first < second
+                and type(at) in (int, float) and when <= at <= end["at"]
+                and at <= action["completed_at"] and at < installer):
+            return False
+    # Win32_ProcessStartTrace and StopTrace can be delivered in a single
+    # one-second batch. The provider timestamps creation independently.
+    return (image == "nelomai-runtime.exe" and caller == "nelomai-app.exe"
+            and sender == str(owner[0]["pid"]) and code == "1"
+            and row["begin"] <= created <= when < installer
+            and (action is None or action["requested_at"] <= when <= action["completed_at"])
+            and owner[0]["at"] - 1 <= created <= start["at"] + .001
+            and start["at"] - created <= 1
+            and abs(when - end["at"]) <= 1 and when <= owner[1]["at"] + 1)
+
+
+def windows_installer(row, history):
+    installers = [event["at"] for records in history.values() for field, event in records
+                  if field == "observed_starts" and event.get("pid")
+                  and event["process"].removesuffix(".exe") == f"nelomai-{row.get('version')}-windows-x86_64"]
+    return min(installers, default=None)
+
+
 def windows_baseline_review(row, history):
-    """Describe the pre-update process tree without treating WMI parentage as a kill."""
+    """Use WMI for lifetimes and ProcessExitMonitor for the actual caller."""
     if row["platform"] != "windows" or row.get("installation") != "upgrade":
         return []
+    boundary = windows_installer(row, history)
+
     def lifetime(pid):
-        records = history.get(str(pid), ())
+        # A PID reused *after* installation cannot belong to this old tree.
+        records = [(k, e) for k, e in history.get(str(pid), ())
+                   if boundary is None or e["at"] < boundary]
         if len(records) != 2 or [k for k, _ in records] != ["observed_starts", "observed_exits"]:
             return None
         start, end = [e for _, e in records]
@@ -389,14 +497,29 @@ def windows_baseline_review(row, history):
         owner = lifetime(donor[0].get("parent_pid"))
         if not owner or owner[0]["process"] not in ("nelomai-app", "nelomai-app.exe"):
             continue
-        if not (donor[1].get("exit_code") == runtime[1].get("exit_code") == 1
+        if not (donor[1].get("exit_code") == 1 and runtime[1].get("exit_code") in (0, 1)
                 and owner[1].get("exit_code") == 0
                 and owner[0]["at"] <= donor[0]["at"] <= start["at"] <= donor[1]["at"]
                 < runtime[1]["at"] <= owner[1]["at"]
                 and donor[1]["at"] - donor[0]["at"] < 2 and owner[1]["at"] - runtime[1]["at"] < 2):
             continue
-        review.append(dict(controller=owner[1]["pid"], short_lived_parent=donor[1]["pid"],
-                           runtime=runtime[1]["pid"], evidence="observed_tree_only"))
+        tree = dict(controller=owner[1]["pid"], short_lived_parent=donor[1]["pid"],
+                    runtime=runtime[1]["pid"], evidence="observed_tree_only", confirmed=[])
+        review.append(tree)
+        if boundary and windows_termination(row, *donor, owner, boundary):
+            tree["evidence"] = "process_exit_monitor"
+            tree["confirmed"].append(dict(pid=donor[1]["pid"], at=donor[1]["at"], reason="donor_retired"))
+            quits = [a for a in row.get("windows_actions", [])
+                     if a.get("owner_pid") == tree["controller"] and a.get("kind") == "quit"]
+            if len(quits) != 1 or runtime[1]["exit_code"] != 1:
+                continue
+            action = quits[0]
+            before, after = action.get("requested_at"), action.get("completed_at")
+            if (type(before) in (int, float) and type(after) in (int, float)
+                    and donor[1]["at"] < before <= runtime[1]["at"] <= owner[1]["at"] <= after < boundary
+                    and 0 < after - before <= 60
+                    and windows_termination(row, *runtime, owner, boundary, action)):
+                tree["confirmed"].append(dict(pid=start["pid"], at=runtime[1]["at"], reason="runtime_quit"))
     return review
 
 
@@ -480,8 +603,14 @@ def desktop_exit_gaps(row, local_events):
             yield from pending
 
     row["unconfirmed_exits"] = []
+    confirmed = set()
+    upgrade_boundary = None
     if row["platform"] == "windows":
+        if row.get("installation") == "upgrade":
+            upgrade_boundary = windows_installer(row, history) or row["end"]
         row["windows_runtime_trees"] = windows_baseline_review(row, history)
+        confirmed = {(entry["pid"], entry["at"]) for tree in row["windows_runtime_trees"]
+                     for entry in tree["confirmed"]}
     started = {}
     consumed = set()
     for _, field, item in ordered():
@@ -526,10 +655,20 @@ def desktop_exit_gaps(row, local_events):
                 gaps.append("desktop_process_history_incomplete")
             if type(item.get("exit_code")) is not int or (
                 item["exit_code"] != 0
-                and not confirmed_termination(row["platform"], start, item, history, row["end"], consumed)
+                and (item["pid"], item["at"]) not in confirmed
+                and ((upgrade_boundary is not None and (not start or start["at"] <= upgrade_boundary))
+                     or not confirmed_termination(row["platform"], start, item, history, row["end"], consumed))
             ):
                 gaps.append("desktop_exit_unexplained")
-                row["unconfirmed_exits"].append({k: item.get(k) for k in ("pid", "process", "at", "exit_code")})
+                detail = {k: item.get(k) for k in ("pid", "process", "at", "exit_code")}
+                if row["platform"] == "macos" and renderer(name) and start and item.get("exit_code") == 1:
+                    detail.update(responsible_pid=start.get("responsible_pid"),
+                                  evidence="renderer_shutdown_unconfirmed")
+                for tree in row.get("windows_runtime_trees", ()):
+                    if item["pid"] in (tree["short_lived_parent"], tree["runtime"]):
+                        detail["evidence"] = ("runtime_quit_unconfirmed" if tree["confirmed"]
+                                              else "observed_tree_only")
+                row["unconfirmed_exits"].append(detail)
     if row["platform"] == "macos":
         # ps shows launchd, not the responsible app. Only the exact renderer
         # already attributed by the driver's events can confirm survival.
@@ -660,6 +799,12 @@ def reconcile(plan, row, folder, wait):
                 row[field] = receipt[field]
         if row.get("installation") in ("clean", "upgrade") and not row.get("observed_starts"):
             row["errors"].append("desktop_launch_missing")
+    if row.get("platform") == "windows":
+        actions = receipt.get("windows_actions", [])
+        if not isinstance(actions, list) or not all(isinstance(a, dict) for a in actions):
+            row["errors"].append("invalid_windows_actions")
+            actions = []
+        row["windows_actions"] = actions
     if row.get("platform") == "linux":
         linux_shutdown.attach(row)
     verdict = folder / "result.json"
@@ -678,7 +823,7 @@ def reconcile(plan, row, folder, wait):
         # Reconstruct proofs from the OS evidence, never from a driver's verdict.
         for item in row.get("observed_exits", []):
             proof = item.get("termination") if isinstance(item, dict) else None
-            if isinstance(proof, dict) and proof.get("source") in ("es_guardian", "ktrace_group", "es_shutdown", "webkit_xpc"):
+            if isinstance(proof, dict) and proof.get("source") in ("es_guardian", "ktrace_group", "es_shutdown", "webkit_xpc", "webkit_quit"):
                 item.pop("termination")
         mode = row.get("installation")
         trace = folder / "macos-es.jsonl"
@@ -876,6 +1021,7 @@ def run(plan, case, folder, row):
             row["errors"].extend(sorted(gaps))
             if row["platform"] == "windows":
                 try:
+                    row["windows_exits"] = after.get("windows_exits", [])
                     row["stop_profile"], row["queued_stops"] = collect.windows_stops(
                         case["guest"], row["begin"], row["end"], row["version"]
                     )
@@ -997,6 +1143,10 @@ def refresh_guest(case, folder, row):
                 before["verify_processes"] = {int(k): v for k, v in row["processes_after"].items()}
             elif "incomplete_guest_capture" not in row["errors"]:
                 row["errors"].append("incomplete_guest_capture")
+        if case["platform"] == "windows":
+            for event in late.get("windows_exits", []):
+                if event not in row.setdefault("windows_exits", []):
+                    row["windows_exits"].append(event)
         if case["platform"] == "windows" and "stop_profile" in row:
             known = set(row["queued_stops"]) | set(late.get("queued_stops", ()))
             row["queued_stops"] = sorted(known)
@@ -1016,6 +1166,11 @@ def refresh_guest(case, folder, row):
             except ERRORS:
                 row["errors"].append("late_stop_evidence_write_failed")
         after = collect.capture(case, before)
+        if case["platform"] == "windows":
+            for event in after.get("windows_exits", []):
+                if row["begin"] <= event["at"] <= row["end"] and event not in row.setdefault("windows_exits", []):
+                    row["windows_exits"].append(event)
+                    late.setdefault("windows_exits", []).append(event)
         if after["at"] < row["end"]:
             raise ValueError("guest clock rolled back")
         if case["platform"] == "android":

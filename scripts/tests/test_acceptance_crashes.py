@@ -1112,6 +1112,137 @@ class Desktop(unittest.TestCase):
         self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(reused, []))
         self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(dict(row, platform="macos"), []))
 
+    def test_windows_upgrade_exit_requires_independent_matching_caller(self):
+        starts = [dict(pid=8, process="nelomai-app", at=T),
+                  dict(pid=9, process="nelomai-runtime", parent_pid=8, at=T+1),
+                  dict(pid=10, process="nelomai-runtime", parent_pid=9, at=T+1),
+                  dict(pid=11, process="nelomai-0.5.3-windows-x86_64", at=T+7)]
+        exits = [dict(starts[1], exit_code=1), dict(starts[2], at=T+4, exit_code=1),
+                 dict(starts[0], at=T+4.1, exit_code=0), dict(starts[3], at=T+8, exit_code=0)]
+        def record(pid, when):
+            return dict(kind=3001, at=T+when, values=["nelomai-runtime.exe", "nelomai-app.exe", "1",
+                        f"{(T+11644473600)*10000000+pid:016x}", str(pid), "8"])
+        donor, runtime = record(9, .3), record(10, 4)
+        action = dict(kind="quit", owner_pid=8, requested_at=T+3, completed_at=T+5)
+        row = dict(platform="windows", installation="upgrade", version="0.5.3", begin=T, end=T+10,
+                   events=[], observed_starts=starts, observed_exits=exits, windows_actions=[action],
+                   windows_exits=[donor, runtime], errors=[], driver_exit=0, stop_profile="qa", queued_stops=[])
+        report = dict(id="11223344", sha256="b"*64, events=[], trigger="manual")
+        reply = dict(receipt=True, reports=[report])
+        self.assertEqual(audit.compare(row, reply)["status"], "PASS")
+        self.assertEqual([e["pid"] for e in row["windows_runtime_trees"][0]["confirmed"]], [9, 10])
+        later = dict(starts[2], at=T+8, parent_pid=11)
+        new_exit = record(10, 9)
+        new_exit["values"][3] = f"{(T+8+11644473600)*10000000:016x}"
+        reused = dict(row, observed_starts=starts+[later],
+                      observed_exits=exits+[dict(later, at=T+9, exit_code=0)],
+                      windows_exits=[donor, runtime, new_exit])
+        self.assertEqual(audit.compare(reused, reply)["status"], "PASS")
+        self.assertNotEqual(audit.compare(dict(reused, windows_exits=[
+            donor, runtime, dict(runtime, at=T+9)]), reply)["status"], "PASS")
+        self.assertNotEqual(audit.compare(dict(reused, observed_exits=exits+[
+            dict(later, at=T+9, exit_code=1)]), reply)["status"], "PASS")
+        self.assertFalse(audit.desktop_exit_gaps(dict(row, windows_actions=[], windows_exits=[donor],
+                         observed_exits=[exits[0], dict(exits[1], exit_code=0), *exits[2:]]), []))
+        for bad in (dict(windows_actions=[]), dict(windows_actions=[dict(action, owner_pid=10)]),
+                    dict(windows_exits=[donor]), dict(windows_exits=[donor, runtime, runtime]),
+                    dict(windows_exits=[donor, runtime, dict(kind=3000, at=T+4,
+                         values=["nelomai-runtime.exe", "0", runtime["values"][3], "10"])]),
+                    dict(windows_exits=[donor, dict(runtime, at=T+6)]),
+                    dict(windows_exits=[donor, dict(runtime, values=runtime["values"][:-1]+["12"])]),
+                    dict(windows_exits=[dict(donor, values=donor["values"][:3]+["0"*16,"9","8"]), runtime]),
+                    dict(observed_starts=starts[:-1]), dict(installation="clean"),
+                    dict(observed_exits=[exits[0], dict(exits[1], exit_code=-1), *exits[2:]])):
+            with self.subTest(bad=bad):
+                self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(dict(row, **bad), []))
+        fault = events.hit(T+4, "nelomai-runtime", "crash", "Application Error")
+        self.assertEqual(audit.compare(dict(row, events=[fault]), reply)["status"], "FAIL")
+        self.assertEqual(audit.compare(row, dict(receipt=True, reports=[dict(report, events=[fault])]))["status"], "FAIL")
+
+        # #354: Application enumerates newest first. ProcessExitMonitor
+        # records both requests. WMI independently reports the final code.
+        kill = dict(runtime, record=2041, at=T+3.972)
+        values = ["nelomai-runtime.exe", "0", runtime["values"][3], "10"]
+        own = dict(kind=3000, record=2042, at=T+3.978, values=values)
+        pair = dict(row, windows_exits=[own, kill, donor])
+        self.assertEqual(audit.compare(pair, reply)["status"], "PASS")
+        self.assertEqual(audit.compare(dict(pair, windows_exits=[donor, kill, own]), reply)["status"], "PASS")
+        for changed in (dict(own, record=2041), dict(own, record=2040), dict(own, at=T+3.96),
+                        dict(own, at=T+4.5), dict(own, values=[values[0],"1",*values[2:]]),
+                        dict(own, values=[*values[:2],"0"*16,"10"]),
+                        dict(own, values=["other.exe",*values[1:]])):
+            with self.subTest(changed=changed):
+                self.assertEqual(audit.compare(dict(pair, windows_exits=[donor, kill, changed]), reply)["status"],
+                                 "INCOMPLETE")
+        for bad in (dict(windows_actions=[]), dict(windows_exits=[donor, own]),
+                    dict(windows_exits=[donor, own, kill, own]),
+                    dict(windows_exits=[donor, own, dict(kill, values=kill["values"][:-1]+["12"])]),
+                    dict(observed_exits=[exits[0], dict(exits[1], exit_code=3221225477), *exits[2:]])):
+            self.assertEqual(audit.compare(dict(pair, **bad), reply)["status"], "INCOMPLETE")
+        for kind in ("crash", "anr"):
+            incident = dict(fault, kind=kind)
+            self.assertEqual(audit.compare(dict(pair, events=[incident]), reply)["status"], "FAIL")
+            self.assertEqual(audit.compare(pair, dict(receipt=True, reports=[dict(report, events=[incident])]))["status"],
+                             "FAIL")
+
+    def test_webcontent_upgrade_needs_exact_runningboard_client_and_es_quit(self):
+        web = "com.apple.WebKit.WebContent"
+        service = "nelomai-unix-service"
+        items = [
+            dict(kind="exec", pid=7, parent_pid=1, process=service),
+            dict(kind="exec", pid=8, parent_pid=1, process="nelomai-app"),
+            dict(kind="exec", pid=10, parent_pid=8, process="Nelomai"),
+            dict(kind="exec", pid=9, parent_pid=1, process=web, responsible_pid=8),
+            dict(kind="signal", pid=10, sender_pid=8, signal=9, process="Nelomai"),
+            dict(kind="exit", pid=9, process=web, stat=256),
+            dict(kind="exit", pid=10, process="Nelomai", stat=9),
+            dict(kind="exit", pid=8, process="nelomai-app", stat=0),
+            dict(kind="signal", pid=7, sender_pid=1, signal=15, process=service),
+            dict(kind="exit", pid=7, process=service, stat=15),
+            dict(kind="exec", pid=11, parent_pid=1, process=service),
+        ]
+        for n, item in enumerate(items, 1):
+            item.update(time=T+n*.1, seq=n, target_app=True)
+        actions = [dict(kind="quit", owner_pid=8, requested_at=T+.45, completed_at=T+.82),
+                   dict(kind="replace_service", owner_pid=7, successor_pid=11, requested_at=T+.85, completed_at=T+2)]
+        msg = ("[xpcservice<com.apple.WebKit.WebContent([anon<Nelomai>(501):10])(501)>{vt hash: 0}"
+               "[uuid:abc]{definition:com.apple.WebKit.WebContent[standard][client]}:9:9] "
+               "termination reported by launchd (0, 0, 256)")
+        def run(message=msg, source="/usr/libexec/runningboardd", evidence=actions, mode="upgrade",
+                when=T+.75, stopped=256, sender=8, clients=(10, None)):
+            notices = [dict(pid=9, at=T+.51+n*.01, process=web, client=client)
+                       for n, client in enumerate(clients)]
+            collect.apple(json.dumps(dict(processImagePath=source, eventMessage=message, timestamp=when)),
+                          [], [], T, T+3, xpc=notices)
+            records = [dict(e) for e in items]
+            records[4]["sender_pid"] = sender
+            records[5]["stat"] = stopped
+            row = dict(platform="macos", begin=T, end=T+3, installation=mode, events=[], webkit_xpc=notices,
+                       processes_before={}, processes_after={"11":service}, errors=[], driver_exit=0,
+                       observed_starts=[dict(e, at=e["time"]) for e in records if e["kind"]=="exec"],
+                       observed_exits=[dict(pid=e["pid"], process=e["process"], at=e["time"],
+                                            exit_code=1 if e["pid"]==9 else -e["stat"])
+                                       for e in records if e["kind"]=="exit"])
+            trace = [dict(checkpoint=0, gap=False, time=T-1), *records, dict(checkpoint=12, gap=False, time=T+4)]
+            row["errors"].extend(audit.macos_guardian.attach(row, trace, actions=evidence))
+            return row
+        row = run()
+        self.assertEqual(row["errors"], [])
+        self.assertFalse(audit.desktop_exit_gaps(row, []))
+        for clients in ((), (10,), (None,), (12, None), (None, 10)):
+            with self.subTest(clients=clients):
+                self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(run(clients=clients), []))
+        for bad in (dict(message=msg.replace(":10]",":12]")), dict(message=msg.replace("256","9")),
+                    dict(source="/tmp/runningboardd"), dict(evidence=actions[1:]), dict(evidence=actions[:1]),
+                    dict(mode="clean"), dict(when=T+1.9), dict(sender=12), dict(stopped=9)):
+            with self.subTest(bad=bad):
+                invalid = run(**bad)
+                audit.desktop_exit_gaps(invalid, [])
+                self.assertIn(9, [e["pid"] for e in invalid["unconfirmed_exits"]])
+        fault = dict(events.hit(T+.6, web, "crash", "DiagnosticReports"), source="webview", pid=9)
+        report = dict(id="11223344", sha256="b"*64, events=[], trigger="manual")
+        self.assertEqual(audit.compare(dict(row, events=[fault]), dict(receipt=True, reports=[report]))["status"], "FAIL")
+
     def test_windows_legacy_tree_does_not_invent_the_terminator(self):
         starts = [dict(pid=8, process="nelomai-app", at=T),
                   dict(pid=9, process="nelomai-runtime", parent_pid=8, at=T+1),
@@ -1123,6 +1254,7 @@ class Desktop(unittest.TestCase):
         self.assertEqual(audit.desktop_exit_gaps(row, []).count("desktop_exit_unexplained"), 2)
         self.assertEqual(row["windows_runtime_trees"][0]["short_lived_parent"], 9)
         self.assertEqual([e["pid"] for e in row["unconfirmed_exits"]], [9, 10])
+        self.assertEqual({e["evidence"] for e in row["unconfirmed_exits"]}, {"observed_tree_only"})
         damaged = dict(row, errors=[], driver_exit=0,
                        observed_starts=starts+[dict(pid=10,parent_pid=9,process="nelomai-runtime")])
         crash = events.hit(T+3,"nelomai-runtime","crash","helper_log")
@@ -1567,7 +1699,12 @@ class Desktop(unittest.TestCase):
         self.assertEqual(adjust(slow, T, call, call+.0001, T-.5)[0], call)
 
     def test_macos_gpu_exit_one_requires_runtime_and_renderer_xpc_evidence(self):
-        app, web = "nelomai-app", "com.apple.WebKit.GPU"
+        for web in ("com.apple.WebKit.GPU", "com.apple.WebKit.WebContent"):
+            with self.subTest(renderer=web):
+                self.check_renderer_quit(web)
+
+    def check_renderer_quit(self, web):
+        app = "nelomai-app"
         es = [
             dict(checkpoint=0, gap=False, time=T-1),
             dict(kind="exec", pid=8, parent_pid=1, process=app),
@@ -1601,6 +1738,8 @@ class Desktop(unittest.TestCase):
             self.assertFalse(audit.macos_guardian.attach(row, es, actions=[action]))
             self.assertEqual("termination" in web_exit, expected)
             self.assertEqual("desktop_exit_unexplained" not in audit.desktop_exit_gaps(row, []), expected)
+            if not expected:
+                self.assertEqual(row["unconfirmed_exits"][0]["evidence"], "renderer_shutdown_unconfirmed")
 
     def test_macos_drift_needs_consistent_bracketing_signals(self):
         adjust = audit.macos_guardian.group_time
@@ -2066,6 +2205,37 @@ class Suite(unittest.TestCase):
     def verify(self):
         with patch.object(collect, "capture", return_value={"at": T + 5, "events": []}):
             return audit.main(["verify", str(self.plan)])
+
+    def test_systemd_workers_need_exact_fork_chain_and_one_stop(self):
+        instance = "a"*32
+        name = "nelomai-unix-se"
+        journal = []
+        for n, message in enumerate((audit.linux_shutdown.STOPPING, audit.linux_shutdown.STOPPED)):
+            audit.linux_shutdown.journal_entry(dict(
+                _PID="1", UNIT=audit.linux_shutdown.UNIT, MESSAGE_ID=message, JOB_RESULT="done",
+                INVOCATION_ID=instance, __MONOTONIC_TIMESTAMP=str(2000000+n*300000)
+            ), T+2.864+n*.3, journal)
+        main = dict(pid=71, invocation=instance, begin=T+.1, end=T+.2)
+        starts = [dict(pid=pid, parent_pid=pid-1, process=name, at=T+.6) for pid in (72, 73)]
+        exits = [dict(pid=pid, parent_pid=1, process=name, at=T+2.2, exit_code=-15, wait_status=15)
+                 for pid in (73, 72, 71)]
+        signal = dict(process=name, target_pid=71, sender_pid=1, at=T+2, mono_ns=2000000000, signal=15)
+        worker = dict(signal, target_pid=72, fork_parent=71, fork_at=T+.3)
+        repeat = dict(worker, at=T+2.1, mono_ns=2100000000)
+        child = dict(signal, target_pid=73, fork_parent=72, fork_at=T+.4)
+        def gaps(first=signal, second=repeat, leaf=child, logs=journal, deaths=exits):
+            facts = dict(mains=[main], journal=logs, signals=[first, worker, second, leaf])
+            row = dict(platform="linux", begin=T, end=T+4, events=[], processes_before={"71":name},
+                       observed_starts=starts, observed_exits=[dict(e) for e in deaths], linux_shutdown=facts)
+            audit.linux_shutdown.attach(row)
+            return audit.desktop_exit_gaps(row, [])
+        self.assertEqual(gaps(), [])
+        for change in (dict(first=dict(signal, sender_pid=2)), dict(second=worker),
+                       dict(second=dict(repeat, sender_pid=3)), dict(leaf=dict(child, fork_parent=99)),
+                       dict(leaf=dict(child, fork_at=T+.1)), dict(logs=[dict(journal[0], mono_us=2002000), journal[1]]),
+                       dict(deaths=[dict(exits[0], wait_status=9), *exits[1:]])):
+            with self.subTest(change=change):
+                self.assertIn("desktop_exit_unexplained", gaps(**change))
 
     def test_linux_rejects_unbound_or_ambiguous_evidence(self):
         instance = "a" * 32
@@ -2942,6 +3112,19 @@ class Suite(unittest.TestCase):
                 audit.refresh_guest(case, folder, row)
                 self.assertEqual(row["errors"], [])
                 self.assertEqual(row["webkit_xpc"], [first, second])
+
+    def test_windows_late_monitor_evidence_survives_repeat_without_duplicates(self):
+        item = dict(kind=3001, at=T+1, record=41, values=["nelomai-runtime.exe", "nelomai-app.exe",
+                                                       "1", "01dd8f1fdc1aaa86", "200", "2692"])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(collect, "capture") as capture:
+            folder = Path(tmp)
+            audit.save(folder/"baseline.json", dict(at=T))
+            for records in ([item, dict(item, at=T+6)], [item], []):
+                capture.return_value = dict(at=T+7, events=[], windows_exits=records)
+                row = dict(begin=T, end=T+3, errors=[], events=[])
+                audit.refresh_guest(dict(platform="windows", guest=["guest"]), folder, row)
+                self.assertEqual(row["windows_exits"], [item])
+                self.assertEqual(row["errors"], [])
 
     def test_windows_stop_queue_failure_still_collects_late_wer(self):
         row = dict(begin=T, end=T+3, version="0.5.3", stop_profile="S-1-5-21-1-2-3-4",

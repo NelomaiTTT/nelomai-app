@@ -1421,6 +1421,7 @@ async fn legacy_logout_recovers_empty_orphan_scope_but_preserves_operational_sta
     });
     let mut pending = empty.clone();
     pending.pending_compensation_stop = Some(StoredPendingCompensationStop {
+        restore_killswitch_off: false,
         background_cleanup: false,
         start_operation_id: None,
         inferred_release: false,

@@ -171,6 +171,7 @@ mod tests {
 
     fn previous_options() -> DesktopTunnelOptions {
         DesktopTunnelOptions {
+            protect_start: false,
             excluded_ipv4_cidrs: vec!["192.0.2.0/25".into(), "198.51.100.0/24".into()],
             exclude_local_networks: true,
             policy_hash: Some("previous".into()),

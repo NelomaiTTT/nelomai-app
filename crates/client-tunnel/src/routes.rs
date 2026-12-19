@@ -158,6 +158,7 @@ mod tests {
     #[test]
     fn route_plan_compacts_covered_and_adjacent_networks() {
         let plan = Ipv4RoutePlan::from_options(&DesktopTunnelOptions {
+            protect_start: false,
             excluded_ipv4_cidrs: vec![
                 "10.0.0.0/9".to_string(),
                 "10.128.0.0/9".to_string(),

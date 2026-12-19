@@ -1,9 +1,13 @@
 $ErrorActionPreference = 'Stop'
+# LastBootUpTime moves when Hyper-V synchronizes the guest clock.
+$startup = Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='Microsoft-Windows-Kernel-General';Id=12} -MaxEvents 1 -ErrorAction Stop
+if (!$startup.RecordId -or !$startup.TimeCreated) { throw 'No Windows boot record' }
 $result = [ordered]@{
     node = $env:COMPUTERNAME
-    boot = (Get-CimInstance -ClassName Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks.ToString()
+    boot = ('kernel:{0}:{1}' -f $startup.RecordId,$startup.TimeCreated.ToUniversalTime().Ticks)
     at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     events = @()
+    exits = @()
     processes = @{}
 }
 foreach ($process in (Get-Process | Where-Object { $_.ProcessName -like 'nelomai*' })) {
@@ -40,7 +44,7 @@ foreach ($channel in @('Application','System')) {
         $result[$channel.ToLowerInvariant()] = $upper
         $result["first$channel"] = $first
         if ($lower -eq 0 -or $upper -eq $lower) { continue }
-        $ids = if ($channel -eq 'Application') { 1000,1001,1002,1026 } else { 7023,7024,7031,7034 }
+        $ids = if ($channel -eq 'Application') { 1000,1001,1002,1026,3000,3001 } else { 7023,7024,7031,7034 }
         $terms = ($ids | ForEach-Object { "EventID=$_" }) -join ' or '
         $filter = "*[System[EventRecordID > $lower and EventRecordID <= $upper and ($terms)]]"
         try {
@@ -50,6 +54,28 @@ foreach ($channel in @('Application','System')) {
             $items = @()
         }
         foreach ($item in $items) {
+            if ($item.Id -in 3000,3001) {
+                if ($item.ProviderName -ne 'Microsoft-Windows-ProcessExitMonitor') { continue }
+                $values = @($item.Properties | ForEach-Object { [string]$_.Value })
+                if ($values.Count -lt 1 -or $values[0] -notmatch '(^|[\\/])nelomai-runtime\.exe$') { continue }
+                # Never export local paths or localized descriptions.
+                $values[0] = 'nelomai-runtime.exe'
+                if ($item.Id -eq 3001 -and $values.Count -gt 1) {
+                    $values[1] = if ($values[1] -match '(^|[\\/])nelomai-app\.exe$') { 'nelomai-app.exe' } else { 'other' }
+                }
+                $expected = if ($item.Id -eq 3001) { 6 } else { 4 }
+                $firstNumber = if ($item.Id -eq 3001) { 2 } else { 1 }
+                if ($values.Count -ne $expected -or ($values[$firstNumber..($expected-1)] -join '') -notmatch '^[a-fA-F0-9]+$') {
+                    $values = @()
+                }
+                $result.exits += [ordered]@{
+                    record = $item.RecordId
+                    at = ([DateTimeOffset]$item.TimeCreated).ToUnixTimeMilliseconds() / 1000
+                    kind = $item.Id
+                    values = $values
+                }
+                continue
+            }
             # The provider's insertion strings are independent of the display language.
             $data = ($item.Properties | ForEach-Object { [string]$_.Value }) -join ' '
             if ($data -notmatch 'nelomai|msedgewebview2\.exe') { continue }

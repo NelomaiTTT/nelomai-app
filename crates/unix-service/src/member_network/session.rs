@@ -36,6 +36,8 @@ pub struct NetworkPolicy {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy)]
 enum GuardUpdate {
+    #[cfg(target_os = "linux")]
+    Prepare,
     Arm,
     Publish,
     #[cfg(target_os = "linux")]
@@ -252,6 +254,8 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
     ) -> std::io::Result<()> {
         use crate::backend::platform_killswitch::PeerPolicy;
         let arm = matches!(update, GuardUpdate::Arm);
+        #[cfg(target_os = "linux")]
+        let arm = arm || matches!(update, GuardUpdate::Prepare);
         let active = self.active();
         let Some(guard) = self.guard.as_mut() else {
             return if arm {
@@ -435,6 +439,18 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         probe: RedundantHealthProbe,
         policy: NetworkPolicy,
     ) -> Result<(), ServiceError> {
+        self.start_primary_with_guard(scope, slot, config, probe, policy, false)
+    }
+
+    pub(crate) fn start_primary_with_guard(
+        &mut self,
+        scope: &SessionScope,
+        slot: Slot,
+        config: &ParsedConfiguration,
+        probe: RedundantHealthProbe,
+        policy: NetworkPolicy,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] protect_start: bool,
+    ) -> Result<(), ServiceError> {
         self.check(scope)?;
         if self.policy.is_some() {
             return Err(fenced());
@@ -464,7 +480,16 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
             self.remember_guard_peer(slot, endpoint, config);
             let policy = self.policy.as_ref().expect("prepared policy");
             let (bypass, lan) = (policy.split_bypasses.clone(), policy.lan_bypasses.clone());
-            self.sync_guard(&bypass, &lan, GuardUpdate::Publish)
+            // Install the closed policy before creating the member. Publish
+            // authorizes its interface only after the normal ownership checks.
+            let update = GuardUpdate::Publish;
+            #[cfg(target_os = "linux")]
+            let update = if protect_start {
+                GuardUpdate::Prepare
+            } else {
+                update
+            };
+            self.sync_guard(&bypass, &lan, update)
                 .map_err(|error| self.guard_selection_error(true, error))?;
         }
         let view = self.members.start(scope, slot, config, probe)?;

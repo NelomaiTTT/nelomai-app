@@ -830,8 +830,10 @@ impl ServiceTunnelBackend for WindowsServiceBackend {
         self.killswitch_policy = policy_peer.map(|peer| (options.clone(), peer));
         self.endpoint_candidate = endpoint_candidate;
         self.endpoint_pin = recovery_pin;
+        let arm_before_routes = options.protect_start && !retain_killswitch;
+        let retain_killswitch = retain_killswitch || arm_before_routes;
         if retain_killswitch {
-            self.update_killswitch(false, false, recovery_pin)?;
+            self.update_killswitch(arm_before_routes, false, recovery_pin)?;
         }
         let configuration = pinned_configuration
             .as_ref()

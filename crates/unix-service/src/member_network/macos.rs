@@ -1922,6 +1922,7 @@ mod tests {
         let policy = native
             .resolve_policy(
                 &nelomai_client_tunnel::DesktopTunnelOptions {
+                    protect_start: false,
                     exclude_local_networks: true,
                     excluded_ipv4_cidrs: vec!["203.0.113.0/24".into()],
                     policy_hash: Some("policy-1".into()),

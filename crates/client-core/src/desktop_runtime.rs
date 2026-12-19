@@ -2,10 +2,7 @@
 //! and failover live in the helper; neither requires these panel calls to run.
 use super::*;
 use nelomai_client_storage::{RuntimeAuthScope, StoredDesktopRedundancy};
-use nelomai_client_tunnel::{
-    redundancy::{protocol::Command, session::SessionPhase},
-    DesktopTunnelOptions,
-};
+use nelomai_client_tunnel::redundancy::{protocol::Command, session::SessionPhase};
 use nelomai_contracts::RedundancySession;
 
 // The panel frees uncommitted leases after five minutes. Reconcile the exact
@@ -1209,6 +1206,7 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
                 .cloned()
                 .ok_or(CoreError::Storage)?;
             let pending = StoredPendingCompensationStop {
+                restore_killswitch_off: false,
                 background_cleanup: false, // Already frozen in pair.stop.
                 start_operation_id: None,
                 inferred_release: inferred_absent,
@@ -1467,11 +1465,12 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
             stop: None,
         };
         let scope = desktop_redundancy::scope(&pair, runtime)?;
+        let start_options = request.desktop_options();
         let command = desktop_redundancy::primary_command(
             &pair,
             runtime,
             request.configuration,
-            DesktopTunnelOptions::from_tunnel_options(&request.options),
+            start_options,
             primary_probe,
         )?;
         let pinned = self

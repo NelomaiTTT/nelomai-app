@@ -124,6 +124,9 @@ pub struct StoredPendingStalledStop {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredPendingCompensationStop {
+    /// A failed protected Start must restore a previously inactive guard.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restore_killswitch_off: bool,
     /// Frozen request mode for compensation without a desktop Stop receipt.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub background_cleanup: bool,
@@ -766,6 +769,7 @@ mod tests {
     #[test]
     fn recovery_v2_compensation_identity_round_trips_without_configuration() {
         let pending = StoredPendingCompensationStop {
+            restore_killswitch_off: false,
             background_cleanup: false,
             start_operation_id: None,
             inferred_release: true,
@@ -778,6 +782,7 @@ mod tests {
         };
 
         let cancelled_start = StoredPendingCompensationStop {
+            restore_killswitch_off: false,
             background_cleanup: true,
             start_operation_id: Some("44444444-4444-4444-8444-444444444444".to_string()),
             inferred_release: false,

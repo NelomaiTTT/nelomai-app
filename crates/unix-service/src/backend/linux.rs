@@ -47,6 +47,8 @@ pub struct LinuxBackend {
     #[cfg(test)]
     after_split_filter_restore: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
+    before_route_setup: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
     before_retained_guard_apply: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
     after_retained_guard_apply: Option<Box<dyn FnOnce() + Send>>,
@@ -192,6 +194,8 @@ impl LinuxBackend {
             #[cfg(test)]
             after_split_filter_restore: None,
             #[cfg(test)]
+            before_route_setup: None,
+            #[cfg(test)]
             before_retained_guard_apply: None,
             #[cfg(test)]
             after_retained_guard_apply: None,
@@ -254,6 +258,9 @@ impl LinuxBackend {
             )
             .map_err(killswitch_error)?
             .unwrap_or(false);
+        // A protected first start needs the same closed policy as recovery.
+        // Do not publish even a single VPN route before the native receipt.
+        let retaining_killswitch = retaining_killswitch || options.protect_start;
         if retaining_killswitch {
             let tunnel_ipv6 = configuration
                 .peers
@@ -265,7 +272,7 @@ impl LinuxBackend {
                     Stage::Firewall,
                     self.killswitch
                         .as_mut()
-                        .expect("checked guard")
+                        .ok_or_else(killswitch_unavailable)?
                         .apply_reconnect(
                             killswitch_policy.as_mut().expect("prepared policy"),
                             options,
@@ -363,6 +370,10 @@ impl LinuxBackend {
                     return Err(backend_error("interface_up_failed"));
                 }
             }
+        }
+        #[cfg(test)]
+        if let Some(check) = self.before_route_setup.take() {
+            check();
         }
         let configured_routes: Result<(), ServiceError> = if !self.mode.owns_network() {
             self.member_interface_index().and_then(|index| {

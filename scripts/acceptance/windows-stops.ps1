@@ -17,7 +17,7 @@ if (!$sid) {
 }
 $profilePath = (Get-CimInstance Win32_UserProfile -Filter "SID='$sid'").LocalPath
 $base = Join-Path $profilePath 'AppData\Roaming\ru.nelomai.client\runtime'
-$logs = Join-Path $base 'latest\state\CANDIDATE_VERSION\diagnostics'
+function Read-StopIds([string]$logs, [switch]$LegacyStable) {
 $ids = @()
 if (!(Test-Path -LiteralPath (Join-Path $logs 'application.jsonl'))) { throw 'No candidate journal' }
 $stateFile = Join-Path $logs 'automatic\state.json'
@@ -69,7 +69,13 @@ $previous = Read-PreviousJournal
 $current = Read-SharedText (Join-Path $logs 'application.jsonl')
 if ($previous -cne (Read-PreviousJournal)) { throw 'Journal rotated during capture' }
 $first = ($current -split "`n", 2)[0] | ConvertFrom-Json
-if ($first.timestamp_unix -ge BEGIN_SECOND -and
+# Stable 0.5.2 predates initial_journal. Accept its first startup only
+# in a diagnostics directory created during this run, before any rotation.
+if ($LegacyStable -and $null -eq $previous -and $first.kind -eq 'application.started' -and !$first.code) {
+    $created = ([DateTimeOffset](Get-Item -LiteralPath $logs).CreationTimeUtc).ToUnixTimeSeconds()
+    $covered = $created -ge BEGIN_SECOND -and $created -le $first.timestamp_unix -and $first.timestamp_unix -le END_SECOND
+}
+if (!$covered -and $first.timestamp_unix -ge BEGIN_SECOND -and
     !($first.kind -eq 'application.started' -and $first.code -eq 'initial_journal') -and
     !($first.kind -eq 'diagnostics.journal_rotated' -and $null -ne $previous -and
       $first.previous_bytes -eq [Text.Encoding]::UTF8.GetByteCount($previous))) {
@@ -104,4 +110,15 @@ foreach ($text in $journals) {
     }
 }
 if (!$covered) { throw 'Journal does not cover start of interval' }
+return $ids
+}
+$ids = @(Read-StopIds (Join-Path $base 'latest\state\CANDIDATE_VERSION\diagnostics'))
+$stable = Join-Path $base 'stable\state'
+if (Test-Path -LiteralPath $stable) {
+    foreach ($version in (Get-ChildItem -LiteralPath $stable -Directory)) {
+        if ($version.Name -notmatch '^\d+\.\d+\.\d+$') { continue }
+        $logs = Join-Path $version.FullName 'diagnostics'
+        if (Test-Path -LiteralPath $logs) { $ids += @(Read-StopIds $logs -LegacyStable:($version.Name -eq '0.5.2')) }
+    }
+}
 ConvertTo-Json -Compress -InputObject @{sid=$sid;ids=$ids}

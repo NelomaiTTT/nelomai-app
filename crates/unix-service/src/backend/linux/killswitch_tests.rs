@@ -248,6 +248,16 @@ fn repeated_guard_apply_requires_current_ipv6_lan_assignment() {
 #[test]
 #[ignore = "requires Linux with nft, ip, WireGuard and CAP_SYS_ADMIN for private network namespaces"]
 fn redundant_guard_refuses_a_member_whose_live_udp_peer_has_roamed() {
+    exercise_primary_guard(false);
+}
+
+#[test]
+#[ignore = "requires Linux with nft, ip, WireGuard and CAP_SYS_ADMIN for private network namespaces"]
+fn protected_primary_blocks_direct_traffic_before_late_arm() {
+    exercise_primary_guard(true);
+}
+
+fn exercise_primary_guard(protect_start: bool) {
     use crate::member_network::diagnostic::PairKillSwitchRefresh;
     use crate::member_network::session::NetworkPolicy;
     use nelomai_client_tunnel::redundancy::{
@@ -326,14 +336,29 @@ fn redundant_guard_refuses_a_member_whose_live_udp_peer_has_roamed() {
         dns_services: Vec::new(),
         metric: 42,
     };
-    pair.start_primary(
+    let direct = UdpSocket::bind("198.18.5.1:0").unwrap();
+    let send = || direct.send_to(b"direct", "198.18.5.4:49222");
+    send().unwrap();
+    pair.start_primary_with_guard(
         &scope,
         Slot::A,
         &config_a,
         probe("10.207.0.2"),
         policy(&["198.18.5.2/32"]),
+        protect_start,
     )
     .unwrap();
+    if protect_start {
+        let mut guard = Guard::open(root.path(), &boot, 1000).unwrap();
+        assert_eq!(guard.status().unwrap(), KillSwitchState::Enforced);
+        assert_eq!(send().unwrap_err().raw_os_error(), Some(libc::EPERM));
+        pair.arm_killswitch(&scope).unwrap();
+        pair.close(&scope).unwrap();
+        assert_eq!(send().unwrap_err().raw_os_error(), Some(libc::EPERM));
+        guard.release().unwrap();
+        send().unwrap();
+        return;
+    }
     let adapter = |slot| ResourceMode::Member(slot).linux_interface(TunnelTransport::WireGuard);
     set_endpoint_on(adapter(TunnelSlot::A), &primary, "198.18.5.4:49222");
     assert!(
@@ -546,6 +571,48 @@ fn arm_requires_current_wireguard_peer_egress_outside_the_tunnel() {
         .send_to(b"last confirmed peer", "198.18.5.3:49220")
         .unwrap();
     backend.stop().unwrap();
+}
+
+#[test]
+#[ignore = "requires Linux with nft, ip, WireGuard and CAP_SYS_ADMIN for private network namespaces"]
+fn protected_single_blocks_direct_traffic_before_route_setup() {
+    network_namespace();
+    bridged_lan();
+    let root = tempfile::tempdir().unwrap();
+    let mut backend = LinuxBackend::new("/no-userspace-backend", root.path())
+        .and_then(|backend| backend.with_killswitch_control(1000))
+        .unwrap();
+    let peer = Key::generate();
+    let config = wireguard_configuration(
+        &Key::generate(),
+        &peer,
+        "10.207.0.1",
+        "10.207.0.2",
+        "198.18.5.2:49218",
+        49217,
+    );
+    let direct = UdpSocket::bind("198.18.5.1:0").unwrap();
+    let send = move || direct.send_to(b"direct", "198.18.5.4:49222");
+    send().unwrap();
+    backend.before_route_setup = Some(Box::new(move || {
+        assert_eq!(send().unwrap_err().raw_os_error(), Some(libc::EPERM));
+    }));
+    let options = DesktopTunnelOptions {
+        protect_start: true,
+        ..Default::default()
+    };
+    backend.start(&config, &options).unwrap();
+    assert!(backend.before_route_setup.is_none());
+    assert_eq!(
+        backend.killswitch(KillSwitchAction::Status).unwrap(),
+        KillSwitchState::Enforced
+    );
+    backend.stop().unwrap();
+    backend.killswitch(KillSwitchAction::Release).unwrap();
+    UdpSocket::bind("198.18.5.1:0")
+        .unwrap()
+        .send_to(b"direct", "198.18.5.4:49222")
+        .unwrap();
 }
 
 fn assert_retained_start_refuses_roamed_peer(after_filter: bool) {
@@ -853,6 +920,7 @@ fn resumed_live_split_does_not_restore_stale_lan_permits() {
         .allowed_ips
         .push("10.207.0.3/32".parse().unwrap());
     let previous = DesktopTunnelOptions {
+        protect_start: false,
         policy_hash: Some("allow-previous-lan".into()),
         exclude_local_networks: true,
         excluded_ipv4_cidrs: vec!["10.207.0.3/32".into()],

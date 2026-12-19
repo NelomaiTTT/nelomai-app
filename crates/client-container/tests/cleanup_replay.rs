@@ -173,6 +173,7 @@ impl Fixture {
 }
 fn pending(lease: &str) -> StoredPendingCompensationStop {
     StoredPendingCompensationStop {
+        restore_killswitch_off: false,
         background_cleanup: false,
         start_operation_id: None,
         inferred_release: false,

@@ -170,7 +170,14 @@ impl<B: ServiceTunnelBackend, N: super::policy::PhysicalPolicyProvider, S: Netwo
         // the enclosing control owner must not retry Start over these resources.
         self.options = Some(options.clone());
         self.network
-            .start_primary(scope, member.slot, &config, member.probe.clone(), policy)
+            .start_primary_with_guard(
+                scope,
+                member.slot,
+                &config,
+                member.probe.clone(),
+                policy,
+                options.protect_start,
+            )
             .map_err(|e| self.network.operation_error(Stage::Start, e))
     }
     fn attach(

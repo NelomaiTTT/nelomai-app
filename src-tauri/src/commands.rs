@@ -3846,11 +3846,19 @@ pub async fn app_peer_options(
 pub async fn app_bind_peer(
     application: State<'_, Arc<NativeApplication>>,
     request: BindPeerRequest,
+    split_tunnel_scheduler: State<'_, Arc<SplitTunnelScheduler>>,
 ) -> Result<SafePeerBindingResponse, CommandError> {
-    Box::pin(application.bind_peer(request))
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
+    let first_binding = request.expected_binding_id.is_none();
+    let response = Box::pin(application.bind_peer(request)).await?;
+    if cfg!(windows) && first_binding && response.binding.is_some() {
+        // Login may have cached the unbound policy. Peer-specific bypasses
+        // change without a settings revision. Do not refresh on preference CAS.
+        split_tunnel_scheduler.wait_for_startup_sync().await;
+        // The binding already committed. Keep the usual offline policy and
+        // sync warnings instead of reporting a failed bind to the user.
+        let _ = split_tunnel_scheduler.synchronize(&application, true).await;
+    }
+    Ok(response.into())
 }
 
 #[tauri::command]

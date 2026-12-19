@@ -3124,7 +3124,7 @@ impl<T: ServiceTransport> TunnelController for WindowsTunnelController<T> {
             .override_dns(&request.options.dns_servers)
             .map_err(|error| TunnelError::Backend(error.to_string()))?;
         let configuration = Zeroizing::new(request.configuration.expose().to_string());
-        let options = DesktopTunnelOptions::from_tunnel_options(&request.options);
+        let options = request.desktop_options();
         let transport = detect_configuration_transport(configuration.as_str());
         let mut response = self
             .transport

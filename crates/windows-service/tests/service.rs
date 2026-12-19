@@ -213,6 +213,7 @@ AllowedIPs = 0.0.0.0/0, ::/0\r
     let response = handler.handle(Request::start_with_options(
         configuration.to_string(),
         DesktopTunnelOptions {
+            protect_start: false,
             excluded_ipv4_cidrs: vec!["203.0.113.0/24".to_string()],
             exclude_local_networks: true,
             policy_hash: Some("sha256:test".to_string()),
@@ -255,6 +256,7 @@ fn handler_keeps_lan_reachable_without_a_cached_policy() {
         handler.backend().starts[0].contains("AllowedIPs = 0.0.0.0/1, 128.0.0.0/1, ::/1, 8000::/1")
     );
     assert!(DesktopTunnelOptions {
+        protect_start: false,
         excluded_ipv4_cidrs: vec!["203.0.113.0/24".into()],
         exclude_local_networks: true,
         policy_hash: None,

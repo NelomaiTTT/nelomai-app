@@ -1997,6 +1997,7 @@ enum FailedStartStage {
 
 #[derive(Clone, Copy)]
 struct FailedStartContext<'a> {
+    start_guard: Option<StartingKillSwitch>,
     access_token: &'a AccessSnapshot,
     connection: &'a Connection,
     request_id: &'a str,
@@ -2011,6 +2012,7 @@ struct FailedStartContext<'a> {
 
 #[derive(Default)]
 struct StopJournalOptions<'a> {
+    restore_killswitch_off: bool,
     inferred_release: bool,
     background_cleanup: bool,
     start_operation_id: Option<&'a str>,
@@ -4849,6 +4851,7 @@ where
             .as_ref()
             .map(|redundancy| redundancy.session_id.as_str());
         let failed_start = FailedStartContext {
+            start_guard: None,
             access_token: &access_token,
             connection: &response.connection,
             request_id: &response.request_id,
@@ -5010,7 +5013,13 @@ where
         let configuration = TunnelConfiguration::new(response.configuration);
         let transport = configuration.transport();
         let local_start_started = Instant::now();
+        let start_guard = initial_killswitch.filter(|_| cfg!(any(target_os = "linux", windows)));
+        let failed_start = FailedStartContext {
+            start_guard,
+            ..failed_start
+        };
         let local_start_request = TunnelStartRequest {
+            protect_start: start_guard.is_some(),
             configuration,
             options: tunnel_options.clone(),
             quick_reconnect: match (is_redundant, valid_until_unix) {
@@ -6455,6 +6464,19 @@ where
         }
     }
 
+    // Match the exact failed Start cleanup under the connection writer.
+    fn restores_failed_start_guard(&self, id: &str, lease: &str) -> Result<bool, CoreError> {
+        Ok(self
+            .load_runtime()?
+            .pending_compensation_stop
+            .is_some_and(|stop| {
+                stop.restore_killswitch_off
+                    && !stop.inferred_release
+                    && stop.operation_id == id
+                    && stop.lease_id == lease
+            }))
+    }
+
     async fn resume_pending_compensation_stop(
         &self,
         pending: StoredPendingCompensationStop,
@@ -6701,6 +6723,19 @@ where
         }
         self.close_previous_session_locally(&before, pending, Some(cancel_epoch))
             .await?;
+        // A successor in Bootstrap can be panel-only. The previous scoped
+        // close above must prove both local inactivity and absence of an owner.
+        // Never send an unscoped Stop against the successor.
+        if pending.restore_killswitch_off && !pending.inferred_release {
+            self.ensure_start_not_cancelled(cancel_epoch)?;
+            if !self.restores_failed_start_guard(&pending.operation_id, &pending.lease_id)? {
+                return Err(CoreError::Storage);
+            }
+            #[cfg(windows)]
+            self.tunnel.release_stopped_killswitch().await?;
+            #[cfg(not(windows))]
+            release_killswitch(self.tunnel.as_ref(), Some(self.logger.as_ref())).await?;
+        }
         let access = self.access_snapshot().await?;
         if !allowed() || self.state.lock().await.connection.as_ref() != Some(successor) {
             return Err(CoreError::RecoveryDeferred);
@@ -6862,15 +6897,25 @@ where
             self.close_desktop_pair(desktop_redundancy::scope(pair, self.load_runtime()?.slot)?)
                 .await?;
         }
+        let restore_off = pending.restore_killswitch_off && !pending.inferred_release;
+        if restore_off
+            && !self.restores_failed_start_guard(&pending.operation_id, &pending.lease_id)?
+        {
+            return Err(CoreError::Storage);
+        }
         if !pending.inferred_release
             && !desktop_stop
-            && !matches!(
-                self.await_with_start_cancellation(Some(cancel_epoch), self.tunnel.status())
-                    .await?,
-                Ok(TunnelStatus::Stopped)
-            )
+            && (restore_off
+                || !matches!(
+                    self.await_with_start_cancellation(Some(cancel_epoch), self.tunnel.status())
+                        .await?,
+                    Ok(TunnelStatus::Stopped)
+                ))
         {
             self.tunnel.stop_if_unowned().await?;
+        }
+        if restore_off {
+            release_killswitch(self.tunnel.as_ref(), Some(self.logger.as_ref())).await?;
         }
         match self.api.reset_transport() {
             Ok(()) => self.logger.record(CoreLogEvent {
@@ -7777,7 +7822,11 @@ where
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
         }
-        if tunnel_status != TunnelStatus::Stopped {
+        let restore_off = match operation_id {
+            Some(id) => self.restores_failed_start_guard(id, &current.lease_id)?,
+            None => false,
+        };
+        if restore_off || tunnel_status != TunnelStatus::Stopped {
             #[cfg(target_os = "macos")]
             let result = if let Some(wake) = admission.macos_wake() {
                 let guard = self
@@ -7803,6 +7852,9 @@ where
                 let _ = self.set_start_phase(Phase::Stopping, scope.0).await;
                 return Err(error.into());
             }
+        }
+        if restore_off {
+            release_killswitch(self.tunnel.as_ref(), Some(self.logger.as_ref())).await?;
         }
         match self.api.reset_transport() {
             Ok(()) => self.logger.record(CoreLogEvent {
@@ -8525,11 +8577,14 @@ where
                 connection: Some(connection.clone()),
             };
         }
+        let protect_start = cfg!(any(target_os = "linux", windows)) && initial_killswitch.is_some();
+        let restore_off = protect_start && initial_killswitch == Some(StartingKillSwitch::Off);
         let operation_id = Uuid::new_v4().to_string();
         if let Err(error) = self
             .tunnel
             .start_for_attempt(
                 TunnelStartRequest {
+                    protect_start,
                     configuration,
                     options: tunnel_options.clone(),
                     quick_reconnect: match (saved.kind, saved.valid_until_unix) {
@@ -8552,8 +8607,13 @@ where
             )
             .await
         {
-            // Even an error may follow a partially dispatched platform start.
-            self.ensure_offline_start_current(cancel_epoch).await?;
+            // A lost reply can follow both firewall and route installation.
+            if restore_off {
+                self.rollback_offline_guard(&saved.lease_id, cancel_epoch, true)
+                    .await?;
+            } else {
+                self.ensure_offline_start_current(cancel_epoch).await?;
+            }
             let mut state = self.state.lock().await;
             self.ensure_start_not_cancelled(cancel_epoch)?;
             *state = CoreState {
@@ -8562,7 +8622,15 @@ where
             };
             return Err(error.into());
         }
-        self.ensure_offline_start_current(cancel_epoch).await?;
+        if restore_off {
+            if self.ensure_start_not_cancelled(cancel_epoch).is_err() {
+                self.rollback_offline_guard(&saved.lease_id, cancel_epoch, true)
+                    .await?;
+                return Err(CoreError::StartCancelled);
+            }
+        } else {
+            self.ensure_offline_start_current(cancel_epoch).await?;
+        }
         if transport == TunnelTransport::AmneziaWg3 || initial_killswitch.is_some() {
             if let Err(error) = self
                 .ensure_awg3_handshake(
@@ -8576,7 +8644,11 @@ where
             {
                 // Android compensates an ordinary reconnect failure without
                 // disarming retained protection. Desktop Stop owns engine exit.
-                let cleanup = if cfg!(target_os = "android")
+                let cleanup = if restore_off {
+                    self.rollback_offline_guard(&saved.lease_id, cancel_epoch, true)
+                        .await?;
+                    Ok(())
+                } else if cfg!(target_os = "android")
                     && self.ensure_start_not_cancelled(cancel_epoch).is_ok()
                 {
                     self.tunnel.stop_failed_start(&operation_id).await
@@ -8663,13 +8735,23 @@ where
         let applied_physical_network_fingerprint = self
             .initialize_physical_network_detector(&tunnel_options)
             .await;
-        self.ensure_offline_start_current(cancel_epoch).await?;
+        if restore_off {
+            if self.ensure_start_not_cancelled(cancel_epoch).is_err() {
+                self.rollback_offline_guard(&saved.lease_id, cancel_epoch, true)
+                    .await?;
+                return Err(CoreError::StartCancelled);
+            }
+        } else {
+            self.ensure_offline_start_current(cancel_epoch).await?;
+        }
         if initial_killswitch.is_some() {
             if let Err(error) = self.arm_killswitch().await {
-                self.tunnel.stop_if_unowned().await?;
-                if initial_killswitch == Some(StartingKillSwitch::Off) {
-                    release_killswitch(self.tunnel.as_ref(), Some(self.logger.as_ref())).await?;
-                }
+                self.rollback_offline_guard(
+                    &saved.lease_id,
+                    cancel_epoch,
+                    initial_killswitch == Some(StartingKillSwitch::Off),
+                )
+                .await?;
                 let mut state = self.state.lock().await;
                 if self.ensure_start_not_cancelled(cancel_epoch).is_ok() {
                     *state = CoreState {
@@ -8684,12 +8766,12 @@ where
             let mut state = self.state.lock().await;
             if self.ensure_start_not_cancelled(cancel_epoch).is_err() {
                 drop(state);
-                let result = self.ensure_offline_start_current(cancel_epoch).await;
-                if matches!(result, Err(CoreError::StartCancelled))
-                    && initial_killswitch == Some(StartingKillSwitch::Off)
-                {
-                    release_killswitch(self.tunnel.as_ref(), Some(self.logger.as_ref())).await?;
+                if initial_killswitch == Some(StartingKillSwitch::Off) {
+                    self.rollback_offline_guard(&saved.lease_id, cancel_epoch, true)
+                        .await?;
+                    return Err(CoreError::StartCancelled);
                 }
+                let result = self.ensure_offline_start_current(cancel_epoch).await;
                 return result.map(|()| saved.lease_id);
             }
             *state = CoreState {
@@ -8758,6 +8840,42 @@ where
             code: None,
         });
         Ok(saved.lease_id)
+    }
+
+    async fn rollback_offline_guard(
+        &self,
+        lease: &str,
+        epoch: StartCancellationEpoch,
+        restore_off: bool,
+    ) -> Result<(), CoreError> {
+        let cleanup: Result<(), TunnelError> = async {
+            self.tunnel.stop_if_unowned().await?;
+            if restore_off {
+                release_killswitch(self.tunnel.as_ref(), Some(self.logger.as_ref())).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = cleanup {
+            let mut state = self.state.lock().await;
+            if self.ensure_start_not_cancelled(epoch).is_ok() {
+                state.phase = Phase::Stopping;
+            }
+            drop(state);
+            // Retry under the same lease and native Stop fence after process restart.
+            self.pending_panel_stop_identity(
+                lease,
+                true,
+                None,
+                None,
+                StopJournalOptions {
+                    restore_killswitch_off: restore_off,
+                    ..Default::default()
+                },
+            )?;
+            return Err(error.into());
+        }
+        Ok(())
     }
 
     async fn ensure_offline_start_current(
@@ -9302,6 +9420,7 @@ where
             }
         }
         let pending = StoredPendingCompensationStop {
+            restore_killswitch_off: options.restore_killswitch_off,
             background_cleanup: options.background_cleanup,
             start_operation_id: options.start_operation_id.map(str::to_string),
             inferred_release: options.inferred_release,
@@ -10014,7 +10133,7 @@ where
         stage: FailedStartStage,
         error: &CoreError,
     ) -> Result<(), CoreError> {
-        self.compensate_failed_start_with_killswitch(context, stage, error, None)
+        self.compensate_failed_start_with_killswitch(context, stage, error, context.start_guard)
             .await
     }
 
@@ -10069,6 +10188,8 @@ where
             failure_code.as_deref(),
             redundant_session_id,
             StopJournalOptions {
+                restore_killswitch_off: stage.local_start_may_be_incomplete()
+                    && initial_killswitch == Some(StartingKillSwitch::Off),
                 background_cleanup,
                 start_operation_id: (cfg!(not(target_os = "android"))
                     && redundant_session_id.is_some())
@@ -10131,7 +10252,10 @@ where
                     }
                 }
                 #[cfg(not(target_os = "android"))]
-                if !matches!(self.tunnel.status().await, Ok(TunnelStatus::Stopped)) {
+                // Stopped alone does not acknowledge native configuration cleanup.
+                if durable_compensation.restore_killswitch_off
+                    || !matches!(self.tunnel.status().await, Ok(TunnelStatus::Stopped))
+                {
                     self.tunnel.stop_if_unowned().await?;
                 }
                 #[cfg(target_os = "android")]
