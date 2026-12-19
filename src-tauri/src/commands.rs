@@ -1674,7 +1674,7 @@ async fn stop_connection(
         };
         #[cfg(desktop)]
         if result.is_ok() {
-            queue_desktop_tunnel_stopped(app).await;
+            queue_desktop_tunnel_stopped(app, false).await;
         }
         result
     }
@@ -1780,7 +1780,7 @@ pub(crate) async fn stop_for_shutdown(
     };
     #[cfg(desktop)]
     if result.is_ok() {
-        queue_desktop_tunnel_stopped(app).await;
+        queue_desktop_tunnel_stopped(app, false).await;
     }
     result
 }
@@ -1830,7 +1830,7 @@ pub(crate) fn begin_desktop_tunnel_diagnostics(app: &AppHandle, session_id: &str
 }
 
 #[cfg(desktop)]
-async fn queue_desktop_tunnel_stopped(app: &AppHandle) {
+async fn queue_desktop_tunnel_stopped(app: &AppHandle, logout: bool) {
     use tauri::Manager;
 
     let diagnostics = app.state::<Arc<AppDiagnostics>>().inner().clone();
@@ -1848,9 +1848,12 @@ async fn queue_desktop_tunnel_stopped(app: &AppHandle) {
         );
         // A full backlog must not prevent materializing its existing head.
     }
-    let Ok(Some(seal)) = diagnostics.pending_automatic_seal() else {
+    let Ok(seals) = diagnostics.pending_stop_reports(logout) else {
         return;
     };
+    if seals.is_empty() {
+        return;
+    }
     let identity_before = crate::diagnostics::diagnostic_runtime_snapshot(app).await;
     let helper_log = crate::platform::diagnostic_helper_log(&tunnel).await;
     let resource_snapshot = crate::resource_usage::ResourceSnapshot::capture(app);
@@ -1859,21 +1862,7 @@ async fn queue_desktop_tunnel_stopped(app: &AppHandle) {
         identity_before.as_ref(),
         identity_after.as_ref(),
     );
-    match diagnostics.materialize_automatic_report_with_identity(
-        &seal,
-        resource_snapshot,
-        helper_log,
-        identity,
-    ) {
-        Ok(true) => {
-            diagnostics.record_automatic_queue_result(&seal, None);
-            // Wake the existing uploader while this login is still active.
-            // Stop must not wait for HTTP or race a second queue consumer.
-            diagnostics.stop_report_ready.notify_one();
-        }
-        Ok(false) => {}
-        Err(error) => diagnostics.record_automatic_queue_result(&seal, Some(&error)),
-    }
+    diagnostics.materialize_stop_reports(seals, resource_snapshot, helper_log, identity);
 }
 
 #[cfg(desktop)]
@@ -1916,7 +1905,7 @@ async fn prepare_desktop_logout(
                     Some(&error.to_string()),
                 );
             }
-            queue_desktop_tunnel_stopped(app).await;
+            queue_desktop_tunnel_stopped(app, true).await;
         }
         Err(error) => diagnostics.record_named(
             "diagnostics.logout_tunnel_stop_failed",
@@ -5833,6 +5822,8 @@ pub async fn app_logout(
     #[cfg(target_os = "android")]
     let logout_result =
         route_android_logout(push_registration_scheduler.logout(application.logout())).await;
+    #[cfg(desktop)]
+    let _uploads = diagnostics.suspend_uploads_for_logout();
     #[cfg(desktop)]
     let logout_result = Box::pin(route_desktop_logout(
         push_registration_scheduler.logout(application.logout()),

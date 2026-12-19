@@ -370,7 +370,11 @@ def attach_groups(trace, starts, exits, records):
             signal = tree[2]
             if not (death["stat"] in (0, 9) and signal["sender_pid"] == pid
                     and signal["signal"] == 9 and signal["group"] == leader
-                    and call <= events.instant(signal["time"]) <= returned):
+                    # ES can timestamp delivery just after the ktrace return.
+                    # Never cross either exit or accept a different group/sender.
+                    and call <= events.instant(signal["time"]) <= min(
+                        returned + .00025, events.instant(death["time"]), end["at"]
+                    )):
                 continue
         else:
             continue
@@ -450,13 +454,12 @@ def attach_shutdowns(row, trace, starts, exits, actions):
                                    if "launchd" not in m and m["pid"] == pid and m["process"] == first["process"]
                                    and sent <= m["at"] <= end["at"]), key=lambda m: m["at"])
                 lifetime = [e for e in trace[pid] if e["kind"] != "signal" or e["signal"]]
-                # WebContent may return 1 before the killed client's ES exit
+                # GPU and WebContent may return 1 before the killed client's ES exit
                 # is delivered. Require the exact client-service link from
                 # RunningBoard and a normal wait status from both sources.
                 links = [m for m in row.get("webkit_xpc", [])
                          if "launchd" in m and m["pid"] == pid and m["process"] == first["process"]]
                 if (kind == "quit" and row.get("installation") == "upgrade"
-                        and first["process"] == "com.apple.WebKit.WebContent"
                         and len(links) == 1 and links[0]["client"] == client
                         and links[0]["launchd"] == [0, 0, 256]
                         and sent <= end["at"] < sent + 1

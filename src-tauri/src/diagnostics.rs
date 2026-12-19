@@ -317,6 +317,8 @@ pub struct AppDiagnostics {
     #[cfg(desktop)]
     pub(crate) upload_gate: tokio::sync::Mutex<()>,
     #[cfg(desktop)]
+    logout_count: tokio::sync::watch::Sender<usize>,
+    #[cfg(desktop)]
     automatic_resource_baseline: Mutex<Vec<AutomaticResourceBaseline>>,
     #[cfg(desktop)]
     automatic_writer: Mutex<()>,
@@ -412,6 +414,16 @@ struct RuntimeStatusLogRecord<'a> {
     engine_role: nelomai_client_container::CleanupEngineRoleV1,
 }
 
+#[cfg(desktop)]
+pub(crate) struct LogoutUploads<'a>(&'a tokio::sync::watch::Sender<usize>);
+
+#[cfg(desktop)]
+impl Drop for LogoutUploads<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|count| *count -= 1);
+    }
+}
+
 impl AppDiagnostics {
     pub fn new(directory: PathBuf, resource_baseline: ResourceSnapshot) -> io::Result<Self> {
         fs::create_dir_all(&directory)?;
@@ -447,6 +459,8 @@ impl AppDiagnostics {
             stop_report_ready: tokio::sync::Notify::new(),
             #[cfg(desktop)]
             upload_gate: tokio::sync::Mutex::new(()),
+            #[cfg(desktop)]
+            logout_count: tokio::sync::watch::Sender::new(0),
             #[cfg(desktop)]
             automatic_resource_baseline: Mutex::new(Vec::new()),
             #[cfg(desktop)]
@@ -1115,6 +1129,69 @@ impl AppDiagnostics {
     #[cfg(desktop)]
     pub fn pending_automatic_seal(&self) -> io::Result<Option<PendingSeal>> {
         self.automatic.pending_seal()
+    }
+
+    // Hand the last Stop to the owner without waiting for a stalled HTTP
+    // request. An in-flight request may have reached the panel already, so
+    // the owner reuses the same sealed file and idempotent report ID.
+    #[cfg(desktop)]
+    pub(crate) fn suspend_uploads_for_logout(&self) -> LogoutUploads<'_> {
+        self.logout_count.send_modify(|count| *count += 1);
+        LogoutUploads(&self.logout_count)
+    }
+
+    #[cfg(desktop)]
+    pub(crate) async fn upload_until_logout(
+        &self,
+        upload: impl std::future::Future<Output = bool>,
+    ) {
+        let mut logout = self.logout_count.subscribe();
+        if *logout.borrow() == 0 {
+            tokio::select! {
+                biased;
+                _ = logout.changed() => {},
+                _ = upload => {},
+            }
+        }
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn pending_stop_reports(&self, logout: bool) -> io::Result<Vec<PendingSeal>> {
+        if logout {
+            self.automatic.pending_at_logout()
+        } else {
+            Ok(self.pending_automatic_seal()?.into_iter().collect())
+        }
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn materialize_stop_reports(
+        &self,
+        seals: Vec<PendingSeal>,
+        snapshot: ResourceSnapshot,
+        helper_log: Option<String>,
+        identity: DiagnosticRuntimeIdentity,
+    ) {
+        // A checkpoint can precede this Stop. Process the captured FIFO in
+        // order without waiting for the next scheduler tick or extra RPCs.
+        for seal in seals {
+            match self.materialize_automatic_report_with_identity(
+                &seal,
+                snapshot.clone(),
+                helper_log.clone(),
+                identity.clone(),
+            ) {
+                Ok(true) => {
+                    self.record_automatic_queue_result(&seal, None);
+                    self.stop_report_ready.notify_one();
+                }
+                Ok(false) => continue, // A concurrent writer already advanced it.
+                Err(error) => {
+                    self.record_automatic_queue_result(&seal, Some(&error));
+                    break;
+                }
+            }
+        }
     }
 
     #[cfg(all(desktop, test))]
@@ -2978,6 +3055,117 @@ mod tests {
                 .unwrap()
                 .is_empty());
         }
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn desktop_logout_takes_over_a_stalled_upload_and_releases_on_drop() {
+        let directory = tempfile::tempdir().unwrap();
+        let d = AppDiagnostics::new(
+            directory.path().into(),
+            ResourceSnapshot::capture_for_test(),
+        )
+        .unwrap();
+        let mut stalled = std::pin::pin!(d.upload_until_logout(std::future::pending()));
+        tokio::select! {
+            biased;
+            _ = &mut stalled => panic!("upload stopped before Logout"),
+            _ = tokio::task::yield_now() => {}
+        }
+        let first = d.suspend_uploads_for_logout();
+        let second = d.suspend_uploads_for_logout();
+        drop(first);
+        tokio::time::timeout(std::time::Duration::from_secs(1), stalled)
+            .await
+            .unwrap();
+        d.upload_until_logout(async { panic!("competing uploader") })
+            .await;
+        drop(second);
+        let mut resumed = false;
+        d.upload_until_logout(async {
+            resumed = true;
+            true
+        })
+        .await;
+        assert!(resumed);
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn desktop_logout_publishes_last_accepted_start_until_next_registration() {
+        let directory = tempfile::tempdir().unwrap();
+        let d = AppDiagnostics::new(
+            directory.path().into(),
+            ResourceSnapshot::capture_for_test(),
+        )
+        .unwrap();
+        d.set_automatic_device("device");
+        d.begin_desktop_session("old", 10, ResourceSnapshot::capture_for_test);
+        d.observe_automatic_tunnel(None, false, 11).unwrap();
+        d.accept_desktop_session("new", 12);
+        d.observe_automatic_tunnel(None, false, 13).unwrap();
+        let batch = d.pending_stop_reports(true).unwrap();
+        let last = batch.last().unwrap().clone();
+        assert_eq!(last.connection_id.as_deref(), Some("new"));
+        d.materialize_stop_reports(
+            batch,
+            ResourceSnapshot::capture_for_test(),
+            None,
+            Default::default(),
+        );
+        d.clear_automatic_device();
+        let state = || {
+            let bytes = std::fs::read(directory.path().join("automatic/state.json")).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+        assert!(state()["current_device_id"].is_null());
+        assert_eq!(state()["unacknowledged_stop_session"], last.session_id);
+        d.set_automatic_device("device");
+        assert!(state()["unacknowledged_stop_session"].is_null());
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn desktop_logout_seals_final_stop_behind_checkpoint_and_older_stop() {
+        let directory = tempfile::tempdir().unwrap();
+        let d = AppDiagnostics::new(
+            directory.path().to_path_buf(),
+            ResourceSnapshot::capture_for_test(),
+        )
+        .unwrap();
+        d.set_automatic_device("device");
+        d.begin_desktop_session("a", 10, ResourceSnapshot::capture_for_test);
+        d.observe_automatic_tunnel(Some("a"), true, 21610).unwrap();
+        d.observe_automatic_tunnel(None, false, 21612).unwrap();
+        d.begin_desktop_session("b", 21613, ResourceSnapshot::capture_for_test);
+        d.observe_automatic_tunnel(None, false, 21614).unwrap();
+        assert_eq!(d.pending_stop_reports(false).unwrap().len(), 1);
+        let batch = d.pending_stop_reports(true).unwrap();
+        assert_eq!(batch.len(), 3);
+        let marker = || {
+            let bytes = std::fs::read(directory.path().join("automatic/state.json")).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+                ["unacknowledged_stop_session"]
+                .clone()
+        };
+        assert_eq!(marker(), batch.last().unwrap().session_id);
+        let target = batch.last().unwrap().report_id.clone();
+        let snapshot = ResourceSnapshot::capture_for_test();
+        // Another writer may already have sealed the checkpoint.
+        d.materialize_automatic_report(&batch[0], snapshot.clone(), None)
+            .unwrap();
+        d.materialize_stop_reports(batch, snapshot, None, Default::default());
+        assert!(d.pending_automatic_seal().unwrap().is_none());
+        let latest = d.automatic.upload_latest_candidate(21615).unwrap().unwrap();
+        assert_eq!(latest.report.report_id.as_deref(), Some(target.as_str()));
+        assert_eq!(latest.report.trigger, "tunnel_stopped");
+        assert_eq!(marker(), latest.report.tunnel_session_id.clone().unwrap());
+        drop(latest); // Interrupted upload must not hide this Stop from Logout.
+        d.automatic.upload_failed(21616).unwrap();
+        let retry = d.automatic.upload_latest_candidate(21617).unwrap().unwrap();
+        assert_eq!(marker(), retry.report.tunnel_session_id.clone().unwrap());
+        d.automatic.upload_succeeded(&retry, 21618).unwrap();
+        assert!(marker().is_null());
     }
 
     #[cfg(desktop)]

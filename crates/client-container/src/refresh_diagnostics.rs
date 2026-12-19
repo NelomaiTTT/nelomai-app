@@ -333,10 +333,16 @@ fn open_file(
         {
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::{
-                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
             };
+            // The desktop runtime atomically replaces state.json during
+            // Logout. A read of the previous snapshot must not block it.
+            let mut share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+            if !write && name == "state.json" {
+                share |= FILE_SHARE_DELETE;
+            }
             options
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .share_mode(share)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         options.open(directory_path.join(name))?

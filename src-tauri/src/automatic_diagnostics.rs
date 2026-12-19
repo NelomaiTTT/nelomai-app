@@ -102,6 +102,10 @@ struct AutomaticState {
     observation_revision: u64,
     current_device_id: Option<String>,
     session: Option<AutomaticSession>,
+    // Only the most recent Stop in this registration, until the ordinary
+    // uploader archives it. Logout must not search arbitrary historical stops.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unacknowledged_stop_session: Option<String>,
     pending_seal: Option<PendingSeal>,
     #[serde(skip_serializing_if = "std::collections::VecDeque::is_empty")]
     waiting_stops: std::collections::VecDeque<PendingSeal>,
@@ -146,6 +150,9 @@ impl AutomaticState {
             );
             self.pending_seal = Some(stop);
         }
+        self.unacknowledged_stop_session = (self.current_device_id.as_ref()
+            == Some(&current.device_id))
+        .then_some(current.session_id);
         self.session = None;
         Ok(())
     }
@@ -163,6 +170,11 @@ impl AutomaticState {
                 self.next_upload_at = 0;
                 self.last_attempted_report = None;
             }
+        }
+        // Preserve the non-secret final interval UUID for the owner after
+        // Logout. No newer registration inherits that handoff.
+        if device.is_some() {
+            self.unacknowledged_stop_session = None;
         }
         self.registration_confirmed = device.is_some();
         self.current_device_id = device;
@@ -298,6 +310,7 @@ impl DesktopAutomaticDiagnostics {
                     session_id: session.session_id.clone(),
                     started_at: now,
                 });
+                state.unacknowledged_stop_session = None;
                 state.session = Some(session);
                 changed = true;
             } else if let Some(session) = state.session.as_ref() {
@@ -332,6 +345,18 @@ impl DesktopAutomaticDiagnostics {
 
     pub(crate) fn pending_seal(&self) -> io::Result<Option<PendingSeal>> {
         Ok(self.lock_state()?.pending_seal.clone())
+    }
+
+    // Capture only the bounded backlog present at Logout. A concurrent
+    // writer can advance the head, but cannot append to this snapshot.
+    pub(crate) fn pending_at_logout(&self) -> io::Result<Vec<PendingSeal>> {
+        let state = self.lock_state()?;
+        Ok(state
+            .pending_seal
+            .iter()
+            .chain(&state.waiting_stops)
+            .cloned()
+            .collect())
     }
 
     pub(crate) fn freeze_identity(
@@ -523,6 +548,11 @@ impl DesktopAutomaticDiagnostics {
                 drop(state);
                 let _ = self.prune_sent();
                 return Ok(());
+            }
+            if candidate.report.trigger == "tunnel_stopped"
+                && candidate.report.tunnel_session_id == state.unacknowledged_stop_session
+            {
+                state.unacknowledged_stop_session = None;
             }
             state.retry_attempt = 0;
             // Another Stop may arrive immediately after the queue empties.

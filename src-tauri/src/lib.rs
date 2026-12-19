@@ -621,7 +621,14 @@ pub(crate) async fn upload_automatic_diagnostics_once(
     tunnel: &platform::PlatformTunnelController,
 ) {
     let _gate = diagnostics.upload_gate.lock().await;
-    let _ = upload_automatic_diagnostics(application, diagnostics, tunnel, false).await;
+    diagnostics
+        .upload_until_logout(upload_automatic_diagnostics(
+            application,
+            diagnostics,
+            tunnel,
+            false,
+        ))
+        .await;
 }
 
 #[cfg(desktop)]
@@ -634,7 +641,14 @@ pub(crate) async fn flush_shutdown_diagnostics(
     // Only skip spacing after success, never the persistent failure backoff.
     let _gate = diagnostics.upload_gate.lock().await;
     let latest = diagnostics.automatic_success_cooldown(current_unix_time());
-    let _ = upload_automatic_diagnostics(application, diagnostics, tunnel, latest).await;
+    diagnostics
+        .upload_until_logout(upload_automatic_diagnostics(
+            application,
+            diagnostics,
+            tunnel,
+            latest,
+        ))
+        .await;
 }
 
 #[cfg(desktop)]

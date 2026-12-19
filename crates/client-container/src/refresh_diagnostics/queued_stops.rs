@@ -2,12 +2,13 @@
 //! may finish that upload, but never opens the other runtime's auth or state.
 use super::{open_directory, open_file, JournalDirectory};
 use crate::{ipc::PrivateBackgroundDispatcher, AuthBroker};
-use nelomai_client_api::{DiagnosticUploadRequest, RuntimeTarget};
+use nelomai_client_api::{AccessSnapshot, ClientApi, DiagnosticUploadRequest, RuntimeTarget};
 use nelomai_contracts::{RuntimeSlot, VerifiedContainerManifest};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Weak};
+use std::task::Poll;
 use std::{fs, time::Duration};
 use tokio::sync::mpsc;
 
@@ -59,6 +60,14 @@ impl Queue {
             RuntimeSlot::Latest => RuntimeSlot::Stable,
             RuntimeSlot::Stable => RuntimeSlot::Latest,
         };
+        Self::for_slot(root, manifest, source)
+    }
+
+    pub(crate) fn for_slot(
+        root: &Path,
+        manifest: &VerifiedContainerManifest,
+        source: RuntimeSlot,
+    ) -> Option<Self> {
         let version = &manifest.selected(source)?.runtime_version;
         let paths = nelomai_client_storage::RuntimePaths::new(root, source, version).ok()?;
         Some(Self {
@@ -72,6 +81,15 @@ impl Queue {
     }
 
     fn next(&self, device: &str, last: Option<&str>) -> io::Result<Option<Candidate>> {
+        self.find(device, last, None)
+    }
+
+    fn find(
+        &self,
+        device: &str,
+        last: Option<&str>,
+        session: Option<&str>,
+    ) -> io::Result<Option<Candidate>> {
         let path = self.root.join("pending");
         let parent = open_directory(&path, false)?;
         let mut names = fs::read_dir(&path)?
@@ -96,6 +114,11 @@ impl Queue {
                 continue;
             };
             let identity = &report.runtime_identity;
+            if session.is_some_and(|expected| {
+                report.tunnel_session_id.as_deref() != Some(expected) || name.ends_with(".gz")
+            }) {
+                continue;
+            }
             if report.trigger == "tunnel_stopped"
                 && report.tunnel_running == Some(false)
                 && report.report_id.as_deref() == Some(id)
@@ -280,6 +303,15 @@ impl Queue {
             .await
             .map_err(|_| ())?;
         drop(owner);
+        self.send(item, &client, &access).await
+    }
+
+    async fn send(
+        &self,
+        mut item: Candidate,
+        client: &ClientApi,
+        access: &AccessSnapshot,
+    ) -> Result<bool, ()> {
         let receipt = tokio::time::timeout(
             Duration::from_secs(20),
             client.upload_sealed_diagnostics(access.access_token(), std::mem::take(&mut item.json)),
@@ -293,6 +325,84 @@ impl Queue {
             .map_err(|_| ())?
             .map_err(|_| ())?;
         Ok(true)
+    }
+
+    // The last accepted Start can still be in the runtime's in-memory FIFO.
+    // Wait for its atomic sign-out record: the runtime drains that FIFO and
+    // seals the final Stop before clearing current_device_id. Only the exact
+    // device's pending file can satisfy this one-session handoff.
+    fn logout_candidate(&self, device: &str) -> io::Result<Poll<Option<Candidate>>> {
+        let parent = open_directory(&self.root, false)?;
+        let file = open_file(&parent, &self.root, "state.json", false)?;
+        let state: serde_json::Value = serde_json::from_reader(file.take(64 * 1024))?;
+        if state["current_device_id"].as_str() == Some(device) {
+            return Ok(Poll::Pending);
+        }
+        let Some(id) = state["unacknowledged_stop_session"].as_str() else {
+            return Ok(Poll::Ready(None));
+        };
+        if state.get("current_device_id") != Some(&serde_json::Value::Null)
+            || state.get("session") != Some(&serde_json::Value::Null)
+            || id.is_empty()
+        {
+            return Ok(Poll::Ready(None));
+        }
+        self.find(device, None, Some(id)).map(Poll::Ready)
+    }
+
+    pub(crate) async fn logout_stop<F: std::future::Future<Output = bool> + Send>(
+        &self,
+        device: &str,
+        native: &Weak<dyn PrivateBackgroundDispatcher>,
+        client: &ClientApi,
+        access: &AccessSnapshot,
+        current: impl Fn() -> F,
+    ) -> Result<bool, ()> {
+        if self.source != RuntimeSlot::Latest
+            || access.identity().slot != self.source
+            || access.identity().runtime_version != self.version
+        {
+            return Ok(false);
+        }
+        // The owner enforces one deadline for sealing, enrichment and HTTP.
+        loop {
+            let reader = self.clone();
+            let device = device.to_owned();
+            let mut item =
+                match tokio::task::spawn_blocking(move || reader.logout_candidate(&device))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?
+                {
+                    Poll::Pending => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    Poll::Ready(None) => return Ok(false),
+                    Poll::Ready(Some(item)) => item,
+                };
+            if let Some(report) = item.attachment_request.take() {
+                let attachment = native
+                    .upgrade()
+                    .ok_or(())?
+                    .stop_report_attachment(&report)
+                    .await;
+                if !current().await {
+                    return Ok(false);
+                }
+                let writer = self.clone();
+                item = tokio::task::spawn_blocking(move || writer.attach(item, attachment))
+                    .await
+                    .map_err(|_| ())?
+                    .map_err(|_| ())?;
+            }
+            if !current().await {
+                return Ok(false);
+            }
+            // Drop pooled connections that may still use the stopped tunnel.
+            client.reset_transport().map_err(|_| ())?;
+            return self.send(item, client, access).await;
+        }
     }
 
     pub(crate) fn start(
@@ -437,6 +547,260 @@ mod tests {
         )
         .unwrap();
         (temp, queue, name)
+    }
+
+    #[tokio::test]
+    async fn logout_delivers_only_the_stopped_session_before_revocation() {
+        simulate_logout(Outcome::Accepted).await;
+    }
+
+    #[tokio::test]
+    async fn logout_revokes_even_if_the_receipt_does_not_match() {
+        simulate_logout(Outcome::WrongReceipt).await;
+    }
+
+    #[tokio::test]
+    async fn new_login_cancels_the_old_logout_upload() {
+        simulate_logout(Outcome::NewLogin).await;
+    }
+
+    #[tokio::test]
+    async fn logout_includes_unacknowledged_stop_after_observer_clears_session() {
+        simulate_logout(Outcome::Stopped).await;
+    }
+
+    #[tokio::test]
+    async fn stalled_report_does_not_hold_revocation_or_remove_the_file() {
+        simulate_logout(Outcome::Stalled).await;
+    }
+
+    #[test]
+    fn slow_snapshot_does_not_delay_stop_or_discard_a_late_result() {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(simulate_logout(Outcome::SlowDisk));
+    }
+
+    enum Outcome {
+        SlowDisk,
+        Stalled,
+        Stopped,
+        Accepted,
+        WrongReceipt,
+        NewLogin,
+    }
+
+    async fn simulate_logout(outcome: Outcome) {
+        let valid = matches!(
+            outcome,
+            Outcome::Accepted | Outcome::Stopped | Outcome::SlowDisk
+        );
+        use crate::{BrokerError, LocalAuthStop};
+        use nelomai_client_storage::{
+            AuthStore, AuthStoreV1, LogoutState, StorageError, StoredAuth,
+        };
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct Memory(Mutex<AuthStoreV1>);
+        impl AuthStore for Memory {
+            fn load(&self) -> Result<Option<AuthStoreV1>, StorageError> {
+                Ok(Some(self.0.lock().unwrap().clone()))
+            }
+            fn save(&self, v: &AuthStoreV1) -> Result<(), StorageError> {
+                *self.0.lock().unwrap() = v.clone();
+                Ok(())
+            }
+        }
+        struct Desktop;
+        #[async_trait::async_trait]
+        impl LocalAuthStop for Desktop {
+            fn completes_logout_locally(&self) -> bool {
+                true
+            }
+            async fn stop_local(&self) -> Result<(), BrokerError> {
+                Ok(())
+            }
+        }
+        #[async_trait::async_trait]
+        impl PrivateBackgroundDispatcher for Desktop {
+            async fn prepare_revocation(&self, _: u64) -> Result<(), BrokerError> {
+                Ok(())
+            }
+            async fn dispatch(
+                &self,
+                _: crate::NativeAuthRequest,
+                _: crate::ipc::BackgroundAction,
+            ) -> Result<Option<nelomai_client_api::TokenResponse>, crate::NativeAuthFailure>
+            {
+                panic!("unexpected issuance")
+            }
+        }
+        let (_dir, mut queue, name) = fixture();
+        queue.source = RuntimeSlot::Latest;
+        let desktop = Arc::new(Desktop);
+        let native: Arc<dyn PrivateBackgroundDispatcher> = desktop.clone();
+        let path = queue.root.join("pending").join(&name);
+        let mut report = payload();
+        report["runtime_slot"] = "latest".into();
+        report["tunnel_session_id"] = "ended".into();
+        let older = "b361fdce-776d-49d4-8b05-3f74c952b09a";
+        let backlog = path.with_file_name(name.replace(REPORT, older));
+        report["report_id"] = older.into();
+        fs::remove_file(&path).unwrap();
+        fs::write(&backlog, report.to_string()).unwrap();
+        report["report_id"] = REPORT.into();
+        let state = if matches!(outcome, Outcome::Accepted) {
+            // Accepted Start is still in the runtime's in-memory FIFO.
+            serde_json::json!({"current_device_id":DEVICE, "session":null, "unacknowledged_stop_session":"ended"})
+        } else if matches!(outcome, Outcome::Stopped) {
+            serde_json::json!({"current_device_id":DEVICE, "session":null, "unacknowledged_stop_session":"active"})
+        } else {
+            serde_json::json!({"current_device_id":DEVICE,"session":{"device_id":DEVICE,"session_id":"active"}})
+        };
+        fs::write(queue.root.join("state.json"), state.to_string()).unwrap();
+        assert!(queue.find(DEVICE, None, Some("active")).unwrap().is_none());
+
+        let mut legacy = StoredAuth::new_install();
+        legacy.access_token = Some("test-access".into());
+        legacy.refresh_token = Some("test-refresh".into());
+        let mut auth = AuthStoreV1::from_legacy(&legacy);
+        auth.session_generation = Some(7);
+        auth.confirmed_identity = Some(nelomai_contracts::RuntimeIdentity {
+            slot: RuntimeSlot::Latest,
+            container_version: "0.5.3".into(),
+            runtime_version: queue.version.clone(),
+            runtime_contract_version: 1,
+            session_generation: Some(7),
+        });
+        auth.broker = Some(nelomai_client_storage::BrokerMetadataV1 {
+            family: "test-family".into(),
+            next_attempt: 0,
+            pending_request: None,
+            completed_resume: None,
+            pending_logout: None,
+            pending_recovery: None,
+            cancelled_login: None,
+            authentication_outcome_unknown: false,
+            pending_login_account: None,
+            confirmed_device_id: Some(DEVICE.into()),
+            pending_push_cleanup_epoch: None,
+            transition_authorities: Vec::new(),
+        });
+        let store = Arc::new(Memory(Mutex::new(auth)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = ClientApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let broker = AuthBroker::new(api, store.clone(), desktop)
+            .unwrap()
+            .with_logout_reports(queue.clone(), Arc::downgrade(&native));
+        let (release, stalled) = std::sync::mpsc::channel::<()>();
+        if matches!(outcome, Outcome::SlowDisk) {
+            tokio::task::spawn_blocking(move || stalled.recv_timeout(Duration::from_secs(3)));
+        }
+        tokio::time::timeout(Duration::from_secs(1), broker.logout())
+            .await
+            .unwrap()
+            .unwrap();
+        let cleared = store.load().unwrap().unwrap();
+        assert_eq!(cleared.logout_state, LogoutState::LoggedOut);
+        assert!(cleared.access_token.is_none());
+        // The runtime seals the Stop after the owner has replied.
+        // A slow native helper can finish after the old 750ms polling limit.
+        let delay = if matches!(outcome, Outcome::Accepted) {
+            900
+        } else {
+            70
+        };
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        report["tunnel_session_id"] = "active".into();
+        if matches!(outcome, Outcome::NewLogin) {
+            let mut next = cleared;
+            next.auth_epoch += 1;
+            next.logout_state = LogoutState::Active;
+            next.broker.as_mut().unwrap().pending_logout = None;
+            store.save(&next).unwrap();
+        }
+        fs::write(&path, report.to_string()).unwrap();
+        let cleared_state = serde_json::json!({
+            "current_device_id":null, "session":null, "unacknowledged_stop_session":"active"
+        });
+        crate::selection::atomic_nonsecret_write(
+            &queue.root.join("state.json"),
+            cleared_state.to_string().as_bytes(),
+        )
+        .unwrap();
+        drop(release);
+        if matches!(outcome, Outcome::NewLogin) {
+            drop(broker);
+            // Wait for the detached revocation to release its store reference.
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while Arc::strong_count(&store) > 1 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                    .await
+                    .is_err()
+            );
+            assert!(path.is_file() && backlog.is_file());
+            return;
+        }
+        let read = || async {
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(4), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut data = Vec::new();
+            while !data.ends_with(b"\r\n\r\n") {
+                assert!(data.len() < 8192);
+                data.push(stream.read_u8().await.unwrap());
+            }
+            let mut text = String::from_utf8(data).unwrap();
+            let size = text
+                .lines()
+                .find_map(|line| {
+                    line.to_lowercase()
+                        .strip_prefix("content-length: ")?
+                        .parse::<usize>()
+                        .ok()
+                })
+                .unwrap();
+            let mut body = vec![0; size];
+            stream.read_exact(&mut body).await.unwrap();
+            text.push_str(&String::from_utf8(body).unwrap());
+            (stream, text)
+        };
+        let (mut stream, text) = read().await;
+        assert!(text.lines().next().unwrap().contains("/diagnostics "));
+        assert!(text
+            .to_lowercase()
+            .contains("authorization: bearer test-access"));
+        assert!(!text.contains("test-refresh"));
+        assert!(text.contains(REPORT));
+        assert!(!text.contains(older));
+        if matches!(outcome, Outcome::Stalled) {
+            let (_, logout) = read().await;
+            assert!(logout.lines().next().unwrap().contains("logout"));
+            assert!(path.is_file() && backlog.is_file());
+            return;
+        }
+        let receipt = if valid { REPORT } else { older };
+        let body = serde_json::json!({
+            "api_version":"1","request_id":"receipt","report_id":receipt,"received_bytes":200
+        })
+        .to_string();
+        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+        let (_, logout) = read().await;
+        assert!(logout.lines().next().unwrap().contains("logout"));
+        assert!(backlog.is_file());
+        assert_eq!(path.is_file(), !valid);
+        assert_eq!(queue.root.join("sent").join(name).is_file(), valid);
     }
 
     #[test]

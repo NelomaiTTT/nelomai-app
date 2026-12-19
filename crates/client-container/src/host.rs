@@ -1814,10 +1814,24 @@ impl CommonHost {
             .parent()
             .ok_or(HostError::RecoveryRequired)?
             .join("diagnostics");
-        let broker = Arc::new(
-            AuthBroker::new(api.clone(), Arc::new(storage.auth), bridge.clone())?
-                .with_refresh_diagnostics(refresh_diagnostics_directory),
-        );
+        let broker = AuthBroker::new(api.clone(), Arc::new(storage.auth), bridge.clone())?
+            .with_refresh_diagnostics(refresh_diagnostics_directory);
+        let broker = if cfg!(not(target_os = "android"))
+            && selection.target().runtime_slot == nelomai_contracts::RuntimeSlot::Latest
+        {
+            if let Some(queue) = crate::refresh_diagnostics::queued_stops::Queue::for_slot(
+                owner.root(),
+                selection.manifest(),
+                selection.target().runtime_slot,
+            ) {
+                broker.with_logout_reports(queue, Arc::downgrade(&bridge.native.background))
+            } else {
+                broker
+            }
+        } else {
+            broker
+        };
+        let broker = Arc::new(broker);
         bridge
             .broker
             .set(Arc::downgrade(&broker))

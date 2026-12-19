@@ -487,6 +487,10 @@ impl TransitionResumeReceipt {
 }
 
 pub struct AuthBroker {
+    logout_reports: Option<(
+        crate::refresh_diagnostics::queued_stops::Queue,
+        std::sync::Weak<dyn crate::ipc::PrivateBackgroundDispatcher>,
+    )>,
     api: ClientApi,
     store: Arc<dyn AuthStore>,
     stop: Arc<dyn LocalAuthStop>,
@@ -695,8 +699,18 @@ impl AuthBroker {
             refresh_retry: std::sync::Mutex::new(None),
             refresh_events: std::sync::Mutex::new(std::collections::VecDeque::new()),
             refresh_diagnostics_directory: None,
+            logout_reports: None,
             login_diagnostics_gate: Arc::new(tokio::sync::Semaphore::new(1)),
         })
+    }
+
+    pub(crate) fn with_logout_reports(
+        mut self,
+        queue: crate::refresh_diagnostics::queued_stops::Queue,
+        native: std::sync::Weak<dyn crate::ipc::PrivateBackgroundDispatcher>,
+    ) -> Self {
+        self.logout_reports = Some((queue, native));
+        self
     }
 
     pub(crate) fn with_refresh_diagnostics(mut self, directory: std::path::PathBuf) -> Self {
@@ -3618,6 +3632,7 @@ impl AuthBroker {
                     .map_err(|_| BrokerError::Timeout)?
             }
         };
+        let mut final_report = None;
         let (epoch, proof) = {
             let _state = self.state.lock().await;
             let mut auth = self.load()?;
@@ -3678,6 +3693,15 @@ impl AuthBroker {
                 return stop(deadline).await;
             }
             if auth.logout_state == LogoutState::Active {
+                // Capture the exact old login before fencing it. Neither the
+                // runtime nor a replay can request or recover this capability.
+                if local_completion {
+                    final_report = self.logout_reports.as_ref().and_then(|(queue, native)| {
+                        let access = Self::snapshot(&auth).ok()?;
+                        let device = auth.broker.as_ref()?.confirmed_device_id.clone()?;
+                        Some((queue.clone(), native.clone(), access, device))
+                    });
+                }
                 let logout_source = Self::transition_source_from_auth(&auth).ok().map(|source| {
                     RuntimeLogoutSourceV1 {
                         auth_epoch: source.auth_epoch,
@@ -3795,7 +3819,32 @@ impl AuthBroker {
             }
             .await;
             let revocation = self.desktop_logout_revocation();
+            let stopped = result.is_ok();
+            let expected = proof.clone();
             tokio::spawn(async move {
+                // Local Logout is complete. Give only this session's Stop one
+                // bounded attempt before server revocation. No locks, refresh,
+                // or credential persistence. A concurrent login can revoke first.
+                if let Some((queue, native, access, device)) = final_report.filter(|_| stopped) {
+                    let upload = async {
+                        let Ok(client) = revocation.api.clone().with_access_snapshot(&access)
+                        else {
+                            return;
+                        };
+                        let current = || async {
+                            let _state = revocation.state.lock().await;
+                            load_auth_record(revocation.store.as_ref()).is_ok_and(|auth| {
+                                auth.auth_epoch == epoch
+                                    && auth.logout_state == LogoutState::LoggedOut
+                                    && saved_logout(&auth) == Some(&expected)
+                            })
+                        };
+                        let _ = queue
+                            .logout_stop(&device, &native, &client, &access, current)
+                            .await;
+                    };
+                    let _ = tokio::time::timeout(Duration::from_secs(2), upload).await;
+                }
                 let _ = revocation.replay(Some(epoch)).await;
             });
             return result;

@@ -389,14 +389,14 @@ def apple(log, previous, current, begin, end, errors=None, xpc=None):
             if xpc is not None and image == "/usr/libexec/runningboardd":
                 # Bind the launchd wait status to the client of this XPC service.
                 match = re.fullmatch(
-                    r"\[xpcservice<com\.apple\.WebKit\.WebContent\(\[anon<Nelomai>\(\d+\):(\d+)\]\)"
-                    r"\(\d+\)>.*?\{definition:com\.apple\.WebKit\.WebContent\[standard\]\[client\]\}"
-                    r":(\d+):\2\] termination reported by launchd \((\d+), (\d+), (\d+)\)",
+                    r"\[xpcservice<com\.apple\.WebKit\.(WebContent|GPU)\(\[anon<Nelomai>\(\d+\):(\d+)\]\)"
+                    r"\(\d+\)>.*?\{definition:com\.apple\.WebKit\.\1\[standard\]\[client\]\}"
+                    r":(\d+):\3\] termination reported by launchd \((\d+), (\d+), (\d+)\)",
                     str(row["eventMessage"]),
                 )
                 if match:
-                    client, pid, reason, signal, status = map(int, match.groups())
-                    xpc.append(dict(pid=pid, client=client, at=at, process="com.apple.WebKit.WebContent",
+                    client, pid, reason, signal, status = map(int, match.groups()[1:])
+                    xpc.append(dict(pid=pid, client=client, at=at, process="com.apple.WebKit." + match[1],
                                     launchd=[reason, signal, status]))
             if xpc is not None and events.WEBKIT.fullmatch(Path(image).name):
                 pid = row.get("processID")

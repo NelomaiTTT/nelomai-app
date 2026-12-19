@@ -450,13 +450,20 @@ def windows_termination(row, start, end, owner, installer, action=None):
             return False
     # Win32_ProcessStartTrace and StopTrace can be delivered in a single
     # one-second batch. The provider timestamps creation independently.
+    # WMI can batch the controller and donor starts after the independent
+    # termination record, then publish the donor exit in the next batch.
+    batched_donor = (
+        action is None and owner[0]["at"] == start["at"]
+        and 0 <= start["at"] - when <= .1
+        and 0 <= end["at"] - start["at"] <= 1.05
+    )
     return (image == "nelomai-runtime.exe" and caller == "nelomai-app.exe"
             and sender == str(owner[0]["pid"]) and code == "1"
             and row["begin"] <= created <= when < installer
             and (action is None or action["requested_at"] <= when <= action["completed_at"])
             and owner[0]["at"] - 1 <= created <= start["at"] + .001
             and start["at"] - created <= 1
-            and abs(when - end["at"]) <= 1 and when <= owner[1]["at"] + 1)
+            and (abs(when - end["at"]) <= 1 or batched_donor) and when <= owner[1]["at"] + 1)
 
 
 def windows_installer(row, history):

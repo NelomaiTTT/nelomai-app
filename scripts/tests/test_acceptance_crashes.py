@@ -1127,6 +1127,18 @@ class Desktop(unittest.TestCase):
         row = dict(platform="windows", installation="upgrade", version="0.5.3", begin=T, end=T+10,
                    events=[], observed_starts=starts, observed_exits=exits, windows_actions=[action],
                    windows_exits=[donor, runtime], errors=[], driver_exit=0, stop_profile="qa", queued_stops=[])
+        # Provider timestamps can precede a coalesced WMI start batch.
+        owner = (dict(starts[0], at=T+.08), exits[2])
+        start = dict(starts[1], at=T+.08)
+        end = dict(exits[0], at=T+1.09)
+        def batched(offset, parent=owner, code="1"):
+            entry = record(9, offset)
+            entry["values"][2] = code
+            return audit.windows_termination(dict(row, windows_exits=[entry]), start, end, parent, T+7)
+        self.assertTrue(batched(.01))
+        self.assertFalse(batched(.01, (starts[0], exits[2])))
+        self.assertFalse(batched(.01, code="0"))
+        self.assertFalse(batched(-.1))
         report = dict(id="11223344", sha256="b"*64, events=[], trigger="manual")
         reply = dict(receipt=True, reports=[report])
         self.assertEqual(audit.compare(row, reply)["status"], "PASS")
@@ -1226,6 +1238,15 @@ class Desktop(unittest.TestCase):
             trace = [dict(checkpoint=0, gap=False, time=T-1), *records, dict(checkpoint=12, gap=False, time=T+4)]
             row["errors"].extend(audit.macos_guardian.attach(row, trace, actions=evidence))
             return row
+        original = web
+        web = "com.apple.WebKit.GPU"
+        items[3]["process"] = items[5]["process"] = web
+        gpu = msg.replace(original, web)
+        self.assertFalse(audit.desktop_exit_gaps(run(message=gpu), []))
+        for bad in (msg, msg.replace(original, web, 1), gpu.replace("256", "9")):
+            self.assertIn("desktop_exit_unexplained", audit.desktop_exit_gaps(run(message=bad), []))
+        web = original
+        items[3]["process"] = items[5]["process"] = web
         row = run()
         self.assertEqual(row["errors"], [])
         self.assertFalse(audit.desktop_exit_gaps(row, []))
@@ -1775,10 +1796,21 @@ class Desktop(unittest.TestCase):
                        processes_before={"69":service}, processes_after={"69":service},
                        observed_starts=[dict(pid=71, process=service, parent_pid=70, at=T+2, role="guardian"),
                                         dict(pid=70, process=service, parent_pid=69, at=T+3)],
-                       observed_exits=[dict(pid=70, process=service, at=T+4, exit_code=0),
+                       observed_exits=[dict(pid=70, process=service, at=trace[-3]["time"], exit_code=0),
                                        dict(pid=71, process=service, at=T+5, exit_code=-9)])
             return audit.macos_guardian.attach(row, trace, calls) + audit.desktop_exit_gaps(row, [])
         self.assertFalse(verdict([call, done]))
+        def delivered(lag, sender=71):
+            trace = [dict(e) for e in es]
+            trace.insert(4, dict(trace[4], kind="signal", signal=9, sender_pid=sender,
+                                 time=T+4.991+lag))
+            trace[5].update(seq=5, time=T+4.999)
+            trace[6]["seq"] = 6
+            trace[7]["checkpoint"] = 7
+            return verdict([call, done], trace)
+        self.assertFalse(delivered(.000101))
+        self.assertIn("desktop_exit_unexplained", delivered(.0003))
+        self.assertIn("desktop_exit_unexplained", delivered(.000101, sender=72))
         for bad in ([call], [call, dict(done, args=["1","0"])], [dict(call, args=["70","9"]),done],
                     [call,dict(done, threadid="124")], [call,dict(done, walltime=utc(5.1))],
                     [call, done, call], [dict(call, pid=72),done]):
