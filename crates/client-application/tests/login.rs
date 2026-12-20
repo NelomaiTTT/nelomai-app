@@ -375,6 +375,24 @@ async fn binding_uses_the_peer_selected_by_the_user() {
 }
 
 #[tokio::test]
+async fn confirmed_unbind_cleans_up_even_when_local_stop_fails() {
+    let store = Arc::new(MemoryStore::default());
+    *store.value.lock().unwrap() = Some(previous_account());
+    let application = support::application(
+        Arc::new(FakeApi::new(bootstrap())),
+        store,
+        Arc::new(UnavailableTunnel),
+        Arc::new(NoopLogger),
+    );
+    let mut cleared = false;
+    assert!(application
+        .unbind_peer_with_cleanup(|| cleared = true)
+        .await
+        .is_err());
+    assert!(cleared);
+}
+
+#[tokio::test]
 async fn failed_unbind_keeps_the_local_tunnel_and_saved_configuration() {
     let api = Arc::new(FakeApi::new(bootstrap()).with_unbind_failure());
     let store = Arc::new(MemoryStore::default());
@@ -383,7 +401,10 @@ async fn failed_unbind_keeps_the_local_tunnel_and_saved_configuration() {
     let application =
         support::application(api, store.clone(), tunnel.clone(), Arc::new(NoopLogger));
 
-    assert!(application.unbind_peer().await.is_err());
+    assert!(application
+        .unbind_peer_with_cleanup(|| panic!("panel rejected unbind"))
+        .await
+        .is_err());
 
     assert_eq!(tunnel.stop_calls.load(Ordering::SeqCst), 0);
     assert_eq!(

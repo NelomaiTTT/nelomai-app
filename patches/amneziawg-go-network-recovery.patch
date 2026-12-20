@@ -423,7 +423,7 @@ index e9ef5ee..e0fb628 100644
  	peer.stopping.Add(2)
  
  	peer.handshake.mutex.Lock()
-+	peer.startupRetry.available = runtime.GOOS == "android"
++	peer.startupRetry.available = runtime.GOOS == "android" || runtime.GOOS == "windows"
 +	peer.startupRetry.pending = false
  	peer.handshake.lastSentHandshake = time.Now().Add(-(peer.device.rekeyMinTimeout() + time.Second))
  	peer.handshake.mutex.Unlock()
@@ -573,7 +573,7 @@ index 0000000..5cab508
 +	peer := pair[0].dev.runningPeersSnapshot()[0]
 +	peer.handshake.mutex.Lock()
 +	defer peer.handshake.mutex.Unlock()
-+	if peer.startupRetry.available != (runtime.GOOS == "android") {
++	if peer.startupRetry.available != (runtime.GOOS == "android" || runtime.GOOS == "windows") {
 +		t.Fatal("unexpected platform default")
 +	}
 +	peer.startupRetry.available = true
@@ -670,7 +670,7 @@ index 0000000..5cab508
 +		t.Fatal(err)
 +	}
 +	d := retryDelay(peer)
-+	if runtime.GOOS == "android" && d != time.Second || runtime.GOOS != "android" && d < RekeyTimeout {
++	if fast := runtime.GOOS == "android" || runtime.GOOS == "windows"; fast && d != time.Second || !fast && d < RekeyTimeout {
 +		t.Fatalf("timer after restart: %v", d)
 +	}
 +}

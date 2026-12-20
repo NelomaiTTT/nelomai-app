@@ -5013,7 +5013,8 @@ where
         let configuration = TunnelConfiguration::new(response.configuration);
         let transport = configuration.transport();
         let local_start_started = Instant::now();
-        let start_guard = initial_killswitch.filter(|_| cfg!(any(target_os = "linux", windows)));
+        let start_guard = initial_killswitch
+            .filter(|_| cfg!(any(target_os = "linux", target_os = "macos", windows)));
         let failed_start = FailedStartContext {
             start_guard,
             ..failed_start
@@ -8577,7 +8578,8 @@ where
                 connection: Some(connection.clone()),
             };
         }
-        let protect_start = cfg!(any(target_os = "linux", windows)) && initial_killswitch.is_some();
+        let protect_start = cfg!(any(target_os = "linux", target_os = "macos", windows))
+            && initial_killswitch.is_some();
         let restore_off = protect_start && initial_killswitch == Some(StartingKillSwitch::Off);
         let operation_id = Uuid::new_v4().to_string();
         if let Err(error) = self
@@ -9731,7 +9733,8 @@ where
         &self,
         previous_operation_id: &str,
         replacement_operation_id: &str,
-    ) -> Result<(), CoreError> {
+        require_warm_lookup: bool,
+    ) -> Result<bool, CoreError> {
         let Some(mut stored) = self.store.load().map_err(|_| CoreError::Storage)? else {
             return Err(CoreError::Storage);
         };
@@ -9742,6 +9745,26 @@ where
         else {
             return Err(CoreError::Storage);
         };
+        // V1 uses the warm lease ID for ordinary quick reconnect. Promotion
+        // to a pair can retire its journal while retaining the same lease.
+        // Replace only that rejected lookup, never an issued or cancelled Start.
+        if require_warm_lookup {
+            if pending.cancel_operation_id.is_some()
+                || pending.issued_lease_id.is_some()
+                || pending.native_start_attempted != Some(false)
+                || !stored.saved_connection.as_ref().is_some_and(|saved| {
+                    saved.kind == StoredConnectionKind::DynamicWarm
+                        && saved.lease_id == previous_operation_id
+                        && saved.layer == pending.layer
+                        && saved.tic_connection_mode == pending.tic_connection_mode
+                        && saved.route_mode == pending.route_mode
+                        && saved.egress_mode == pending.egress_mode
+                })
+            {
+                return Ok(false);
+            }
+            stored.saved_connection = None;
+        }
         #[cfg(not(target_os = "android"))]
         if let Some(lease_id) = pending.issued_lease_id.take() {
             for cache in [&mut stored.saved_connection, &mut stored.pinned_connection] {
@@ -9762,7 +9785,7 @@ where
             let _ = self.clear_pending_start(replacement_operation_id);
             return Err(CoreError::Storage);
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn ensure_awg3_handshake(
@@ -11491,7 +11514,11 @@ where
                             retry_after_seconds: None,
                         }.into());
                     }
-                    let replace = allow_internal_retry
+                    let warm_lookup = !allow_internal_retry
+                        && cfg!(not(target_os = "android"))
+                        && request.recovery_contract_version == Some(1)
+                        && request.tic_connection_mode == TicConnectionMode::Dynamic;
+                    let replace = (allow_internal_retry || warm_lookup)
                         && !replaced_finished_operation
                         && code == "connection_no_longer_active";
                     let rejected_panel_selection = code == "request_fingerprint_mismatch"
@@ -11525,10 +11552,13 @@ where
                                 .into());
                             }
                         } else if let Some(replacement_id) = &replacement_id {
-                            self.replace_pending_start_operation(
+                            if !self.replace_pending_start_operation(
                                 &request.operation_id,
                                 replacement_id,
-                            )?;
+                                warm_lookup,
+                            )? {
+                                return Err(error.into());
+                            }
                         }
                         let Some(replacement_id) = replacement_id else {
                             return Err(error.into());

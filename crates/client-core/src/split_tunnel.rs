@@ -1683,7 +1683,8 @@ where
             .await
             .admit_local_restart(route.connection);
         let request = TunnelStartRequest {
-            protect_start: cfg!(any(target_os = "linux", windows)) && self.killswitch_requested(),
+            protect_start: cfg!(any(target_os = "linux", target_os = "macos", windows))
+                && self.killswitch_requested(),
             configuration: TunnelConfiguration::new(route.configuration.to_owned()),
             options: options.clone(),
             quick_reconnect: QuickReconnect::Disabled,
@@ -2364,7 +2365,7 @@ where
                         .await
                         .admit_local_restart(&restart.connection);
                     let request = TunnelStartRequest {
-                        protect_start: cfg!(any(target_os = "linux", windows))
+                        protect_start: cfg!(any(target_os = "linux", target_os = "macos", windows))
                             && self.killswitch_requested(),
                         configuration: TunnelConfiguration::new(
                             restart.configuration.expose().to_owned(),

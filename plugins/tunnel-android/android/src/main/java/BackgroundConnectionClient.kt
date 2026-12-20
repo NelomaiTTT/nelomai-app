@@ -156,6 +156,7 @@ internal class BackgroundCandidateProbeCache(
         val account: String,
         val panel: String,
         val routeMode: String,
+        val planEpoch: String = "",
     )
 
     private data class CacheEntry(
@@ -884,6 +885,7 @@ internal class BackgroundOperationClient(
         probeCache: BackgroundCandidateProbeCache,
         probeOwner: NativeOwnerScope? = null,
         cancellation: CompletableFuture<Unit>? = null,
+        planEpoch: String? = "",
         probeRoute: () -> BackgroundProbeRoute,
     ): BackgroundStartResult {
         cancellation.checkProbeCancellation()
@@ -894,8 +896,9 @@ internal class BackgroundOperationClient(
         )
         val request = if (measured && !alreadyIssued) {
             val candidates = serverCandidates(credential, template.layer, template.egressMode)
-            val scope = probeOwner?.takeIf { it.deviceId == credential.deviceId && it.deviceId == template.deviceId }
-                ?.let { BackgroundCandidateProbeCache.Scope(it, template.accountScope, credential.panelBase, template.routeMode) }
+            val scope = if (planEpoch == null) null else probeOwner
+                ?.takeIf { it.deviceId == credential.deviceId && it.deviceId == template.deviceId }
+                ?.let { BackgroundCandidateProbeCache.Scope(it, template.accountScope, credential.panelBase, template.routeMode, planEpoch) }
             fun measuredRequest(): JSONObject? {
                 val epoch = probeCache.networkEpoch
                 val route = probeRoute()
@@ -1390,12 +1393,20 @@ internal class BackgroundHttpApiTransport(
                     if (cancellation?.isDone == true || Thread.currentThread().isInterrupted) throw BackgroundConnectionException("tunnel_start_cancelled")
                     if (remainingBudget() <= 0) throw SocketTimeoutException("panel request deadline")
                     val state = requireNotNull(prepared.tag(BackgroundRequestState::class.java))
-                    state.observeSocketAddress = canRetryRead && watchProvisionNetwork != null
+                    // Pair POSTs have their own durable coordinator. Interrupt
+                    // the lost socket, but never replay the write in the HTTP layer.
+                    val pairRequest = method == "POST" && when (endpoint) {
+                        "background/connections/role",
+                        "background/connections/standby/acquire",
+                        "background/connections/standby/commit" -> true
+                        else -> false
+                    }
+                    state.observeSocketAddress = (canRetryRead || pairRequest) && watchProvisionNetwork != null
                     responseStatus = null
                     val call = newCall(prepared)
                     cancelCall?.cancel(false)
                     cancelCall = cancellation?.thenRun { call.cancel() }
-                    val networkWatch = if (canRetryRead) {
+                    val networkWatch = if (state.observeSocketAddress) {
                         watchProvisionNetwork?.invoke { addresses -> state.onPhysicalAddressesLost(call, addresses) }
                     } else null
                     try {
@@ -1410,6 +1421,7 @@ internal class BackgroundHttpApiTransport(
                         return result
                     } catch (error: IOException) {
                         if (cancellation?.isDone == true || Thread.currentThread().isInterrupted || remainingBudget() <= 0) throw error
+                        if (pairRequest && state.physicalNetworkLost) throw error
                         val interruptedRead = error is InterruptedIOException || error is EOFException ||
                             error is SocketException || error.cause is EOFException ||
                             (error is ProtocolException && phase == "response_body")
@@ -1585,8 +1597,9 @@ internal object BackgroundConnectionClient {
         transaction: AndroidRedundantTransaction,
         reason: String,
         observedAt: String? = null,
-    ): RedundantRoleResponse = redundantRoleFromJson(execute(
-        credential,
+        panel: BackgroundApiTransport = transport,
+    ): RedundantRoleResponse = redundantRoleFromJson(panel.execute(
+        credential, "POST",
         "background/connections/role",
         backgroundRedundantRolePayload(transaction, reason, observedAt),
     ))
@@ -1633,8 +1646,9 @@ internal object BackgroundConnectionClient {
         operationId: String,
         probes: List<BackgroundProbeResult> = emptyList(),
         replaceLeaseId: String? = null,
-    ): BackgroundRedundantCandidate = redundantCandidateFromJson(execute(
-        credential,
+        panel: BackgroundApiTransport = transport,
+    ): BackgroundRedundantCandidate = redundantCandidateFromJson(panel.execute(
+        credential, "POST",
         "background/connections/standby/acquire",
         backgroundRedundantStandbyAcquirePayload(transaction, operationId, probes, replaceLeaseId),
     ))
@@ -1643,8 +1657,9 @@ internal object BackgroundConnectionClient {
         credential: BackgroundCredential,
         transaction: AndroidRedundantTransaction,
         candidateLeaseId: String,
-    ): BackgroundRedundantSession = redundantSessionFromJson(execute(
-        credential,
+        panel: BackgroundApiTransport = transport,
+    ): BackgroundRedundantSession = redundantSessionFromJson(panel.execute(
+        credential, "POST",
         "background/connections/standby/commit",
         backgroundRedundantCandidateCommitPayload(transaction, candidateLeaseId),
     ).getJSONObject("session"))

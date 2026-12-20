@@ -23,6 +23,81 @@ import org.robolectric.annotation.Implements
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], manifest = Config.NONE, shadows = [TileRefreshRecorder::class])
 class QuickTilePublicationTest {
+    @Test fun undeliveredClearRetiresOldPlanAcrossRestartAndAllowsNewBinding() {
+        val context = RuntimeEnvironment.getApplication()
+        val backend = QuickPlanMemoryBackend()
+        fun reopen() = QuickTunnelPlanStorage(backend, QuickPlanEpoch(context).current())
+        val old = QuickTunnelTemplate(TunnelOptionsArgs(), quickConnection(true))
+        val previousEpoch = QuickPlanEpoch(context).current()
+        assertTrue(reopen().prepareForNextStart(old))
+        assertNotNull(reopen().loadTemplate())
+        TunnelServiceClient.clearQuickPlan(context, {}, {})
+        // Drop the intent before the VPN process gets it.
+        assertEquals(NelomaiVpnService.ACTION_CLEAR_QUICK_PLAN, shadowOf(context).nextStartedService.action)
+        assertNull(reopen().loadTemplate())
+        assertFalse(QuickTunnelPlanStore.prepareForNextStart(context, old, previousEpoch))
+        val fresh = QuickTunnelTemplate(TunnelOptionsArgs(), quickConnection(false))
+        assertTrue(reopen().prepareForNextStart(fresh))
+        assertEquals(false, reopen().loadTemplate()?.connection?.reserveEnabled)
+    }
+
+    @Test fun repeatedClearOnlyRetiresThePreviousGeneration() {
+        val backend = QuickPlanMemoryBackend()
+        val previous = QuickTunnelPlanStorage(backend, "previous")
+        val current = QuickTunnelPlanStorage(backend, "current")
+        val template = QuickTunnelTemplate(TunnelOptionsArgs(), quickConnection(true))
+        assertTrue(previous.prepareForNextStart(template))
+        assertTrue(current.clearPrevious())
+        assertNull(previous.loadTemplate())
+        assertTrue(current.prepareForNextStart(template))
+        val fresh = requireNotNull(current.loadTemplate())
+        assertFalse(current.clearPrevious())
+        assertEquals(fresh.planRevision, current.loadTemplate()?.planRevision)
+    }
+
+    @Test fun confirmedClearCanReplaceACorruptPlanButNotAnUnreadableOne() {
+        for (error in listOf(EncryptedRecordCorruptException(), java.io.IOException())) {
+            val backend = QuickPlanMemoryBackend()
+            val broken = object : EncryptedRecordBackend by backend {
+                override fun read(): ByteArray? = throw error
+            }
+            val storage = QuickTunnelPlanStorage(broken, "current")
+            if (error is EncryptedRecordCorruptException) {
+                assertTrue(storage.clearPrevious())
+                assertEquals(0, JSONObject(String(requireNotNull(backend.read()))).getInt("format"))
+            } else {
+                assertThrows(java.io.IOException::class.java) { storage.clearPrevious() }
+                assertNull(backend.read())
+            }
+        }
+        val invalid = QuickPlanMemoryBackend()
+        invalid.write("invalid".toByteArray())
+        assertTrue(QuickTunnelPlanStorage(invalid, "current").clearPrevious())
+    }
+
+    @Test fun previousTileCompletionCannotRestoreOrReplacePlanAfterClear() {
+        for (epoch in listOf("", "previous")) {
+            val backend = QuickPlanMemoryBackend()
+            val old = QuickTunnelPlanStorage(backend, epoch)
+            assertTrue(old.prepareForNextStart(QuickTunnelTemplate(TunnelOptionsArgs(), quickConnection(true))))
+            val captured = requireNotNull(old.loadTemplate())
+            val late = StartTunnelArgs().apply {
+                cacheQuickAction = true
+                quickPlanRevision = captured.planRevision
+                quickConnection = captured.connection.apply { leaseId = "stale" }
+                options = captured.options
+            }
+            assertTrue(old.clear())
+            val current = QuickTunnelPlanStorage(backend, "current")
+            current.save(late)
+            assertNull(current.loadTemplate())
+            assertTrue(current.prepareForNextStart(QuickTunnelTemplate(TunnelOptionsArgs(), quickConnection(false))))
+            current.save(late)
+            assertEquals("", current.loadTemplate()?.connection?.leaseId)
+            assertEquals(false, current.loadTemplate()?.connection?.reserveEnabled)
+        }
+    }
+
     @Test fun coldTilePlanRetainsDotRoutesWhenDns53PreferenceChanges() {
         val backend = QuickPlanMemoryBackend()
         val storage = QuickTunnelPlanStorage(backend)

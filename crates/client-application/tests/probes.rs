@@ -903,7 +903,15 @@ mod desktop_reserve_probes {
                     },
                     "error={error:?}, all_positive={all_positive}: {result:?}"
                 );
-                assert_eq!(api.acquire_requests.lock().unwrap().len(), 1);
+                {
+                    let requests = api.acquire_requests.lock().unwrap();
+                    if matches!(error, CoreApiError::Unauthorized) {
+                        assert_eq!(requests.len(), 2);
+                        assert_eq!(requests[0], requests[1]);
+                    } else {
+                        assert_eq!(requests.len(), 1);
+                    }
+                }
                 assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 1);
                 let cached = app
                     .refresh_probes(Layer::Stray, EgressMode::Ipv4, 1_800_000_002)
@@ -3044,8 +3052,39 @@ fn candidate(id: &str, layer: Layer, probe_url: &str) -> ServerCandidate {
 
 #[async_trait]
 impl support::TestAuthApi for ProbeApi {
-    async fn refresh(&self, _refresh_token: &str) -> Result<TokenResponse, CoreApiError> {
-        unreachable!("refresh is not used by this test")
+    async fn refresh(&self, refresh_token: &str) -> Result<TokenResponse, CoreApiError> {
+        use nelomai_client_api::AuthDevice;
+        use nelomai_contracts::{Access, AccessState, Platform};
+        assert_eq!(refresh_token, "refresh-token");
+        assert_eq!(
+            *self.acquire_error.lock().unwrap(),
+            CoreApiError::Unauthorized
+        );
+        Ok(TokenResponse {
+            api_version: ApiVersion::V1,
+            request_id: "req-auth".to_string(),
+            token_type: "bearer".to_string(),
+            access_token: "fresh-access".into(),
+            access_expires_in: 900,
+            refresh_token: "fresh-refresh".into(),
+            refresh_expires_in: 7_776_000,
+            access: Access {
+                state: AccessState::Active,
+                can_login: true,
+                can_connect: true,
+                expires_at: None,
+            },
+            device: AuthDevice {
+                id: "device-1".to_string(),
+                name: "Mac".to_string(),
+                platform: Platform::Macos,
+                container_version: None,
+                runtime_version: None,
+                runtime_contract_version: None,
+                runtime_slot: None,
+                session_generation: None,
+            },
+        })
     }
 
     async fn login(&self, _request: &LoginRequest) -> Result<TokenResponse, CoreApiError> {

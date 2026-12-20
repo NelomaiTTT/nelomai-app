@@ -1,6 +1,8 @@
 package ru.nelomai.tunnel
 
 import android.content.Context
+import java.io.File
+import java.io.FileNotFoundException
 import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
@@ -15,22 +17,68 @@ internal data class QuickTunnelTemplate(
     val planRevision: String? = null,
 )
 
+// SharedPreferences is owned by the VPN process. Invalidate its old record
+// before sending clear, even if Android cannot start that process right now.
+internal class QuickPlanEpoch(private val file: File) {
+    constructor(context: Context) : this(context.noBackupFilesDir.resolve(
+        AndroidRuntimeNamespace.record("quick-plan-epoch"),
+    ))
+
+    fun current(): String = try {
+        file.readText().also { require(UUID.fromString(it).toString() == it) }
+    } catch (error: FileNotFoundException) {
+        if (file.exists()) throw error
+        "" // Legacy plans before the first clear.
+    }
+
+    fun advance(): String {
+        val epoch = UUID.randomUUID().toString()
+        val pending = File.createTempFile("plan-", ".tmp", file.parentFile)
+        try {
+            pending.outputStream().use {
+                it.write(epoch.toByteArray())
+                it.fd.sync()
+            }
+            check(pending.renameTo(file))
+            return epoch
+        } finally {
+            pending.delete()
+        }
+    }
+}
+
 internal object QuickTunnelPlanStore {
-    @Synchronized fun prepareForNextStart(context: Context, template: QuickTunnelTemplate) = storage(context).prepareForNextStart(template)
+    @Synchronized fun prepareForNextStart(context: Context, template: QuickTunnelTemplate, expectedEpoch: String): Boolean {
+        val epoch = QuickPlanEpoch(context).current()
+        return epoch == expectedEpoch && storage(context, epoch).prepareForNextStart(template)
+    }
     @Synchronized fun save(context: Context, args: StartTunnelArgs) = storage(context).save(args)
     @Synchronized fun updateDnsServers(context: Context, dnsServers: List<String>): Boolean =
         storage(context).updateDnsServers(dnsServers)
     @Synchronized fun updateReservePreference(context: Context, enabled: Boolean): Boolean =
         storage(context).updateReservePreference(enabled)
-    @Synchronized fun loadTemplate(context: Context): QuickTunnelTemplate? = storage(context).loadTemplate()
-    @Synchronized fun clear(context: Context): Boolean = storage(context).clear()
+    @Synchronized fun loadTemplate(context: Context): QuickTunnelTemplate? {
+        val epoch = runCatching { QuickPlanEpoch(context).current() }.getOrNull() ?: return null
+        return storage(context, epoch).loadTemplate()
+    }
+    @Synchronized fun clearPrevious(context: Context, epoch: String): Boolean =
+        QuickPlanEpoch(context).current() == epoch && storage(context, epoch).clearPrevious()
 
-    private fun storage(context: Context) = QuickTunnelPlanStorage(AndroidSecureEnvelopeBackend(context,
-        preferenceName = QUICK_PLAN_PREFERENCES, recordName = "encrypted-envelope-v1", keyAlias = QUICK_PLAN_KEY_ALIAS))
+    @Synchronized fun clear(context: Context): Boolean = storage(context, "").clear()
+
+    private fun storage(context: Context, epoch: String = QuickPlanEpoch(context).current()) =
+        QuickTunnelPlanStorage(
+            AndroidSecureEnvelopeBackend(context, preferenceName = QUICK_PLAN_PREFERENCES,
+                recordName = "encrypted-envelope-v1", keyAlias = QUICK_PLAN_KEY_ALIAS),
+            epoch,
+        )
 }
 
 /** Same encrypted quick-plan record; injectable persistence for regression tests. */
-internal class QuickTunnelPlanStorage(private val backend: EncryptedRecordBackend) {
+internal class QuickTunnelPlanStorage(
+    private val backend: EncryptedRecordBackend,
+    private val epoch: String = "",
+) {
     fun prepareForNextStart(template: QuickTunnelTemplate): Boolean {
         require(template.connection.leaseId.isEmpty()) { "quick_plan_preparation_has_lease" }
         val current = loadTemplate()
@@ -50,7 +98,12 @@ internal class QuickTunnelPlanStorage(private val backend: EncryptedRecordBacken
     fun save(args: StartTunnelArgs) {
         if (!args.cacheQuickAction) return
         val connection = args.quickConnection ?: return
+        // A tile Start can complete after the old peer was cleared. Its
+        // captured revision survives recovery and never enters a panel request.
+        val captured = args.quickPlanRevision
+        if (captured != null && captured.substringBefore(':', "") != epoch) return
         val current = loadTemplate()
+        if (captured != null && current == null) return
         // Only tile Starts carry a captured revision. An explicit UI Start
         // remains authoritative, including an intentional split disable.
         val options = current?.takeIf {
@@ -60,6 +113,7 @@ internal class QuickTunnelPlanStorage(private val backend: EncryptedRecordBacken
         val preference = decrypt()?.opt("reservePreference") as? Boolean
         val plaintext = JSONObject().apply {
             put("format", QUICK_PLAN_FORMAT)
+            put("planEpoch", epoch)
             put("planRevision", UUID.randomUUID().toString())
             put("validUntilUnix", args.quickActionValidUntilUnix ?: JSONObject.NULL)
             put("options", options.toJson())
@@ -75,6 +129,7 @@ internal class QuickTunnelPlanStorage(private val backend: EncryptedRecordBacken
 
     fun updateReservePreference(enabled: Boolean): Boolean {
         val payload = decrypt() ?: JSONObject().put("format", QUICK_PLAN_FORMAT)
+        payload.put("planEpoch", epoch)
         payload.put("reservePreference", enabled)
         val plaintext = payload.toString().toByteArray(Charsets.UTF_8)
         return try { backend.write(plaintext) } finally { plaintext.fill(0) }
@@ -112,12 +167,31 @@ internal class QuickTunnelPlanStorage(private val backend: EncryptedRecordBacken
             QuickTunnelTemplate(
                 options = TunnelOptionsArgs.fromJson(payload.getJSONObject("options")),
                 connection = connection,
-                planRevision = payload.optString("planRevision", "legacy"),
+                planRevision = payload.optString("planRevision", "legacy").let { revision ->
+                    if (epoch.isEmpty()) revision else "$epoch:$revision"
+                },
             )
         } catch (_: Throwable) {
             clear()
             null
         }
+    }
+
+    // A replay of the clear that opened this epoch must not delete its first plan.
+    // False means superseded. Surface persistence failures separately to the caller.
+    fun clearPrevious(): Boolean {
+        // Preserve the old unconditional clear for positively corrupt data.
+        // An unavailable keystore or I/O error cannot prove the plan is stale.
+        val current = try {
+            decrypt()
+        } catch (_: EncryptedRecordCorruptException) {
+            null
+        } catch (_: org.json.JSONException) {
+            null
+        }
+        if (current != null) return false
+        check(clear()) { "quick_plan_write_failed" }
+        return true
     }
 
     // A protected tombstone distinguishes legitimate clear from missing migration data.
@@ -126,7 +200,9 @@ internal class QuickTunnelPlanStorage(private val backend: EncryptedRecordBacken
     private fun decrypt(): JSONObject? {
         val plaintext = backend.read() ?: return null
         return try {
-            JSONObject(plaintext.toString(Charsets.UTF_8)).takeIf { it.optInt("format") != 0 }
+            JSONObject(plaintext.toString(Charsets.UTF_8)).takeIf {
+                it.optInt("format") != 0 && it.optString("planEpoch", "") == epoch
+            }
         } finally { plaintext.fill(0) }
     }
 }

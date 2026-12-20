@@ -106,6 +106,7 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
     private var lastEngineStartId = 0
     private var pendingStartReads = 0
     private var stopRevision = 0L
+    private var quickPlanRevision = 0L
     private var pendingStableTileStart: Long? = null
     private val waitingStartsAndToggles = mutableSetOf<Intent>()
     @Volatile private var lastBrokerVerificationAt = 0L
@@ -238,6 +239,13 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
                 }
             }
         }
+        // A warm engine handles clear immediately while an older preparation
+        // may still be waiting for selection.read. Keep tunnel Start independent.
+        // Stamped clears are checked against the persisted epoch by the engine.
+        // A replay of such a clear must not invalidate a newer queued plan.
+        if (action == "ru.nelomai.tunnel.CLEAR_QUICK_PLAN" &&
+            intent?.hasExtra("quick_plan_epoch") != true) quickPlanRevision++
+        val planRevision = quickPlanRevision
         val admissionRevision = stopRevision
         // A status/read request is not a foreground-service launch.
         val foregroundRequested = !liveness && (intent == null ||
@@ -380,7 +388,9 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
                         rejectStart(intent, "runtime_vpn_authority_retired")
                         return@read
                     }
-                    if (cancelled || (admissionRevision != stopRevision &&
+                    val stalePlan = active.slot == "latest" &&
+                        action == "ru.nelomai.tunnel.PREPARE_QUICK_PLAN" && planRevision != quickPlanRevision
+                    if (cancelled || stalePlan || (admissionRevision != stopRevision &&
                             (requiresStartAdmission || (waitingCommand != null && action == RuntimeServiceIntents.QUICK_TOGGLE)))
                     ) {
                         rejectStart(intent, "runtime_start_cancelled")

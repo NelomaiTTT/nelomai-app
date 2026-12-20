@@ -1249,6 +1249,13 @@ where
     }
 
     pub async fn unbind_peer(&self) -> Result<PeerBindingResponse, ApplicationError> {
+        self.unbind_peer_with_cleanup(|| {}).await
+    }
+
+    pub async fn unbind_peer_with_cleanup(
+        &self,
+        cleanup: impl FnOnce(),
+    ) -> Result<PeerBindingResponse, ApplicationError> {
         #[cfg(target_os = "android")]
         let _lifecycle_guard = self.lifecycle_gate.lock().await;
         // Only desktop Stop can join this writer. Its strong reference keeps
@@ -1278,7 +1285,11 @@ where
             // Drain the Stop already admitted before completing Unbind.
             drop(self.unbind_stop_gate.lock().await);
         }
-        self.core.complete_unbind().await?;
+        // The panel has released the binding. Cleanup must run even on a
+        // failed local Stop, while a new binding still cannot overtake us.
+        let local = self.core.complete_unbind().await;
+        cleanup();
+        local?;
         self.clear_probe_cache()?;
         Ok(response)
     }

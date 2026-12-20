@@ -207,6 +207,15 @@ impl AndroidUiStartStopCoordinator {
         AndroidUiStartTicket(self.epoch.load(std::sync::atomic::Ordering::SeqCst))
     }
 
+    async fn bootstrap_with_ticket<T>(
+        &self,
+        read: impl std::future::Future<Output = T>,
+    ) -> (AndroidUiStartTicket, T) {
+        // A delayed bootstrap must not prepare an old binding under a newer login.
+        let ticket = self.start_ticket();
+        (ticket, read.await)
+    }
+
     fn projection_ticket(&self) -> AndroidProjectionObservationTicket {
         let _side_effect_gate = self
             .side_effect_gate
@@ -637,6 +646,16 @@ impl AndroidUiStartStopCoordinator {
             self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         stop().await
+    }
+
+    async fn publish_quick_plan(
+        &self,
+        ticket: AndroidUiStartTicket,
+        dispatch: impl std::future::Future<Output = Result<(), CommandError>>,
+    ) -> Result<(), CommandError> {
+        // Tauri enqueues the Android command on first poll. Order that poll
+        // with clear, but never hold the gate while waiting for the VPN reply.
+        self.run_start_side_effect(ticket, dispatch).await
     }
 
     fn run_start_side_effect<Fut, T>(
@@ -2912,6 +2931,7 @@ async fn android_app_state(
                         provision_app,
                         provision_application,
                         &response,
+                        ANDROID_UI_START_STOP_COORDINATOR.start_ticket(),
                         current,
                     )
                     .await
@@ -3453,8 +3473,13 @@ pub async fn app_login(
     #[cfg(not(target_os = "android"))]
     let _ = app.tunnel_android().clear_background();
     #[cfg(target_os = "android")]
-    let (quick_clear_ticket, quick_plan_result) = ANDROID_UI_START_STOP_COORDINATOR
-        .dispatch_projected_clear(|| app.tunnel_android().clear_quick_plan());
+    let (quick_clear_ticket, (ticket, quick_plan_result)) = ANDROID_UI_START_STOP_COORDINATOR
+        .dispatch_projected_clear(|| {
+            (
+                ANDROID_UI_START_STOP_COORDINATOR.start_ticket(),
+                app.tunnel_android().clear_quick_plan(),
+            )
+        });
     #[cfg(not(target_os = "android"))]
     let quick_plan_result = app.tunnel_android().clear_quick_plan();
     #[cfg(target_os = "android")]
@@ -3474,6 +3499,8 @@ pub async fn app_login(
         application.inner().clone(),
         diagnostics.inner().clone(),
         response.clone(),
+        #[cfg(target_os = "android")]
+        ticket,
     ))
     .await;
     Box::pin(schedule_startup_split_tunnel_refresh(
@@ -3482,6 +3509,8 @@ pub async fn app_login(
         diagnostics.inner().clone(),
         split_tunnel_scheduler.inner().clone(),
         response.clone(),
+        #[cfg(target_os = "android")]
+        ticket,
     ))
     .await;
     observe_and_schedule_update(
@@ -3545,7 +3574,12 @@ pub async fn app_bootstrap(
         })
     };
     #[cfg(target_os = "android")]
-    let result = runtime_state_if_channel_open(|| application.runtime_channel_closed(), read).await;
+    let (ticket, result) = ANDROID_UI_START_STOP_COORDINATOR
+        .bootstrap_with_ticket(runtime_state_if_channel_open(
+            || application.runtime_channel_closed(),
+            read,
+        ))
+        .await;
     #[cfg(not(target_os = "android"))]
     let result = read.await;
     let response = result.inspect_err(|error| {
@@ -3572,14 +3606,18 @@ pub async fn app_bootstrap(
         diagnostics.inner().clone(),
         split_tunnel_scheduler.inner().clone(),
         response.clone(),
+        #[cfg(target_os = "android")]
+        ticket,
     ))
     .await;
-    schedule_android_background_provision(
+    tauri::async_runtime::spawn(provision_android_background_resilient(
         app.clone(),
         application.inner().clone(),
         diagnostics.inner().clone(),
         response.clone(),
-    );
+        #[cfg(target_os = "android")]
+        ticket,
+    ));
     observe_and_schedule_update(
         application.inner().clone(),
         updater.inner().clone(),
@@ -3621,6 +3659,7 @@ async fn provision_android_background(
     application: &NativeApplication,
     bootstrap: &Bootstrap,
     for_start: bool,
+    #[cfg(target_os = "android")] ticket: AndroidUiStartTicket,
 ) -> Result<(), CommandError> {
     #[cfg(target_os = "android")]
     {
@@ -3632,20 +3671,25 @@ async fn provision_android_background(
         } else {
             BackgroundAction::Provision
         };
-        observe_private_auth_result(
-            app.state::<Arc<nelomai_client_container::ipc::PrivateRuntimeAuthClient>>()
-                .background(action)
-                .await,
-            &app.state::<Arc<AppDiagnostics>>(),
-            SupportAuthStage::Provision,
-        )
-        .map_err(|error| {
-            CommandError::new(
-                private_error_code(error),
-                "Не удалось подготовить фоновое подключение",
-            )
-        })?;
-        prepare_android_quick_plan(app, application, bootstrap).await?;
+        ANDROID_UI_START_STOP_COORDINATOR
+            .run_start_side_effect(ticket, async {
+                observe_private_auth_result(
+                    app.state::<Arc<nelomai_client_container::ipc::PrivateRuntimeAuthClient>>()
+                        .background(action)
+                        .await,
+                    &app.state::<Arc<AppDiagnostics>>(),
+                    SupportAuthStage::Provision,
+                )
+                .map_err(|error| {
+                    CommandError::new(
+                        private_error_code(error),
+                        "Не удалось подготовить фоновое подключение",
+                    )
+                })
+            })
+            .await?;
+        ANDROID_UI_START_STOP_COORDINATOR.ensure_current(ticket)?;
+        prepare_android_quick_plan(app, application, bootstrap, ticket).await?;
     }
     #[cfg(not(target_os = "android"))]
     let _ = (app, application, bootstrap, for_start);
@@ -3657,8 +3701,14 @@ async fn prepare_android_quick_plan(
     app: &AppHandle,
     application: &NativeApplication,
     bootstrap: &Bootstrap,
+    ticket: AndroidUiStartTicket,
 ) -> Result<(), CommandError> {
-    prepare_android_quick_plan_guarded(app, application, bootstrap, || true).await
+    prepare_android_quick_plan_guarded(app, application, bootstrap, ticket, || {
+        ANDROID_UI_START_STOP_COORDINATOR
+            .ensure_current(ticket)
+            .is_ok()
+    })
+    .await
 }
 
 #[cfg(target_os = "android")]
@@ -3666,6 +3716,7 @@ async fn prepare_android_quick_plan_guarded(
     app: &AppHandle,
     application: &NativeApplication,
     bootstrap: &Bootstrap,
+    ticket: AndroidUiStartTicket,
     current: impl Fn() -> bool,
 ) -> Result<(), CommandError> {
     if !current() {
@@ -3685,24 +3736,44 @@ async fn prepare_android_quick_plan_guarded(
             if !current() {
                 return Ok(());
             }
-            app.tunnel_android()
-                .prepare_quick_plan(quick_plan_preparation(
-                    bootstrap,
-                    preferences,
-                    binding.egress_mode,
-                    tauri_plugin_tunnel_android::connection_intent_tunnel_options(options),
-                    now_unix(),
-                ))
-                .await
-                .map_err(|_| {
-                    CommandError::new(
-                        "quick_plan_preparation_failed",
-                        "Не удалось подготовить запуск из плитки",
-                    )
-                })?;
+            let request = quick_plan_preparation(
+                bootstrap,
+                preferences,
+                binding.egress_mode,
+                tauri_plugin_tunnel_android::connection_intent_tunnel_options(options),
+                now_unix(),
+            );
+            ANDROID_UI_START_STOP_COORDINATOR
+                .publish_quick_plan(ticket, async {
+                    app.tunnel_android()
+                        .prepare_quick_plan(request)
+                        .await
+                        .map_err(|_| {
+                            CommandError::new(
+                                "quick_plan_preparation_failed",
+                                "Не удалось подготовить запуск из плитки",
+                            )
+                        })
+                })
+                .await?;
         }
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "android", test))]
+fn retry_background_provision(code: &str) -> bool {
+    matches!(
+        code,
+        "private_timeout"
+            | "private_refresh_pending"
+            | "private_service"
+            // The local tile plan also reads split settings and probes the VPN service.
+            | "storage_unavailable"
+            | "tunnel_failed"
+            | "tunnel_service_unavailable"
+            | "quick_plan_preparation_failed"
+    )
 }
 
 async fn provision_android_background_resilient(
@@ -3710,9 +3781,16 @@ async fn provision_android_background_resilient(
     application: Arc<NativeApplication>,
     diagnostics: Arc<AppDiagnostics>,
     bootstrap: Bootstrap,
+    #[cfg(target_os = "android")] ticket: AndroidUiStartTicket,
 ) {
-    let Err(error) =
-        provision_android_background_serialized(&app, &application, &bootstrap, false).await
+    let Err(error) = provision_android_background_serialized(
+        &app,
+        &application,
+        &bootstrap,
+        #[cfg(target_os = "android")]
+        ticket,
+    )
+    .await
     else {
         return;
     };
@@ -3724,22 +3802,37 @@ async fn provision_android_background_resilient(
     );
 
     #[cfg(target_os = "android")]
+    if !retry_background_provision(error.code()) {
+        return;
+    }
+    #[cfg(target_os = "android")]
     tauri::async_runtime::spawn(async move {
         for delay_seconds in [5, 30, 120] {
             tokio::time::sleep(std::time::Duration::from_secs(delay_seconds)).await;
-            match provision_android_background_serialized(&app, &application, &bootstrap, false)
-                .await
+            match provision_android_background_serialized(
+                &app,
+                &application,
+                &bootstrap,
+                #[cfg(target_os = "android")]
+                ticket,
+            )
+            .await
             {
                 Ok(()) => {
                     diagnostics.record_named("background.provision_recovered", None, None, None);
                     return;
                 }
-                Err(error) => diagnostics.record_named(
-                    "background.provision_retry_failed",
-                    None,
-                    None,
-                    Some(error.code()),
-                ),
+                Err(error) => {
+                    if !retry_background_provision(error.code()) {
+                        return;
+                    }
+                    diagnostics.record_named(
+                        "background.provision_retry_failed",
+                        None,
+                        None,
+                        Some(error.code()),
+                    );
+                }
             }
         }
     });
@@ -3748,26 +3841,25 @@ async fn provision_android_background_resilient(
     let _ = (app, application, bootstrap);
 }
 
-fn schedule_android_background_provision(
-    app: AppHandle,
-    application: Arc<NativeApplication>,
-    diagnostics: Arc<AppDiagnostics>,
-    bootstrap: Bootstrap,
-) {
-    tauri::async_runtime::spawn(async move {
-        provision_android_background_resilient(app, application, diagnostics, bootstrap).await;
-    });
-}
-
 async fn provision_android_background_serialized(
     app: &AppHandle,
     application: &NativeApplication,
     bootstrap: &Bootstrap,
-    for_start: bool,
+    #[cfg(target_os = "android")] ticket: AndroidUiStartTicket,
 ) -> Result<(), CommandError> {
     #[cfg(target_os = "android")]
     let _guard = ANDROID_BACKGROUND_PROVISION_GATE.lock().await;
-    provision_android_background(app, application, bootstrap, for_start).await
+    #[cfg(target_os = "android")]
+    ANDROID_UI_START_STOP_COORDINATOR.ensure_current(ticket)?;
+    provision_android_background(
+        app,
+        application,
+        bootstrap,
+        false,
+        #[cfg(target_os = "android")]
+        ticket,
+    )
+    .await
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -3855,29 +3947,40 @@ pub async fn app_unbind_peer(
     app: AppHandle,
     application: State<'_, Arc<NativeApplication>>,
 ) -> Result<SafePeerBindingResponse, CommandError> {
+    #[cfg(target_os = "android")]
     let response = application
-        .unbind_peer()
+        .unbind_peer_with_cleanup(|| {
+            let coordinator = &ANDROID_UI_START_STOP_COORDINATOR;
+            let (ticket, result) =
+                coordinator.dispatch_projected_clear(|| app.tunnel_android().clear_quick_plan());
+            if result.is_ok() {
+                coordinator.commit_projected_action(
+                    ticket,
+                    &ANDROID_DESIRED_ACTIVE_PROJECTION,
+                    false,
+                );
+            } else {
+                coordinator.finish_projected_action(ticket);
+                app.state::<Arc<AppDiagnostics>>().record_named(
+                    "background.unbind_quick_plan_clear_failed",
+                    None,
+                    None,
+                    None,
+                );
+            }
+        })
         .await
         .map_err(CommandError::from)?;
     #[cfg(not(target_os = "android"))]
-    cancel_desktop_connection_intent(&app).await;
-    #[cfg(target_os = "android")]
-    let (quick_clear_ticket, quick_plan_result) = ANDROID_UI_START_STOP_COORDINATOR
-        .dispatch_projected_clear(|| app.tunnel_android().clear_quick_plan());
-    #[cfg(not(target_os = "android"))]
-    let quick_plan_result = app.tunnel_android().clear_quick_plan();
-    #[cfg(target_os = "android")]
-    if quick_plan_result.is_ok() {
-        ANDROID_UI_START_STOP_COORDINATOR.commit_projected_action(
-            quick_clear_ticket,
-            &ANDROID_DESIRED_ACTIVE_PROJECTION,
-            false,
-        );
-    } else {
-        ANDROID_UI_START_STOP_COORDINATOR.finish_projected_action(quick_clear_ticket);
-    }
-    #[cfg(not(target_os = "android"))]
-    let _ = quick_plan_result;
+    let response = {
+        let response = application
+            .unbind_peer()
+            .await
+            .map_err(CommandError::from)?;
+        cancel_desktop_connection_intent(&app).await;
+        let _ = app.tunnel_android().clear_quick_plan();
+        response
+    };
     Ok(response.into())
 }
 
@@ -4239,46 +4342,46 @@ pub async fn app_start(
                             // Provision its background authority before either Start route can
                             // allocate a lease; an existing durable operation keeps its scope.
                             let provision_started = Instant::now();
-                            ANDROID_UI_START_STOP_COORDINATOR
-                                .run_start_side_effect(android_start_ticket, async {
-                                    let current = || {
-                                        ANDROID_UI_START_STOP_COORDINATOR
-                                            .ensure_current(android_start_ticket)?;
-                                        rust_application
-                                            .check_start_cancellation(epoch)
-                                            .map_err(CommandError::from)
-                                    };
-                                    let _guard = ANDROID_BACKGROUND_PROVISION_GATE.lock().await;
-                                    current()?;
-                                    retry_start_provision(
-                                        || {
-                                            provision_android_background(
-                                                &service_app,
-                                                &rust_application,
-                                                bootstrap,
-                                                true,
-                                            )
-                                        },
-                                        current,
-                                    )
-                                    .await?;
+                            // Each IPC dispatch takes the side-effect gate itself.
+                            // Do not nest the gate around the whole provisioning future.
+                            async {
+                                let current = || {
                                     ANDROID_UI_START_STOP_COORDINATOR
                                         .ensure_current(android_start_ticket)?;
                                     rust_application
-                                        .prepare_android_start_transport(
-                                            provision_started.elapsed(),
-                                        )
+                                        .check_start_cancellation(epoch)
                                         .map_err(CommandError::from)
-                                })
-                                .await
-                                .map_err(|error| {
-                                    record_start_preflight_failure(
-                                        &start_diagnostics,
-                                        "background_provision",
-                                        &error,
-                                    );
-                                    error
-                                })?;
+                                };
+                                let _guard = ANDROID_BACKGROUND_PROVISION_GATE.lock().await;
+                                current()?;
+                                retry_start_provision(
+                                    || {
+                                        provision_android_background(
+                                            &service_app,
+                                            &rust_application,
+                                            bootstrap,
+                                            true,
+                                            android_start_ticket,
+                                        )
+                                    },
+                                    current,
+                                )
+                                .await?;
+                                ANDROID_UI_START_STOP_COORDINATOR
+                                    .ensure_current(android_start_ticket)?;
+                                rust_application
+                                    .prepare_android_start_transport(provision_started.elapsed())
+                                    .map_err(CommandError::from)
+                            }
+                            .await
+                            .map_err(|error| {
+                                record_start_preflight_failure(
+                                    &start_diagnostics,
+                                    "background_provision",
+                                    &error,
+                                );
+                                error
+                            })?;
                             start_diagnostics.record_timed_named(
                                 "connection.start_background_provision",
                                 None,
@@ -6026,6 +6129,7 @@ async fn schedule_startup_split_tunnel_refresh(
     diagnostics: Arc<AppDiagnostics>,
     scheduler: Arc<SplitTunnelScheduler>,
     bootstrap: Bootstrap,
+    #[cfg(target_os = "android")] ticket: AndroidUiStartTicket,
 ) {
     let wait_for_initial_policy = cfg!(windows)
         && application
@@ -6089,7 +6193,9 @@ async fn schedule_startup_split_tunnel_refresh(
             // A first login may have prepared a fallback before policy and
             // package inventory arrived. Refresh only future, unused plans.
             let _guard = ANDROID_BACKGROUND_PROVISION_GATE.lock().await;
-            if let Err(error) = prepare_android_quick_plan(&app, &application, &bootstrap).await {
+            if let Err(error) =
+                prepare_android_quick_plan(&app, &application, &bootstrap, ticket).await
+            {
                 diagnostics.record_named(
                     "background.quick_plan_refresh_failed",
                     None,
@@ -6967,6 +7073,86 @@ mod tests {
     fn runtime_selection_boolean_maps_only_to_the_verified_slot_enum() {
         assert_eq!(runtime_slot_for_selection(false), RuntimeSlot::Latest);
         assert_eq!(runtime_slot_for_selection(true), RuntimeSlot::Stable);
+    }
+
+    #[tokio::test]
+    async fn android_quick_plan_dispatch_is_ordered_with_clear_but_reply_is_not() {
+        let coordinator = AndroidUiStartStopCoordinator::new();
+        let ticket = coordinator.start_ticket();
+        let (ack, reply) = tokio::sync::oneshot::channel::<()>();
+        let events = std::cell::RefCell::new(Vec::new());
+        let publish = coordinator.publish_quick_plan(ticket, async {
+            // The first poll queues JNI. Clear cannot pass between admission and enqueue.
+            assert!(coordinator.side_effect_gate.try_lock().is_err());
+            events.borrow_mut().push("prepare");
+            reply.await.unwrap();
+            Ok(())
+        });
+        tokio::pin!(publish);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(
+                std::future::Future::poll(publish.as_mut(), cx).is_pending()
+            ))
+            .await
+        );
+        assert!(coordinator.side_effect_gate.try_lock().is_ok());
+        coordinator.dispatch_projected_clear(|| events.borrow_mut().push("clear"));
+        ack.send(()).unwrap();
+        assert!(publish.await.is_ok());
+        assert_eq!(*events.borrow(), ["prepare", "clear"]);
+
+        // The opposite order must reject the stale write, even on first poll.
+        let stale = coordinator.publish_quick_plan(coordinator.start_ticket(), async {
+            panic!("dispatched a plan from before unbind")
+        });
+        coordinator.dispatch_projected_clear(|| ());
+        assert!(stale.await.is_err());
+        assert!(coordinator
+            .publish_quick_plan(coordinator.start_ticket(), async {
+                events.borrow_mut().push("new");
+                Ok(())
+            })
+            .await
+            .is_ok());
+        assert_eq!(*events.borrow(), ["prepare", "clear", "new"]);
+    }
+
+    #[tokio::test]
+    async fn android_delayed_bootstrap_cannot_provision_after_unbind() {
+        let coordinator = AndroidUiStartStopCoordinator::new();
+        let (ticket, ()) = coordinator
+            .bootstrap_with_ticket(async {
+                coordinator.dispatch_projected_clear(|| ());
+            })
+            .await;
+        assert!(coordinator.ensure_current(ticket).is_err());
+        let (current, ()) = coordinator.bootstrap_with_ticket(async {}).await;
+        assert!(coordinator.ensure_current(current).is_ok());
+    }
+
+    #[test]
+    fn background_provision_stops_after_cancel_or_logout() {
+        for code in [
+            "private_cancelled",
+            "private_recovery_required",
+            "private_closed",
+            "private_outcome_unknown",
+            "connection_intent_cancelled",
+            "private_access_unavailable",
+        ] {
+            assert!(!retry_background_provision(code));
+        }
+        for error in [
+            CommandError::from_core(CoreError::Storage),
+            CommandError::from_core(CoreError::Tunnel("android_probe_failed".into())),
+            CommandError::new("private_timeout", "timeout"),
+        ] {
+            assert!(retry_background_provision(error.code()), "{}", error.code());
+        }
+        let coordinator = AndroidUiStartStopCoordinator::new();
+        let ticket = coordinator.start_ticket();
+        coordinator.dispatch_projected_clear(|| ());
+        assert!(coordinator.ensure_current(ticket).is_err());
     }
 
     #[tokio::test]

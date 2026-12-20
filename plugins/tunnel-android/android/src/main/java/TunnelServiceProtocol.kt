@@ -33,6 +33,7 @@ internal const val EXTRA_REDUNDANCY = "redundancy"
 internal const val EXTRA_POLICY_SESSION_ID = "policy_session_id"
 internal const val EXTRA_POLICY_OUTCOME = "policy_outcome"
 internal const val EXTRA_POLICY_DEADLINE = "policy_deadline"
+internal const val EXTRA_QUICK_PLAN_EPOCH = "quick_plan_epoch"
 internal const val EXTRA_QUICK_CLEAR_DEADLINE = "quick_clear_deadline"
 internal const val EXTRA_POLICY_REPLY_OWNER = "policy_reply_owner"
 internal const val EXTRA_RESERVE_PREFERENCE = "reserve_preference"
@@ -610,6 +611,11 @@ internal object TunnelServiceClient {
             intent.putExtra(EXTRA_QUICK_CLEAR_DEADLINE, deadlineElapsedMs)
             minOf(deadlineElapsedMs - now, SERVICE_REQUEST_TIMEOUT_MILLIS)
         } else {
+            // Login/unbind invalidate the previous plan before the service IPC.
+            // Logout uses its own journal and bounded deadline.
+            runCatching { QuickPlanEpoch(context).advance() }
+                .onSuccess { intent.putExtra(EXTRA_QUICK_PLAN_EPOCH, it) }
+                .onFailure { TunnelLog.warning("quick_plan.epoch_write_failed") }
             SERVICE_REQUEST_TIMEOUT_MILLIS
         }
         requestBundle(context, intent, {
@@ -638,15 +644,22 @@ internal object TunnelServiceClient {
 
     fun prepareQuickPlan(context: Context, args: PrepareQuickPlanArgs,
         onSuccess: () -> Unit, onError: (String) -> Unit,
-    ) = requestBundle(context,
-        ru.nelomai.runtime.v1.RuntimeServiceIntents.vpn(context)
-            .setAction(NelomaiVpnService.ACTION_PREPARE_QUICK_PLAN)
-            .putExtra(EXTRA_API_VERSION, args.apiVersion)
-            .putExtra(EXTRA_DEVICE_ID, args.deviceId)
-            .putExtra(EXTRA_QUICK_CONNECTION, args.connection.toBundle())
-            .putExtra(EXTRA_OPTIONS, args.options.toBundle())
-            .apply { args.reserveEnabled?.let { putExtra(EXTRA_RESERVE_PREFERENCE, it) } },
-        { onSuccess() }, onError)
+    ) {
+        val epoch = runCatching { QuickPlanEpoch(context).current() }.getOrElse {
+            onError("quick_plan_read_failed")
+            return
+        }
+        requestBundle(context,
+            ru.nelomai.runtime.v1.RuntimeServiceIntents.vpn(context)
+                .setAction(NelomaiVpnService.ACTION_PREPARE_QUICK_PLAN)
+                .putExtra(EXTRA_QUICK_PLAN_EPOCH, epoch)
+                .putExtra(EXTRA_API_VERSION, args.apiVersion)
+                .putExtra(EXTRA_DEVICE_ID, args.deviceId)
+                .putExtra(EXTRA_QUICK_CONNECTION, args.connection.toBundle())
+                .putExtra(EXTRA_OPTIONS, args.options.toBundle())
+                .apply { args.reserveEnabled?.let { putExtra(EXTRA_RESERVE_PREFERENCE, it) } },
+            { onSuccess() }, onError)
+    }
 
     fun takeQuickStateChange(
         context: Context,

@@ -434,6 +434,22 @@ impl MacosBackend {
         );
         native.interface.prvkey.zeroize();
         configured?;
+        // A transport-only member is protected by the pair owner. A fresh
+        // ordinary Start closes PF after native setup but before route install.
+        let protect_routes =
+            retaining_killswitch || (self.mode.owns_network() && options.protect_start);
+        if protect_routes && !retaining_killswitch {
+            let guard = self
+                .killswitch
+                .as_mut()
+                .ok_or_else(killswitch_unavailable)?;
+            let policy = killswitch_policy
+                .as_ref()
+                .ok_or_else(killswitch_unavailable)?;
+            trace
+                .io(Stage::Firewall, guard.arm(policy, &[]))
+                .map_err(killswitch_error)?;
+        }
         if self.mode.owns_network() {
             let allowed = configuration
                 .peers
@@ -457,14 +473,14 @@ impl MacosBackend {
         }
         if configuration.transport == TunnelTransport::AmneziaWg3 {
             let route = verify_endpoint_routes(&self.endpoints);
-            if retaining_killswitch {
+            if protect_routes {
                 trace.service(Stage::RouteRead, route)?;
             } else {
                 route?;
             }
         }
         self.apply_dns()?;
-        if retaining_killswitch {
+        if protect_routes {
             let api = self.api.as_ref().ok_or_else(killswitch_unavailable)?;
             trace.service(Stage::RouteRead, verify_endpoint_routes(&self.endpoints))?;
             trace

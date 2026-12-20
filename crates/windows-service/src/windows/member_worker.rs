@@ -3294,33 +3294,45 @@ impl PairControl for Control {
             },
             RouteJournal(self.journal.clone(), self.physical.clone()),
         ));
+        // Start the bound transport while the WFP data guard is still closed.
+        // Its first handshake can overlap the durable FIB updates. Neither
+        // payload admission nor Switch can happen until the path is rechecked.
+        let attach_started = Instant::now();
+        self.attach_device(member, params, &binding, || {})?;
+        let attach_duration = attach_started.elapsed();
         self.routes
             .as_mut()
             .ok_or_else(failed)?
             .select(member.slot, values)?;
         let routes_ready = Instant::now();
+        // attach_device already recorded the primary binding. This verifies
+        // it against the published routes and installs the DNS policy.
+        self.replace_dns_policy(options, None)?;
         let mut admitted = deny;
         admitted.admitted = true;
         self.guard_transition(admitted, false)?;
-        self.replace_dns_policy(options, Some((&params, &binding)))?;
-        self.attach_device(member, params, &binding, || {})?;
-        self.call(
+        let reply = self.call(
             json!({"op":"switch","slot":slot_index(member.slot)}),
             Duration::from_secs(1),
         )?;
         self.common_routes = common_routes;
         self.common_physical = common_physical;
         self.options = Some(options.clone());
-        // Fixed stage durations only. The driver's final publication follows this call.
+        // Reuse the switch reply. Missing telemetry must never fail Start.
+        let handshake = match reply["handshakes"][slot_index(member.slot)].as_u64() {
+            Some(0) => " handshake_at_switch=0",
+            Some(_) => " handshake_at_switch=1",
+            None => "",
+        };
         record_worker_timing(
             "worker primary",
             format!(
-                "prepare_ms={} adapter_ms={} guard_address_dns_ms={} routes_ms={} attach_switch_ms={}",
+                "prepare_ms={} adapter_ms={} guard_address_dns_ms={} routes_ms={} attach_switch_ms={}{handshake}",
                 (prepared - started).as_millis(),
                 (adapter_ready - prepared).as_millis(),
                 (address_ready - adapter_ready).as_millis(),
-                (routes_ready - address_ready).as_millis(),
-                routes_ready.elapsed().as_millis(),
+                (routes_ready - address_ready - attach_duration).as_millis(),
+                (attach_duration + routes_ready.elapsed()).as_millis(),
             ),
         );
         Ok(())

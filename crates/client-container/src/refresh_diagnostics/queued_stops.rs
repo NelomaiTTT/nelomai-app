@@ -401,7 +401,9 @@ impl Queue {
             }
             // Drop pooled connections that may still use the stopped tunnel.
             client.reset_transport().map_err(|_| ())?;
-            return self.send(item, client, access).await;
+            return tokio::time::timeout(Duration::from_secs(2), self.send(item, client, access))
+                .await
+                .map_err(|_| ())?;
         }
     }
 
@@ -615,7 +617,9 @@ mod tests {
                 Ok(())
             }
         }
-        struct Desktop;
+        struct Desktop {
+            slow_pf: bool,
+        }
         #[async_trait::async_trait]
         impl LocalAuthStop for Desktop {
             fn completes_logout_locally(&self) -> bool {
@@ -627,6 +631,12 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl PrivateBackgroundDispatcher for Desktop {
+            async fn stop_report_attachment(&self, _: &DiagnosticUploadRequest) -> Option<String> {
+                if self.slow_pf {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                }
+                None
+            }
             async fn prepare_revocation(&self, _: u64) -> Result<(), BrokerError> {
                 Ok(())
             }
@@ -641,7 +651,9 @@ mod tests {
         }
         let (_dir, mut queue, name) = fixture();
         queue.source = RuntimeSlot::Latest;
-        let desktop = Arc::new(Desktop);
+        let desktop = Arc::new(Desktop {
+            slow_pf: cfg!(target_os = "macos") && matches!(outcome, Outcome::Accepted),
+        });
         let native: Arc<dyn PrivateBackgroundDispatcher> = desktop.clone();
         let path = queue.root.join("pending").join(&name);
         let mut report = payload();

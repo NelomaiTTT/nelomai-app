@@ -98,7 +98,7 @@ class BackgroundConnectionClientTest {
             BackgroundProbeResult(item.candidateId, calls.incrementAndGet().toDouble(), null, "1970-01-01T00:01:40Z")
         })
         fun start(index: Int, expected: Int, network: String = "wifi", endpoint: String = "a",
-            session: NativeOwnerScope? = owner, after: String = network) {
+            session: NativeOwnerScope? = owner, after: String = network, planEpoch: String = "") {
             val token = "fresh-token-$index"
             val candidate = JSONObject().put("candidate_id", token).put("layer", "tic")
                 .put("region_label", "A").put("probe_url", "https://$endpoint.invalid/health")
@@ -111,7 +111,7 @@ class BackgroundConnectionClientTest {
                 AndroidStartReplay(java.util.UUID.randomUUID().toString(), 1, FINGERPRINT))
             var reads = 0
             BackgroundOperationClient(transport).startExact(credential(), template, transaction,
-                alreadyIssued = false, probeCache = cache, probeOwner = session,
+                alreadyIssued = false, probeCache = cache, probeOwner = session, planEpoch = planEpoch,
                 probeRoute = { BackgroundProbeRoute(if (reads++ == 0) network else after) })
             assertEquals(listOf("GET", "POST"), transport.methods)
             val sent = requireNotNull(transport.payloads.last()).getJSONArray("probes").getJSONObject(0)
@@ -156,6 +156,14 @@ class BackgroundConnectionClientTest {
         val failure = runCatching { start(18, 21, network = "mobile") }.exceptionOrNull()
         assertEquals("server_probes_unavailable", (failure as? BackgroundConnectionException)?.code)
         assertEquals(21, calls.get())
+        // A dropped clear does not invalidate this warm service's in-memory cache.
+        // On rebind, even identical endpoints require a new measurement.
+        onProbe = {}
+        start(19, 22, planEpoch = "old")
+        start(20, 22, planEpoch = "old")
+        cache = cache.forNextService()
+        start(21, 23, planEpoch = "new")
+        start(22, 23, planEpoch = "new")
     }
 
     @Test

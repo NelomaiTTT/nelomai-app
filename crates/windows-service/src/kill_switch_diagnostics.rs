@@ -174,7 +174,16 @@ fn timing(line: &str) -> Option<String> {
             .ok()?;
         write!(result, " {name}={n}").ok()?;
     }
-    fields.next().is_none().then_some(result)
+    if let Some(flag) = fields.next() {
+        if stage != "worker primary"
+            || !matches!(flag, "handshake_at_switch=0" | "handshake_at_switch=1")
+            || fields.next().is_some()
+        {
+            return None;
+        }
+        write!(result, " {flag}").ok()?;
+    }
+    Some(result)
 }
 
 #[cfg(any(windows, test))]
@@ -382,6 +391,14 @@ mod tests {
     #[test]
     fn only_typed_worker_timings_from_service_are_exported() {
         let row = "12 worker primary: prepare_ms=1 adapter_ms=2 guard_address_dns_ms=3 routes_ms=4 attach_switch_ms=5";
+        for value in ["0", "1"] {
+            let extended = format!("{row} handshake_at_switch={value}");
+            assert_eq!(timing(&extended), Some(extended));
+        }
+        for suffix in ["2", "1 extra", "0 handshake_at_switch=1", "unknown"] {
+            assert!(timing(&format!("{row} handshake_at_switch={suffix}")).is_none());
+        }
+        assert!(timing("14 worker source: pin_ms=12 handshake_at_switch=1").is_none());
         let input = format!("[nelomai.service]\n{row}\n{row} secret\n13 worker source: pin_ms=bad\n14 worker source: pin_ms=12\n[other]\n15 worker source: pin_ms=3");
         assert_eq!(
             projected_log(&input),

@@ -687,6 +687,72 @@ fn native_macos_awg_failover_and_killswitch_lifecycle() {
         println!("reboot cleared native enforcement and restored direct traffic");
         return;
     }
+    if mode == "pre-route" {
+        for paired in [false, true] {
+            assert_eq!(
+                backend.killswitch(KillSwitchAction::Status).unwrap(),
+                KillSwitchState::Off
+            );
+            assert_eq!(tcp(direct).unwrap(), "direct\n");
+            let options = DesktopTunnelOptions {
+                protect_start: true,
+                ..Default::default()
+            };
+            let primary = member(&control, Slot::A);
+            let session = scope(1);
+            let observer = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(12);
+                loop {
+                    let route = run("/sbin/route", &["-n", "get", "198.19.32.53"]);
+                    if route.contains("interface: utun") {
+                        assert!(guard_rules().contains("block drop out quick all"));
+                        assert!(tcp(direct).is_err());
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "VPN route missing");
+                    thread::sleep(Duration::from_millis(10));
+                }
+            });
+            if paired {
+                call(
+                    &mut backend,
+                    Command::Start {
+                        scope: session.clone(),
+                        primary,
+                        role_generation: 1,
+                        membership_generation: 1,
+                        warm_stop_v1: false,
+                        options,
+                    },
+                );
+            } else {
+                let parsed = parse_configuration(primary.configuration.expose()).unwrap();
+                assert_eq!(
+                    backend.start(&parsed, &options).unwrap(),
+                    ServiceTunnelState::Running
+                );
+            }
+            observer.join().unwrap();
+            assert_eq!(
+                backend.killswitch(KillSwitchAction::Status).unwrap(),
+                KillSwitchState::Enforced
+            );
+            if paired {
+                stop(&mut backend, &session);
+            } else {
+                backend.stop().unwrap();
+            }
+            assert_no_tunnel_permits();
+            assert!(tcp(direct).is_err());
+            assert_eq!(
+                backend.killswitch(KillSwitchAction::Release).unwrap(),
+                KillSwitchState::Off
+            );
+            assert_eq!(tcp(direct).unwrap(), "direct\n");
+            println!("PF enforced at first observed route and after Stop, paired={paired}");
+        }
+        return;
+    }
     let foreign_dns = dns();
     let foreign_native_route = foreign_route();
     assert!(foreign_native_route.contains(foreign_destination));

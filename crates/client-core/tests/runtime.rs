@@ -7844,7 +7844,7 @@ async fn killswitch_cancelled_disable_preserves_guard_if_the_overtaking_stop_fai
     );
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[tokio::test]
 async fn killswitch_failed_release_replays_after_restart() {
     let store = Arc::new(MemoryStore::new(auth()));
@@ -7897,7 +7897,7 @@ async fn killswitch_failed_release_replays_after_restart() {
         .is_none());
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[tokio::test]
 async fn killswitch_offline_cleanup_failure_leaves_retryable_stop() {
     let mut stored = auth();
@@ -7947,7 +7947,7 @@ async fn killswitch_offline_cleanup_failure_leaves_retryable_stop() {
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[tokio::test]
 async fn killswitch_pre_route_guard_restores_previous_state_on_cancel_or_failure() {
     for retained in [false, true] {
@@ -25700,4 +25700,108 @@ async fn offline_reconnect_failure_must_remain_scoped() {
     );
     #[cfg(not(target_os = "android"))]
     assert!(tunnel.rejected_start_operations.lock().unwrap().is_empty());
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test(flavor = "current_thread")]
+async fn desktop_single_replaces_only_a_rejected_warm_operation_once() {
+    for rejections in 0..=2 {
+        for (layer, route_mode) in [
+            (Layer::Stray, RouteMode::Standalone),
+            (Layer::Tic, RouteMode::ViaTak),
+        ] {
+            let old = "11111111-1111-4111-8111-111111111111";
+            let mut state = auth();
+            state.saved_connection = Some(StoredConnection {
+                layer,
+                route_mode,
+                ..cached_stray_connection(old, StoredConnectionKind::DynamicWarm)
+            });
+            let api = Arc::new(MockApi::new(0));
+            api.reject_stale_start.store(true, Ordering::SeqCst);
+            for _ in 0..rejections {
+                api.start_errors
+                    .lock()
+                    .unwrap()
+                    .push_back(CoreApiError::Rejected {
+                        code: "connection_no_longer_active".into(),
+                        message: "retired".into(),
+                        retry_after_seconds: None,
+                    });
+            }
+            let store = Arc::new(MemoryStore::new(state));
+            let core = support::core(
+                api.clone(),
+                store.clone(),
+                Arc::new(MemoryTunnel::default()),
+                Arc::new(MemoryLogger::default()),
+            );
+            let epoch = core.begin_start_attempt();
+            let connection = core
+                .desktop_connection_intent_attempt_with_cancellation_epoch(
+                    ConnectOptions {
+                        layer,
+                        route_mode,
+                        ..options()
+                    },
+                    1_700_000_001,
+                    false,
+                    epoch,
+                )
+                .await;
+            core.finish_start_attempt();
+
+            let requests = api.start_requests.lock().unwrap();
+            assert_eq!(requests.len(), if rejections == 0 { 2 } else { 3 });
+            assert_eq!(requests[0].recovery_contract_version, Some(1));
+            assert_eq!(requests[0].operation_id, old);
+            assert_eq!(requests[0].operation_id, requests[1].operation_id);
+            if rejections > 0 {
+                assert_ne!(requests[2].operation_id, old);
+                assert_eq!(
+                    requests[2].request_fingerprint,
+                    requests[0].request_fingerprint
+                );
+            }
+            if rejections == 2 {
+                assert!(
+                    matches!(connection, Err(CoreError::Api(CoreApiError::Rejected { code,.. })) if code=="connection_no_longer_active")
+                );
+            } else {
+                assert_eq!(
+                    connection.unwrap().lease_id,
+                    requests.last().unwrap().operation_id
+                );
+                assert!(store.load().unwrap().unwrap().pending_start.is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn desktop_acquire_refreshes_once_and_keeps_the_pending_operation() {
+    for repeat in [false, true] {
+        let (core, api, _, tunnel, member) = missing_desktop_reserve().await;
+        api.desktop_acquire_errors
+            .lock()
+            .unwrap()
+            .push_back(CoreApiError::Unauthorized);
+        if repeat {
+            api.desktop_acquire_errors
+                .lock()
+                .unwrap()
+                .push_back(CoreApiError::Unauthorized);
+        }
+        queue_test_candidate(&api, &tunnel, member);
+        let result = core.desktop_redundancy_tick(reserve_probe("token")).await;
+        assert_eq!(api.refresh_calls.load(Ordering::SeqCst), 1);
+        let requests = api.desktop_acquire_requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
+        if repeat {
+            assert!(matches!(result, Err(CoreError::SignedOut)));
+        } else {
+            assert!(result.unwrap().is_some());
+        }
+    }
 }

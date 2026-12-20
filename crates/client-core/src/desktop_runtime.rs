@@ -199,7 +199,60 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
             return Ok(None);
         };
         let cancel_epoch = StartCancellationEpoch(self.start_cancel_epoch.load(Ordering::SeqCst));
-        let allowed = self.desktop_dispatch_allowed(cancel_epoch, recovery_allowed);
+        let allowed = Arc::new(self.desktop_dispatch_allowed(cancel_epoch, recovery_allowed));
+        let check = allowed.clone();
+        let mut dispatched = None;
+        let result = self
+            .desktop_tick_once(
+                probes.clone(),
+                wake_stamp,
+                cancel_epoch,
+                move || check(),
+                &mut watchdog,
+                &mut dispatched,
+            )
+            .await;
+        // A 401 on a pair RPC must refresh the exact rejected login. Re-enter
+        // through the normal owner, wake, candidate TTL and native checks.
+        if !matches!(result, Err(CoreError::SignedOut)) || !allowed() {
+            return result;
+        }
+        let Some((stale, session_id)) = dispatched else {
+            return result;
+        };
+        let fresh = self.refresh_access_token(&stale).await?;
+        if !allowed()
+            || fresh.auth_epoch() != stale.auth_epoch()
+            || fresh.family() != stale.family()
+            || fresh.identity() != stale.identity()
+            || self
+                .load_runtime()?
+                .desktop_redundancy
+                .as_ref()
+                .is_none_or(|pair| pair.session.session_id != session_id)
+        {
+            return Ok(None);
+        }
+        self.desktop_tick_once(
+            probes,
+            wake_stamp,
+            cancel_epoch,
+            move || allowed(),
+            &mut watchdog,
+            &mut None,
+        )
+        .await
+    }
+
+    async fn desktop_tick_once(
+        &self,
+        probes: Vec<ProbeResult>,
+        wake_stamp: Option<i64>,
+        cancel_epoch: StartCancellationEpoch,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
+        watchdog: &mut CandidateWatchdog,
+        dispatched: &mut Option<(AccessSnapshot, String)>,
+    ) -> Result<Option<nelomai_client_tunnel::redundancy::protocol::Snapshot>, CoreError> {
         #[cfg(target_os = "macos")]
         let (wake_scope, allowed) = {
             let scope = crate::MacosStartWake::new(wake_stamp, allowed);
@@ -398,6 +451,7 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
         if !allowed() {
             return Ok(None);
         }
+        *dispatched = Some((access.clone(), pair.session.session_id.clone()));
         let candidate_expired = watchdog.expired(&pair);
         if pair.candidate.is_some()
             && (candidate_expired || snapshot.standby_failed)

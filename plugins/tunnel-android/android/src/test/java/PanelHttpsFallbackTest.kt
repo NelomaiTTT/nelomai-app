@@ -115,6 +115,24 @@ class PanelHttpsFallbackTest {
         }
     }
 
+    @Test fun lostPhysicalSocketInterruptsPairRequestsWithoutReplayingPosts() {
+        for (operation in listOf("role", "standby/acquire", "standby/commit")) {
+            MockWebServer().use { server ->
+                val watch = watchSimulatedNetworkLoss(server,
+                    MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE), MockResponse().setResponseCode(401))
+                server.start(loopback, 0)
+                val transport = ownerTransport(server, 4_000, watchNetwork = watch)
+                val started = System.nanoTime()
+                val failure = runCatching {
+                    transport.execute(credential, "POST", "background/connections/$operation", JSONObject())
+                }.exceptionOrNull()
+                assertEquals("background_transport_unavailable", (failure as BackgroundConnectionException).code)
+                assertEquals(1, server.requestCount)
+                assertTrue(operation, System.nanoTime() - started < TimeUnit.SECONDS.toNanos(3))
+            }
+        }
+    }
+
     @Test fun ownerBudgetLimitsAllAttemptsAndNeverReplaysThePost() {
         for ((method, endpoint, expectedRequests) in listOf(
             Triple("GET", "background/capabilities", 2),

@@ -1125,6 +1125,7 @@ internal class ServiceRedundantConnectionPanel(
         String,
     ) -> org.json.JSONObject = BackgroundConnectionClient::stopRedundant,
     private val cleanupCredential: (String) -> BackgroundCredential = credential,
+    private val pairTransport: BackgroundApiTransport = BackgroundHttpApiTransport(),
 ) : RedundantConnectionPanel {
     override fun recover(transaction: AndroidRedundantTransaction): RedundantRecoveryResponse {
         val transport = recoverTransport(
@@ -1146,6 +1147,7 @@ internal class ServiceRedundantConnectionPanel(
         credential(transaction.template.deviceId),
         transaction,
         reason,
+        panel = pairTransport,
     )
 
     override fun releaseStandby(
@@ -1166,6 +1168,7 @@ internal class ServiceRedundantConnectionPanel(
         transaction,
         operationId,
         replaceLeaseId = replaceLeaseId,
+        panel = pairTransport,
     )
 
     override fun commitCandidate(
@@ -1175,6 +1178,7 @@ internal class ServiceRedundantConnectionPanel(
         credential(transaction.template.deviceId),
         transaction,
         candidateLeaseId,
+        panel = pairTransport,
     )
 
     override fun stop(transaction: AndroidRedundantTransaction): Boolean =

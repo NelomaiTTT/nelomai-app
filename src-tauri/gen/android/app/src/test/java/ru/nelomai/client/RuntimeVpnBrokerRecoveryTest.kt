@@ -482,6 +482,49 @@ class RuntimeVpnBrokerRecoveryTest {
         old.destroy()
     }
 
+    @Test fun quickPlanClearSupersedesPreparationWaitingForBroker() {
+        val service = connectedService()
+        try {
+            val prepare = "ru.nelomai.tunnel.PREPARE_QUICK_PLAN"
+            val clear = "ru.nelomai.tunnel.CLEAR_QUICK_PLAN"
+            val pending = mutableListOf<(Result<RuntimeSelectionV1>) -> Unit>()
+            BrokerRecoverySelectionShadow.pending = pending
+            val rejected = mutableListOf<String?>()
+            val receiver = object : ResultReceiver(null) {
+                override fun onReceiveResult(resultCode: Int, resultData: android.os.Bundle?) {
+                    rejected += resultData?.getString("error_code")
+                }
+            }
+            service.get().onStartCommand(Intent(prepare).putExtra("result_receiver", receiver), 0, 2)
+            service.get().onStartCommand(Intent(clear), 0, 3)
+            assertEquals(clear, BrokerRecoveryAdaptersShadow.actions.last())
+            pending.single()(Result.success(original))
+            assertFalse(prepare in BrokerRecoveryAdaptersShadow.actions)
+            assertEquals(listOf("runtime_start_cancelled"), rejected)
+            BrokerRecoverySelectionShadow.pending = null
+            service.get().onStartCommand(Intent(prepare), 0, 4)
+            assertEquals(prepare, BrokerRecoveryAdaptersShadow.actions.last())
+        } finally {
+            service.destroy()
+        }
+    }
+
+    @Test fun stampedClearLeavesEpochValidationToThePlanStore() {
+        val service = connectedService()
+        try {
+            val prepare = "ru.nelomai.tunnel.PREPARE_QUICK_PLAN"
+            val clear = "ru.nelomai.tunnel.CLEAR_QUICK_PLAN"
+            val pending = mutableListOf<(Result<RuntimeSelectionV1>) -> Unit>()
+            BrokerRecoverySelectionShadow.pending = pending
+            service.get().onStartCommand(Intent(prepare).putExtra("quick_plan_epoch", "new"), 0, 2)
+            service.get().onStartCommand(Intent(clear).putExtra("quick_plan_epoch", "old"), 0, 3)
+            pending.single()(Result.success(original))
+            assertEquals(prepare, BrokerRecoveryAdaptersShadow.actions.last())
+        } finally {
+            service.destroy()
+        }
+    }
+
     @Test fun lateStatusDoesNotRollBackTheStopStartId() {
         val old = connectedService()
         val pending = mutableListOf<(Result<RuntimeSelectionV1>) -> Unit>()

@@ -36,7 +36,6 @@ pub struct NetworkPolicy {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy)]
 enum GuardUpdate {
-    #[cfg(target_os = "linux")]
     Prepare,
     Arm,
     Publish,
@@ -73,6 +72,7 @@ fn guard_publication_requires_the_selected_active_link() {
         .verify_active_link(Some(Slot::A), [Slot::A])
         .is_ok());
     assert!(GuardUpdate::Publish.verify_active_link(None, []).is_ok());
+    assert!(GuardUpdate::Prepare.verify_active_link(None, []).is_ok());
     assert!(GuardUpdate::Arm.verify_active_link(None, []).is_err());
     assert!(GuardUpdate::Arm
         .verify_active_link(Some(Slot::A), [Slot::B])
@@ -253,9 +253,7 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         update: GuardUpdate,
     ) -> std::io::Result<()> {
         use crate::backend::platform_killswitch::PeerPolicy;
-        let arm = matches!(update, GuardUpdate::Arm);
-        #[cfg(target_os = "linux")]
-        let arm = arm || matches!(update, GuardUpdate::Prepare);
+        let arm = matches!(update, GuardUpdate::Arm | GuardUpdate::Prepare);
         let active = self.active();
         let Some(guard) = self.guard.as_mut() else {
             return if arm {
@@ -274,6 +272,9 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         let links = [Slot::A, Slot::B]
             .into_iter()
             .filter_map(|slot| {
+                if matches!(update, GuardUpdate::Prepare) {
+                    return None;
+                }
                 if cfg!(target_os = "macos") && self.retired_interfaces[index(slot)].is_some() {
                     return None;
                 }
@@ -449,7 +450,11 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         config: &ParsedConfiguration,
         probe: RedundantHealthProbe,
         policy: NetworkPolicy,
-        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] protect_start: bool,
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "macos")),
+            allow(unused_variables)
+        )]
+        protect_start: bool,
     ) -> Result<(), ServiceError> {
         self.check(scope)?;
         if self.policy.is_some() {
@@ -480,14 +485,11 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
             self.remember_guard_peer(slot, endpoint, config);
             let policy = self.policy.as_ref().expect("prepared policy");
             let (bypass, lan) = (policy.split_bypasses.clone(), policy.lan_bypasses.clone());
-            // Install the closed policy before creating the member. Publish
-            // authorizes its interface only after the normal ownership checks.
-            let update = GuardUpdate::Publish;
-            #[cfg(target_os = "linux")]
-            let update = if protect_start {
+            // Preserve a retained guard while launching the transport.
+            let update = if cfg!(target_os = "linux") && protect_start {
                 GuardUpdate::Prepare
             } else {
-                update
+                GuardUpdate::Publish
             };
             self.sync_guard(&bypass, &lan, update)
                 .map_err(|error| self.guard_selection_error(true, error))?;
@@ -497,6 +499,15 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
             .system_mut()
             .member_started(slot, view.routes.interface)
             .map_err(|e| self.failure.network(Stage::Network, e))?;
+        // The first macOS engine launch can need system network services.
+        // Arm with no utun permits before select_active publishes any route.
+        #[cfg(target_os = "macos")]
+        if protect_start {
+            let policy = self.policy.as_ref().expect("prepared policy");
+            let bypass = policy.split_bypasses.clone();
+            self.sync_guard(&bypass, &[], GuardUpdate::Prepare)
+                .map_err(|error| self.guard_selection_error(true, error))?;
+        }
         self.select_active_with_guard(scope, slot, true)
     }
 

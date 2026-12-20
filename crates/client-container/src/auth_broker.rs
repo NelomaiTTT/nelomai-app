@@ -3843,7 +3843,10 @@ impl AuthBroker {
                             .logout_stop(&device, &native, &client, &access, current)
                             .await;
                     };
-                    let _ = tokio::time::timeout(Duration::from_secs(2), upload).await;
+                    // macOS also collects PF events after the runtime seals the
+                    // report. Keep a hard cap on revocation even if log show stalls.
+                    let budget = if cfg!(target_os = "macos") { 4 } else { 2 };
+                    let _ = tokio::time::timeout(Duration::from_secs(budget), upload).await;
                 }
                 let _ = revocation.replay(Some(epoch)).await;
             });

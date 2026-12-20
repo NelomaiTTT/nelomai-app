@@ -2353,6 +2353,7 @@ class NelomaiVpnService(
             ServiceRedundantConnectionPanel(
                 ::serviceActiveCredential,
                 cleanupCredential = { serviceCredential() },
+                pairTransport = BackgroundHttpApiTransport(watchProvisionNetwork = ::watchProvisionNetworkLoss),
             ),
             native,
             healthMonitor = redundantHealthMonitorForNetwork(physicalState),
@@ -4919,10 +4920,21 @@ class NelomaiVpnService(
             stopIfIdle()
             return
         }
+        val epoch = intent.getStringExtra(EXTRA_QUICK_PLAN_EPOCH)
+        val planCleared = if (epoch == null) {
+            TunnelRuntime.clearQuickPlan(applicationContext)
+        } else {
+            val cleared = runCatching { QuickTunnelPlanStore.clearPrevious(applicationContext, epoch) }
+            if (cleared.getOrNull() == false) {
+                intent.resultReceiver().sendError("runtime_start_cancelled")
+                stopIfIdle()
+                return
+            }
+            cleared.getOrDefault(false)
+        }
         // app_unbind_peer clears this plan in the VPN process after the
         // panel accepts unbind. A new peer can have the same endpoints.
         candidateProbeCache.invalidateNetwork()
-        val planCleared = TunnelRuntime.clearQuickPlan(applicationContext)
         val stateCleared = QuickTunnelController.clearStateChange(applicationContext)
         if (planCleared && stateCleared) {
             intent.resultReceiver().sendSuccess()
@@ -4963,7 +4975,10 @@ class NelomaiVpnService(
             } else null
             val options = normalizeAndroidTunnelOptions(Build.VERSION.SDK_INT,
                 requireNotNull(intent.getBundleExtra(EXTRA_OPTIONS)).toTunnelOptions()).toTunnelOptionsArgs()
-            check(QuickTunnelPlanStore.prepareForNextStart(applicationContext, QuickTunnelTemplate(options, connection)))
+            check(QuickTunnelPlanStore.prepareForNextStart(
+                applicationContext, QuickTunnelTemplate(options, connection),
+                intent.getStringExtra(EXTRA_QUICK_PLAN_EPOCH).orEmpty(),
+            ))
         }
         if (result.isSuccess) intent.resultReceiver().sendSuccess()
         else intent.resultReceiver().sendError("quick_plan_preparation_failed")
@@ -6449,6 +6464,7 @@ class NelomaiVpnService(
                 credential, prepared, transaction, alreadyIssued, candidateProbeCache,
                 probeOwner = envelope?.takeIf { it.active == credential && it.logoutState == null }?.ownerScope,
                 cancellation = cancellation,
+                planEpoch = runCatching { QuickPlanEpoch(applicationContext).current() }.getOrNull(),
             ) {
                 runCatching { PhysicalNetworks(applicationContext).probeRoute() }
                     .getOrDefault(BackgroundProbeRoute.Unavailable)
