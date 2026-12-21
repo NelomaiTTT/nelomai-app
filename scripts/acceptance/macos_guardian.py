@@ -338,7 +338,8 @@ def attach_groups(trace, starts, exits, records):
             continue
         child, gone = trace[pid]
         leader = child["parent_pid"]
-        tree = trace[leader]
+        # kill(pid, 0) probes existence and delivers no signal.
+        tree = [e for e in trace[leader] if e["kind"] != "signal" or e.get("signal") != 0]
         if [e["kind"] for e in tree] not in (
             ["fork", "exec", "exit"], ["fork", "exec", "signal", "exit"]
         ):
@@ -364,7 +365,11 @@ def attach_groups(trace, starts, exits, records):
             continue
         # A leader already exiting normally may still receive the group
         # signal before ES publishes its exit. Require the exact sender.
-        if death["stat"] == 0 and events.instant(death["time"]) <= call:
+        # EOF can wake the guardian before ES timestamps a normal exit.
+        # Require the leader to retire before the guardian, with no competing
+        # signal and a successful, independently recorded group kill.
+        if (len(tree) == 3 and death["stat"] == 0 and death["seq"] < gone["seq"]
+                and events.instant(death["time"]) <= min(call + .005, end["at"])):
             pass
         elif len(tree) == 4:
             signal = tree[2]

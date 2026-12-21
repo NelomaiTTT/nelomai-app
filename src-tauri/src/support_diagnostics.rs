@@ -658,6 +658,8 @@ pub(super) fn safe_event(value: Value) -> Option<Map<String, Value>> {
         "application.started"
             | "runtime.switch.failed"
             | "startup.runtime_ready"
+            | "startup.window_rebuilt"
+            | "startup.window_rebuild_failed"
             | "startup.runtime_recovery_required"
             | "startup.frontend.mounted"
             | "startup.frontend.first_frame"

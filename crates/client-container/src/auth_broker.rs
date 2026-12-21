@@ -487,6 +487,8 @@ impl TransitionResumeReceipt {
 }
 
 pub struct AuthBroker {
+    #[cfg(test)]
+    pub(crate) test_android_refresh: std::sync::atomic::AtomicBool,
     logout_reports: Option<(
         crate::refresh_diagnostics::queued_stops::Queue,
         std::sync::Weak<dyn crate::ipc::PrivateBackgroundDispatcher>,
@@ -696,6 +698,8 @@ impl AuthBroker {
             desktop_logout_gate: Arc::new(Mutex::new(())),
             issuance: Mutex::new(None),
             logout_started: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            test_android_refresh: Default::default(),
             refresh_retry: std::sync::Mutex::new(None),
             refresh_events: std::sync::Mutex::new(std::collections::VecDeque::new()),
             refresh_diagnostics_directory: None,
@@ -2246,6 +2250,11 @@ impl AuthBroker {
             .next_attempt
             .checked_add(1)
             .ok_or(BrokerError::RecoveryRequired)?;
+        #[cfg(test)]
+        let recoverable = recoverable
+            && !self
+                .test_android_refresh
+                .load(std::sync::atomic::Ordering::Relaxed);
         let request = BrokerRequestV1 {
             refresh: if recoverable && !cfg!(target_os = "android") {
                 Some(nelomai_client_storage::StoredRecoverableRefreshV1 {
@@ -2819,7 +2828,8 @@ impl AuthBroker {
         &self,
         stale: Option<&AccessSnapshot>,
     ) -> Result<AccessSnapshot, BrokerError> {
-        self.access_token_inner(None, stale, || Ok(())).await
+        self.access_token_inner(None, stale, &mut false, || Ok(()))
+            .await
     }
 
     pub async fn access_token_fenced(
@@ -2827,7 +2837,7 @@ impl AuthBroker {
         stamp: &ScopeStamp,
         stale: Option<&AccessSnapshot>,
     ) -> Result<AccessSnapshot, BrokerError> {
-        self.access_token_fenced_checked(stamp, stale, || Ok(()))
+        self.access_token_fenced_checked(stamp, stale, &mut false, || Ok(()))
             .await
     }
 
@@ -2835,6 +2845,7 @@ impl AuthBroker {
         &self,
         stamp: &ScopeStamp,
         stale: Option<&AccessSnapshot>,
+        legacy_started: &mut bool,
         check_request: impl FnOnce() -> Result<(), BrokerError>,
     ) -> Result<AccessSnapshot, BrokerError> {
         // Logout notifies after persisting the new epoch and retiring the
@@ -2843,7 +2854,7 @@ impl AuthBroker {
         tokio::select! {
             biased;
             _ = self.logout_started.notified() => Err(BrokerError::Cancelled),
-            result = self.access_token_inner(Some(stamp), stale, check_request) => result,
+            result = self.access_token_inner(Some(stamp), stale, legacy_started, check_request) => result,
         }
     }
 
@@ -2851,6 +2862,7 @@ impl AuthBroker {
         &self,
         stamp: Option<&ScopeStamp>,
         stale: Option<&AccessSnapshot>,
+        legacy_started: &mut bool,
         check_request: impl FnOnce() -> Result<(), BrokerError>,
     ) -> Result<AccessSnapshot, BrokerError> {
         {
@@ -2923,6 +2935,9 @@ impl AuthBroker {
             let _state = self.state.lock().await;
             return Self::snapshot(&self.load()?);
         }
+        // The ordinary Android exchange has no replay key. Only this call
+        // persisted the ticket, after the scope and stale token checks.
+        *legacy_started = true;
         let response = tokio::time::timeout(REQUEST_TIMEOUT, self.api.refresh(refresh))
             .await
             .map_err(|_| BrokerError::Timeout)??;

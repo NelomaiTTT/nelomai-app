@@ -3,6 +3,7 @@
 import datetime as dt
 import hashlib
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -1791,15 +1792,33 @@ class Desktop(unittest.TestCase):
         call = dict(pid=71, threadid="123", debugid=67895445, args=["0","9"], walltime=utc(4.99))
         done = dict(call, debugid=67895446, args=["0","0"], walltime=utc(4.991))
 
-        def verdict(calls, trace=es):
+        def verdict(calls, trace=es, *, require_unproved=False):
             row = dict(platform="macos", begin=T, end=T+6, events=[],
                        processes_before={"69":service}, processes_after={"69":service},
                        observed_starts=[dict(pid=71, process=service, parent_pid=70, at=T+2, role="guardian"),
                                         dict(pid=70, process=service, parent_pid=69, at=T+3)],
-                       observed_exits=[dict(pid=70, process=service, at=trace[-3]["time"], exit_code=0),
+                       observed_exits=[dict(pid=70, process=service, at=trace[-3]["time"], exit_code=os.waitstatus_to_exitcode(trace[-3]["stat"])),
                                        dict(pid=71, process=service, at=T+5, exit_code=-9)])
-            return audit.macos_guardian.attach(row, trace, calls) + audit.desktop_exit_gaps(row, [])
+            errors = audit.macos_guardian.attach(row, trace, calls)
+            if require_unproved:
+                self.assertFalse(errors)
+                self.assertNotIn("termination", row["observed_exits"][1])
+            return errors + audit.desktop_exit_gaps(row, [])
         self.assertFalse(verdict([call, done]))
+        # The leader's normal exit record can trail the guardian syscall.
+        late = [dict(e) for e in es]
+        late[4]["time"] = T+4.994
+        self.assertFalse(verdict([call, done], late))
+        for stat in (9, 256):
+            self.assertIn("desktop_exit_unexplained", verdict([call, done],
+                late[:4]+[dict(late[4], stat=stat)]+late[5:], require_unproved=True))
+        self.assertIn("desktop_exit_unexplained", verdict([call, done],
+            late[:4]+[dict(late[4], time=T+4.996)]+late[5:], require_unproved=True))
+        for sig in (0, 15, 9):
+            probe = [dict(e) for e in es]
+            probe.insert(4, dict(probe[4], kind="signal", signal=sig, sender_pid=72, time=T+3.1))
+            probe[5]["seq"], probe[6]["seq"], probe[7]["checkpoint"] = 5, 6, 7
+            self.assertEqual("desktop_exit_unexplained" in verdict([call, done], probe), sig != 0)
         def delivered(lag, sender=71):
             trace = [dict(e) for e in es]
             trace.insert(4, dict(trace[4], kind="signal", signal=9, sender_pid=sender,

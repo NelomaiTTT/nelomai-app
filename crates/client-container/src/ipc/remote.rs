@@ -1106,15 +1106,49 @@ impl RemoteOwner {
                 // refresh HTTP calls together. A dropped HTTP outcome retains
                 // its durable pending ticket; it never retries an ordinary old
                 // refresh proof or grants access after the request's deadline.
+                let mut legacy_started = false;
                 let access = timeout_at(
                     auth_deadline,
-                    broker.access_token_fenced_checked(&stamp, stale.as_ref(), || {
-                        self.live(auth_deadline).map_err(|_| BrokerError::Cancelled)
-                    }),
+                    broker.access_token_fenced_checked(
+                        &stamp,
+                        stale.as_ref(),
+                        &mut legacy_started,
+                        || self.live(auth_deadline).map_err(|_| BrokerError::Cancelled),
+                    ),
                 )
                 .await
-                .map_err(|_| PrivateError::RefreshPending)?
-                .map_err(broker_error)?;
+                .map_err(|_| {
+                    // A timed-out ordinary refresh requires native recovery.
+                    // Queue waits and replayable desktop tickets stay pending.
+                    if legacy_started {
+                        PrivateError::RecoveryRequired
+                    } else {
+                        PrivateError::RefreshPending
+                    }
+                })?
+                .map_err(|error| match error {
+                    BrokerError::Timeout
+                    | BrokerError::Api(
+                        nelomai_client_api::ClientApiError::Transport(_)
+                        | nelomai_client_api::ClientApiError::ControlTransportUnavailable,
+                    ) if legacy_started => PrivateError::RecoveryRequired,
+                    // A proxy can lose the response after rotation. Respect
+                    // explicit backoff and never reinterpret a client rejection.
+                    BrokerError::Api(
+                        nelomai_client_api::ClientApiError::Api {
+                            status,
+                            retry_after_seconds: None,
+                            ..
+                        }
+                        | nelomai_client_api::ClientApiError::InvalidErrorResponse {
+                            status,
+                            retry_after_seconds: None,
+                        },
+                    ) if legacy_started && status.is_server_error() => {
+                        PrivateError::RecoveryRequired
+                    }
+                    other => broker_error(other),
+                })?;
                 self.check_target(&access)?;
                 if !matches!(
                     self.control(

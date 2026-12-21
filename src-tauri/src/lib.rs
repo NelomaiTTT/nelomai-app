@@ -433,6 +433,30 @@ pub(crate) fn run_product(
         .expect("error while building tauri application");
 
     app.run(|_app, _event| {
+        #[cfg(windows)]
+        if let tauri::RunEvent::Ready = &_event {
+            use tauri::Manager;
+            let handle = _app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                if let Some(window) = handle.get_webview_window("main") {
+                    desktop::check_windows_browser(&window, false);
+                } else {
+                    desktop::rebuild_window(&handle, true);
+                }
+            });
+        }
+        #[cfg(windows)]
+        if let tauri::RunEvent::ExitRequested {
+            code: None, api, ..
+        } = &_event
+        {
+            use tauri::Manager;
+            // Last window lost. Explicit Quit and runtime replacement supply a code.
+            if _app.get_webview_window("main").is_none() && desktop::rebuild_window(_app, true) {
+                api.prevent_exit();
+            }
+        }
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Ready = _event {
             macos_identity::install_icon(objc2::MainThreadMarker::new().expect("app main thread"));

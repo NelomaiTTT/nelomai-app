@@ -2965,12 +2965,12 @@ async fn nlm071_logged_out_eof(reopened: bool) {
 
 #[tokio::test]
 async fn nlm071_http_timeout_returns_pending_before_ipc_deadline_and_keeps_channel_usable() {
-    nlm071_bounded_refresh(false).await;
+    nlm071_bounded_refresh(false, false).await;
 }
 
 #[tokio::test]
 async fn nlm071_expired_replay_shares_http_deadline_and_keeps_successor_pending() {
-    nlm071_bounded_refresh(true).await;
+    nlm071_bounded_refresh(true, false).await;
 }
 
 #[tokio::test]
@@ -3030,7 +3030,104 @@ fn nlm071_options() -> nelomai_client_core::ConnectOptions {
     }
 }
 
-async fn nlm071_bounded_refresh(expired_replay: bool) {
+#[tokio::test]
+async fn android_refresh_server_error_distinguishes_backoff_and_rejection() {
+    use axum::http::StatusCode;
+    use nelomai_client_core::{CoreApiError, CoreError};
+    for (status, backoff, recover) in [
+        (StatusCode::BAD_GATEWAY, false, true),
+        (StatusCode::INTERNAL_SERVER_ERROR, false, true),
+        (StatusCode::SERVICE_UNAVAILABLE, true, false),
+        (StatusCode::TOO_MANY_REQUESTS, true, false),
+        (StatusCode::UNAUTHORIZED, false, false),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = ClientApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let router = axum::Router::new().route(
+            "/api/client/v1/auth/refresh",
+            axum::routing::post(move || async move {
+                let body = if status == StatusCode::BAD_GATEWAY {
+                    "gateway"
+                } else {
+                    r#"{"request_id":"synthetic","code":"synthetic","message":"synthetic"}"#
+                };
+                let mut headers = axum::http::HeaderMap::new();
+                if backoff {
+                    headers.insert("retry-after", axum::http::HeaderValue::from_static("30"));
+                }
+                (status, headers, body)
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let fixture = Fixture::new(api, true);
+        fixture
+            .broker
+            .test_android_refresh
+            .store(true, Ordering::Relaxed);
+        fixture
+            .parent
+            .admit_empty_current(&fixture.broker)
+            .await
+            .unwrap();
+        let old = fixture.client.access(None).await.unwrap();
+        let result = fixture.client.access(Some(&old)).await;
+        server.abort();
+        if recover {
+            assert!(
+                matches!(result, Err(CoreError::AuthRecoveryRequired)),
+                "{status}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(CoreError::Api(CoreApiError::Retryable))),
+                "{status}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn android_refresh_disconnect_after_issue_requires_recovery() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = ClientApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let fixture = Fixture::new(api, true);
+    fixture
+        .broker
+        .test_android_refresh
+        .store(true, Ordering::Relaxed);
+    fixture
+        .parent
+        .admit_empty_current(&fixture.broker)
+        .await
+        .unwrap();
+    let old = fixture.client.access(None).await.unwrap();
+    let server = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut byte = [0];
+        socket.read_exact(&mut byte).await.unwrap();
+    });
+    let result = fixture.client.access(Some(&old)).await;
+    assert!(matches!(
+        result,
+        Err(nelomai_client_core::CoreError::AuthRecoveryRequired)
+    ));
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fixture.client.state().await.unwrap(),
+        RuntimeAuthState::RecoveryRequired
+    );
+}
+
+#[tokio::test]
+async fn android_start_refresh_deadline_preserves_owner_fence() {
+    nlm071_bounded_refresh(false, true).await;
+}
+
+async fn nlm071_bounded_refresh(expired_replay: bool, android_start: bool) {
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = calls.clone();
     let requests = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
@@ -3038,7 +3135,7 @@ async fn nlm071_bounded_refresh(expired_replay: bool) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = ClientApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
     let router = axum::Router::new().route(
-        "/api/client/v1/auth/refresh-recoverable",
+        if android_start { "/api/client/v1/auth/refresh" } else { "/api/client/v1/auth/refresh-recoverable" },
         axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
             let observed = observed.clone();
             let received = received.clone();
@@ -3070,6 +3167,10 @@ async fn nlm071_bounded_refresh(expired_replay: bool) {
         grants: AtomicUsize::new(0),
     });
     let fixture = Fixture::with_pause(api, true, None, Some(pause));
+    fixture
+        .broker
+        .test_android_refresh
+        .store(android_start, Ordering::Relaxed);
     let mut auth = fixture.auth.load().unwrap().unwrap();
     auth.broker.as_mut().unwrap().confirmed_device_id = Some("device".into());
     fixture.auth.save(&auth).unwrap();
@@ -3080,21 +3181,29 @@ async fn nlm071_bounded_refresh(expired_replay: bool) {
         .unwrap();
     let old = fixture.client.access(None).await.unwrap();
     let started = Instant::now();
-    let result = fixture
-        .client
-        .request(
-            AuthRequestV1::AccessToken {
-                stamp: Some(crate::ScopeStamp::from_access(&old)),
-                stale: Some(old.clone()),
-            },
-            started + REQUEST_BUDGET,
-        )
-        .await;
+    if android_start {
+        assert!(matches!(
+            fixture.client.access(Some(&old)).await,
+            Err(nelomai_client_core::CoreError::AuthRecoveryRequired)
+        ));
+    } else {
+        let result = fixture
+            .client
+            .request(
+                AuthRequestV1::AccessToken {
+                    stamp: Some(crate::ScopeStamp::from_access(&old)),
+                    stale: Some(old.clone()),
+                },
+                started + REQUEST_BUDGET,
+            )
+            .await;
+
+        assert!(
+            matches!(result, Err(PrivateError::RefreshPending)),
+            "owner must deliver pending instead of closing the peer: {result:?}"
+        );
+    }
     server.abort();
-    assert!(
-        matches!(result, Err(PrivateError::RefreshPending)),
-        "owner must deliver pending instead of closing the peer: {result:?}"
-    );
     assert!(started.elapsed() < REQUEST_BUDGET);
     assert_eq!(
         calls.load(Ordering::SeqCst),
@@ -3116,10 +3225,15 @@ async fn nlm071_bounded_refresh(expired_replay: bool) {
     let pending = auth.broker.unwrap().pending_request.unwrap();
     assert_eq!(pending.kind, BrokerRequestKind::Refresh);
     let received = requests.lock().unwrap();
-    assert_eq!(
-        pending.operation_id,
-        received.last().unwrap()["operation_id"].as_str().unwrap()
-    );
+    if android_start {
+        assert!(pending.refresh.is_none());
+        assert!(received[0].get("operation_id").is_none());
+    } else {
+        assert_eq!(
+            pending.operation_id,
+            received.last().unwrap()["operation_id"].as_str().unwrap()
+        );
+    }
     assert_eq!(received[0]["refresh_token"], "synthetic-refresh");
     assert_eq!(auth.logout_state, LogoutState::Active);
     assert_eq!(

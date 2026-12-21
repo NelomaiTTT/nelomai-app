@@ -404,6 +404,142 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+#[cfg(windows)]
+static WINDOW_REBUILD_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(windows, test))]
+fn discard_disconnected_browser(manual: bool, attempted: &AtomicBool, destroy: impl FnOnce()) {
+    // Destroy queues ExitRequested(None). Give this explicit Show exactly
+    // one replacement even if the startup attempt has already been spent.
+    if manual {
+        attempted.store(false, Ordering::Release);
+    }
+    destroy();
+}
+
+#[cfg(windows)]
+static HIDDEN_TO_TRAY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(windows, test))]
+fn reveal_replacement(hidden: &AtomicBool, exiting: &AtomicBool, show: impl FnOnce()) {
+    if !hidden.load(Ordering::Acquire) && !exiting.load(Ordering::Acquire) {
+        show();
+    }
+}
+
+#[cfg(windows)]
+fn browser_exited(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+    };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: query only the reported PID and never wait on the UI thread.
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_INVALID_PARAMETER;
+        }
+        let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+        CloseHandle(handle);
+        exited
+    }
+}
+
+// A WebView2 browser exit can leave the native window registered. Only
+// discard a disconnected controller, never a slow or hidden frontend.
+#[cfg(windows)]
+pub(crate) fn check_windows_browser(window: &tauri::WebviewWindow, manual: bool) {
+    let candidate = window.clone();
+    let _ = window.with_webview(move |webview| {
+        let mut pid = 0;
+        // SAFETY: with_webview runs on the controller's owning UI thread.
+        let result = unsafe {
+            webview
+                .controller()
+                .CoreWebView2()
+                .and_then(|core| core.BrowserProcessId(&mut pid))
+        };
+        let disconnected = match result {
+            Ok(()) => browser_exited(pid),
+            // RPC_E_DISCONNECTED, RO_E_CLOSED, HRESULT_FROM_WIN32(ERROR_INVALID_STATE).
+            Err(error) => matches!(error.code().0 as u32, 0x80010108 | 0x80000013 | 0x8007139f),
+        };
+        if disconnected && !EXIT_RUNNING.load(Ordering::Acquire) {
+            discard_disconnected_browser(manual, &WINDOW_REBUILD_ATTEMPTED, || {
+                let _ = candidate.destroy();
+            });
+        }
+    });
+}
+
+#[cfg(any(windows, test))]
+fn admit_window_rebuild(
+    automatic: bool,
+    exiting: bool,
+    attempted: &AtomicBool,
+    busy: &AtomicBool,
+) -> bool {
+    if exiting || busy.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    if automatic && attempted.swap(true, Ordering::AcqRel) {
+        busy.store(false, Ordering::Release);
+        return false;
+    }
+    true
+}
+
+#[cfg(windows)]
+pub(crate) fn rebuild_window(app: &AppHandle, automatic: bool) -> bool {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if !admit_window_rebuild(
+        automatic,
+        EXIT_RUNNING.load(Ordering::Acquire),
+        &WINDOW_REBUILD_ATTEMPTED,
+        &BUSY,
+    ) {
+        // Keep the runtime reachable from the tray after the automatic
+        // budget is spent. Only an explicit Quit should terminate it.
+        return !EXIT_RUNNING.load(Ordering::Acquire);
+    }
+    // WebView2 creation must not block the main event loop on Windows.
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if !EXIT_RUNNING.load(Ordering::Acquire) && app.get_webview_window("main").is_none() {
+            if let Some(config) = app.config().app.windows.iter().find(|w| w.label == "main") {
+                let result = tauri::WebviewWindowBuilder::from_config(&app, config)
+                    .and_then(|builder| builder.visible(false).focused(false).build());
+                if let Ok(window) = result.as_ref() {
+                    let replacement = window.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        reveal_replacement(&HIDDEN_TO_TRAY, &EXIT_RUNNING, || {
+                            let _ = replacement.show();
+                            let _ = replacement.set_focus();
+                        });
+                    });
+                }
+                if let Some(log) = app.try_state::<Arc<AppDiagnostics>>() {
+                    log.record_named(
+                        if result.is_ok() {
+                            "startup.window_rebuilt"
+                        } else {
+                            "startup.window_rebuild_failed"
+                        },
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+        BUSY.store(false, Ordering::Release);
+    });
+    true
+}
+
 pub fn show_window(app: &AppHandle) {
     if crate::container::queue_action(app, crate::runtime::RuntimeAction::Show) {
         return;
@@ -414,14 +550,23 @@ pub fn show_window(app: &AppHandle) {
         let _ = app.set_dock_visibility(true);
     }
 
+    #[cfg(windows)]
+    HIDDEN_TO_TRAY.store(false, Ordering::Release);
     if let Some(window) = app.get_webview_window("main") {
+        #[cfg(windows)]
+        check_windows_browser(&window, true);
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        return;
     }
+    #[cfg(windows)]
+    rebuild_window(app, false);
 }
 
 pub fn hide_window(window: &tauri::Window) {
+    #[cfg(windows)]
+    HIDDEN_TO_TRAY.store(true, Ordering::Release);
     let _ = window.hide();
     #[cfg(target_os = "macos")]
     hide_dock_when_window_stays_hidden(window.app_handle().clone());
@@ -681,6 +826,39 @@ mod tests {
         let running = present(true, super::Instant::now()).await;
         assert!(running.disconnect);
         assert_eq!(running.traffic, "Трафик сессии: ↓ 1,5 КБ  ↑ 42 Б");
+    }
+
+    #[test]
+    fn replacement_respects_tray_and_quit_until_explicit_show() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let hidden = AtomicBool::new(true);
+        let exiting = AtomicBool::new(false);
+        super::reveal_replacement(&hidden, &exiting, || panic!("hidden"));
+        hidden.store(false, Ordering::Release);
+        let mut visible = false;
+        super::reveal_replacement(&hidden, &exiting, || visible = true);
+        assert!(visible);
+        exiting.store(true, Ordering::Release);
+        super::reveal_replacement(&hidden, &exiting, || panic!("quitting"));
+    }
+
+    #[test]
+    fn lost_window_rebuild_is_bounded_and_manual_show_can_retry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let attempted = AtomicBool::new(false);
+        let busy = AtomicBool::new(false);
+        let admit = |auto, exiting| super::admit_window_rebuild(auto, exiting, &attempted, &busy);
+        assert!(!admit(true, true));
+        assert!(admit(true, false));
+        assert!(!admit(false, false));
+        busy.store(false, Ordering::Release);
+        assert!(!admit(true, false));
+        super::discard_disconnected_browser(false, &attempted, || assert!(!admit(true, false)));
+        super::discard_disconnected_browser(true, &attempted, || assert!(admit(true, false)));
+        busy.store(false, Ordering::Release);
+        assert!(!admit(true, false));
+        assert!(!admit(false, true));
+        assert!(admit(false, false));
     }
 
     #[test]

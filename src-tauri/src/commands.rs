@@ -7240,6 +7240,7 @@ mod tests {
     async fn android_start_never_recovers_an_ordinary_rejection_or_loops_on_a_fence() {
         use std::cell::Cell;
         for error in [
+            CoreError::Api(CoreApiError::Retryable),
             CoreError::SignedOut,
             CoreError::Api(CoreApiError::Unauthorized),
             CoreError::AuthenticationOutcomeUnknown,
