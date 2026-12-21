@@ -4318,13 +4318,11 @@ impl NativePair for Control {
                     cold_retirement = Some((guard.clone(), cold.clone()));
                 }
             }
-            if cold_retirement.is_none()
+            let needs_close = cold_retirement.is_none()
                 && error.is_none()
-                && guard.borrow().verify_terminal(false).is_err()
-            {
-                if !checked(guard.borrow_mut().close_until(false, deadline))? {
-                    return Err(pending_stop(error));
-                }
+                && guard.borrow().verify_terminal(false).is_err();
+            if needs_close && !checked(guard.borrow_mut().close_until(false, deadline))? {
+                return Err(pending_stop(error));
             }
         }
 
