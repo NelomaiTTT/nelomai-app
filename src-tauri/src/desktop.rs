@@ -552,16 +552,16 @@ pub fn show_window(app: &AppHandle) {
 
     #[cfg(windows)]
     HIDDEN_TO_TRAY.store(false, Ordering::Release);
-    if let Some(window) = app.get_webview_window("main") {
+    let Some(window) = app.get_webview_window("main") else {
         #[cfg(windows)]
-        check_windows_browser(&window, true);
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+        rebuild_window(app, false);
         return;
-    }
+    };
     #[cfg(windows)]
-    rebuild_window(app, false);
+    check_windows_browser(&window, true);
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
 }
 
 pub fn hide_window(window: &tauri::Window) {
