@@ -13,6 +13,7 @@ pub(crate) struct Guard {
     pub current: Model,
     ids: BTreeMap<Key, u64>,
     failure: Option<GuardError>,
+    begin_timed_out: bool,
     closed: bool,
     plan: Option<Plan>,
 }
@@ -30,6 +31,7 @@ impl Guard {
             current: model,
             ids: BTreeMap::new(),
             failure: None,
+            begin_timed_out: false,
             closed: false,
             plan: None,
         };
@@ -50,7 +52,16 @@ impl Guard {
     ) -> Result<T> {
         if let Err(error) = self.io.begin(kind, readonly) {
             self.failure = Some(GuardError::Conflict);
-            let _ = self.io.close(SessionKind::DynamicPermits);
+            // Begin did not acquire a transaction. Closing a dynamic session
+            // here can block indefinitely behind the same BFE writer. Fence
+            // the guard and let the original worker retire it after Stop.
+            self.begin_timed_out =
+                error == GuardError::Native(crate::member_diagnostic::FWP_E_TIMEOUT);
+            if !self.begin_timed_out {
+                let _ = self
+                    .io
+                    .retire_worker_permits_until(std::time::Instant::now());
+            }
             return Err(error);
         }
         let mut transaction = WorkerTransaction {
@@ -140,9 +151,8 @@ impl Guard {
         })
     }
 
-    pub(crate) fn read_timed_out(&self) -> bool {
-        !self.closed
-            && self.failure == Some(GuardError::Native(crate::member_diagnostic::FWP_E_TIMEOUT))
+    pub(crate) fn retirement_needs_writer(&self) -> bool {
+        !self.closed && self.begin_timed_out
     }
 
     pub(crate) fn transition(
@@ -244,6 +254,21 @@ impl Guard {
         self.current.interface.is_some() || self.plan.is_some()
     }
 
+    pub(crate) fn close_until(
+        &mut self,
+        lifetime_only: bool,
+        deadline: std::time::Instant,
+    ) -> Result<bool> {
+        if self.closed || (!lifetime_only && self.current.interface.is_some()) {
+            return Err(GuardError::Conflict);
+        }
+        self.failure.get_or_insert(GuardError::Conflict);
+        if !self.io.retire_worker_permits_until(deadline)? {
+            return Ok(false);
+        }
+        self.close(lifetime_only, None).map(|_| true)
+    }
+
     pub(crate) fn close(
         &mut self,
         lifetime_only: bool,
@@ -302,10 +327,13 @@ impl Drop for WorkerTransaction<'_> {
     fn drop(&mut self) {
         if !self.finished {
             self.guard.failure = Some(GuardError::Conflict);
-            if self.guard.io.abort(self.kind).is_err() {
+            if self.guard.io.abort(self.kind).is_err() && self.kind == SessionKind::StaticBase {
                 let _ = self.guard.io.close(self.kind);
             }
-            let _ = self.guard.io.close(SessionKind::DynamicPermits);
+            let _ = self
+                .guard
+                .io
+                .retire_worker_permits_until(std::time::Instant::now());
         }
     }
 }

@@ -248,6 +248,41 @@ class AndroidTermination(unittest.TestCase):
                 result = self.verdict(self.marker, "PROCESS EXIT INFO", initial={}, final={}, lifecycle=lifecycle)
                 self.assertEqual(result["status"], expected)
 
+    def test_reused_vpn_pid_requires_owned_webview_and_manager_kill(self):
+        service = "org.chromium.content.app.SandboxedProcessService0:0"
+        image = "com.google.android.webview:sandboxed_process0:" + service
+        start = f"{T}.210 1 1 I am_proc_start: [0,51,99003,{image},,{{{PACKAGE}/{service}}}]\n"
+        kill = f"{T}.320 1 1 I am_kill: [0,51,{image},0,isolated not needed,0]\n"
+        death = f"{T}.334 1 1 I am_proc_died: [0,51,{image},0,10]\n"
+        raw = self.raw + (f"ApplicationExitInfo #1: timestamp={T}320 pid=51 realUid=10001 "
+                          f"process={PACKAGE}:vpn reason=13 subreason=17 status=0")
+        panel = [self.payload, dict(self.payload, exit_reason="other", exit_status=0,
+                                    exit_timestamp_unix_ms=T*1000+320)]
+        log = self.log + start + kill + death
+        self.assertIn("am_kill:I", collect.LOGCAT_ARGS)
+        result = self.verdict(log, raw, panel)
+        self.assertEqual(result["status"], "PASS", result)
+        self.assertIn(image, [m["local"].get("resolved_process") for m in result["matched"]])
+        sanitize = collect.android_exits.lifecycle_line
+        self.assertEqual(self.verdict(log, raw, panel, lifecycle=[sanitize(kill)])["status"], "PASS")
+        for extra in (kill.replace("isolated not needed", "another reason"),
+                      kill.replace("isolated not needed", "another reason,extra"),
+                      kill.replace("320 1 1", "320 2 1")):
+            conflict = log.replace(kill, kill+extra)
+            self.assertEqual(self.verdict(conflict, raw, panel)["status"], "INCOMPLETE")
+            self.assertNotIn("another reason", sanitize(extra))
+            self.assertEqual(self.verdict(log, raw, panel, lifecycle=[sanitize(extra)])["status"],
+                             "INCOMPLETE")
+        for bad in (log.replace(kill, ""), log.replace(kill, kill*2), log.replace(death, ""),
+                    log.replace("320 1 1", "320 2 1"), log.replace(".320", ".319"),
+                    log.replace("isolated not needed", "other"), log.replace(PACKAGE+"/", "other/"),
+                    log.replace(self.signal, ""), log.replace("99003", "10001")):
+            self.assertNotEqual(self.verdict(bad, raw, panel)["status"], "PASS")
+        for bad in (raw.replace("10001", "10002"), raw.replace("=17", "=18"), raw.replace("status=0", "status=1")):
+            self.assertNotEqual(self.verdict(log, bad, panel)["status"], "PASS")
+        for reason in (4, 5, 6):
+            self.assertEqual(self.verdict(log, raw.replace("reason=13", f"reason={reason}"), panel)["status"], "FAIL")
+
     def test_isolated_webview_needs_owned_lifetime_and_exact_exit(self):
         service = "org.chromium.content.app.SandboxedProcessService0:0"
         image = "com.google.android.webview:sandboxed_process0:" + service
@@ -1144,6 +1179,15 @@ class Desktop(unittest.TestCase):
         reply = dict(receipt=True, reports=[report])
         self.assertEqual(audit.compare(row, reply)["status"], "PASS")
         self.assertEqual([e["pid"] for e in row["windows_runtime_trees"][0]["confirmed"]], [9, 10])
+        delayed = dict(row, observed_exits=[exits[0], dict(exits[1], exit_code=0),
+                                            dict(exits[2], at=T+6.6), exits[3]], windows_exits=[donor])
+        self.assertEqual(audit.compare(delayed, reply)["status"], "PASS")
+        self.assertEqual(audit.compare(dict(delayed, windows_exits=[]), reply)["status"], "INCOMPLETE")
+        delayed_quit = dict(row, windows_actions=[dict(action, completed_at=T+6.8)],
+                            observed_exits=[*exits[:2], dict(exits[2], at=T+6.6), exits[3]])
+        self.assertEqual(audit.compare(delayed_quit, reply)["status"], "INCOMPLETE")
+        crash = dict(kind="crash", at=T+4, pid=10, process="nelomai-runtime", source="wer")
+        self.assertEqual(audit.compare(dict(delayed, events=[crash]), reply)["status"], "FAIL")
         later = dict(starts[2], at=T+8, parent_pid=11)
         new_exit = record(10, 9)
         new_exit["values"][3] = f"{(T+8+11644473600)*10000000:016x}"
@@ -1718,7 +1762,7 @@ class Desktop(unittest.TestCase):
             self.assertEqual(adjust(insufficient, T, call, call+.0001, None)[0], call)
         slow = [(T-.2, .10, .1001), (T-.1, .10, .104), (T+.1, .10, .1001), (T+.2, .10, .1001)]
         self.assertLess(adjust(slow, T, call, call+.0001, None)[1], T)
-        self.assertEqual(adjust(slow, T, call, call+.0001, T-.5)[0], call)
+        self.assertIsNone(adjust(slow, T, call, call+.0001, T-.5))
 
     def test_macos_gpu_exit_one_requires_runtime_and_renderer_xpc_evidence(self):
         for web in ("com.apple.WebKit.GPU", "com.apple.WebKit.WebContent"):
@@ -1763,16 +1807,87 @@ class Desktop(unittest.TestCase):
             if not expected:
                 self.assertEqual(row["unconfirmed_exits"][0]["evidence"], "renderer_shutdown_unconfirmed")
 
+    def test_guardian_drift_requires_consistent_bracketing_and_completed_call(self):
+        adjust = audit.macos_guardian.group_time
+        anchors = [(T+t, .06165+t*.000036, .06168+t*.000036)
+                   for t in (-6, -4, -2, -.1, 32.7, 32.71, 32.72, 32.73)]
+        raw = T+.0614, T+.06142
+        self.assertLess(adjust(anchors, T, *raw, None)[1], T)
+        for bad in (anchors[1:], anchors[:-1], anchors[:3]+[anchors[2]]+anchors[4:],
+                    anchors[:4]+[(t, lo+.001, hi+.001) for t, lo, hi in anchors[4:]]):
+            self.assertEqual(adjust(bad, T, *raw, None), raw)
+        self.assertIsNone(adjust(anchors, T, *raw, T-.002))
+        # A long syscall experiences clock drift even during its execution.
+        for rate in [-.00005, .00005]:
+            samples = [(T+t, .061649+t*rate, .061651+t*rate)
+                       for t in (-6, -4, -2, -.1, 32.7, 32.71, 32.72, 32.73)]
+            enter, leave = (T+.06165+t*(1+rate) for t in (-.9, -.01))
+            first, last = adjust(samples, T, enter, leave, None)
+            self.assertLessEqual(first, T-.9)
+            self.assertGreaterEqual(last, T-.01)
+        late = T+.06164, T+.06166
+        self.assertIsNone(adjust(anchors, T, *late, None))
+
+    def test_guardian_sparse_clock_requires_four_precise_anchors(self):
+        adjust = audit.macos_guardian.group_time
+        anchors = [(T+t, .0043, .00432) for t in (-1.6, -.09)]
+        anchors += [(T+t, .0045, .00453) for t in (31.08, 31.09)]
+        # A midpoint would put the return before death or the call inside
+        # the last second even though the full interval proves neither.
+        for ambiguous in ((T+.00429, T+.004305), (T-1+.004315, T+.00396)):
+            self.assertIsNone(adjust(anchors, T, *ambiguous, None))
+        # A -5 ppm drift fits all samples. The nearest pair's intersection
+        # alone would falsely date the return before the guardian exited.
+        drifting = [(T-1.6,.004506,.004510), (T-.09,.004498,.004510),
+                    (T+31.08,.004340,.004349), (T+31.09,.004340,.004349)]
+        self.assertIsNone(adjust(drifting, T, T+.004490, T+.004504, None))
+        negative = [(t, lo-.01, hi-.01) for t, lo, hi in anchors]
+        self.assertIsNone(adjust(negative, T, T-.00571, T-.005695, None))
+        raw = T+.00395, T+.00396
+        self.assertLess(adjust(anchors, T, *raw, None)[1], T)
+        signal = T-.00036
+        start, end = adjust(anchors, T, *raw, signal)
+        self.assertLessEqual(start, signal)
+        self.assertGreaterEqual(end, signal)
+        for index, value in [(0, (T-3, .0043, .00432)), (1, (T-.4, .0043, .00432)),
+                             (2, (T+31.08, .0045, .005)), (3, (T+31.09, .005, .0051)),
+                             (3, anchors[2]), (3, (T+35, .0045, .00453))]:
+            bad = anchors.copy()
+            bad[index] = value
+            self.assertEqual(adjust(bad, T, *raw, None), raw)
+        self.assertIsNone(adjust(anchors, T, *raw, T-.001))
+
+    def test_sparse_delivery_requires_both_pairs_of_anchors(self):
+        anchors = [(T-1.6, .0043, .00432), (T-.09, .004305, .004390),
+                   (T+31.08, .0045, .00453), (T+31.09, .0045, .00453)]
+        call = T+.00395
+        adjust = audit.macos_guardian.group_time
+        self.assertIsNone(adjust(anchors, T, call, call+.00001, call-.00459))
+        self.assertIsNotNone(adjust(anchors, T, call, call+.00001, call-.00431))
+
+    def test_delivery_must_fit_the_projected_clock_not_just_the_outer_bounds(self):
+        anchors = [(T-10, .100, .10001), (T+10, .1015, .10151)]
+        call = T+.08075
+        done = call+.00001
+        adjust = audit.macos_guardian.group_time
+        self.assertIsNone(adjust(anchors, T, call, done, done-.1+.000080))
+        self.assertIsNotNone(adjust(anchors, T, call, done, done-.10075+.000080))
+
     def test_macos_drift_needs_consistent_bracketing_signals(self):
         adjust = audit.macos_guardian.group_time
         anchors = [(T, .09999, .10001), (T+2, .09999, .10001)]
         call = T+1.09
         done = call+.0001
-        self.assertAlmostEqual(adjust(anchors, T+1, call, done, None)[0], call-.1)
+        first, last = adjust(anchors, T+1, call, done, None)
+        self.assertLessEqual(first, call-.10001)
+        self.assertGreaterEqual(last, done-.09999)
+        # ES can lag each anchor by 250 us, even at a constant offset.
+        self.assertLessEqual(first, call-.10026)
+        self.assertLess(last-first, .00038)
         for insufficient in ([], anchors[:1], anchors[1:], [anchors[0],(T+2,.2,.201)],
                              [anchors[0],(T+60,.09999,.10001)]):
             self.assertEqual(adjust(insufficient,T+1,call,done,None), (call,done))
-        self.assertEqual(adjust(anchors,T+1,call,done,T+.5), (call,done))
+        self.assertIsNone(adjust(anchors,T+1,call,done,T+.5))
 
     def test_macos_guardian_uses_successful_group_syscall_after_leader_exit(self):
         service = "nelomai-unix-service"
@@ -1792,14 +1907,14 @@ class Desktop(unittest.TestCase):
         call = dict(pid=71, threadid="123", debugid=67895445, args=["0","9"], walltime=utc(4.99))
         done = dict(call, debugid=67895446, args=["0","0"], walltime=utc(4.991))
 
-        def verdict(calls, trace=es, *, require_unproved=False):
+        def verdict(calls, trace=es, *, require_unproved=False, actions=()):
             row = dict(platform="macos", begin=T, end=T+6, events=[],
                        processes_before={"69":service}, processes_after={"69":service},
                        observed_starts=[dict(pid=71, process=service, parent_pid=70, at=T+2, role="guardian"),
-                                        dict(pid=70, process=service, parent_pid=69, at=T+3)],
-                       observed_exits=[dict(pid=70, process=service, at=trace[-3]["time"], exit_code=os.waitstatus_to_exitcode(trace[-3]["stat"])),
+                                        dict(pid=70, process=trace[3]["process"], parent_pid=69, at=T+3)],
+                       observed_exits=[dict(pid=70, process=trace[3]["process"], at=trace[-3]["time"], exit_code=os.waitstatus_to_exitcode(trace[-3]["stat"])),
                                        dict(pid=71, process=service, at=T+5, exit_code=-9)])
-            errors = audit.macos_guardian.attach(row, trace, calls)
+            errors = audit.macos_guardian.attach(row, trace, calls, actions)
             if require_unproved:
                 self.assertFalse(errors)
                 self.assertNotIn("termination", row["observed_exits"][1])
@@ -1819,6 +1934,37 @@ class Desktop(unittest.TestCase):
             probe.insert(4, dict(probe[4], kind="signal", signal=sig, sender_pid=72, time=T+3.1))
             probe[5]["seq"], probe[6]["seq"], probe[7]["checkpoint"] = 5, 6, 7
             self.assertEqual("desktop_exit_unexplained" in verdict([call, done], probe), sig != 0)
+        # Only the injected TERM may precede a clean engine exit.
+        term = [dict(e) for e in es]
+        for n in (3, 4):
+            term[n]["process"] = "wireguard-go"
+        term.insert(4, dict(term[4], kind="signal", signal=15, sender_pid=72, time=T+3.99))
+        term[5]["seq"], term[6]["seq"], term[7]["checkpoint"] = 5, 6, 7
+        action = dict(kind="engine_term", owner_pid=70, sender_pid=72,
+                      requested_at=T+3.985, completed_at=T+3.995)
+        self.assertFalse(verdict([call, done], term, actions=[action]))
+        # The midpoint places the syscall just after the leader's exit,
+        # but the earliest possible time is still before that exit.
+        with patch.object(audit.macos_guardian, "clock_anchors",
+                          return_value=[(T+4.9, .0043, .00432), (T+5.1, .0043, .00432)]):
+            later = [dict(e) for e in term]
+            later[5]["time"] = T+4.01
+            for us, uncertain in [(4315, True), (4321, True), (4421, True), (4701, False)]:
+                calls = [dict(call, walltime=utc(4.01+us/1e6)), dict(done, walltime=utc(4.015))]
+                gaps = verdict(calls, later, actions=[action])
+                self.assertEqual("desktop_exit_unexplained" in gaps, uncertain)
+        for actions in ([], [action, action], [dict(action, sender_pid=75)],
+                        [dict(action, owner_pid=71)], [dict(action, requested_at=T+3.991)],
+                        [dict(action, completed_at=T+3.988)], [dict(action, kind="quit")]):
+            self.assertIn("desktop_exit_unexplained", verdict([call, done], term,
+                          actions=actions, require_unproved=True))
+        for index, fields in [(5, dict(stat=9)), (5, dict(stat=256)), (4, dict(signal=11)),
+                              (4, dict(group=73)), (4, dict(time=T+3.5))]:
+            bad = list(term)
+            bad[index] = dict(term[index], **fields)
+            self.assertIn("desktop_exit_unexplained", verdict([call, done], bad,
+                          actions=[action], require_unproved=True))
+
         def delivered(lag, sender=71):
             trace = [dict(e) for e in es]
             trace.insert(4, dict(trace[4], kind="signal", signal=9, sender_pid=sender,
@@ -1830,6 +1976,12 @@ class Desktop(unittest.TestCase):
         self.assertFalse(delivered(.000101))
         self.assertIn("desktop_exit_unexplained", delivered(.0003))
         self.assertIn("desktop_exit_unexplained", delivered(.000101, sender=72))
+        # Calibrated clocks must preserve the same bounded ES delivery lag.
+        with patch.object(audit.macos_guardian, "clock_anchors",
+                          return_value=[(T+4.9, -.000005, .000005), (T+5.1, -.000005, .000005)]):
+            self.assertFalse(delivered(.000101))
+            self.assertIn("desktop_exit_unexplained", delivered(.0003))
+            self.assertIn("desktop_exit_unexplained", delivered(.000101, sender=72))
         for bad in ([call], [call, dict(done, args=["1","0"])], [dict(call, args=["70","9"]),done],
                     [call,dict(done, threadid="124")], [call,dict(done, walltime=utc(5.1))],
                     [call, done, call], [dict(call, pid=72),done]):

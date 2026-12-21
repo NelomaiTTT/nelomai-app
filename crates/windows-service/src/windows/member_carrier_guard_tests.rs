@@ -395,6 +395,44 @@ mod terminal_engine {
     // Break: the terminal lane must not reuse ordinary EngineDrop's retry when
     // the actual close boundary failed or unwound (possibly AFTER native close).
     #[test]
+    fn blocked_permits_close_is_neither_a_receipt_nor_a_second_close() {
+        use std::time::{Duration, Instant};
+        for code in [0, 5] {
+            let mut original = EngineLifetime::new(SessionKind::DynamicPermits, 19).unwrap();
+            let (send, receive) = std::sync::mpsc::channel();
+            assert!(!original
+                .close_permits_until(Instant::now(), move |handle| {
+                    assert_eq!(handle, 19);
+                    receive.recv().unwrap()
+                })
+                .unwrap());
+            assert!(!original.drop_requires_close());
+            assert!(original.verify_inert().is_err());
+            assert!(original
+                .close_terminal(|_| panic!("duplicate close"))
+                .is_err());
+            assert!(original
+                .close_ordinary(|_| panic!("ordinary close"))
+                .is_err());
+            let resume = |engine: &mut EngineLifetime| {
+                engine.close_permits_until(Instant::now() + Duration::from_secs(2), |_| {
+                    panic!("duplicate dispatch")
+                })
+            };
+            send.send(code).unwrap();
+            if code == 0 {
+                assert_eq!(resume(&mut original), Ok(true));
+                assert_eq!(resume(&mut original), Ok(true));
+                original.verify_inert().unwrap();
+            } else {
+                assert_eq!(resume(&mut original), Err(GuardError::Native(code)));
+                assert!(resume(&mut original).is_err());
+                assert!(original.acknowledged().is_err());
+            }
+        }
+    }
+
+    #[test]
     fn failed_or_unwound_terminal_close_retains_uncertainty_without_drop_retry() {
         for unwind in [false, true] {
             let engine = owner();
@@ -897,6 +935,7 @@ struct Objects {
 }
 #[derive(Default)]
 struct World {
+    cold_timeout_after: Option<usize>,
     objects: Objects,
     staged: Option<Objects>,
     events: Vec<String>,
@@ -935,6 +974,14 @@ struct Api(Rc<RefCell<World>>);
 struct ColdApi(Api, crate::member_carrier_guard::ResourceKeys);
 impl ColdStaticNativeApi for ColdApi {
     fn begin(&mut self, readonly: bool) -> Result<()> {
+        let mut world = self.0 .0.borrow_mut();
+        if let Some(n) = world.cold_timeout_after {
+            world.cold_timeout_after = n.checked_sub(1);
+            if n == 0 {
+                return Err(GuardError::Native(crate::member_diagnostic::FWP_E_TIMEOUT));
+            }
+        }
+        drop(world);
         self.0.begin(SessionKind::StaticBase, readonly)
     }
     fn read_full(&mut self, _: &SessionScope) -> Result<ColdWfpFacts> {
@@ -1094,6 +1141,66 @@ fn cold_fixture(count: usize) -> ColdFixture {
     .unwrap();
     (root, world, auth)
 }
+#[test]
+fn cold_static_begin_timeout_preserves_captured_ids_and_never_replays_a_commit() {
+    // Two capture reads, the single delete transaction, two absence reads.
+    for stage in 0..5 {
+        let (root, world, _) = cold_fixture(3);
+        world.borrow_mut().cold_timeout_after = Some(stage);
+        let result = root.capture().and_then(|_| root.cleanup(true));
+        assert_eq!(
+            result,
+            Err(GuardError::Native(crate::member_diagnostic::FWP_E_TIMEOUT))
+        );
+        assert_eq!(root.disposition(), (stage >= 3, false, false));
+        world.borrow_mut().cold_timeout_after = Some(0);
+        assert!(root.cleanup(true).is_err());
+        assert_eq!(root.disposition(), (stage >= 3, false, false));
+        root.cleanup(true).unwrap();
+        assert_eq!(root.disposition(), (true, true, false));
+        assert!(world.borrow().objects.filters.is_empty());
+        assert_eq!(
+            world
+                .borrow()
+                .events
+                .iter()
+                .filter(|e| e.as_str() == "begin:StaticBase:false")
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn cold_static_begin_timeout_cannot_adopt_a_replacement_or_hide_authority_failure() {
+    for stage in [1, 2] {
+        let (root, world, _) = cold_fixture(3);
+        world.borrow_mut().cold_timeout_after = Some(stage);
+        assert!(root.capture().and_then(|_| root.cleanup(true)).is_err());
+        world
+            .borrow_mut()
+            .objects
+            .filters
+            .values_mut()
+            .next()
+            .unwrap()
+            .0
+            .id += 50;
+        assert!(root.cleanup(true).is_err());
+        assert_eq!(root.disposition(), (false, false, true));
+        assert_eq!(world.borrow().objects.filters.len(), 3);
+    }
+    let (root, world, auth) = cold_fixture(3);
+    root.capture().unwrap();
+    world.borrow_mut().cold_timeout_after = Some(0);
+    auth.after_fault.set(true);
+    assert!(root.cleanup(true).is_err());
+    assert_eq!(root.disposition(), (false, false, true));
+    auth.after_fault.set(false);
+    assert!(root.cleanup(true).is_err());
+    assert_eq!(world.borrow().objects.filters.len(), 3);
+}
+
 #[test]
 fn cold_static_cleanup_removes_exact_captured_partial_blocks_only() {
     let (root, world, _) = cold_fixture(3);

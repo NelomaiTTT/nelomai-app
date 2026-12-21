@@ -325,7 +325,10 @@
   let killSwitchBusy = $derived(killSwitchMutation !== null);
   let killSwitchRevision = 0;
   let desktopProtectionChecking = $state(false);
-  let killSwitchStopError = $state<string | null>(null);
+  let killSwitchNotice: string | null = null;
+  type StopNotice = { message: string; retryRevision: number | null };
+  let unconfirmedStop: StopNotice | null = null;
+  let killSwitchStopError = $state<StopNotice | null>(null);
   let killSwitchDialog = $state<HTMLDialogElement>();
   let killSwitchConfirmation = $state<"enable" | "disable">("enable");
   const switchingRuntime = $derived(runtimeSelectionBusy || runtimeStartBlocked(runtimeStatus));
@@ -455,7 +458,7 @@
       if (event.payload.error) {
         const code = commandCode(event.payload.error);
         if (event.payload.action !== "start" || code !== "connection_intent_cancelled") {
-          error = commandMessage(event.payload.error, event.payload.action, {
+          showCommandError(event.payload.error, event.payload.action, {
             personalPeer:
               event.payload.action === "start" &&
               selectedLayer === "tic" &&
@@ -470,6 +473,10 @@
           antivirusStartFailure = code === "antivirus_may_block_amneziawg";
           void refreshWindowsDefender();
         }
+      } else if (event.payload.action === "stop") {
+        // A poll started before the tray receipt cannot confirm this retry.
+        if (unconfirmedStop) unconfirmedStop.retryRevision = killSwitchRevision;
+        if (killSwitchStopError) killSwitchStopError.retryRevision = killSwitchRevision;
       }
       observeCurrentConnection();
     }).then((unlisten) => {
@@ -485,6 +492,8 @@
           event.payload.body,
         );
         if (notice === null || peerActionError || (error && error !== ownedConnectionIntentNotice)) return;
+        killSwitchNotice = null;
+        unconfirmedStop = null;
         error = notice;
         ownedConnectionIntentNotice = notice;
       },
@@ -634,14 +643,26 @@
     }
   });
 
-  function retireDesktopProtection() {
+  function showCommandError(...args: Parameters<typeof commandMessage>) {
+    // A later operation (including tray Stop) may have the same message.
+    killSwitchNotice = null;
+    error = commandMessage(...args);
+    unconfirmedStop = args[1] === "stop" && commandCode(args[0]) === "desktop_killswitch_stop_unconfirmed"
+      ? { message: error, retryRevision: null } : null;
+  }
+
+  function retireDesktopProtection(keepNotice = false) {
     // The owner can release enforcement even when account or slot cleanup fails.
     ++killSwitchRevision;
     killSwitchRead = null;
     desktopProtectionChecking = false;
     killSwitchMutation = null;
     killSwitchDialog?.close();
-    killSwitchStopError = null;
+    if (!keepNotice) {
+      killSwitchStopError = null;
+      killSwitchNotice = null;
+      unconfirmedStop = null;
+    }
     if (killSwitch && (killSwitch.supported || killSwitch.enabled)) {
       killSwitch = { ...killSwitch, state: "unknown" };
     }
@@ -672,6 +693,16 @@
         if (observed.state === "armed") return;
       }
       killSwitch = observed;
+      if (observed.state === "off") {
+        if (unconfirmedStop?.retryRevision != null && revision > unconfirmedStop.retryRevision) {
+          if (error === unconfirmedStop.message) error = null;
+          killSwitchNotice = null;
+          unconfirmedStop = null;
+        }
+        if (killSwitchStopError?.retryRevision != null && revision > killSwitchStopError.retryRevision) {
+          killSwitchStopError = null;
+        }
+      }
     } catch {
       if (revision === killSwitchRevision) {
         if (killSwitch) killSwitch = { ...killSwitch, state: "unknown" };
@@ -712,6 +743,8 @@
     const revision = ++killSwitchRevision;
     const actionEpoch = connectionActionState.epoch;
     const confirmedDisable = !enabled && confirmed;
+    const previousStop = unconfirmedStop;
+    const previousBanner = killSwitchStopError;
     let refreshConnection = confirmedDisable;
     killSwitchMutation = confirmedDisable ? "confirmed-disable" : "setting";
     // Enforcement may change before the command replies. Keep Stop available
@@ -721,6 +754,12 @@
       const observed = await nativeClient.setKillSwitch(enabled, confirmed);
       if (revision !== killSwitchRevision) return;
       killSwitch = observed;
+      if (error === killSwitchNotice) error = null;
+      killSwitchNotice = null;
+      if (confirmedDisable && observed.stopConfirmed) {
+        if (previousStop && previousStop === unconfirmedStop) previousStop.retryRevision = revision;
+        if (previousBanner && previousBanner === killSwitchStopError) previousBanner.retryRevision = revision;
+      }
     } catch (reason) {
       if (revision !== killSwitchRevision) return;
       const code = commandCode(reason);
@@ -744,7 +783,19 @@
         }
         refreshConnection = true;
       }
-      error = commandMessage(reason, "preferences");
+      if (code === "desktop_killswitch_stop_unconfirmed") {
+        showCommandError(reason, "stop");
+        return;
+      }
+      if (confirmedDisable && (code === "desktop_killswitch_unconfirmed" || code === "tunnel_service_unavailable")) {
+        killSwitchNotice = "Не удалось подтвердить отключение Kill Switch в настройках. Проверьте переключатель.";
+      } else {
+        killSwitchNotice = code === "tunnel_service_unavailable"
+          ? "Служба VPN не ответила. Не удалось подтвердить состояние Kill Switch. Проверьте настройку и повторите попытку."
+          : commandMessage(reason, "preferences");
+      }
+      unconfirmedStop = null;
+      error = killSwitchNotice;
     } finally {
       if (revision === killSwitchRevision) {
         killSwitchMutation = null;
@@ -806,7 +857,7 @@
     try {
       appPreferences = await nativeClient.setCloseToTray(enabled);
     } catch (reason) {
-      error = commandMessage(reason, "preferences");
+      showCommandError(reason, "preferences");
     }
   }
 
@@ -816,7 +867,7 @@
     try {
       appPreferences = await nativeClient.setDnsProvider(provider);
     } catch (reason) {
-      error = commandMessage(reason, "preferences");
+      showCommandError(reason, "preferences");
     }
   }
 
@@ -839,7 +890,7 @@
         await restore();
         return;
       }
-      error = commandMessage(reason, "preferences");
+      showCommandError(reason, "preferences");
     }
   }
 
@@ -852,7 +903,7 @@
     } catch (reason) {
       appPreferences = await nativeClient.preferences().catch(() => appPreferences);
       input.checked = appPreferences?.useReserveConnection ?? previous;
-      error = commandMessage(reason, "preferences");
+      showCommandError(reason, "preferences");
     }
   }
 
@@ -898,7 +949,7 @@
       );
       scheduleRuntimeStatusRefresh();
     } catch (reason) {
-      error = commandMessage(reason, "runtime");
+      showCommandError(reason, "runtime");
       await refreshRuntimeStatus();
     } finally {
       runtimeSelectionBusy = false;
@@ -925,7 +976,7 @@
       await nativeClient.restartRuntime();
       if (android) startupRetry.cancel();
     } catch (reason) {
-      error = commandMessage(reason, "runtime");
+      showCommandError(reason, "runtime");
       await refreshRuntimeStatus();
       runtimeSelectionBusy = false;
       refreshAfterRuntimeSelection();
@@ -1165,7 +1216,7 @@
       } else if (code === "signed_out" || (isAndroidRuntime()
         ? code === "authentication_outcome_unknown"
         : code === "auth_recovery_required" || code === "authentication_outcome_unknown")) {
-        if (code === "authentication_outcome_unknown") error = commandMessage(reason, "startup");
+        if (code === "authentication_outcome_unknown") showCommandError(reason, "startup");
         reserveState = null;
         desktopActiveSlot = null;
         desktopTunnelBackend = null;
@@ -1177,7 +1228,7 @@
           void protection.refresh(true, true);
         }
         logoutRecoveryRequired = code === "auth_recovery_required";
-        if (code !== "signed_out") error = commandMessage(reason, "login");
+        if (code !== "signed_out") showCommandError(reason, "login");
         void nativeClient.recordStartupStage("sign_in_bootstrap_signed_out");
       } else if (code === "access_expired") {
         phase = "access_expired";
@@ -1188,7 +1239,7 @@
       } else {
         phase = "server_unavailable";
         view = "unavailable";
-        error = commandMessage(reason, "startup");
+        showCommandError(reason, "startup");
       }
       // An installed update can itself keep the old runtime unadmitted.
       if (code === "runtime_startup_pending") void refreshUpdateStatus(true);
@@ -1283,7 +1334,7 @@
       view = "sign_in";
       if (commandCode(reason) === "auth_recovery_required") logoutRecoveryRequired = true;
       void nativeClient.recordStartupStage("sign_in_login_failed");
-      error = commandMessage(reason, "login");
+      showCommandError(reason, "login");
     } finally {
       pageBusy = false;
     }
@@ -1299,7 +1350,7 @@
     } catch (reason) {
       peers = [];
       selectedPeerId = "";
-      error = commandMessage(reason, "peer_list");
+      showCommandError(reason, "peer_list");
     }
   }
 
@@ -1319,7 +1370,7 @@
       );
       await restore();
     } catch (reason) {
-      error = commandMessage(reason, "peer_bind");
+      showCommandError(reason, "peer_bind");
     } finally {
       pageBusy = false;
     }
@@ -1403,9 +1454,10 @@
         retirePeerStopRead = () => resolve(null);
       })]);
     };
-    if (refreshProtectionAfterStop) retireDesktopProtection();
-    if (priorityStop) killSwitchStopError = null;
-    else {
+    const retriedStop = priorityStop ? unconfirmedStop : null;
+    const retriedBanner = priorityStop ? killSwitchStopError : null;
+    if (refreshProtectionAfterStop) retireDesktopProtection(priorityStop);
+    if (!priorityStop) {
       error = null;
       peerActionError = null;
     }
@@ -1416,6 +1468,9 @@
           const stopped = await nativeClient.stop();
           if (!isCurrentConnectionAction(connectionActionState, action.token)) return;
           connection = stopped;
+          // Only the same failed Stop can be retired by the fresh Off read.
+          if (retriedStop && unconfirmedStop === retriedStop) retriedStop.retryRevision = killSwitchRevision;
+          if (retriedBanner && killSwitchStopError === retriedBanner) retriedBanner.retryRevision = killSwitchRevision;
         } finally {
           if (refreshProtectionAfterStop) {
             // Read native enforcement even if the full connection state is still pending.
@@ -1501,7 +1556,7 @@
       if (runtimeChannelClosed || !isCurrentConnectionAction(connectionActionState, action.token)) return;
       if (applyRuntimeChannelClosure(reason)) return;
       if (priorityStop) {
-        killSwitchStopError = commandMessage(reason, "stop");
+        killSwitchStopError = { message: commandMessage(reason, "stop"), retryRevision: null };
         if (!keepAdmissionView) void refreshProtectionConnection(action.token);
         return;
       }
@@ -1547,7 +1602,7 @@
         desktopTunnelBackend = null;
       }
       if (failureCode !== "connection_intent_cancelled") {
-        error = commandMessage(reason, stopping ? "stop" : "start", {
+        showCommandError(reason, stopping ? "stop" : "start", {
           personalPeer:
             !stopping &&
             selectedLayer === "tic" &&
@@ -1808,7 +1863,7 @@
       finishLogout();
     } catch (reason) {
       logoutRecoveryRequired = true;
-      error = commandMessage(reason, "logout");
+      showCommandError(reason, "logout");
       // Bootstrap waits for the owner to confirm any pending Logout. This
       // also reconciles the account screen when no peer is bound to poll.
       restoringLogout = android && !applyRuntimeChannelClosure(reason);
@@ -2030,7 +2085,7 @@
 
   function showUpdatePrompt(){if(updateStatus && canConfirmUpdate(updateStatus))updateDialogId=updateStatus.offerId!;}
   async function markUpdatePresented(){const id=updateDialogId;if(id)try{await nativeClient.presentedUpdate(id);}catch{await refreshUpdateStatus();}}
-  async function deferUpdate(){const id=updateDialogId;if(!id)return;try{observeUpdateStatus(await nativeClient.deferUpdate(id));updateDialogId=null;}catch(reason){error=commandMessage(reason,"update");await refreshUpdateStatus();}}
+  async function deferUpdate(){const id=updateDialogId;if(!id)return;try{observeUpdateStatus(await nativeClient.deferUpdate(id));updateDialogId=null;}catch(reason){showCommandError(reason,"update");await refreshUpdateStatus();}}
 
   async function installUpdate() {
     const id=updateDialogId;
@@ -2044,7 +2099,7 @@
       observeUpdateStatus(await nativeClient.confirmUpdate(id));
       updateDialogId=null;
     } catch (reason) {
-      error = commandMessage(reason, "update");
+      showCommandError(reason, "update");
       await refreshUpdateStatus();
     } finally {
       updateBusy = false;
@@ -2060,7 +2115,7 @@
       }
     } catch (reason) {
       input.checked = !input.checked;
-      error = commandMessage(reason, "update");
+      showCommandError(reason, "update");
     }
   }
 
@@ -2071,7 +2126,7 @@
     try {
       await nativeClient.restartForUpdate();
     } catch (reason) {
-      error = commandMessage(reason, "update");
+      showCommandError(reason, "update");
       updateBusy = false;
     }
   }
@@ -2323,7 +2378,7 @@
           : killSwitch.state === "off"
           ? "Защита не действует. Нажмите «Отключить VPN»."
           : killSwitchMessages[killSwitch.state]}</span>
-        {#if killSwitchStopError}<p role="alert">{killSwitchStopError}</p>{/if}
+        {#if killSwitchStopError}<p role="alert">{killSwitchStopError.message}</p>{/if}
       </div>
       <button class="secondary-button defender-action" type="button"
         onclick={() => toggleConnection(true)} disabled={connectionActionState.cancelBusy}>

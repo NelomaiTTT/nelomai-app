@@ -1,4 +1,5 @@
 use super::{platform_error, wide};
+use crate::PIPE_EXCHANGE_TIMEOUT;
 use crate::{
     authorize_client_classified, decode_response, encode_request, pipe_security_descriptor,
     ClientIdentity, ClientPolicy, Request, Response, ServiceError, ServiceTransport,
@@ -38,7 +39,6 @@ use windows_sys::Win32::System::Threading::{
 
 const PIPE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const PIPE_RECREATE_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
-const PIPE_EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub const DISPATCHER_PIPE_NAME: &str = r"\\.\pipe\NelomaiDispatcherV1";
 pub struct NamedPipeTransport {

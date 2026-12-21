@@ -15,6 +15,40 @@ pub(crate) fn retry_worker_stop(error: &io::Error) -> bool {
         .is_some_and(|cause| cause.is::<RetryWorkerStop>())
 }
 
+/// Dynamic WFP session close can wait indefinitely for BFE write admission.
+/// Only the original owner polls this one-shot result. Never issue another
+/// Close on a numerical handle that Windows might already have recycled.
+pub(crate) struct CloseFlight(std::sync::mpsc::Receiver<u32>);
+
+impl CloseFlight {
+    pub(crate) fn start(close: impl FnOnce() -> u32 + Send + 'static) -> io::Result<Self> {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("wfp-close".into())
+            .spawn(move || {
+                let _ = send.send(close());
+            })?;
+        Ok(Self(receive))
+    }
+
+    pub(crate) fn poll(&self, deadline: Instant) -> io::Result<Option<u32>> {
+        let wait = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(250));
+        match self.0.recv_timeout(wait) {
+            Ok(status) => Ok(Some(status)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(io::Error::other("wfp_close_unconfirmed"))
+            }
+        }
+    }
+}
+
+pub(crate) fn pending_stop(error: Option<io::Error>) -> io::Error {
+    error.unwrap_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, RetryWorkerStop))
+}
+
 pub(crate) fn graceful_stop_timeout(
     deadline: Instant,
     now: Instant,
@@ -35,6 +69,35 @@ pub(crate) fn graceful_stop_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_close_keeps_one_actual_result_across_stop_attempts() {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let close = CloseFlight::start(move || blocked.recv().unwrap()).unwrap();
+        let now = Instant::now();
+        assert_eq!(close.poll(now).unwrap(), None);
+        assert!(now.elapsed() < Duration::from_millis(200));
+        assert_eq!(close.poll(now + Duration::from_millis(5)).unwrap(), None);
+        release.send(0).unwrap();
+        assert_eq!(
+            close.poll(Instant::now() + Duration::from_secs(2)).unwrap(),
+            Some(0)
+        );
+        assert!(close.poll(Instant::now()).is_err());
+    }
+
+    #[test]
+    fn native_failure_and_hard_stop_error_are_not_deferrals() {
+        let close = CloseFlight::start(|| 5).unwrap();
+        assert_eq!(
+            close.poll(Instant::now() + Duration::from_secs(2)).unwrap(),
+            Some(5)
+        );
+        assert!(retry_worker_stop(&pending_stop(None)));
+        let failure = pending_stop(Some(io::Error::from_raw_os_error(5)));
+        assert_eq!(failure.raw_os_error(), Some(5));
+        assert!(!retry_worker_stop(&failure));
+    }
 
     #[test]
     fn unconfirmed_data_withdrawal_keeps_fail_closed_timeout_path() {

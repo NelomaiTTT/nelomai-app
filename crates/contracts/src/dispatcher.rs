@@ -1590,7 +1590,15 @@ impl ProcessDispatcher {
         }
         match request {
             DispatcherRequest::Start { .. } => self.start(primitive),
-            DispatcherRequest::Stop { .. } => self.stop(primitive),
+            DispatcherRequest::Stop { .. } => {
+                let result = self.stop(primitive);
+                // A valid negative acknowledgement retains the selected child.
+                // Report the same pending owner on Stop as on the next Version.
+                if result.is_err() && self.stop_pending && !self.channel_failed {
+                    return Err(DispatchError::RecoveryPending);
+                }
+                result
+            }
             DispatcherRequest::Cleanup { .. } => {
                 self.stop(primitive)?;
                 self.installation.cleanup_previous()

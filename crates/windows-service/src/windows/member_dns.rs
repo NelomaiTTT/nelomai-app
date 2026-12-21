@@ -180,6 +180,7 @@ use windows_sys::Win32::{Foundation::HANDLE, NetworkManagement::WindowsFiltering
 pub(crate) struct DnsPolicyOwner {
     scope: SessionScope,
     original: Option<HANDLE>,
+    closing: Option<crate::member_worker_stop::CloseFlight>,
     app_id: Vec<u8>,
     current: Option<DnsPolicy>,
     ids: BTreeMap<Key, u64>,
@@ -236,6 +237,7 @@ impl DnsPolicyOwner {
         let app_id = unsafe { std::slice::from_raw_parts(blob.data, blob.size as usize) }.to_vec();
         let session = FWPM_SESSION0 {
             flags: FWPM_SESSION_FLAG_DYNAMIC,
+            txnWaitTimeoutInMSec: 2500,
             ..Default::default()
         };
         let mut handle = ptr::null_mut();
@@ -248,11 +250,19 @@ impl DnsPolicyOwner {
         Ok(Self {
             scope,
             original: Some(handle),
+            closing: None,
             app_id,
             current: None,
             ids: BTreeMap::new(),
             failure: None,
         })
+    }
+    fn begin(&mut self, handle: HANDLE, flags: u32) -> io::Result<()> {
+        let code = unsafe { FwpmTransactionBegin0(handle, flags) };
+        if code == crate::member_diagnostic::FWP_E_TIMEOUT {
+            self.failure = Some(GuardError::Native(code));
+        }
+        dns_status(code)
     }
     fn handle(&self) -> io::Result<HANDLE> {
         self.original
@@ -325,7 +335,7 @@ impl DnsPolicyOwner {
         )?;
         let handle = self.handle()?;
         self.failure = Some(GuardError::Conflict); // retain original even if any native ACK is lost
-        dns_status(unsafe { FwpmTransactionBegin0(handle, 0) })?;
+        self.begin(handle, 0)?;
         let mut tx = DnsTransaction(handle, false);
         if let Some(current) = &self.current {
             self.read_policy(current, &self.ids)?;
@@ -423,7 +433,7 @@ impl DnsPolicyOwner {
     pub(crate) fn verify_for_rollback(&mut self) -> io::Result<()> {
         self.failure = Some(GuardError::Conflict);
         let handle = self.handle()?;
-        dns_status(unsafe { FwpmTransactionBegin0(handle, FWPM_TXN_READ_ONLY) })?;
+        self.begin(handle, FWPM_TXN_READ_ONLY)?;
         let mut tx = DnsTransaction(handle, false);
         self.read_policy(
             self.current
@@ -436,17 +446,33 @@ impl DnsPolicyOwner {
         self.failure = None;
         Ok(())
     }
-    pub(crate) fn close(&mut self) -> io::Result<()> {
+    pub(crate) fn retirement_needs_writer(&self) -> bool {
+        self.original.is_some()
+            && self.failure == Some(GuardError::Native(crate::member_diagnostic::FWP_E_TIMEOUT))
+    }
+
+    pub(crate) fn close_until(&mut self, deadline: std::time::Instant) -> io::Result<bool> {
         if let Some(handle) = self.original {
-            dns_status(unsafe { FwpmEngineClose0(handle) })?;
+            let handle = handle as usize;
+            self.closing = Some(crate::member_worker_stop::CloseFlight::start(
+                move || unsafe { FwpmEngineClose0(handle as HANDLE) },
+            )?);
+            // Once dispatched the raw handle cannot be reused, even by Drop.
             self.original = None;
         }
-        Ok(())
+        if let Some(pending) = &self.closing {
+            let Some(code) = pending.poll(deadline)? else {
+                return Ok(false);
+            };
+            dns_status(code)?;
+            self.closing = None;
+        }
+        Ok(true)
     }
 }
 impl Drop for DnsPolicyOwner {
     fn drop(&mut self) {
-        let _ = self.close();
+        let _ = self.close_until(std::time::Instant::now());
     }
 }
 

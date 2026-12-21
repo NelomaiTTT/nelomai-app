@@ -1419,13 +1419,32 @@ impl Policy {
     }
 }
 
+/// A dynamic session close removes its filters via an implicit write. Its
+/// wait is not bounded by txnWaitTimeoutInMSec. Test write admission on a
+/// separate ordinary session before retiring a timed-out owner. No filters
+/// are changed and this probe grants no ownership or cleanup authority.
+pub(super) fn retirement_ready() -> io::Result<bool> {
+    let probe = Engine::open_with_wait(250)?;
+    let result = unsafe { FwpmTransactionBegin0(probe.0, 0) };
+    if result == crate::member_diagnostic::FWP_E_TIMEOUT {
+        return Ok(false);
+    }
+    check(result)?;
+    check(unsafe { FwpmTransactionAbort0(probe.0) })?;
+    Ok(true)
+}
+
 struct Engine(HANDLE);
 
 impl Engine {
     fn open() -> io::Result<Self> {
+        Self::open_with_wait(2500)
+    }
+
+    fn open_with_wait(wait_ms: u32) -> io::Result<Self> {
         let mut handle = ptr::null_mut();
         let session = FWPM_SESSION0 {
-            txnWaitTimeoutInMSec: 2500,
+            txnWaitTimeoutInMSec: wait_ms,
             ..Default::default()
         };
         check(unsafe {

@@ -156,7 +156,7 @@ export function createNativeClient(
     preferences: () => invoke("app_preferences") as Promise<AppPreferences>,
     killSwitch: () => invoke("app_killswitch") as Promise<KillSwitchStatus>,
     setKillSwitch: (enabled: boolean, confirmed: boolean) =>
-      invoke("app_set_killswitch", { enabled, confirmed }) as Promise<KillSwitchStatus>,
+      invoke("app_set_killswitch", { enabled, confirmed }) as Promise<KillSwitchStatus & { stopConfirmed?: boolean }>,
     setCloseToTray: (enabled: boolean) =>
       invoke("app_set_close_to_tray", { enabled }) as Promise<AppPreferences>,
     setDnsProvider: (provider: DnsProvider) =>

@@ -20,7 +20,7 @@ const ast = ts.createSourceFile("page.ts", script, ts.ScriptTarget.Latest, true)
 const callback = ast.statements.find((node) => ts.isFunctionDeclaration(node)
   && node.name?.text === "synchronizeRuntimeState")!;
 const sharedFunctions = ast.statements.filter((node) => ts.isFunctionDeclaration(node)
-  && ["readConnectionSnapshot", "readActionState", "retireConnectionObservation", "observeCurrentConnection", "retireDesktopProtection", "applyRuntimeChannelClosure", "requireRuntimeChannelOpen", "observeUpdateStatus", "finishLogout", "readDesktopTunnelBackend", "defenderRepairStatusMessage", "changeSplitTunnelAddressRule", "isAndroidRuntime", "applyConnectionActionSnapshot",
+  && ["showCommandError", "readConnectionSnapshot", "readActionState", "retireConnectionObservation", "observeCurrentConnection", "retireDesktopProtection", "applyRuntimeChannelClosure", "requireRuntimeChannelOpen", "observeUpdateStatus", "finishLogout", "readDesktopTunnelBackend", "defenderRepairStatusMessage", "changeSplitTunnelAddressRule", "isAndroidRuntime", "applyConnectionActionSnapshot",
     "updateViewFromRuntimeState", "refreshProtection", "resetProtection", "reportPeerRefusal"].includes(node.name?.text ?? ""))
   .map((node) => node.getText(ast)).join("\n");
 const executable = ts.transpile(sharedFunctions + callback.getText(ast), { target: ts.ScriptTarget.ES2022 });
@@ -110,7 +110,7 @@ function fixture() {
     get busy() { return this.pageBusy || this.savingPeer || this.connectionActionState.startBusy || this.connectionActionState.cancelBusy; },
     set busy(value: boolean) { this.pageBusy = value; },
     shouldObserveConnection, snapshotStale: false, loggingOut: false, transitionText: null,
-    supportAvailable: false, desktopProtectionChecking: false, killSwitchMutation: null, connectionObservationRevision: 0, lifecycleRevision: 0,
+    supportAvailable: false, desktopProtectionChecking: false, killSwitchMutation: null, killSwitchNotice: null, unconfirmedStop: null, killSwitchStopError: null, connectionObservationRevision: 0, lifecycleRevision: 0,
     connectionPollMs: 1_000,
     protectionBusy: false, protectionActionEpoch: 0, protectionActionError: null, protectionStopPending: false,
     mayHaveLocalProtection: false,
@@ -528,6 +528,37 @@ describe("confirmed Kill Switch disable", () => {
     expect(context).toMatchObject({ desktopProtectionChecking: false, killSwitch: off, phase: "ready" });
   });
 
+  it.each([[false, false], [false, true], [true, false], [true, true]])(
+    "retires only its own Kill Switch error (priority Stop %s, other error %s)", async (stop, other) => {
+    const { context } = disableFixture();
+    Object.assign(context.nativeClient, {
+      setKillSwitch: async () => { throw { code: "tunnel_service_unavailable" }; },
+    });
+    await executePageFunction("applyKillSwitch", context, true, false);
+    expect(context.error).toBeTruthy();
+    if (stop) {
+      const notice = context.error;
+      Object.assign(context, {
+        bootstrap: null, supportAvailable: true, killSwitchNeedsStop: true, killSwitchDialog: null, killSwitchRead: null,
+        killSwitchStopError: null, canBeginConnectionAction, beginConnectionStop, finishConnectionStop,
+        refreshProtection: () => {}, refreshProtectionConnection: () => {},
+      });
+      let stops = 0;
+      Object.assign(context.nativeClient, { stop: async () => { stops++; return null; } });
+      await executePageFunction("toggleConnection", context, true);
+      expect(stops).toBe(1);
+      expect(context.error).toBe(notice);
+    }
+    Object.assign(context.nativeClient, {
+      setKillSwitch: async () => {
+        if (other) Object.assign(context, { error: "another operation failed" });
+        return { enabled: true, disclosed: true, state: "enforced", supported: true };
+      },
+    });
+    await executePageFunction("applyKillSwitch", context, true, false);
+    expect(context.error).toBe(other ? "another operation failed" : null);
+  });
+
   it.each([null, durabilityWarning])("reads the stopped connection with result %j", async (warning) => {
     const { context, observations, reply, state } = disableFixture();
     Object.assign(context.nativeClient, {
@@ -784,6 +815,157 @@ describe("retired Start cancellation", () => {
     return handler(event);
   }`);
 
+  it.each(["off", "blocked", "unknown", "start", "newer", "late"])(
+    "clears a tray Stop warning only on a fresh Off after a successful Stop (%s)", async outcome => {
+      const { context } = startFixture();
+      const failure = { code: "desktop_killswitch_stop_unconfirmed",
+        message: "Не удалось подтвердить отключение VPN и блокировки" };
+      const reads: Promise<unknown>[] = [];
+      let reply!: (value: unknown) => void;
+      Object.assign(context, {
+        supportAvailable: true, preferencesLoaded: true, killSwitchBusy: false, killSwitchRevision: 0,
+        killSwitch: { enabled: true }, synchronizeRuntimeState: async () => {},
+        refreshKillSwitch: (why: string) => reads.push(executePageFunction("refreshKillSwitch", context, why)),
+      });
+      Object.assign(context.nativeClient, {
+        killSwitch: () => new Promise(resolve => { reply = resolve; }),
+      });
+      notify(context, { payload: { action: "stop", error: failure } });
+      expect(context.error).toBe(failure.message);
+      if (outcome === "late") context.connectionActionState.cancelBusy = true;
+      else {
+        reply({ enabled: true, supported: true, state: "blocked" });
+        await reads[0];
+      }
+      notify(context, { payload: { action: outcome === "start" ? "start" : "stop", error: null } });
+      if (outcome === "newer") executePageFunction("showCommandError", context, failure, "stop");
+      reply({ enabled: true, supported: true, state: outcome === "blocked" || outcome === "unknown" ? outcome : "off" });
+      await reads.at(-1);
+      expect(context.error).toBe(outcome === "off" ? null : failure.message);
+      if (outcome === "late") {
+        context.connectionActionState.cancelBusy = false;
+        const fresh = executePageFunction("refreshKillSwitch", context);
+        reply({ enabled: true, supported: true, state: "off" });
+        await fresh;
+        expect(context.error).toBeNull();
+      }
+    });
+
+  it.each([["banner", "tray"], ["banner", "banner"], ["settings", "tray"], ["settings", "banner"]])(
+    "clears a failed %s Stop after a confirmed %s retry", async (source, via) => {
+      const { context } = startFixture();
+      const failure = { code: "desktop_killswitch_stop_unconfirmed",
+        message: "Не удалось подтвердить отключение VPN и блокировки" };
+      const reads: Promise<unknown>[] = [];
+      let state = "blocked";
+      Object.assign(context, {
+        supportAvailable: true, preferencesLoaded: true, phase: "connected",
+        killSwitchBusy: false, killSwitchRevision: 0, killSwitch: { enabled: true },
+        killSwitchRead: null, nextProtectionRead: 0, killSwitchDialog: null, killSwitchNeedsStop: true,
+        refreshKillSwitch: (why: string) => reads.push(executePageFunction("refreshKillSwitch", context, why)),
+        refreshProtectionConnection: async () => {}, synchronizeRuntimeState: async () => {},
+      });
+      let firstStop = true;
+      Object.assign(context.nativeClient, {
+        setKillSwitch: async () => { throw failure; },
+        stop: async () => {
+          if (source === "banner" && firstStop) {
+            firstStop = false;
+            throw failure;
+          }
+          return null;
+        },
+        killSwitch: async () => ({ enabled: true, supported: true, state }),
+      });
+      if (source === "settings") await executePageFunction("applyKillSwitch", context, true, true);
+      else await executePageFunction("toggleConnection", context, true);
+      await Promise.all(reads);
+      if (source === "banner") expect(context.killSwitchStopError).toBeTruthy();
+      else expect(context.error).toBe(failure.message);
+      if (via === "tray") notify(context, { payload: { action: "stop", error: null } });
+      else await executePageFunction("toggleConnection", context, true);
+      await Promise.all(reads);
+      if (source === "banner") expect(context.killSwitchStopError).toBeTruthy();
+      else expect(context.error).toBe(failure.message);
+      state = "off";
+      await executePageFunction("refreshKillSwitch", context);
+      expect(context.error).toBeNull();
+      expect(context.killSwitchNotice).toBeNull();
+      expect(context.killSwitchStopError).toBeNull();
+    });
+
+  it.each(["stopped", "healthy", "newer", "unknown"])(
+    "ties a confirmed Kill Switch disable to the actual Stop receipt (%s)", async outcome => {
+      const { context } = startFixture();
+      const failure = { code: "desktop_killswitch_stop_unconfirmed",
+        message: "Не удалось подтвердить отключение VPN и блокировки" };
+      const reads: Promise<unknown>[] = [];
+      let state = "blocked";
+      Object.assign(context, {
+        supportAvailable: true, preferencesLoaded: true, killSwitchBusy: false, killSwitchRevision: 0,
+        killSwitch: { enabled: true }, synchronizeRuntimeState: async () => {},
+        refreshProtectionConnection: async () => {},
+        refreshKillSwitch: (why: string) => reads.push(executePageFunction("refreshKillSwitch", context, why)),
+      });
+      Object.assign(context.nativeClient, {
+        setKillSwitch: async () => {
+          if (outcome === "newer") notify(context, { payload: { action: "stop", error: failure } });
+          state = outcome === "unknown" ? "unknown" : "off";
+          return { enabled: false, supported: true, state, stopConfirmed: outcome !== "healthy" };
+        },
+        killSwitch: async () => ({ enabled: state === "blocked", supported: true, state }),
+      });
+      notify(context, { payload: { action: "stop", error: failure } });
+      await Promise.all(reads);
+      expect(context.error).toBe(failure.message);
+      await executePageFunction("applyKillSwitch", context, false, true);
+      await Promise.all(reads);
+      expect(context.error).toBe(outcome === "stopped" ? null : failure.message);
+    });
+
+  it.each(["desktop_killswitch_unconfirmed", "tunnel_service_unavailable"])(
+    "distinguishes a failed disable from the later tray Stop (%s)", async code => {
+      const { context } = startFixture();
+      const reads: Promise<unknown>[] = [];
+      let state = "blocked";
+      Object.assign(context, {
+        supportAvailable: true, preferencesLoaded: true, killSwitchBusy: false, killSwitchRevision: 0,
+        killSwitch: { enabled: true }, synchronizeRuntimeState: async () => {},
+        refreshProtectionConnection: async () => {},
+        refreshKillSwitch: (why: string) => reads.push(executePageFunction("refreshKillSwitch", context, why)),
+      });
+      Object.assign(context.nativeClient, {
+        setKillSwitch: async () => { throw { code, message: "Не удалось подтвердить состояние Kill Switch" }; },
+        killSwitch: async () => ({ enabled: true, supported: true, state }),
+      });
+      await executePageFunction("applyKillSwitch", context, false, true);
+      await Promise.all(reads);
+      state = "off";
+      notify(context, { payload: { action: "stop", error: null } });
+      await Promise.all(reads);
+      expect(context.error).toContain("отключение Kill Switch в настройках");
+    });
+
+  it("retains a later tray Stop error with the same text after a successful Kill Switch retry", async () => {
+    const { context } = startFixture();
+    const failure = { code: "desktop_killswitch_stop_unconfirmed",
+      message: "Не удалось подтвердить отключение VPN и блокировки" };
+    Object.assign(context, {
+      killSwitchBusy: false, killSwitchRevision: 0, killSwitch: { enabled: true },
+      refreshKillSwitch: async () => {}, refreshProtectionConnection: async () => {},
+      synchronizeRuntimeState: async () => {},
+    });
+    Object.assign(context.nativeClient, { setKillSwitch: async () => { throw failure; } });
+    await executePageFunction("applyKillSwitch", context, true, true);
+    expect(context.error).toBe(failure.message);
+    notify(context, { payload: { action: "stop", error: failure } });
+    Object.assign(context.nativeClient, {
+      setKillSwitch: async () => ({ enabled: true, disclosed: true, state: "enforced", supported: true }),
+    });
+    await executePageFunction("applyKillSwitch", context, true, true);
+    expect(context.error).toBe(failure.message);
+  });
+
   it.each(["connected", "connecting"])("does not show cancellation over %s recovery", async (phase) => {
     const { context, current } = startFixture();
     current.phase = phase;
@@ -989,6 +1171,40 @@ describe("async Stop presentation", () => {
     }) });
     return result;
   }
+
+  it.each(["off", "blocked", "unknown", "failed", "newer", "other"])(
+    "clears only the original Stop failure after confirmed priority release (%s)", async (outcome) => {
+      const { context, state } = stopFixture();
+      const reason = { code: "desktop_killswitch_stop_unconfirmed",
+        message: "Не удалось подтвердить отключение VPN и блокировки" };
+      const reads: Promise<void>[] = [];
+      let attempts = 0;
+      Object.assign(context, {
+        supportAvailable: true, killSwitch: { enabled: true, supported: true, state: "blocked" },
+        killSwitchRead: null, nextProtectionRead: 0, killSwitchDialog: null, killSwitchRevision: 0,
+        killSwitchStopError: null, killSwitchBusy: false, killSwitchNeedsStop: true,
+        refreshKillSwitch: (why: string) => reads.push(executePageFunction("refreshKillSwitch", context, why)),
+        refreshProtectionConnection: () => {},
+      });
+      Object.assign(context.nativeClient, {
+        stop: async () => {
+          if (++attempts === 1 || outcome === "failed") throw reason;
+          if (outcome === "newer") executePageFunction("showCommandError", context, reason, "stop");
+          if (outcome === "other") executePageFunction("showCommandError", context, reason, "preferences");
+          return null;
+        },
+        state: async () => ({ ...state, phase: "ready" }),
+        killSwitch: async () => ({ enabled: true, supported: true, state: attempts === 1 ? "blocked"
+          : outcome === "blocked" || outcome === "unknown" ? outcome : "off" }),
+      });
+      await executePageFunction("toggleConnection", context, false);
+      await Promise.all(reads);
+      expect(context.error).toBe(reason.message);
+      await executePageFunction("toggleConnection", context, true);
+      await Promise.all(reads);
+      expect(attempts).toBe(2);
+      expect(context.error).toBe(outcome === "off" ? null : reason.message);
+    });
 
   it("keeps secondary Stop available while removing a saved Stray in terminal recovery", async () => {
     const { context, state } = stopFixture();

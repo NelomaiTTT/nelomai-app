@@ -508,7 +508,7 @@ def windows_baseline_review(row, history):
                 and owner[1].get("exit_code") == 0
                 and owner[0]["at"] <= donor[0]["at"] <= start["at"] <= donor[1]["at"]
                 < runtime[1]["at"] <= owner[1]["at"]
-                and donor[1]["at"] - donor[0]["at"] < 2 and owner[1]["at"] - runtime[1]["at"] < 2):
+                and donor[1]["at"] - donor[0]["at"] < 2):
             continue
         tree = dict(controller=owner[1]["pid"], short_lived_parent=donor[1]["pid"],
                     runtime=runtime[1]["pid"], evidence="observed_tree_only", confirmed=[])
@@ -524,6 +524,7 @@ def windows_baseline_review(row, history):
             before, after = action.get("requested_at"), action.get("completed_at")
             if (type(before) in (int, float) and type(after) in (int, float)
                     and donor[1]["at"] < before <= runtime[1]["at"] <= owner[1]["at"] <= after < boundary
+                    and owner[1]["at"] - runtime[1]["at"] < 2
                     and 0 < after - before <= 60
                     and windows_termination(row, *runtime, owner, boundary, action)):
                 tree["confirmed"].append(dict(pid=start["pid"], at=runtime[1]["at"], reason="runtime_quit"))

@@ -68,6 +68,9 @@ struct RuntimeState {
     owned_lease_id: Option<String>,
     initial_preflight: Option<InitialDesktopPreflight>,
     pending_redundant_recovery: Option<PendingRedundantRecovery>,
+    // A cold Stop may be durable while WFP still owns the old pair.
+    #[cfg(any(windows, test))]
+    recovery_cleanup: Option<nelomai_client_tunnel::redundancy::SessionScope>,
     #[cfg(target_os = "macos")]
     stall_scope: Option<crate::MacosStallScope>,
 }
@@ -138,6 +141,8 @@ impl Default for RuntimeState {
             owned_lease_id: None,
             initial_preflight: None,
             pending_redundant_recovery: None,
+            #[cfg(any(windows, test))]
+            recovery_cleanup: None,
             #[cfg(target_os = "macos")]
             stall_scope: None,
         }
@@ -392,6 +397,10 @@ impl DesktopConnectionIntent {
                 state.retry_count = 0;
                 state.owned_lease_id = None;
                 state.initial_preflight = None;
+                #[cfg(any(windows, test))]
+                {
+                    state.recovery_cleanup = None;
+                }
                 state.pending_redundant_recovery = None;
                 #[cfg(target_os = "macos")]
                 {
@@ -1134,6 +1143,10 @@ impl DesktopConnectionIntent {
                     "Подключение отменено",
                 ));
             }
+            #[cfg(any(windows, test))]
+            {
+                state.recovery_cleanup = None;
+            }
             state.reconcile_before_attempt = false;
         }
         if repair_before_attempt && stall_recovery_allowed() {
@@ -1390,6 +1403,10 @@ impl DesktopConnectionIntent {
         state.attempt_kind = AttemptKind::Start;
         state.retry_count = 0;
         state.owned_lease_id = None;
+        #[cfg(any(windows, test))]
+        {
+            state.recovery_cleanup = None;
+        }
         state.pending_redundant_recovery = None;
         Ok(())
     }
@@ -1501,6 +1518,10 @@ impl DesktopConnectionIntent {
                 self.diagnostics
                     .accept_desktop_session(&connection.lease_id, crate::current_unix_time());
                 state.initial_preflight = None;
+                #[cfg(any(windows, test))]
+                {
+                    state.recovery_cleanup = None;
+                }
                 state.pending_redundant_recovery = None;
                 #[cfg(target_os = "macos")]
                 {
@@ -1903,6 +1924,10 @@ where
                     },
                 )
                 .ok()?;
+            #[cfg(any(windows, test))]
+            {
+                state.recovery_cleanup = Some(pending.snapshot.session.scope);
+            }
             state.pending_redundant_recovery = None;
             state.attempt_kind = AttemptKind::Start;
             state.reconcile_before_attempt = true;
@@ -1932,9 +1957,29 @@ fn queue_engine_recovery(
 ) -> bool {
     if !state.armed
         || state.coordinator.generation() != generation
-        || state.coordinator.status() != ConnectionIntentStatus::None
         || state.cancel_epoch != Some(completion.cancel_epoch)
     {
+        return false;
+    }
+    // handle_stall has already retired completed_connection(). Wake its
+    // existing retry only once, without rearming a cancelled intent, resetting
+    // the retry budget or bypassing reconciliation or a server Retry-After.
+    #[cfg(any(windows, test))]
+    if state.coordinator.status() == ConnectionIntentStatus::Recovering
+        && state.reconcile_before_attempt
+        && !state.coordinator.attempt_in_progress()
+        && state.recovery_cleanup.is_some()
+        && state.recovery_cleanup == completion.cleaned_pair
+    {
+        state.recovery_cleanup = None;
+        let next = retry_at_after_wakeup(state.retry_not_before_unix, now);
+        if state
+            .next_retry_at_unix
+            .is_some_and(|scheduled| next < scheduled)
+        {
+            state.next_retry_at_unix = Some(next);
+            return true;
+        }
         return false;
     }
     let Some(owned) = state.coordinator.completed_connection() else {
@@ -1996,6 +2041,10 @@ fn initialize_episode(
     #[cfg(target_os = "macos")]
     {
         state.stall_scope = None;
+    }
+    #[cfg(any(windows, test))]
+    {
+        state.recovery_cleanup = None;
     }
     state.reserve_requested = reserve_requested;
     state.options = Some(options.normalized_for_layer());

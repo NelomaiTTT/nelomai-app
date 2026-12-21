@@ -264,6 +264,9 @@ pub fn exchange_selected(
             contract_version: 1,
             identity: identity.clone(),
         })?;
+        if stopped.is_recovery_pending() && stopped.identity.as_ref() == Some(&identity) {
+            return Ok(Response::failure(dispatcher::DISPATCHER_RECOVERY_PENDING));
+        }
         return if stopped.ok
             && !stopped.running
             && stopped.contract_version == 1
@@ -929,6 +932,262 @@ mod selected_transport_tests {
                 .load(std::sync::atomic::Ordering::SeqCst),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn user_stop_rechecks_dispatcher_when_private_status_is_unavailable() {
+        struct Selected {
+            status: &'static str,
+            changed: bool,
+            running: bool,
+        }
+
+        #[async_trait]
+        impl ServiceTransport for Selected {
+            async fn exchange(&self, request: Request) -> Result<Response, ServiceError> {
+                let expected = identity();
+                let mut current = expected.clone();
+                if self.changed && matches!(request, Request::Stop { .. }) {
+                    current.manifest_sha256 = "b".repeat(64);
+                }
+                exchange_selected(
+                    request,
+                    Some(&expected),
+                    |request| match request {
+                        dispatcher::DispatcherRequest::Version { .. } => Ok(
+                            dispatcher::DispatcherResponse::success(current.clone(), true),
+                        ),
+                        dispatcher::DispatcherRequest::Stop { .. } => {
+                            assert!(!self.changed);
+                            Ok(dispatcher::DispatcherResponse::success(
+                                current.clone(),
+                                self.running,
+                            ))
+                        }
+                        _ => panic!("unexpected dispatcher command"),
+                    },
+                    |request| {
+                        assert!(matches!(request, Request::Status { .. }));
+                        match self.status {
+                            "service_timeout" => Err(ServiceError::Backend(self.status.into())),
+                            "truncated_frame" => Err(ServiceError::TruncatedFrame),
+                            "relay_failed" => decode_response(
+                                &dispatcher::encode_frame(
+                                    &dispatcher::DispatcherResponse::failure(),
+                                )
+                                .unwrap(),
+                            ),
+                            code => Ok(Response::failure(code)),
+                        }
+                    },
+                )
+            }
+        }
+
+        for (status, changed, running, ok) in [
+            ("multiple_tunnel_services_detected", false, false, true),
+            ("service_timeout", false, false, true),
+            ("truncated_frame", false, false, true),
+            ("relay_failed", false, false, true),
+            ("service_unavailable", false, false, true),
+            ("service_timeout", true, false, false),
+            ("service_unavailable", false, true, false),
+            ("unauthorized_client", false, false, false),
+            ("unsupported_protocol", false, false, false),
+        ] {
+            let tunnel = WindowsTunnelController::new(Selected {
+                status,
+                changed,
+                running,
+            });
+            assert_eq!(
+                tunnel.retire_engine_for_user_stop().await.is_ok(),
+                ok,
+                "{status}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn user_stop_retries_a_refused_shutdown_only_for_the_original_engine() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Refused {
+            stops: AtomicUsize,
+            changed: bool,
+            lost: bool,
+        }
+
+        #[async_trait]
+        impl ServiceTransport for Refused {
+            async fn exchange(&self, request: Request) -> Result<Response, ServiceError> {
+                let expected = identity();
+                exchange_selected(
+                    request,
+                    Some(&expected),
+                    |request| match request {
+                        dispatcher::DispatcherRequest::Version { .. } => {
+                            Ok(dispatcher::DispatcherResponse::success(
+                                expected.clone(),
+                                self.stops.load(Ordering::SeqCst) == 0,
+                            ))
+                        }
+                        dispatcher::DispatcherRequest::Stop { .. } => {
+                            let mut reply =
+                                dispatcher::DispatcherResponse::success(expected.clone(), false);
+                            if self.stops.fetch_add(1, Ordering::SeqCst) == 0 {
+                                if self.lost {
+                                    return Err(ServiceError::TruncatedFrame);
+                                }
+                                reply.ok = false;
+                                reply.error = Some(dispatcher::DISPATCHER_RECOVERY_PENDING.into());
+                                if self.changed {
+                                    reply.identity.as_mut().unwrap().manifest_sha256 =
+                                        "b".repeat(64);
+                                }
+                            }
+                            Ok(reply)
+                        }
+                        _ => panic!("must not start an engine"),
+                    },
+                    |request| {
+                        assert!(matches!(request, Request::Status { .. }));
+                        Err(ServiceError::TruncatedFrame)
+                    },
+                )
+            }
+        }
+        for (changed, lost) in [(true, false), (false, false), (false, true)] {
+            let tunnel = WindowsTunnelController::new(Refused {
+                stops: AtomicUsize::new(0),
+                changed,
+                lost,
+            });
+            assert_eq!(tunnel.retire_engine_for_user_stop().await.is_ok(), !changed);
+            assert_eq!(
+                tunnel.transport().stops.load(Ordering::SeqCst),
+                if changed { 1 } else { 2 }
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn user_stop_waits_for_verified_dispatcher_recovery_with_one_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Recovering {
+            versions: AtomicUsize,
+            pending: usize,
+            changed: bool,
+        }
+
+        #[async_trait]
+        impl ServiceTransport for Recovering {
+            async fn exchange(&self, request: Request) -> Result<Response, ServiceError> {
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                let expected = identity();
+                exchange_selected(
+                    request,
+                    Some(&expected),
+                    |request| match request {
+                        dispatcher::DispatcherRequest::Version { .. } => {
+                            let n = self.versions.fetch_add(1, Ordering::SeqCst);
+                            let mut reply =
+                                dispatcher::DispatcherResponse::success(expected.clone(), false);
+                            if n < self.pending {
+                                reply.ok = false;
+                                reply.error = Some(dispatcher::DISPATCHER_RECOVERY_PENDING.into());
+                                if n > 0 && self.changed {
+                                    reply.identity.as_mut().unwrap().manifest_sha256 =
+                                        "b".repeat(64);
+                                }
+                            }
+                            Ok(reply)
+                        }
+                        dispatcher::DispatcherRequest::Stop { .. } => {
+                            assert!(self.versions.load(Ordering::SeqCst) > self.pending);
+                            Ok(dispatcher::DispatcherResponse::success(
+                                expected.clone(),
+                                false,
+                            ))
+                        }
+                        _ => panic!("must not start an engine"),
+                    },
+                    |_| panic!("pending recovery must not reach a private engine"),
+                )
+            }
+        }
+
+        let controller = |pending, changed| {
+            WindowsTunnelController::new(Recovering {
+                versions: AtomicUsize::new(0),
+                pending,
+                changed,
+            })
+        };
+        let ready = controller(3, false);
+        ready.retire_engine_for_user_stop().await.unwrap();
+        let other = controller(3, true);
+        assert!(other.retire_engine_for_user_stop().await.is_err());
+        assert_eq!(other.transport().versions.load(Ordering::SeqCst), 2);
+        let begin = tokio::time::Instant::now();
+        assert!(controller(20, false)
+            .retire_engine_for_user_stop()
+            .await
+            .is_err());
+        assert_eq!(begin.elapsed(), super::USER_STOP_DRAIN_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn user_release_rechecks_stopped_owner_and_requires_off_within_shared_budget() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::time::{Duration, Instant};
+        struct Release {
+            calls: AtomicUsize,
+            first: &'static str,
+            off: bool,
+        }
+
+        #[async_trait]
+        impl ServiceTransport for Release {
+            async fn exchange(&self, request: Request) -> Result<Response, ServiceError> {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    assert_eq!(request, Request::killswitch(KillSwitchAction::Release));
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
+                    if self.first == "lost" {
+                        return Err(ServiceError::TruncatedFrame);
+                    }
+                    return Ok(Response::failure(self.first));
+                }
+                assert_eq!(request, Request::release_stopped_killswitch());
+                let mut receipt = Response::success(None);
+                receipt.killswitch = Some(if self.off {
+                    KillSwitchState::Off
+                } else {
+                    KillSwitchState::Enforced
+                });
+                Ok(receipt)
+            }
+        }
+        for (first, remaining, off, expected, calls) in [
+            (WFP_RELEASE_BUSY, 5000, true, true, 2),
+            ("lost", 5000, true, true, 2),
+            (WFP_RELEASE_BUSY, 5000, false, false, 2),
+            (WFP_RELEASE_BUSY, 2600, true, false, 1),
+            ("desktop_killswitch_unconfirmed", 5000, true, false, 1),
+            ("unauthorized_client", 5000, true, false, 1),
+        ] {
+            let tunnel = WindowsTunnelController::new(Release {
+                calls: AtomicUsize::new(0),
+                first,
+                off,
+            });
+            let deadline = Instant::now() + Duration::from_millis(remaining);
+            assert_eq!(
+                tunnel.release_after_user_stop(deadline).await.is_ok(),
+                expected
+            );
+            assert_eq!(tunnel.transport().calls.load(Ordering::SeqCst), calls);
+        }
     }
 
     #[tokio::test]
@@ -2454,6 +2713,7 @@ fn stable_route_error_code(code: &str) -> Option<&'static str> {
         "udp_rebind_unsupported" => "udp_rebind_unsupported",
         "desktop_killswitch_split_busy" => "desktop_killswitch_split_busy",
         "desktop_killswitch_unconfirmed" => "desktop_killswitch_unconfirmed",
+        WFP_RELEASE_BUSY => WFP_RELEASE_BUSY,
         "desktop_killswitch_unavailable" => "desktop_killswitch_unavailable",
         "desktop_killswitch_unsupported" => "desktop_killswitch_unsupported",
         "redundancy_unsupported" => "redundancy_unsupported",
@@ -2849,6 +3109,17 @@ pub trait ServiceTransport: Send + Sync {
     async fn exchange(&self, request: Request) -> Result<Response, ServiceError>;
 }
 
+const PIPE_EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Overall wait for the already-owned pair, across short service calls.
+/// A transient BFE writer can outlive a single pipe exchange.
+pub const USER_STOP_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+// Once draining ends, allow one final dispatcher Stop and the WFP Release.
+// Both are mandatory exchanges, with independent native pipe deadlines.
+pub const USER_STOP_REPLY_TIMEOUT: std::time::Duration = USER_STOP_DRAIN_TIMEOUT
+    .saturating_add(PIPE_EXCHANGE_TIMEOUT.saturating_mul(2))
+    .saturating_add(std::time::Duration::from_secs(5));
+
 pub struct WindowsTunnelController<T> {
     transport: T,
     killswitch_supported: std::sync::atomic::AtomicBool,
@@ -2871,6 +3142,20 @@ impl<T> WindowsTunnelController<T> {
     }
 }
 
+const WFP_RELEASE_BUSY: &str = "desktop_killswitch_wfp_busy";
+
+fn user_stop_transport_lost(error: &ServiceError) -> bool {
+    match error {
+        ServiceError::TruncatedFrame => true,
+        // A rejected or malformed dispatcher acknowledgement must stay final.
+        ServiceError::Backend(code) => {
+            code != "dispatcher_stop_failed"
+                && matches!(error.code(), "service_timeout" | "service_unavailable")
+        }
+        _ => false,
+    }
+}
+
 impl<T: ServiceTransport> WindowsTunnelController<T> {
     /// On Common's bound transport, dispatcher Stop confirms owned cleanup
     /// and engine exit before it acknowledges retirement.
@@ -2883,11 +3168,165 @@ impl<T: ServiceTransport> WindowsTunnelController<T> {
         require_state(response, ServiceTunnelState::Stopped)
     }
 
+    /// Common holds its native-operation gate for this entire fallback.
+    /// Dispatcher shutdown suspends engine ticks, so first drain any
+    /// already-stopping Latest pair through its original scoped channel.
+    pub async fn retire_engine_for_user_stop(&self) -> Result<(), TunnelError> {
+        use tokio::time::{sleep_until, timeout_at, Duration, Instant};
+        let deadline = Instant::now() + USER_STOP_DRAIN_TIMEOUT;
+        let pending = || TunnelError::Backend("redundancy_cleanup_pending".into());
+        loop {
+            if Instant::now() >= deadline {
+                return Err(pending());
+            }
+            // A pending dispatcher owns recovery and suspends the actor's ticks.
+            // Each bound Status checks its identity and drives another Version.
+            // Keep the final unscoped Stop outside the cancellable drain.
+            let retry = match timeout_at(deadline, self.drain_user_stop(deadline)).await {
+                Ok(Ok(())) => match self.transport.exchange(Request::stop()).await {
+                    Ok(response) => require_state(response, ServiceTunnelState::Stopped),
+                    Err(error) if user_stop_transport_lost(&error) => {
+                        // A missing receipt is not a negative acknowledgement.
+                        // Re-read the bound owner before another dispatcher Stop.
+                        sleep_until(deadline.min(Instant::now() + Duration::from_millis(150)))
+                            .await;
+                        continue;
+                    }
+                    Err(error) => return Err(to_tunnel_error(error)),
+                },
+                Ok(Err(error)) => Err(error),
+                Err(_) => return Err(pending()),
+            };
+            match retry {
+                Err(TunnelError::Backend(code))
+                    if code == dispatcher::DISPATCHER_RECOVERY_PENDING =>
+                {
+                    sleep_until(deadline.min(Instant::now() + Duration::from_millis(150))).await;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Called only under Common's operation gate, after dispatcher retirement.
+    /// Any retry also requires the manager's stopped-service and worker checks.
+    pub async fn release_after_user_stop(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), TunnelError> {
+        use tokio::time::{sleep_until, Duration, Instant};
+        let mut request = Request::killswitch(KillSwitchAction::Release);
+        loop {
+            match self.transport.exchange(request).await {
+                Ok(response)
+                    if response.protocol_version == PROTOCOL_VERSION
+                        && !response.ok
+                        && response.error_code.as_deref() == Some(WFP_RELEASE_BUSY) => {}
+                Ok(response) => {
+                    validate_response(&response)?;
+                    if response.killswitch == Some(KillSwitchState::Off) && response.state.is_none()
+                    {
+                        return Ok(());
+                    }
+                    break;
+                }
+                Err(error) if user_stop_transport_lost(&error) => {}
+                Err(error) => return Err(to_tunnel_error(error)),
+            }
+            sleep_until(deadline.min(Instant::now() + Duration::from_millis(150))).await;
+            if Instant::now() >= deadline {
+                break;
+            }
+            request = Request::release_stopped_killswitch();
+        }
+        Err(TunnelError::Backend(
+            "desktop_killswitch_unconfirmed".into(),
+        ))
+    }
+
+    async fn drain_user_stop(&self, deadline: tokio::time::Instant) -> Result<(), TunnelError> {
+        use tokio::time::{sleep, Duration, Instant};
+        let retry = Duration::from_millis(150);
+        let lost_reply = |code: &str| {
+            matches!(
+                code,
+                "service_unavailable" | "service_timeout" | "truncated_frame" | "invalid_request"
+            )
+        };
+        let pair = match self.current_redundancy_snapshot().await {
+            Ok(Some(pair))
+                if pair.session.scope.runtime == nelomai_contracts::RuntimeSlot::Latest
+                    && pair.session.phase == SessionPhase::Stopping
+                    && pair.cleanup_pending =>
+            {
+                pair
+            }
+            Ok(_) => return Ok(()),
+            // Without a known pair, Common still has its independently
+            // authenticated dispatcher Stop. A broken private relay can return
+            // a dispatcher rejection frame, decoded as invalid_request.
+            Err(TunnelError::Backend(code))
+                if lost_reply(&code) || code == "multiple_tunnel_services_detected" =>
+            {
+                return Ok(())
+            }
+            Err(error) => return Err(error),
+        };
+        let scope = pair.session.scope;
+        let mut recheck = false;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(TunnelError::Backend("redundancy_cleanup_pending".into()));
+            }
+            // A missing reply can mean Stop already committed. Keep the
+            // original scope pinned across recovery and re-read it first.
+            let result = if recheck {
+                match self.checked_status().await {
+                    Ok(response) => match response.redundancy {
+                        Some(s) if s.session.scope == scope => Ok(s),
+                        None if response.state == Some(ServiceTunnelState::Stopped) => {
+                            return Ok(())
+                        }
+                        _ => return Err(TunnelError::Backend("redundancy_scope_mismatch".into())),
+                    },
+                    Err(error) => Err(error),
+                }
+            } else {
+                self.desktop_redundancy_command(redundant_protocol::Command::Stop {
+                    scope: scope.clone(),
+                })
+                .await
+            };
+            match result {
+                Ok(receipt) => match (receipt.session.phase, receipt.cleanup_pending) {
+                    (SessionPhase::Stopped, false) => return Ok(()),
+                    (SessionPhase::Stopping, true) => recheck = false,
+                    _ => {
+                        return Err(TunnelError::Backend(
+                            "invalid_redundant_stop_snapshot".into(),
+                        ))
+                    }
+                },
+                Err(TunnelError::Backend(code))
+                    if lost_reply(&code) || code == dispatcher::DISPATCHER_RECOVERY_PENDING =>
+                {
+                    recheck = true
+                }
+                Err(error) => return Err(error),
+            }
+            sleep(retry).await;
+        }
+    }
+
     /// Capture the authenticated helper's current scope at command time, never
     /// a GUI-cached session. Failed Status must not authorize a legacy fallback.
     async fn current_redundancy_snapshot(
         &self,
     ) -> Result<Option<redundant_protocol::Snapshot>, TunnelError> {
+        Ok(self.checked_status().await?.redundancy)
+    }
+
+    async fn checked_status(&self) -> Result<Response, TunnelError> {
         let response = self
             .transport
             .exchange(Request::status())
@@ -2897,7 +3336,7 @@ impl<T: ServiceTransport> WindowsTunnelController<T> {
         if response.state.is_none() {
             return Err(TunnelError::Backend("missing_tunnel_service_state".into()));
         }
-        Ok(response.redundancy)
+        Ok(response)
     }
 
     pub async fn service_version(&self) -> Result<String, TunnelError> {
@@ -3062,16 +3501,8 @@ impl<T: ServiceTransport> TunnelController for WindowsTunnelController<T> {
     }
 
     async fn desktop_redundancy_absent(&self) -> Result<bool, TunnelError> {
-        let response = self
-            .transport
-            .exchange(Request::status())
-            .await
-            .map_err(to_tunnel_error)?;
-        validate_response(&response)?;
-        let state = response
-            .state
-            .ok_or_else(|| TunnelError::Backend("missing_tunnel_service_state".into()))?;
-        Ok(state == ServiceTunnelState::Stopped && response.redundancy.is_none())
+        let response = self.checked_status().await?;
+        Ok(response.state == Some(ServiceTunnelState::Stopped) && response.redundancy.is_none())
     }
 
     async fn desktop_redundancy_supported(&self) -> Result<bool, TunnelError> {
@@ -3315,6 +3746,11 @@ fn require_state(response: Response, expected: ServiceTunnelState) -> Result<(),
 fn validate_response(response: &Response) -> Result<(), TunnelError> {
     if response.protocol_version != PROTOCOL_VERSION {
         return Err(TunnelError::Backend("unsupported_protocol".to_string()));
+    }
+    if !response.ok && response.error_code.as_deref() == Some(WFP_RELEASE_BUSY) {
+        return Err(TunnelError::Backend(
+            "desktop_killswitch_unconfirmed".into(),
+        ));
     }
     if !response.ok {
         return Err(TunnelError::Backend(

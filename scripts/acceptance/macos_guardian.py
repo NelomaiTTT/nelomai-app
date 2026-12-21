@@ -133,7 +133,7 @@ def attach(row, records, kills=(), actions=()):
                     and events.instant(fork["time"]) < events.instant(image["time"])
                     < events.instant(signal["time"]) <= events.instant(death["time"])):
                 lifetime[1:3] = [image, signal]
-        attach_groups(trace, starts, exits, kills)
+        attach_groups(trace, starts, exits, kills, actions)
         # A service or WebKit process may have started before the first
         # snapshot. Only import a covered ES exec with no intervening reuse.
         origins = dict(starts)
@@ -293,12 +293,48 @@ def clock_anchors(trace, records):
     return sorted(anchors)
 
 
-def group_time(anchors, death, call, returned, signal):
+MAX_DRIFT = .0001  # 100 ppm
+ES_DELIVERY_LAG = .00025
+
+
+def drift_bounds(anchors, i, death, side=4):
+    """Bound a local linear drift using independent syscall intervals."""
+    if i < side or i + side > len(anchors):
+        return None
+    samples = anchors[i-side:i+side]
+    if (not anchors[i-1][0] < death < anchors[i][0]
+            or min(death-anchors[i-1][0], anchors[i][0]-death) > 2
+            or samples[-1][0]-samples[0][0] > 60
+            or any(not 0 <= high-low <= .0001 for _, low, high in samples)):
+        return None
+    raw = project_offsets(samples, death)
+    if raw is None or raw[1]-raw[0] > .0001:
+        return None
+    return raw
+
+
+def project_offsets(samples, death):
+    # Every pair must admit the same rate within +/-100 ppm.
+    slow, fast = -MAX_DRIFT, MAX_DRIFT
+    for n, (t, low, high) in enumerate(samples):
+        for other, left, right in samples[n+1:]:
+            if other <= t:
+                return None
+            slow = max(slow, (left-high)/(other-t))
+            fast = min(fast, (right-low)/(other-t))
+    if slow > fast:
+        return None
+    lo = max(low + min((death-t)*slow, (death-t)*fast) for t, low, _ in samples)
+    hi = min(high + max((death-t)*slow, (death-t)*fast) for t, _, high in samples)
+    return (lo, hi) if lo <= hi else None
+
+
+def local_bounds(anchors, death, i):
     # Wall clocks can drift during a VM run. Require independent samples on
     # BOTH sides, and retain the original wall time for the audit trail.
-    i = bisect.bisect_left(anchors, (death,))
     if not i or i == len(anchors):
-        return call, returned
+        return None
+    side = 1
     left, right = anchors[i-1:i+1]
     lo, hi = min(left[1], right[1]), max(left[2], right[2])
     if death-left[0] > 30 or right[0]-death > 30 or hi-lo > .002:
@@ -306,27 +342,112 @@ def group_time(anchors, death, call, returned, signal):
         # Use corroborating calls on BOTH sides only for a tight local burst.
         # Require a nearby pair, a bounded opposite pair and consistent drift.
         if i < 2 or i+2 > len(anchors):
-            return call, returned
+            return None
+        # A long idle interval can separate two bursts. Require both
+        # bursts to support a common drift, including the gap to death.
+        side = 2
+        near = min(death-left[0], right[0]-death)
+        local = 0 if death-left[0] < right[0]-death else 1
         bounds = []
+        spans = []
         for first, last in (anchors[i-2:i], anchors[i:i+2]):
             low, high = max(first[1], last[1]), min(first[2], last[2])
-            if last[0] - first[0] > .25 or first[0] == last[0] or low > high:
-                return call, returned
+            if first[0] >= last[0] or low > high:
+                return None
+            spans.append(last[0] - first[0])
             bounds.append((low, high))
         lo, hi = min(v[0] for v in bounds), max(v[1] for v in bounds)
-        if (min(death-left[0], right[0]-death) > .25
-                or right[0]-left[0] > 31 or hi-lo > .002):
+        if near > .25 or max(spans) > .25 or right[0]-left[0] > 31 or hi-lo > .002:
+            if not (near <= .125 and spans[local] <= 2 and spans[1-local] <= .25
+                    and death-anchors[i-2][0] <= 32 and anchors[i+1][0]-death <= 32
+                    and hi-lo <= .0005
+                    and all(0 <= high-low <= .0001 for _, low, high in anchors[i-2:i+2])):
+                return None
+            projected = drift_bounds(anchors, i, death, side=2)
+            if projected is None:
+                return None
+            # Keep the entire local uncertainty even if interpolation alone
+            # would suggest a tighter interval.
+            lo = min(bounds[local][0], projected[0])
+            hi = max(bounds[local][1], projected[1])
+    return (lo, hi), side
+
+
+def group_time(anchors, death, call, returned, signal):
+    i = bisect.bisect_left(anchors, (death,))
+    local = local_bounds(anchors, death, i)
+    if local is not None:
+        bounds, side = local
+    else:
+        bounds = drift_bounds(anchors, i, death)
+        if bounds is None:
             return call, returned
+        side = 4
+    # Keep the precision gates on raw syscall intervals. An anchor's ES
+    # timestamp can itself lag the return. Allow independent delays before
+    # fitting the clock rate, including possible drift during each delay.
+    samples = [(t, low, high + ES_DELIVERY_LAG*(1+MAX_DRIFT))
+               for t, low, high in anchors[i-side:i+side]]
+    projected = project_offsets(samples, death)
+    if projected is None:
+        return None
+    # For a linear clock the offset also lies between the two enclosing
+    # samples. Keep any wider uncertainty carried by the original gate.
+    left, right = samples[side-1:side+1]
+    lo = min(bounds[0], max(projected[0], min(left[1], right[1])))
+    hi = max(bounds[1], min(projected[1], max(left[2], right[2])))
     if signal is not None:
-        # The ES delivery to the leader must fall inside this exact syscall.
-        lo, hi = max(lo, call-signal), min(hi, returned-signal)
-    if lo > hi:
-        return call, returned
-    delta = (lo+hi)/2
-    return call-delta, returned-delta
+        # ES can timestamp the delivery just after the ktrace return.
+        # Project the two ends of the delivery window to the anchor epoch.
+        lo = max(lo, call-signal-abs(death-signal)*MAX_DRIFT)
+        first = signal-ES_DELIVERY_LAG
+        hi = min(hi, returned-first+abs(death-first)*MAX_DRIFT)
+        # The outer uncertainty is for ordering only. Require a common
+        # drift that fits the delivery and every calibration syscall.
+        if lo > hi:
+            return None
+        if samples[side][0] == death:
+            t, low, high = samples[side]
+            samples[side] = (t, max(low, lo), min(high, hi))
+        else:
+            samples.insert(side, (death, lo, hi))
+        if project_offsets(samples, death) is None:
+            return None
+    if lo > hi or returned-death > lo:
+        return None
+    # Invert ktrace(t) = death + offset_at_death + (t-death)*(1+rate).
+    # Both endpoints precede death. A slower clock gives the earliest call,
+    # a faster one the latest return, including drift during the syscall.
+    earliest = death + (call-death-hi)/(1-MAX_DRIFT)
+    latest = death + (returned-death-lo)/(1+MAX_DRIFT)
+    if death-earliest >= 1:
+        return None
+    return earliest, latest
 
 
-def attach_groups(trace, starts, exits, records):
+def injected_term(actions, leader, guardian, image, signal, death, call):
+    """Match the guest's fault injector independently of the group kill."""
+    matches = [a for a in actions if a.get("kind") == "engine_term"
+               and a.get("owner_pid") == leader]
+    if len(matches) != 1:
+        return False
+    action = matches[0]
+    sender = action.get("sender_pid")
+    begin, end = action.get("requested_at"), action.get("completed_at")
+    sent = events.instant(signal["time"])
+    return (
+        type(sender) is int and sender > 1 and sender not in (leader, guardian, image["parent_pid"])
+        and type(action["owner_pid"]) is int and signal["sender_pid"] == sender
+        and signal["signal"] == 15 and signal["process"] == image["process"]
+        and events.TUNNEL_CHILD.fullmatch(image["process"]) is not None
+        and image["seq"] < signal["seq"] < death["seq"] and death["stat"] == 0
+        and type(begin) in (float, int) and type(end) in (float, int)
+        and events.instant(image["time"]) <= begin <= sent <= end <= begin + .25
+        and sent <= events.instant(death["time"]) <= min(sent + .25, call)
+    )
+
+
+def attach_groups(trace, starts, exits, records, actions=()):
     records = list(records)
     anchors = clock_anchors(trace, records)
     for pid, call, returned in group_calls(records):
@@ -346,8 +467,12 @@ def attach_groups(trace, starts, exits, records):
             continue
         fork, image, death = tree[0], tree[1], tree[-1]
         raw_call = call
-        call, returned = group_time(anchors, end["at"], call, returned,
-                                    events.instant(tree[2]["time"]) if len(tree) == 4 and tree[2]["sender_pid"] == pid else None)
+        delivery = (events.instant(tree[2]["time"])
+                    if len(tree) == 4 and tree[2]["sender_pid"] == pid else None)
+        corrected = group_time(anchors, end["at"], call, returned, delivery)
+        if corrected is None:
+            continue
+        call, returned = corrected
         owner = fork["parent_pid"]
         service = "nelomai-unix-service"
         if not (fork["sender_pid"] == owner and len({owner, leader, pid}) == 3
@@ -371,6 +496,10 @@ def attach_groups(trace, starts, exits, records):
         if (len(tree) == 3 and death["stat"] == 0 and death["seq"] < gone["seq"]
                 and events.instant(death["time"]) <= min(call + .005, end["at"])):
             pass
+        elif len(tree) == 4 and tree[2]["signal"] == 15:
+            if not (death["seq"] < gone["seq"] and
+                    injected_term(actions, leader, pid, image, tree[2], death, call)):
+                continue
         elif len(tree) == 4:
             signal = tree[2]
             if not (death["stat"] in (0, 9) and signal["sender_pid"] == pid
@@ -378,7 +507,7 @@ def attach_groups(trace, starts, exits, records):
                     # ES can timestamp delivery just after the ktrace return.
                     # Never cross either exit or accept a different group/sender.
                     and call <= events.instant(signal["time"]) <= min(
-                        returned + .00025, events.instant(death["time"]), end["at"]
+                        returned + ES_DELIVERY_LAG, events.instant(death["time"]), end["at"]
                     )):
                 continue
         else:
@@ -404,6 +533,8 @@ def attach_shutdowns(row, trace, starts, exits, actions):
     web_exits = []
     replacements = []
     for action in actions:
+        if action.get("kind") == "engine_term":
+            continue
         kind, owner = action["kind"], action["owner_pid"]
         before, after = action["requested_at"], action["completed_at"]
         if not (type(owner) is int and owner > 1 and type(before) in (float, int)

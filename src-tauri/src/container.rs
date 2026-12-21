@@ -648,7 +648,13 @@ impl NativeStop {
                     protection_release_supported(&tunnel, preference.as_deref()),
                 )
                 .await;
+            #[cfg(windows)]
+            let deadline =
+                tokio::time::Instant::now() + nelomai_windows_service::USER_STOP_DRAIN_TIMEOUT;
             let result = match mode {
+                #[cfg(windows)]
+                NativeStopMode::UserFallback(_) => tunnel.retire_engine_for_user_stop().await,
+                #[cfg(not(windows))]
                 NativeStopMode::UserFallback(_) => tunnel.retire_engine().await,
                 NativeStopMode::Transition => stop_helper_for_exit(&tunnel).await,
                 _ if cfg!(target_os = "macos") => stop_helper_for_exit(&tunnel).await,
@@ -656,6 +662,16 @@ impl NativeStop {
             };
             result.map_err(|_| BrokerError::RecoveryRequired)?;
             if protection? {
+                #[cfg(windows)]
+                if matches!(mode, NativeStopMode::UserFallback(_)) {
+                    tunnel
+                        .release_after_user_stop(deadline)
+                        .await
+                        .map_err(|_| BrokerError::RecoveryRequired)?;
+                } else {
+                    release_native_protection(&tunnel).await?;
+                }
+                #[cfg(not(windows))]
                 release_native_protection(&tunnel).await?;
             }
             operation.observed_helper_stop = true;

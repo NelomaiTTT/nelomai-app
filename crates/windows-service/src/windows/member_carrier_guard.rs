@@ -730,6 +730,7 @@ impl Drop for GuardCloseFlight {
     }
 }
 pub(super) struct EngineLifetime {
+    closing: Option<crate::member_worker_stop::CloseFlight>,
     handle: usize,
     kind: SessionKind,
     origin: std::rc::Rc<()>,
@@ -748,6 +749,7 @@ impl EngineLifetime {
             handle,
             kind,
             origin: std::rc::Rc::new(()),
+            closing: None,
             terminal: std::cell::Cell::new(false),
             busy: std::cell::Cell::new(false),
             attempted: std::cell::Cell::new(false),
@@ -834,10 +836,50 @@ impl EngineLifetime {
         &self,
         close: impl FnOnce(usize) -> Result<()>,
     ) -> Result<std::rc::Rc<EngineCloseAck>> {
-        if !self.terminal.get() {
+        if !self.terminal.get() || self.closing.is_some() {
             return Err(GuardError::Conflict);
         }
         self.close_actual(close)
+    }
+
+    /// Move only the raw close call off the service thread. The terminal
+    /// lane fences ordinary close and Drop. The original owner alone can
+    /// turn that particular call's successful return into a receipt.
+    fn close_permits_until(
+        &mut self,
+        deadline: std::time::Instant,
+        close: impl FnOnce(usize) -> u32 + Send + 'static,
+    ) -> Result<bool> {
+        if self.kind != SessionKind::DynamicPermits || self.failed.get() || self.busy.get() {
+            return Err(GuardError::Conflict);
+        }
+        self.enter_terminal();
+        if self.acknowledged().is_ok() {
+            return self.verify_inert().map(|_| true);
+        }
+        if self.closing.is_none() {
+            let handle = self.handle;
+            self.closing = Some(
+                crate::member_worker_stop::CloseFlight::start(move || close(handle))
+                    .map_err(|_| GuardError::RemovalUnconfirmed)?,
+            );
+        }
+        let pending = self.closing.as_ref().ok_or(GuardError::Conflict)?;
+        let Some(code) = pending
+            .poll(deadline)
+            .map_err(|_| GuardError::RemovalUnconfirmed)?
+        else {
+            return Ok(false);
+        };
+        self.closing = None;
+        self.close_terminal(|_| {
+            if code == 0 {
+                Ok(())
+            } else {
+                Err(GuardError::Native(code))
+            }
+        })?;
+        self.verify_inert().map(|_| true)
     }
     pub(super) fn verify_inert(&self) -> Result<()> {
         if !self.terminal.get() || self.busy.get() || self.failed.get() {
@@ -1032,6 +1074,7 @@ pub(crate) struct ColdStaticCleanup<N: ColdStaticNativeApi, A: ColdStaticAuthori
     busy: std::cell::Cell<bool>,
     failed: std::cell::Cell<bool>,
     attempted: std::cell::Cell<bool>,
+    pending_begin: std::cell::Cell<bool>,
     commit_ack: std::cell::Cell<bool>,
     complete: std::cell::Cell<bool>,
 }
@@ -1046,6 +1089,7 @@ impl<N: ColdStaticNativeApi, A: ColdStaticAuthorization> ColdStaticCleanup<N, A>
             busy: std::cell::Cell::new(false),
             failed: std::cell::Cell::new(false),
             attempted: std::cell::Cell::new(false),
+            pending_begin: std::cell::Cell::new(false),
             commit_ack: std::cell::Cell::new(false),
             complete: std::cell::Cell::new(false),
         })
@@ -1143,19 +1187,25 @@ impl<N: ColdStaticNativeApi, A: ColdStaticAuthorization> ColdStaticCleanup<N, A>
         }
         self.healthy()
     }
+    pub(crate) fn waiting_for_begin(&self) -> bool {
+        self.pending_begin.get() && !self.failed.get() && !self.busy.get()
+    }
+
     pub(super) fn capture(&self) -> Result<()> {
         let mut flight = self.enter()?;
-        if self
-            .captured
-            .try_borrow()
-            .map_err(|_| GuardError::Conflict)?
-            .is_some()
+        let retry = self.pending_begin.take();
+        if (!retry
+            && self
+                .captured
+                .try_borrow()
+                .map_err(|_| GuardError::Conflict)?
+                .is_some())
             || self.attempted.get()
         {
             return Err(GuardError::Conflict);
         }
         for _ in 0..2 {
-            self.authorized(|data| {
+            let committed = self.authorized(|data| {
                 self.compare_authorized(data)?;
                 let mut held = self.io.try_borrow_mut().map_err(|_| GuardError::Conflict)?;
                 let io = held.as_mut().ok_or(GuardError::Conflict)?;
@@ -1180,14 +1230,18 @@ impl<N: ColdStaticNativeApi, A: ColdStaticAuthorization> ColdStaticCleanup<N, A>
                     self.healthy()
                 })
             })?;
-            self.healthy()?;
+            flight.require_commit(committed)?;
         }
         flight.success = true;
         Ok(())
     }
     pub(crate) fn cleanup(&self, allow_effects: bool) -> Result<()> {
+        if self.waiting_for_begin() && !self.attempted.get() {
+            // Repeat both reads against any previously captured IDs.
+            self.capture()?;
+        }
         let mut flight = self.enter()?;
-        if self.attempted.replace(true) || self.complete.get() {
+        if self.attempted.replace(true) != self.pending_begin.take() || self.complete.get() {
             return Err(GuardError::Conflict);
         }
         let original = self
@@ -1199,41 +1253,44 @@ impl<N: ColdStaticNativeApi, A: ColdStaticAuthorization> ColdStaticCleanup<N, A>
         if !allow_effects && (!original.filters.is_empty() || original.sublayer.is_some()) {
             return Err(GuardError::Conflict);
         }
-        self.authorized(|data| {
-            self.compare_authorized(data)?;
-            let mut held = self.io.try_borrow_mut().map_err(|_| GuardError::Conflict)?;
-            let io = held.as_mut().ok_or(GuardError::Conflict)?;
-            cold_transaction(io, false, |io| {
-                let actual = cold_read_checked(io, &self.scope, data)?;
-                if actual.sublayer != original.sublayer || actual.filters != original.filters {
-                    return Err(GuardError::Conflict);
-                }
-                self.healthy()?;
-                for block in &original.filters {
+        // A timeout during postflight only repeats the two absence reads.
+        if !self.commit_ack.get() {
+            let committed = self.authorized(|data| {
+                self.compare_authorized(data)?;
+                let mut held = self.io.try_borrow_mut().map_err(|_| GuardError::Conflict)?;
+                let io = held.as_mut().ok_or(GuardError::Conflict)?;
+                let committed = cold_transaction(io, false, |io| {
+                    let actual = cold_read_checked(io, &self.scope, data)?;
+                    if actual.sublayer != original.sublayer || actual.filters != original.filters {
+                        return Err(GuardError::Conflict);
+                    }
                     self.healthy()?;
-                    // SDK implementation rechecks SAME key/ID/full policy and
-                    // deletes ById on THIS static engine, never retry dynamic.
-                    io.delete_original_block(block)?;
-                }
-                let remaining = cold_read_checked(io, &self.scope, data)?;
-                if !remaining.filters.is_empty() || remaining.sublayer != original.sublayer {
-                    return Err(GuardError::Conflict);
-                }
-                self.healthy()?;
-                if let Some(sub) = &original.sublayer {
-                    io.delete_original_sublayer(sub)?;
-                }
-                cold_require_absent(&cold_read_checked(io, &self.scope, data)?)?;
-                self.healthy()
+                    for block in &original.filters {
+                        self.healthy()?;
+                        // SDK implementation rechecks SAME key/ID/full policy and
+                        // deletes ById on THIS static engine, never retry dynamic.
+                        io.delete_original_block(block)?;
+                    }
+                    let remaining = cold_read_checked(io, &self.scope, data)?;
+                    if !remaining.filters.is_empty() || remaining.sublayer != original.sublayer {
+                        return Err(GuardError::Conflict);
+                    }
+                    self.healthy()?;
+                    if let Some(sub) = &original.sublayer {
+                        io.delete_original_sublayer(sub)?;
+                    }
+                    cold_require_absent(&cold_read_checked(io, &self.scope, data)?)?;
+                    self.healthy()
+                })?;
+                // The actual static transaction ACK is rooted BEFORE fallible
+                // native absence/authorizer postflight; lost ACK remains unknown.
+                self.commit_ack.set(committed);
+                Ok(committed)
             })?;
-            // The actual static transaction ACK is rooted BEFORE fallible
-            // native absence/authorizer postflight; lost ACK remains unknown.
-            self.commit_ack.set(true);
-            self.healthy()
-        })?;
-        self.healthy()?;
+            flight.require_commit(committed)?;
+        }
         for _ in 0..2 {
-            self.authorized(|data| {
+            let committed = self.authorized(|data| {
                 self.compare_authorized(data)?;
                 let mut held = self.io.try_borrow_mut().map_err(|_| GuardError::Conflict)?;
                 let io = held.as_mut().ok_or(GuardError::Conflict)?;
@@ -1241,7 +1298,7 @@ impl<N: ColdStaticNativeApi, A: ColdStaticAuthorization> ColdStaticCleanup<N, A>
                     cold_require_absent(&cold_read_checked(io, &self.scope, data)?)
                 })
             })?;
-            self.healthy()?;
+            flight.require_commit(committed)?;
         }
         self.complete.set(true);
         flight.success = true;
@@ -1282,6 +1339,19 @@ fn retain_cold_issuer<N: ColdStaticNativeApi, A: ColdStaticAuthorization>(
 struct ColdFlight<'a, N: ColdStaticNativeApi, A: ColdStaticAuthorization> {
     root: &'a ColdStaticCleanup<N, A>,
     success: bool,
+}
+impl<N: ColdStaticNativeApi, A: ColdStaticAuthorization> ColdFlight<'_, N, A> {
+    fn require_commit(&mut self, committed: bool) -> Result<()> {
+        // Only an unacquired Begin may cross the full authorizer postflight
+        // without an ACK. Lost commits, conflicts and reentry remain sticky.
+        self.root.healthy()?;
+        if !committed {
+            self.root.pending_begin.set(true);
+            self.success = true;
+            return Err(GuardError::Native(crate::member_diagnostic::FWP_E_TIMEOUT));
+        }
+        Ok(())
+    }
 }
 impl<N: ColdStaticNativeApi, A: ColdStaticAuthorization> Drop for ColdFlight<'_, N, A> {
     fn drop(&mut self) {
@@ -1454,20 +1524,23 @@ impl<N: ColdStaticNativeApi> Drop for ColdTransaction<'_, N> {
         }
     }
 }
-fn cold_transaction<N: ColdStaticNativeApi, T>(
+fn cold_transaction<N: ColdStaticNativeApi>(
     io: &mut N,
     readonly: bool,
-    run: impl FnOnce(&mut N) -> Result<T>,
-) -> Result<T> {
-    io.begin(readonly)?;
+    run: impl FnOnce(&mut N) -> Result<()>,
+) -> Result<bool> {
+    match io.begin(readonly) {
+        Err(GuardError::Native(crate::member_diagnostic::FWP_E_TIMEOUT)) => return Ok(false),
+        result => result?,
+    }
     let mut tx = ColdTransaction {
         io,
         finished: false,
     };
-    let output = run(tx.io)?;
+    run(tx.io)?;
     tx.io.commit()?;
     tx.finished = true;
-    Ok(output)
+    Ok(true)
 }
 /// Opaque synchronous read window over the guard's already active write
 /// transaction. Only NativeGuard constructs it, from actual retained ownership
@@ -2830,7 +2903,7 @@ mod bfe {
             })
         }
         fn handle(&self) -> Result<HANDLE> {
-            if self.lifetime.acknowledged().is_ok() {
+            if self.lifetime.closing.is_some() || self.lifetime.acknowledged().is_ok() {
                 Err(GuardError::Conflict)
             } else {
                 Ok(self.lifetime.handle as HANDLE)
@@ -2857,6 +2930,16 @@ mod bfe {
                 base: Engine::open(SessionKind::StaticBase)?,
                 permits: Engine::open(SessionKind::DynamicPermits)?,
             })
+        }
+        pub(crate) fn retire_worker_permits_until(
+            &mut self,
+            deadline: std::time::Instant,
+        ) -> Result<bool> {
+            self.permits
+                .lifetime
+                .close_permits_until(deadline, |handle| unsafe {
+                    FwpmEngineClose0(handle as HANDLE)
+                })
         }
         fn allowed_key(&self, kind: SessionKind, k: Key) -> Result<()> {
             let i = self

@@ -22,6 +22,7 @@ class Process:
     recycled: float | None = None
     exit_tid: str | None = None
     manager: int | None = None
+    webview_kills: list[float | None] = field(default_factory=list)
     freezes: list = field(default_factory=list)
     signals: list = field(default_factory=list)
     exits: list = field(default_factory=list)
@@ -98,6 +99,13 @@ def lifecycle_line(line):
             if owner:
                 service = events.WEBVIEW.fullmatch(name)[1]
                 body = f"[0,{parts[1]},{uid},{name},,{{{owner}/{service}}}]"
+    elif tag == "am_kill":
+        parts = body.strip("[]").split(",")
+        if len(parts) < 3 or not parts[1].isdigit() or not events.WEBVIEW.fullmatch(parts[2]):
+            return None
+        # Preserve competing attributions without retaining free-form reasons.
+        reason = "isolated not needed" if len(parts) == 6 and parts[4] == "isolated not needed" else "other"
+        body = f"[0,{parts[1]},{parts[2]},0,{reason},0]"
     elif tag in ("am_freeze", "am_unfreeze"):
         parts = body.strip("[]").split(",")
         if len(parts) < 2 or not parts[0].isdigit() or parts[1] not in (VPN, RUNTIME):
@@ -202,6 +210,13 @@ def lifetimes(log, begin, end, offset, initial, gaps):
                 old.died = when
             elif old or events.APP.fullmatch(name) or events.WEBVIEW.fullmatch(name):
                 gaps.append("process_history_incomplete")
+        elif tag == "am_kill" and lifecycle_line(line):
+            fields = body.strip().strip("[]").split(",")
+            target = active.get(int(fields[1]))
+            if target and target.name == fields[2]:
+                confirmed = (target.manager == int(pid) and target.died is None
+                             and len(fields) == 6 and fields[4] == "isolated not needed")
+                target.webview_kills.append(when if confirmed else None)
         elif tag == "NelomaiTunnel" and body.strip() == "service.process_recycled":
             if sender and sender.name == VPN and sender.died is None:
                 sender.recycled = when
@@ -374,6 +389,7 @@ def legacy_cohorts(row, reports):
 def correlate(log, begin, end, offset, initial, final, history, gaps, faults=()):
     processes = lifetimes(log, begin, end, offset, initial, gaps)
     owners = {}
+    reused = {}
     for record in history:
         candidates = [
             p
@@ -382,6 +398,21 @@ def correlate(log, begin, end, offset, initial, final, history, gaps, faults=())
             and p.name == record["process"]
             and p.start <= record["at"] < p.reused
         ]
+        # Android can retain the previous VPN name and UID in exit-info
+        # after PID reuse. Require independent ActivityManager attribution.
+        if (not candidates and record["process"] == VPN
+                and (record["reason"], record.get("subreason"), record["status"]) == (13, 17, 0)):
+            chain = [(old, new) for old in processes if old.pid == record["pid"]
+                     and old.name == VPN and old.uid and old.uid != "0" and old.uid == record.get("uid")
+                     and old.died is not None and old.died < old.reused
+                     for new in processes if new.pid == old.pid and new.start == old.reused
+                     and new.manager and new.manager == old.manager and not new.foreign
+                     and events.WEBVIEW.fullmatch(new.name) and new.uid and new.uid not in ("0", old.uid)
+                     and new.start < record["at"] < new.reused and new.webview_kills == [record["at"]]]
+            if len(chain) == 1:
+                old, new = chain[0]
+                reused[new.pid, record["at"]] = old
+                candidates = [new]
         if len(candidates) != 1:
             gaps.append("process_history_incomplete")
             continue
@@ -425,18 +456,22 @@ def correlate(log, begin, end, offset, initial, final, history, gaps, faults=())
 
     findings = [*owned_faults(faults, processes), *events.exit_findings(history)]
     for item in findings:
-        if item["kind"] == "unexplained_exit" and events.WEBVIEW.fullmatch(item["process"]):
+        old = reused.get((item.get("pid"), item.get("at"))) if item.get("source") == "exit-info" else None
+        if item["kind"] == "unexplained_exit" and (old or events.WEBVIEW.fullmatch(item["process"])):
             process = owners.get((item["pid"], item["at"]))
             if not process or len(process.exits) != 1 or process.died is None:
                 continue
             record = process.exits[0]
             if (
-                process.uid and process.uid != "0" and record.get("uid") == process.uid
+                process.uid and process.uid != "0"
+                and (old.evidence() if old else record.get("uid") == process.uid)
                 and (record["reason"], record.get("subreason"), record["status"]) == (13, 17, 0)
                 and 0 <= process.died - item["at"] < SIGNAL_WINDOW
                 and not process.signals
             ):
                 item.update(kind="expected_exit", isolated=True, died_at=process.died)
+                if old:
+                    item.update(resolved_process=process.name, isolated_kill_at=process.webview_kills[0])
         if item["kind"] == "unexplained_exit" and item.get("signal") == 9:
             process = owners.get((item["pid"], item["at"]))
             proof = process.evidence() if process else None

@@ -12,6 +12,7 @@ use crate::{
     member_owner::{InterfaceProof, ProcessProof},
     member_pair::{DnsRecord, MemberParameters},
     member_worker_guard::Model,
+    member_worker_stop::pending_stop,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use nelomai_client_tunnel::{
@@ -3892,14 +3893,13 @@ impl NativePair for Control {
         // Taking the pipe during this call is not a prior shutdown attempt.
         let retrying_worker_shutdown =
             self.rpc.borrow().is_none() && self.original.start_attempted.get();
-        // A guard poisoned by a read timeout refuses both transitions before
-        // any write. Its original failure belongs to the health check. Retire
-        // through the existing cold path, with no DATA withdrawal credit and
-        // all journal, process, filter and interface proofs still required.
-        let guard_read_timeout = self
+        // A timed-out Begin leaves no transaction to abort. It is not a
+        // withdrawal receipt: both original engine handles and the journal
+        // remain authoritative through the cold retirement path.
+        let mut guard_timeout = self
             .guard
             .as_ref()
-            .is_some_and(|guard| guard.borrow().read_timed_out());
+            .is_some_and(|guard| guard.borrow().retirement_needs_writer());
         // A worker can exit between commands or after a fail-closed Stop.
         // Read its original handle before trying any operation that requires it live.
         let mut worker_exited =
@@ -4056,14 +4056,34 @@ impl NativePair for Control {
                 worker_exited = true;
             }
         }
-        if let Some(guard) = self.guard.as_ref().filter(|_| !worker_exited) {
+        let dns_timeout = self
+            .dns_policy
+            .as_ref()
+            .is_some_and(|dns| dns.retirement_needs_writer());
+        if let Some(guard) = self
+            .guard
+            .clone()
+            .filter(|_| !worker_exited && !dns_timeout)
+        {
             let mut deny = guard.borrow().current.clone();
             deny.admitted = false;
             if deny.interface.is_some() {
                 match self.guard_transition(deny, false) {
                     Ok(()) => withdrawn = true,
                     Err(e) => {
-                        if !retrying_worker_shutdown && !guard_read_timeout {
+                        // An explicit Stop can encounter contention before
+                        // the first integrity sample does.
+                        if guard.borrow().retirement_needs_writer() && !guard_timeout {
+                            guard_timeout = true;
+                            diagnostics::record_io(
+                                Operation::Stop,
+                                Stage::WfpBegin,
+                                &io::Error::from_raw_os_error(
+                                    crate::member_diagnostic::FWP_E_TIMEOUT as i32,
+                                ),
+                            );
+                        }
+                        if !retrying_worker_shutdown && !guard_timeout {
                             error = Some(e);
                         }
                         // An unconfirmed guard write cannot prove withdrawal.
@@ -4076,13 +4096,51 @@ impl NativePair for Control {
             }
         }
         let guard_finished = Instant::now();
-        // DNS NextHop filters can pin MIB rundown too. Close this original
-        // engine with ACK before waiting for exact interface absence.
+        // A timed-out transaction is not permission to keep forwarding. Stop
+        // the original child before deferring either dynamic WFP owner. The
+        // same Closing journal and handles are required on the next attempt.
+        if guard_timeout || dns_timeout {
+            if !worker_exited {
+                let budget = crate::member_worker_stop::graceful_stop_timeout(
+                    deadline,
+                    Instant::now(),
+                    false,
+                )?;
+                let send = self.rpc.borrow().is_some().then_some(budget);
+                self.stop_child(deadline, send, &mut error)?;
+            }
+            self.original.verify_process_exit()?;
+            worker_exited = true;
+            if !killswitch::retirement_ready()? {
+                return Err(pending_stop(error));
+            }
+        }
+        // DNS NextHop filters can pin MIB rundown too. A successful probe
+        // does not reserve the writer. Await the actual original close ACK
+        // across attempts without blocking this control channel.
         let mut dns_closed = true;
         if let Some(dns) = &mut self.dns_policy {
-            if let Err(e) = dns.close() {
-                dns_closed = false;
-                error = Some(e);
+            match dns.close_until(deadline) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if !withdrawn && !worker_exited {
+                        let budget = crate::member_worker_stop::graceful_stop_timeout(
+                            deadline,
+                            Instant::now(),
+                            false,
+                        )?;
+                        let send = self.rpc.borrow().is_some().then_some(budget);
+                        self.stop_child(deadline, send, &mut error)?;
+                    }
+                    if !withdrawn {
+                        self.original.verify_process_exit()?;
+                    }
+                    return Err(pending_stop(error));
+                }
+                Err(e) => {
+                    dns_closed = false;
+                    error = Some(e);
+                }
             }
         }
         let dns_policy_finished = Instant::now();
@@ -4098,7 +4156,9 @@ impl NativePair for Control {
                 deadline
             }
         });
-        if let Some(routes) = &mut self.routes {
+        // The retained cold issuer is bound to the exact, already empty
+        // network journal. Do not republish route checkpoints on its retry.
+        if let Some(routes) = self.routes.as_mut().filter(|_| self.cold_guard.is_none()) {
             // Keep the original route owner's in-memory native results. Its
             // cleanup publishes them against the reconciled Worker bytes.
             #[cfg(test)]
@@ -4119,15 +4179,13 @@ impl NativePair for Control {
             } else {
                 routes.cleanup_until(deadline)
             } {
-                if withdrawn && e.kind() == io::ErrorKind::TimedOut && Instant::now() >= deadline {
-                    // DATA is withdrawn. Keep the live owner and its durable
-                    // route progress for the next Stop on this session.
-                    return Err(error.unwrap_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            crate::member_worker_stop::RetryWorkerStop,
-                        )
-                    }));
+                if e.kind() == io::ErrorKind::TimedOut
+                    && Instant::now() >= deadline
+                    && (withdrawn || (worker_exited && self.original.verify_process_exit().is_ok()))
+                {
+                    // A proven process exit also fences DATA. Preserve the
+                    // same route owner and its durable row progress.
+                    return Err(pending_stop(error));
                 }
                 error = Some(e);
             }
@@ -4202,20 +4260,22 @@ impl NativePair for Control {
             .clone()
             .filter(|_| self.original.verify_process_exit().is_ok())
         {
-            if let Some(cold) = &self.cold_guard {
-                if cold.disposition() != (true, true, false) {
-                    return Err(failed());
-                }
-                if guard.borrow().verify_terminal(false).is_err() {
-                    cold_retirement = Some((guard.clone(), cold.clone()));
-                }
-            } else if guard.borrow().needs_retirement() {
+            let mut issued = false;
+            if self.cold_guard.is_none() && guard.borrow().needs_retirement() {
                 if let Err(e) = self.guard_transition(Model::empty(self.scope.clone()), true) {
-                    if !retrying_worker_shutdown && !guard_read_timeout {
+                    // An already exited worker can hit its FIRST Begin timeout
+                    // here, after the initial withdrawal/probe path was skipped.
+                    if guard.borrow().retirement_needs_writer() && !guard_timeout {
+                        if !killswitch::retirement_ready()? {
+                            return Err(pending_stop(error));
+                        }
+                    } else if !retrying_worker_shutdown && !guard_timeout {
                         error.get_or_insert(e);
                     }
-                    if guard.borrow().verify_terminal(true).is_err() {
-                        checked(guard.borrow_mut().close(true, None))?;
+                    if guard.borrow().verify_terminal(true).is_err()
+                        && !checked(guard.borrow_mut().close_until(true, deadline))?
+                    {
+                        return Err(pending_stop(error));
                     }
                     {
                         let mut journal = self.journal.borrow_mut();
@@ -4223,24 +4283,47 @@ impl NativePair for Control {
                         journal.retained = Some((self.original.clone(), guard.clone()));
                     }
                     self.journal.borrow_mut().verify()?;
-                    let cold = checked(super::member_carrier_guard::issue_cold_static_cleanup(
+                    let capture = super::member_carrier_guard::issue_cold_static_cleanup(
                         self.scope.clone(),
                         self.journal.clone(),
                         |cold| {
                             self.cold_guard = Some(cold);
                             Ok(())
                         },
-                    ))?;
-                    checked(cold.cleanup(true))?;
-                    cold_retirement = Some((guard.clone(), cold));
+                    );
+                    if capture.is_err()
+                        && self
+                            .cold_guard
+                            .as_ref()
+                            .is_some_and(|cold| cold.waiting_for_begin())
+                    {
+                        return Err(pending_stop(error));
+                    }
+                    checked(capture)?;
+                    issued = true;
+                }
+            }
+            if let Some(cold) = &self.cold_guard {
+                if issued || cold.waiting_for_begin() {
+                    let result = cold.cleanup(true);
+                    if cold.waiting_for_begin() {
+                        return Err(pending_stop(error));
+                    }
+                    checked(result)?;
+                }
+                if cold.disposition() != (true, true, false) {
+                    return Err(failed());
+                }
+                if guard.borrow().verify_terminal(false).is_err() {
+                    cold_retirement = Some((guard.clone(), cold.clone()));
                 }
             }
             if cold_retirement.is_none()
                 && error.is_none()
                 && guard.borrow().verify_terminal(false).is_err()
             {
-                if let Err(e) = checked(guard.borrow_mut().close(false, None)) {
-                    error = Some(e);
+                if !checked(guard.borrow_mut().close_until(false, deadline))? {
+                    return Err(pending_stop(error));
                 }
             }
         }
@@ -4271,7 +4354,7 @@ impl NativePair for Control {
             if let Some(proof) = self.original.interface.get() {
                 let name = worker_interface_name(scope)?;
                 let expected = self.journal.borrow().expected.clone();
-                let authorize = || {
+                let mut authorize = || {
                     self.original.verify_process_exit()?;
                     verify_retired_guard()?;
                     let mut journal = self.journal.borrow_mut();
@@ -4287,7 +4370,7 @@ impl NativePair for Control {
                         return Err(failed());
                     }
                     if Instant::now() >= deadline {
-                        return Err(io::ErrorKind::TimedOut.into());
+                        return Err(pending_stop(error.take()));
                     }
                     Ok(())
                 };
@@ -4307,6 +4390,9 @@ impl NativePair for Control {
                 Ok(()) => break,
                 Err(e) => {
                     if Instant::now() >= deadline {
+                        if self.original.verify_process_exit_mapping()? == Some(false) {
+                            return Err(pending_stop(error));
+                        }
                         return Err(e);
                     }
                 }
@@ -4315,7 +4401,7 @@ impl NativePair for Control {
         }
         self.journal.borrow().current.verify_device_absent()?;
         if Instant::now() >= deadline {
-            return Err(io::ErrorKind::TimedOut.into());
+            return Err(pending_stop(error.take()));
         }
         if let Some((guard, cold)) = cold_retirement {
             self.journal.borrow_mut().retirement_verified = true;

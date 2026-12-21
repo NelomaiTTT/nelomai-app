@@ -1390,3 +1390,75 @@ async fn queued_engine_restart_cannot_adopt_new_epoch_after_busy_lifecycle_gate(
     assert!(f.panel.starts.lock().unwrap().is_empty());
     assert_eq!(f.helper.starts.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn wfp_cleanup_wakes_only_the_waiting_pair_without_bypassing_retry_after() {
+    for case in [
+        "matching",
+        "changed",
+        "cancelled",
+        "other_intent",
+        "server",
+        "new_attempt",
+        "reconciled",
+    ] {
+        let f = fixture(false);
+        let app = &f.app;
+        let generation = advance_redundant_recovery(
+            &f.state,
+            20,
+            || app.desktop_redundancy_status(),
+            |snapshot| async move { app.prepare_desktop_recovery(&snapshot).await },
+        )
+        .await
+        .unwrap();
+        assert_eq!(generation, f.generation);
+        assert!(app.reconcile_pending_operation_for_retry().await.is_err());
+        {
+            let mut state = f.state.lock().await;
+            let mut retry = None;
+            for _ in 0..5 {
+                retry = state.coordinator.schedule_retry(generation, 30);
+            }
+            assert_eq!(retry, Some(90));
+            state.next_retry_at_unix = retry;
+        }
+        f.helper.fail_close.store(false, Ordering::SeqCst);
+        let (old, mut completion) = app
+            .retry_pending_stop_observed(pending_stop_generation(&f.state))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut state = f.state.lock().await;
+        match case {
+            "changed" => {
+                completion
+                    .cleaned_pair
+                    .as_mut()
+                    .unwrap()
+                    .connection_generation += 1
+            }
+            "cancelled" => state.cancel_epoch = None,
+            "other_intent" => assert!(state.coordinator.cancel_intent(old)),
+            "server" => state.retry_not_before_unix = Some(90),
+            "new_attempt" => assert!(state.coordinator.begin_attempt(old)),
+            "reconciled" => state.reconcile_before_attempt = false,
+            _ => {}
+        }
+        let queued = queue_engine_recovery(&mut state, old, &completion, 32);
+        assert_eq!(queued, case == "matching", "{case}");
+        assert_eq!(
+            state.next_retry_at_unix,
+            Some(if queued { 32 } else { 90 }),
+            "{case}"
+        );
+        if queued {
+            assert!(state.reconcile_before_attempt);
+            assert!(!queue_engine_recovery(&mut state, old, &completion, 33));
+            assert!(state.coordinator.begin_attempt(old));
+            assert!(!state.coordinator.begin_attempt(old));
+            drop(state);
+            app.reconcile_pending_operation_for_retry().await.unwrap();
+        }
+    }
+}

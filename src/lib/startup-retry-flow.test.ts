@@ -18,7 +18,7 @@ import { KillSwitchControls, confirmAndroidUpdate, unknownProtection } from "./k
 // native boundary replaced by controlled responses.
 const script = page.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1];
 const ast = ts.createSourceFile("page.ts", script, ts.ScriptTarget.Latest, true);
-const names = ["applyConnectionActionSnapshot", "readConnectionSnapshot", "readActionState", "retireConnectionObservation", "refreshAfterRuntimeSelection", "isAndroidRuntime", "restore", "retryPendingStartup", "applyBootstrap", "applyRuntimeChannelClosure",
+const names = ["showCommandError", "applyConnectionActionSnapshot", "readConnectionSnapshot", "readActionState", "retireConnectionObservation", "refreshAfterRuntimeSelection", "isAndroidRuntime", "restore", "retryPendingStartup", "applyBootstrap", "applyRuntimeChannelClosure",
   "selectRuntime", "restartRuntime", "logout", "finishLogout", "observeUpdateStatus", "synchronizeRuntimeState",
   "updateViewFromRuntimeState", "refreshUpdateStatus", "restartForUpdate", "readDesktopTunnelBackend", "submitLogin",
   "confirmProtectionUpdate", "refreshProtection", "resetProtection", "installUpdate"];
@@ -88,7 +88,7 @@ function fixture(bootstrap: () => Promise<unknown>) {
     runtimeStateUnavailable: false, runtimeStateSync: initialRuntimeStateSync(), beginRuntimeStateSync, initialRuntimeStateSync,
     clearOwnedConnectionIntentNotice,
     startupPending: false, restoringLogout: false, bootstrapPending: false, refreshPending: false, startupSlow: false, startupTimer: null,
-    localStopPendingCleanup: false, diagnosticsStatus: null, error: null, view: "unavailable",
+    localStopPendingCleanup: false, diagnosticsStatus: null, error: null, killSwitchNotice: null, unconfirmedStop: null, view: "unavailable",
     phase: "server_unavailable", pinnedStray: null, selectedLayer: "tic", ticConnectionMode: "personal",
     routeMode: "via_tak", connection: null, connectionIntentStatus: "none", nextRetryAtUnix: null,
     connectionMetrics: null, reserveState: null, runtimeWarning: null, splitTunnelOpen: false,

@@ -23,7 +23,7 @@ zeroize = "1"
 ed25519-dalek = "2"
 tempfile = "3"
 x25519-dalek = { version = "2", default-features = false }
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "test-util"] }
 # Native row boundary tests use the same SDK structures, with native effects
 # still restricted to cfg(windows). This adds no host runtime dependency.
 windows-sys = { version = "0.61", features = [

@@ -25,6 +25,54 @@ def android(evaluate):
     return sample(*data)
 
 
+def _tray_point(text, action):
+    label = {"start": "Включить VPN", "stop": "Отключить VPN"}[action]
+
+    def unique(title):
+        rows = re.findall(r"^(\d+),(\d+) " + re.escape(title) + r"$", text, re.M)
+        return tuple(map(int, rows[0])) if len(rows) == 1 else None
+
+    heading, item, quit_item = map(unique, ("Открыть приложение", label, "Выйти"))
+    if not (heading and item and quit_item):
+        return None
+    x, y = item
+    if not (heading[1] < y < quit_item[1] and max(abs(x-p[0]) for p in (heading, quit_item)) < 100):
+        return None
+    return item
+
+
+def click_macos_tray(action, *, open_menu, hover, capture, ocr, press, attempts=3):
+    """Retina QA guest, blue accent. Retry only before dispatch, never after it.
+
+    open_menu returns OCR for a newly opened menu. capture returns a fresh
+    RGB frame. Keep the pointer stationary and press on the same connection.
+    """
+    for _ in range(attempts):
+        point = _tray_point(open_menu(), action)
+        if point is None:
+            continue
+        x, y = point
+        hover(x, y)
+        selected = capture()
+        current = _tray_point(ocr(selected), action)
+        if current is None or abs(x-current[0]) > 4 or abs(y-current[1]) > 4:
+            continue
+        # OCR can outlive the menu. Check the highlighted row, including its
+        # text, on a fresh frame immediately before mouse-down.
+        box = (x-105, y-14, x+105, y+14)
+        if box[0] < 0 or box[1] < 0 or box[2] > selected.width or box[3] > selected.height:
+            continue
+        row = selected.crop(box)
+        if not all(b > 150 and b-g > 45 and r < 65
+                   for r, g, b in (row.getpixel((dx, 14)) for dx in (3, 206))):
+            continue
+        latest = capture()
+        if latest.size != selected.size or latest.crop(box).tobytes() != row.tobytes():
+            continue
+        return press()
+    raise TimeoutError("macOS tray item disappeared or changed before click")
+
+
 def tap_tile(adb, node, action):
     """Tap a visible System UI tile on the selected QA guest, time inside adb shell."""
     expected = {"start": "Nelomai, Off", "stop": "Nelomai, On"}[action]

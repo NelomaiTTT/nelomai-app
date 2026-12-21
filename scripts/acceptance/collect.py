@@ -59,6 +59,7 @@ LOGCAT_ARGS = [
     "Process:I",
     "am_proc_start:I",
     "am_proc_died:I",
+    "am_kill:I",
     "am_freeze:I",
     "am_unfreeze:I",
     "NelomaiTunnel:I",

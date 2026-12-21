@@ -12,7 +12,7 @@ import { viewForAppState } from "./app-model";
 // as controller errors; the test does not implement its own restore loop.
 const script = page.match(/<script lang="ts">([\s\S]*?)<\/script>/)![1];
 const ast = ts.createSourceFile("page.ts", script, ts.ScriptTarget.Latest, true);
-const names = ["applyConnectionActionSnapshot", "readConnectionSnapshot", "readActionState", "retireConnectionObservation", "observeCurrentConnection", "restore", "applyBootstrap", "retryPendingStartup", "wakeStartup", "isAndroidRuntime", "logout",
+const names = ["showCommandError", "applyConnectionActionSnapshot", "readConnectionSnapshot", "readActionState", "retireConnectionObservation", "observeCurrentConnection", "restore", "applyBootstrap", "retryPendingStartup", "wakeStartup", "isAndroidRuntime", "logout",
   "finishLogout", "observeUpdateStatus", "applyRuntimeChannelClosure", "updateViewFromRuntimeState",
   "refreshProtection", "resetProtection"];
 const functions = ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text ?? ""))
@@ -58,7 +58,7 @@ function fixture(call: () => Promise<unknown>) {
     runtimeChannelClosed: false, bootstrapPending: false, ownedConnectionIntentNotice: null, bootstrap: null, runtimeSelectionBusy: false, runtimeStatus: null,
     connectionActionState: initialConnectionActionState(), startupRetry: new StartupRetry(), runtimeStateUnavailable: false,
     startupPending: false, restoringLogout: false, refreshPending: false, startupSlow: false, startupTimer: null,
-    localStopPendingCleanup: false, logoutRecoveryRequired: false, splitTunnelRequestId: 0, splitTunnelBusy: false, diagnosticsStatus: null, error: null, view: "unavailable",
+    localStopPendingCleanup: false, logoutRecoveryRequired: false, splitTunnelRequestId: 0, splitTunnelBusy: false, diagnosticsStatus: null, error: null, killSwitchNotice: null, unconfirmedStop: null, view: "unavailable",
     phase: "server_unavailable", pinnedStray: null, selectedLayer: "tic", ticConnectionMode: "personal",
     routeMode: "via_tak", connection: null, connectionIntentStatus: "none", nextRetryAtUnix: null,
     connectionMetrics: null, reserveState: null, desktopActiveSlot: null, desktopTunnelBackend: null, readDesktopActiveSlot: () => null, readDesktopTunnelBackend: () => null, runtimeWarning: null,

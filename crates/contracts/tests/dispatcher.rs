@@ -1118,7 +1118,9 @@ fn negative_stop_ack_retries_on_the_original_engine_and_fences_product_requests(
     let marker = target.path().join(ACTIVE_ENGINE_NAME);
     let fail_stop = target.path().join("fail-stop");
     fs::write(&fail_stop, "negative").unwrap();
-    assert!(!dispatcher.handle(stop(), &mut primitive).ok);
+    let refused = dispatcher.handle(stop(), &mut primitive);
+    assert!(refused.is_recovery_pending());
+    assert_eq!(refused.identity.as_ref(), Some(&identity));
 
     let version = dispatcher.handle(
         DispatcherRequest::Version {

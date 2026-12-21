@@ -1724,7 +1724,7 @@ async fn force_desktop_tunnel_stop() -> Result<(), CommandError> {
     };
     let owner = crate::runtime::native().map_err(|_| unconfirmed())?;
     tokio::time::timeout(
-        std::time::Duration::from_secs(50),
+        crate::runtime::FORCE_STOP_REPLY_TIMEOUT + std::time::Duration::from_secs(5),
         owner.force_tunnel_stop(),
     )
     .await
@@ -4762,6 +4762,7 @@ pub struct KillSwitchResponse {
     disclosed: bool,
     supported: bool,
     state: &'static str,
+    stop_confirmed: bool,
 }
 
 #[cfg(desktop)]
@@ -4807,6 +4808,7 @@ async fn killswitch_response(
         }
     }
     KillSwitchResponse {
+        stop_confirmed: false,
         enabled: preference.enabled,
         disclosed: preference.disclosed,
         supported,
@@ -4825,6 +4827,7 @@ pub async fn app_killswitch(
     }
     let _ = (app, application);
     Ok(KillSwitchResponse {
+        stop_confirmed: false,
         enabled: false,
         disclosed: false,
         supported: false,
@@ -4870,6 +4873,7 @@ async fn set_killswitch(
         check_killswitch_stop_revision(&store, stop_revision).map_err(CommandError::from_core)?;
         let mut preference = store.get();
         let publish = |enabled| application.set_killswitch_preference(enabled);
+        let mut stop_confirmed = false;
         if enabled {
             if !application.killswitch_supported_for_enable().await? {
                 return Err(CommandError::new(
@@ -4926,15 +4930,18 @@ async fn set_killswitch(
                 ),
             )
             .await;
+            stop_confirmed = matches!(disabled, Ok(true));
             Box::pin(finish_failed_killswitch_disable(
-                disabled,
+                disabled.map(|_| ()),
                 application.start_cancellation_epoch() == epoch
                     && store.stop_revision() == stop_revision,
                 stop_connection_for_user(app, application),
             ))
             .await?;
         }
-        return Ok(Box::pin(killswitch_response(app, &store, application)).await);
+        let mut response = Box::pin(killswitch_response(app, &store, application)).await;
+        response.stop_confirmed = stop_confirmed;
+        return Ok(response);
     }
     let _ = (app, application, enabled, confirmed);
     Err(CommandError::new(
@@ -5018,13 +5025,15 @@ async fn killswitch_enable_failure(
 }
 
 #[cfg(desktop)]
+// A previously blocked path may recover while the dialog is open. Only an
+// actual Stop or verified stopped release may acknowledge an earlier warning.
 async fn disable_desktop_killswitch<Apply, Stop>(
     store: &KillSwitchStore,
     stop_revision: u64,
     confirmed: bool,
     mut apply: impl FnMut() -> Apply,
     stop: impl FnOnce() -> Stop,
-) -> Result<(), CommandError>
+) -> Result<bool, CommandError>
 where
     Apply: std::future::Future<
         Output = Result<Option<nelomai_client_tunnel::KillSwitchState>, ApplicationError>,
@@ -5047,22 +5056,22 @@ where
             check_killswitch_stop_revision(store, stop_revision)
                 .map_err(CommandError::from_core)?;
             apply().await?;
-            Ok(())
+            Ok(true)
         }
         Err(error) => Err(error.into()),
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(false),
     }
 }
 
 #[cfg(all(desktop, any(windows, test)))]
 async fn finish_stopped_killswitch_disable(
-    result: Result<(), CommandError>,
+    result: Result<bool, CommandError>,
     confirmed: bool,
     release: impl std::future::Future<Output = Result<(), ApplicationError>>,
-) -> Result<(), CommandError> {
+) -> Result<bool, CommandError> {
     match result {
         Err(error) if confirmed && error.code() == "desktop_killswitch_stop_unconfirmed" => {
-            release.await.map_err(CommandError::from)
+            release.await.map(|_| true).map_err(CommandError::from)
         }
         result => result,
     }
@@ -6434,11 +6443,10 @@ mod tests {
             "killswitch_disable_confirmation_required"
         );
 
-        assert!(
-            disable_desktop_killswitch(&store, stop_revision, true, apply, stop)
-                .await
-                .is_ok()
-        );
+        assert!(matches!(
+            disable_desktop_killswitch(&store, stop_revision, true, apply, stop).await,
+            Ok(true)
+        ));
         assert!(!vpn_running.get());
         assert!(!enabled.get());
         assert!(!store.get().enabled);
@@ -6475,19 +6483,17 @@ mod tests {
             "killswitch_disable_confirmation_required"
         );
         path_healthy.set(true);
-        assert!(
-            disable_desktop_killswitch(&store, stop_revision, true, apply, stop)
-                .await
-                .is_ok()
-        );
+        assert!(matches!(
+            disable_desktop_killswitch(&store, stop_revision, true, apply, stop).await,
+            Ok(false)
+        ));
         assert!(!enabled.get());
 
         enabled.set(true);
-        assert!(
-            disable_desktop_killswitch(&store, stop_revision, false, apply, stop)
-                .await
-                .is_ok()
-        );
+        assert!(matches!(
+            disable_desktop_killswitch(&store, stop_revision, false, apply, stop).await,
+            Ok(false)
+        ));
         assert!(!enabled.get());
     }
 
@@ -6601,7 +6607,7 @@ mod tests {
             ))
         };
         for (result, confirmed, expected) in [
-            (Ok(()), true, None),
+            (Ok(false), true, None),
             (
                 failed_stop(),
                 false,
@@ -6622,11 +6628,10 @@ mod tests {
             .await;
             assert_eq!(result.as_ref().err().map(CommandError::code), expected);
         }
-        assert!(
-            finish_stopped_killswitch_disable(failed_stop(), true, async { Ok(()) })
-                .await
-                .is_ok()
-        );
+        assert!(matches!(
+            finish_stopped_killswitch_disable(failed_stop(), true, async { Ok(()) }).await,
+            Ok(true)
+        ));
         let error = finish_stopped_killswitch_disable(failed_stop(), true, async {
             Err(ApplicationError::Core(CoreError::StartCancelled))
         })

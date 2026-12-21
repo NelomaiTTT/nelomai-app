@@ -3,6 +3,35 @@ use crate::ServiceError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+/// GUI calls and the idle broker share a single native dispatcher. A failed
+/// LAN refresh can outlast the tick period. Do not let the next tick take
+/// the mutex again while a pipe request is already waiting for it.
+pub(crate) struct DispatcherOwner<T> {
+    dispatcher: std::sync::Mutex<T>,
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+impl<T> DispatcherOwner<T> {
+    pub(crate) fn new(dispatcher: T) -> Self {
+        Self {
+            dispatcher: std::sync::Mutex::new(dispatcher),
+            waiting: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, T>> {
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        let acquired = self.dispatcher.lock();
+        self.waiting.fetch_sub(1, Ordering::AcqRel);
+        acquired
+    }
+
+    pub(crate) fn try_idle(&self) -> Option<std::sync::MutexGuard<'_, T>> {
+        let guard = self.dispatcher.try_lock().ok()?;
+        (self.waiting.load(Ordering::Acquire) == 0).then_some(guard)
+    }
+}
+
 /// The SCM invokes its FnMut control handler serially. Keep its first watchdog
 /// alive across the service loop; never wait for the dispatcher in the handler.
 pub(crate) struct StopRequest<T> {
@@ -137,6 +166,34 @@ mod tests {
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn idle_broker_cannot_retake_dispatcher_ahead_of_queued_requests() {
+        let owner = DispatcherOwner::new(0);
+        // Model the free-mutex interval before the OS schedules a woken
+        // waiter. A real wake-up race alone would make this nondeterministic.
+        owner.waiting.store(2, Ordering::Release);
+        assert!(owner.try_idle().is_none());
+        owner.waiting.store(1, Ordering::Release);
+        assert!(owner.try_idle().is_none());
+        owner.waiting.store(0, Ordering::Release);
+
+        let idle = owner.try_idle().unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| *owner.lock().unwrap() += 1);
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while owner.waiting.load(Ordering::Acquire) != 2 && std::time::Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
+            let waiting = owner.waiting.load(Ordering::Acquire);
+            drop(idle);
+            assert_eq!(waiting, 2);
+        });
+        assert_eq!(*owner.try_idle().unwrap(), 2);
+    }
 
     #[test]
     fn shutdown_notifications_signal_stop_while_dispatcher_is_busy() {

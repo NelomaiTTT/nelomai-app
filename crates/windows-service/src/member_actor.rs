@@ -283,8 +283,9 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
             Command::ConfirmRole { .. } => "confirm_role",
             Command::RefreshSplitTunnel { .. } => "refresh_split_tunnel",
         };
+        let preparing_stop = matches!(command, Command::PrepareStop { .. });
         let stop_scope = match &command {
-            Command::Stop { scope } => Some(scope.clone()),
+            Command::Stop { scope } | Command::PrepareStop { scope } => Some(scope.clone()),
             _ => None,
         };
         let result = if let Command::Start {
@@ -335,7 +336,13 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
                 && snapshot.session.phase == SessionPhase::Stopping
                 && snapshot.cleanup_pending
             {
-                return Ok(snapshot.clone());
+                let mut pending = snapshot.clone();
+                if preparing_stop {
+                    // This is the original owner's durable cleanup, not a
+                    // freshly frozen live role. Never grant WARM on this path.
+                    pending.warm_stop_v1 = false;
+                }
+                return Ok(pending);
             }
         }
         result.map_err(|e| operation_failed(stage, e))
@@ -375,13 +382,12 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
                     .get_ref()
                     .and_then(|e| e.downcast_ref::<crate::PairFailure>());
                 let link_lost = cause.is_some_and(crate::PairFailure::worker_link_lost);
-                // The driver has already stopped an unverifiable pair. Only a
-                // terminal receipt lets Status survive a WFP read timeout.
-                let stopped_after_timeout = cause
-                    .is_some_and(crate::PairFailure::worker_wfp_read_timeout)
-                    && self.snapshot.as_ref().is_some_and(terminal);
+                // The driver propagates hard close and storage failures instead
+                // of the integrity error. A retryable close retains its exact
+                // owner in Stopping; never turn that into a terminal receipt.
+                let wfp_timeout = cause.is_some_and(crate::PairFailure::worker_wfp_read_timeout);
                 let failure = operation_failed("tick", error);
-                if !link_lost && !stopped_after_timeout {
+                if !link_lost && !wfp_timeout {
                     return Err(failure);
                 }
                 // A failed engine tick terminates the control channel. Keep the
@@ -1349,6 +1355,171 @@ mod tests {
                 assert_eq!(result.cleanup_pending, failed_close);
                 assert_eq!(world.borrow().closed, [scope()]);
             }
+        }
+    }
+
+    #[test]
+    fn wfp_manual_prepare_during_cleanup_never_grants_warm_retention() {
+        for origin in ["worker_dns_read", "worker_guard_read"] {
+            let (mut actor, world) = setup();
+            actor.redundant(start(scope())).unwrap();
+            attach(&mut actor);
+            world.borrow_mut().integrity_failure = Some(origin);
+            world.borrow_mut().deferred_closes = 2;
+            actor.tick(0).unwrap();
+            let mut other = scope();
+            other.connection_generation += 1;
+            assert!(actor
+                .redundant(Command::PrepareStop { scope: other })
+                .is_err());
+            let receipt = actor
+                .redundant(Command::PrepareStop { scope: scope() })
+                .unwrap();
+            assert!(receipt.cleanup_pending && receipt.stalled && !receipt.warm_stop_v1);
+            assert_eq!(receipt.session.phase, SessionPhase::Stopping);
+            assert_eq!(receipt.session.scope, scope());
+            assert!(single_start(&mut actor).is_err());
+            assert!(terminal(
+                &actor.redundant(Command::Stop { scope: scope() }).unwrap()
+            ));
+            assert_eq!(world.borrow().closed, [scope(), scope(), scope()]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wfp_user_stop_waits_for_the_original_pair_before_dispatcher_retirement() {
+        use crate::{Request, Response, ServiceTransport, WindowsTunnelController};
+        use std::{collections::VecDeque, sync::Mutex};
+        struct Replies(Mutex<VecDeque<Snapshot>>);
+        #[async_trait::async_trait]
+        impl ServiceTransport for Replies {
+            async fn exchange(&self, request: Request) -> Result<Response, ServiceError> {
+                if matches!(request, Request::Redundant { .. }) {
+                    // Simulate each bounded native Stop attempt using its full budget.
+                    tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+                }
+                let mut queue = self.0.lock().unwrap();
+                match request {
+                    Request::Status { .. } => {}
+                    Request::Redundant {
+                        request: Command::Stop { scope: original },
+                        ..
+                    } if original == scope() => {}
+                    Request::Stop { .. } if queue.is_empty() => {
+                        return Ok(Response::success(Some(ServiceTunnelState::Stopped)));
+                    }
+                    _ => return Err(failed()),
+                }
+                let s = queue.pop_front().ok_or_else(failed)?;
+                let mut reply = Response::success(Some(if terminal(&s) {
+                    ServiceTunnelState::Stopped
+                } else {
+                    ServiceTunnelState::Stopping
+                }));
+                reply.redundancy = Some(s);
+                Ok(reply)
+            }
+        }
+        let (mut actor, world) = setup();
+        actor.redundant(start(scope())).unwrap();
+        world.borrow_mut().integrity_failure = Some("worker_dns_read");
+        world.borrow_mut().deferred_closes = 2;
+        actor.tick(0).unwrap();
+        let pending = snapshot(&actor);
+        actor.tick(100).unwrap();
+        let again = snapshot(&actor);
+        actor.tick(200).unwrap();
+        let closed = snapshot(&actor);
+        assert!(terminal(&closed));
+        let transport = |last| {
+            WindowsTunnelController::new(Replies(Mutex::new(VecDeque::from([
+                pending.clone(),
+                again.clone(),
+                last,
+            ]))))
+        };
+        transport(closed.clone())
+            .retire_engine_for_user_stop()
+            .await
+            .unwrap();
+        // A lost private reply must not authorize dispatcher retirement.
+        // Reobserve the same session before sending another scoped Stop.
+        struct Lost(Replies, Mutex<Option<ServiceError>>);
+        #[async_trait::async_trait]
+        impl ServiceTransport for Lost {
+            async fn exchange(&self, request: Request) -> Result<Response, ServiceError> {
+                if matches!(request, Request::Redundant { .. }) {
+                    if let Some(error) = self.1.lock().unwrap().take() {
+                        return Err(error);
+                    }
+                }
+                self.0.exchange(request).await
+            }
+        }
+        let lost = |second: Snapshot, error| {
+            let replies = Replies(Mutex::new(VecDeque::from([
+                pending.clone(),
+                second,
+                closed.clone(),
+            ])));
+            WindowsTunnelController::new(Lost(replies, Mutex::new(Some(error))))
+        };
+        for error in [
+            ServiceError::TruncatedFrame,
+            ServiceError::Backend("service_timeout".into()),
+            ServiceError::InvalidRequest,
+        ] {
+            lost(again.clone(), error)
+                .retire_engine_for_user_stop()
+                .await
+                .unwrap();
+        }
+        let mut changed = again.clone();
+        changed.session.scope.connection_generation += 1;
+        assert!(lost(changed, ServiceError::TruncatedFrame)
+            .retire_engine_for_user_stop()
+            .await
+            .is_err());
+        assert!(lost(again.clone(), ServiceError::UnauthorizedClient)
+            .retire_engine_for_user_stop()
+            .await
+            .is_err());
+        let delayed = |count| {
+            let mut queue = VecDeque::from([pending.clone()]);
+            queue.extend(std::iter::repeat_n(again.clone(), count));
+            queue.push_back(closed.clone());
+            WindowsTunnelController::new(Replies(Mutex::new(queue)))
+        };
+        // A 55-second lock can end during the eighth attempt. A ninth
+        // full attempt would exceed the operation-wide deadline.
+        delayed(7).retire_engine_for_user_stop().await.unwrap();
+        let began = tokio::time::Instant::now();
+        assert!(delayed(8).retire_engine_for_user_stop().await.is_err());
+        assert_eq!(began.elapsed(), std::time::Duration::from_secs(60));
+        let mut foreign = closed;
+        foreign.session.scope.connection_generation += 1;
+        assert!(transport(foreign)
+            .retire_engine_for_user_stop()
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn wfp_timeout_retains_stopping_pair_until_native_cleanup_is_confirmed() {
+        for origin in ["worker_guard_read", "worker_dns_read"] {
+            let (mut actor, world) = setup();
+            actor.redundant(start(scope())).unwrap();
+            world.borrow_mut().integrity_failure = Some(origin);
+            world.borrow_mut().deferred_closes = 2;
+            actor.tick(0).unwrap();
+            let pending = snapshot(&actor);
+            assert!(pending.stalled && pending.cleanup_pending && !pending.primary_ready);
+            assert_eq!(pending.session.phase, SessionPhase::Stopping);
+            actor.tick(100).unwrap();
+            assert!(snapshot(&actor).cleanup_pending);
+            actor.tick(200).unwrap();
+            assert!(terminal(&snapshot(&actor)));
+            assert_eq!(world.borrow().closed, [scope(), scope(), scope()]);
         }
     }
 

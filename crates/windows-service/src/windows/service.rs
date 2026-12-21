@@ -5,6 +5,7 @@ use super::lan_watch::LanWatch;
 use super::routes::WindowsRouteManager;
 use super::{platform_error, wide};
 use crate::kill_switch_diagnostics::{self as diagnostics, Operation, Outcome, Stage};
+use crate::service_lifecycle::DispatcherOwner;
 use crate::{
     ServiceError, TunnelRequestHandler, AMNEZIAWG_TUNNEL_SERVICE_NAME, MANAGER_SERVICE_NAME,
     MAX_FRAME_SIZE,
@@ -128,7 +129,7 @@ struct IdleBroker {
 
 impl IdleBroker {
     fn start(
-        owner: Arc<Mutex<nelomai_contracts::dispatcher::ProcessDispatcher>>,
+        owner: Arc<DispatcherOwner<nelomai_contracts::dispatcher::ProcessDispatcher>>,
         stopping: Arc<AtomicBool>,
     ) -> Result<Self, ServiceError> {
         let thread_stopping = Arc::clone(&stopping);
@@ -156,7 +157,7 @@ impl IdleBroker {
                     }
                     // An active GUI exchange already services primitives. Never
                     // queue a competing exchange behind it or spawn a child.
-                    let Ok(mut dispatcher) = owner.try_lock() else {
+                    let Some(mut dispatcher) = owner.try_idle() else {
                         continue;
                     };
                     if thread_stopping.load(Ordering::Acquire) {
@@ -300,7 +301,7 @@ fn serve_manager(
     };
     let server = PipeServer::new(policy.clone(), broker.clone(), DISPATCHER_PIPE_NAME);
     let private = PipeServer::new(policy, broker, crate::PIPE_NAME);
-    let owner = Arc::new(Mutex::new(dispatcher));
+    let owner = Arc::new(DispatcherOwner::new(dispatcher));
     // The last manager may have exited without observing route changes.
     // Withdraw its automatic permits before recovering an engine. The dirty
     // watcher will publish a fresh projection once monitoring is installed.
@@ -443,7 +444,7 @@ fn serve_manager(
 }
 
 fn serve_owned_frame(
-    owner: &Arc<Mutex<nelomai_contracts::dispatcher::ProcessDispatcher>>,
+    owner: &Arc<DispatcherOwner<nelomai_contracts::dispatcher::ProcessDispatcher>>,
     frame: &[u8],
     private: bool,
 ) -> Vec<u8> {
@@ -540,8 +541,13 @@ fn serve_owned_frame(
                 } else {
                     super::killswitch::status()
                 };
-                let response =
-                    killswitch_response(result.map_err(super::killswitch::service_error));
+                let response = killswitch_response(result.map_err(|error| {
+                    if action == KillSwitchAction::Release {
+                        release_error(error)
+                    } else {
+                        super::killswitch::service_error(error)
+                    }
+                }));
                 return crate::encode_response(&response).map_err(|_| d::blocked());
             }
             if matches!(
@@ -669,7 +675,17 @@ pub(super) fn release_stopped_killswitch(
         record_service_message("killswitch stopped worker readback", "unconfirmed");
         ServiceError::Backend("desktop_killswitch_unconfirmed".into())
     })?;
-    super::killswitch::release().map_err(super::killswitch::service_error)
+    super::killswitch::release().map_err(release_error)
+}
+
+fn release_error(error: io::Error) -> ServiceError {
+    let busy = error.raw_os_error() == Some(crate::member_diagnostic::FWP_E_TIMEOUT as i32);
+    let recorded = super::killswitch::service_error(error);
+    if busy {
+        ServiceError::Backend(crate::WFP_RELEASE_BUSY.into())
+    } else {
+        recorded
+    }
 }
 
 fn killswitch_response(
@@ -1051,7 +1067,9 @@ mod dispatcher_owner_tests {
         let installation =
             super::super::member_carrier_factory_test_os::installation(fixture.original_root())
                 .unwrap();
-        let owner = Arc::new(Mutex::new(d::ProcessDispatcher::new(installation).unwrap()));
+        let owner = Arc::new(DispatcherOwner::new(
+            d::ProcessDispatcher::new(installation).unwrap(),
+        ));
         // Hold the same owner that IdleBroker keeps throughout its exchange.
         let idle = owner.lock().unwrap();
         let identity = idle.layout.identity.clone();

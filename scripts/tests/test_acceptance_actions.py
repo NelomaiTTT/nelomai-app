@@ -21,6 +21,49 @@ def start(source, layer="tic", reserve=False, device="tun0", at=1000):
                 request_ms=at+10, https_ms=at+50, confirmed=True, http_status=200, interface=device)
 
 
+class MacTray(unittest.TestCase):
+    menu = "2139,98 Открыть приложение\n2102,145 Отключить VPN\n2040,288 Выйти"
+
+    class Frame:
+        width, height = size = (2560, 1600)
+
+        def __init__(self, value):
+            self.value = value
+
+        def crop(self, box):
+            assert box == (1997, 131, 2207, 159)
+            return self
+
+        def getpixel(self, xy):
+            return (8, 105, 204) if self.value else (9, 17, 22)
+
+        def tobytes(self):
+            return self.value
+
+    def click(self, menus, frames, press):
+        return start_button.click_macos_tray(
+            "stop", open_menu=iter(menus).__next__, hover=lambda x, y: self.assertEqual((x, y), (2102, 145)),
+            capture=map(self.Frame, frames).__next__, ocr=lambda _: self.menu,
+            press=press, attempts=len(menus),
+        )
+
+    def test_closed_before_hover_and_closed_during_ocr_are_not_clicks(self):
+        calls = []
+        self.click([self.menu]*3, [b"", b"stop", b"", b"stop", b"stop"], lambda: calls.append(1))
+        self.assertEqual(calls, [1])
+
+    def test_changed_label_or_ambiguous_menu_never_dispatches(self):
+        with self.assertRaises(TimeoutError):
+            self.click([self.menu.replace("Отключить", "Включить"), self.menu+"\n"+self.menu,
+                        self.menu], [b"stop", b"start"], self.fail)
+
+    def test_no_retry_after_dispatch_even_if_acknowledgement_is_lost(self):
+        def lost():
+            raise OSError("no reply")
+        with self.assertRaisesRegex(OSError, "no reply"):
+            self.click([self.menu]*2, [b"stop", b"stop"], lost)
+
+
 class Actions(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

@@ -92,6 +92,14 @@ pub(crate) enum NativeReply {
         status: nelomai_windows_service::DefenderStatus,
     },
 }
+// Leave time after scoped cleanup for dispatcher retirement and verified
+// Kill Switch release. Ordinary IPC and the manager watchdog do not change.
+#[cfg(windows)]
+pub(crate) const FORCE_STOP_REPLY_TIMEOUT: Duration =
+    nelomai_windows_service::USER_STOP_REPLY_TIMEOUT;
+#[cfg(not(windows))]
+pub(crate) const FORCE_STOP_REPLY_TIMEOUT: Duration = Duration::from_secs(45);
+
 pub(crate) struct NativeClient {
     stream: Arc<StdMutex<Option<NativeStream>>>,
 }
@@ -257,7 +265,7 @@ impl NativeClient {
                 if dispatch.upgrade().is_none() {
                     return Ok(false);
                 }
-                stream.set_read_timeout(Some(Duration::from_secs(45)))?;
+                stream.set_read_timeout(Some(FORCE_STOP_REPLY_TIMEOUT))?;
                 write_native_frame(stream, 2, &body)?;
                 Ok(true)
             })

@@ -199,7 +199,7 @@ def exit_records(raw, begin, end, offset):
         isolated = WEBVIEW.fullmatch(proc[1])
         if (APP.fullmatch(proc[1]) or isolated) and begin <= when <= end:
             extra = {}
-            if isolated:
+            if isolated or (proc[1] == PACKAGE + ":vpn" and reason[1] == "13"):
                 uid = re.search(r"\brealUid=(\d+)\b", block)
                 sub = re.search(r"\bsubreason=(\d+)\b", block)
                 extra = {"uid": uid[1] if uid else None, "subreason": int(sub[1]) if sub else None}
