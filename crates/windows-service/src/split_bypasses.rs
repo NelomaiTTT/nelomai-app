@@ -102,6 +102,29 @@ pub(crate) fn for_rollback(
     Ok(restored)
 }
 
+/// A notification between the broker wakeup and actual discovery is already
+/// covered by a fresh scan. Never publish a sample that raced another change.
+pub(crate) fn watched_lan_scopes(
+    mut begin: impl FnMut(),
+    mut read: impl FnMut() -> std::io::Result<Vec<LanScope>>,
+    mut changed: impl FnMut() -> bool,
+) -> std::io::Result<Vec<LanScope>> {
+    begin();
+    let first = read();
+    if !changed() {
+        return first;
+    }
+    // A VPN adapter can disappear halfway through a census. Make one
+    // fresh, independent observation before falling back to an empty LAN
+    // policy. Keep the existing final WFP route verification in either case.
+    begin();
+    let second = read()?;
+    if changed() {
+        return Err(std::io::Error::other("LAN route changed during readback"));
+    }
+    Ok(second)
+}
+
 #[cfg(windows)]
 pub(crate) fn live_lan_scopes() -> std::io::Result<Vec<LanScope>> {
     use crate::windows::member_physical::{capture, connected_lan_paths};
@@ -217,6 +240,34 @@ mod tests {
                 automatic_lan: true
             }
         );
+    }
+
+    #[test]
+    fn watched_lan_discards_changed_scans_and_bounds_retries() {
+        use std::cell::Cell;
+        let scans = Cell::new(0);
+        let sample = |changes: usize, failure: bool| {
+            scans.set(0);
+            watched_lan_scopes(
+                || scans.set(scans.get() + 1),
+                || {
+                    if failure {
+                        Err(std::io::Error::other("table unavailable"))
+                    } else {
+                        Ok(vec![lan("192.168.10.0/24", scans.get() as u32)])
+                    }
+                },
+                || scans.get() <= changes,
+            )
+        };
+        assert_eq!(sample(0, false).unwrap()[0].index, 1);
+        assert_eq!(sample(1, false).unwrap()[0].index, 2);
+        assert!(sample(10, false).is_err());
+        assert_eq!(scans.get(), 2);
+        assert!(sample(0, true).is_err());
+        assert_eq!(scans.get(), 1);
+        assert!(sample(1, true).is_err());
+        assert_eq!(scans.get(), 2);
     }
 
     fn lan(prefix: &str, index: u32) -> LanScope {

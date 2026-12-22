@@ -168,13 +168,23 @@ impl IdleBroker {
                     };
                     if lan_changed {
                         watch.begin_readback();
+                        let mut scans = 0;
                         let updated = refresh_owned_lan(&dispatcher, || {
-                            let selected = crate::split_bypasses::live_lan_scopes()?;
-                            if watch.changed_during_readback() {
-                                return Err(io::Error::other("LAN route changed during readback"));
-                            }
-                            Ok(selected)
+                            crate::split_bypasses::watched_lan_scopes(
+                                || {
+                                    scans += 1;
+                                    watch.begin_readback();
+                                },
+                                crate::split_bypasses::live_lan_scopes,
+                                || watch.changed_during_readback(),
+                            )
                         });
+                        if scans == 2 && updated.is_ok() {
+                            record_service_message(
+                                "killswitch LAN path",
+                                "confirmed after route change",
+                            );
+                        }
                         if updated.is_err() {
                             let _ = refresh_owned_lan(&dispatcher, || Ok(Vec::new()));
                             watch.retry();
