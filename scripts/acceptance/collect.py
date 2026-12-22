@@ -538,6 +538,8 @@ def capture(case, before=None):
     if platform == "windows":
         snap = windows_snapshot(guest, before or {})
         if before is None:
+            if case.get("installation") == "upgrade" and snap.get("runtime_monitor") is not True:
+                raise ValueError("ProcessExitMonitor unavailable for baseline runtime")
             return snap
         gaps = []
         found = windows(snap, before, gaps)

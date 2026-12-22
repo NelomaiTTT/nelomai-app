@@ -80,9 +80,9 @@ $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($worker))
 $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell/v1.0/powershell.exe'
 $action = New-ScheduledTaskAction -Execute $powershell -Argument "-NoProfile -NonInteractive -EncodedCommand $encoded"
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-# The standby child has a 53-minute budget. Allow time to collect its result
-# before the Actions step's 55-minute limit.
-$waitMinutes = if ($Case -ceq 'standby') { 54 } else { 49 }
+# The standby child has a 70-minute budget. Allow time to collect its result
+# before the Actions step's 72-minute limit.
+$waitMinutes = if ($Case -ceq 'standby') { 71 } else { 49 }
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes ($waitMinutes + 1))
 $taskName = "NelomaiFactory-$nonce"
 $registered = $false

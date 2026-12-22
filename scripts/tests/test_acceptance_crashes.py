@@ -534,6 +534,27 @@ class AndroidTermination(unittest.TestCase):
             self.assertEqual(bad["status"], "INCOMPLETE")
         self.assertEqual(check(findings=[local[0],dict(local[1],kind="crash")])["status"],"FAIL")
 
+    def test_legacy_three_exits_across_slow_switch(self):
+        names = [PACKAGE+":vpn", PACKAGE+":vpn", PACKAGE+":runtime"]
+        stamps = [T+.59, T+1.79, T+1.85]
+        local = [dict(at=t, pid=40+i, process=p, signal=9, sender_pid=33, sender=PACKAGE,
+                      source='exit-info', kind='expected_exit') for i,(p,t) in enumerate(zip(names,stamps))]
+        history = [dict(at=e['at'], pid=e['pid'], process=e['process'], importance=100,
+                        status=9, reason=2) for e in local]
+        remote = [dict(at=int(e['at']), process=e['process'] if i!=2 else PACKAGE, importance=100,
+                       signal=9, source="application_log", kind="unexplained_exit",
+                       legacy_snapshot=T+3, legacy_elapsed_ms=i+1) for i,e in enumerate(local)]
+        def check(entries=remote, findings=local, rows=history):
+            return audit.android_exits.legacy_cohorts(dict(events=findings, exit_history=rows),
+                                                       [dict(events=entries, id='12345678')])
+        self.assertEqual(len(check()), 3)
+        self.assertFalse(check([*remote[:2], dict(remote[2], legacy_snapshot=T+4)]))
+        self.assertFalse(check(remote[::2]))
+        self.assertFalse(check(remote[::-1]))
+        self.assertFalse(check(findings=[*local[:2],dict(local[2],sender_pid=61)]))
+        self.assertFalse(check(findings=[dict(local[0],kind='crash'),*local[1:]]))
+        self.assertFalse(check(rows=history+[dict(history[0],pid=65)]))
+
     def test_legacy_three_record_limit_with_two_vpn_exits_in_one_second(self):
         def event(pid, fraction, process, importance):
             isolated = process.startswith("com.google.android.webview")
@@ -1675,6 +1696,48 @@ class Desktop(unittest.TestCase):
             self.assertEqual(receipt["owner"], 1)
             self.assertEqual(receipt["macos_actions"], [action])
 
+    def test_intermediate_controller_requires_its_own_exit_and_xpc_evidence(self):
+        app, web = "nelomai-app", "com.apple.WebKit.Networking"
+        starts = [(8, app, 1, .1), (12, app, 1, .4), (13, "Nelomai", 12, .5),
+                  (9, web, 1, .6), (10, app, 1, 1.2)]
+        exits = [(8, app, .3, 0), (13, "Nelomai", .7, 0), (9, web, .8, -9), (12, app, 1., 0)]
+        action = dict(kind="switch", owner_pid=8, successor_pid=10, requested_at=T+.2,
+                      completed_at=T+2, phase="complete", to="latest", **{"from":"stable"})
+        def check(client=13, sender=1, code=0, signal=.72, owner=12, phase="complete"):
+            begin = [dict(pid=i, process=name, at=T+t, parent_pid=parent,
+                          responsible_pid=owner if i==9 else parent) for i,name,parent,t in starts]
+            end = [dict(pid=i, process=name, at=T+t, exit_code=code if i==13 else status)
+                   for i,name,t,status in exits]
+            trace = [dict(kind="exec",time=r["at"],**r) for r in begin]
+            trace += [dict(kind="exit",time=e["at"],stat=9 if e["pid"]==9 else e["exit_code"]*256,
+                           **e) for e in end]
+            trace.append(dict(kind="signal", time=T+signal, pid=9, sender_pid=sender, signal=9, process=web))
+            trace.sort(key=lambda e:e["time"])
+            for i,e in enumerate(trace,1):
+                e.update(seq=i,target_app=True)
+            row = dict(platform="macos", begin=T, end=T+3, events=[], processes_before={},
+                       processes_after={"10":app}, observed_starts=begin, observed_exits=end,
+                       webkit_xpc=[dict(at=T+.75,client=client,pid=9,process=web)])
+            es = [dict(checkpoint=0,gap=False,time=T-1), *trace,
+                  dict(checkpoint=len(trace)+1,gap=False,time=T+4)]
+            return audit.macos_guardian.attach(row,es,actions=[dict(action,phase=phase)]) + audit.desktop_exit_gaps(row,[])
+        self.assertFalse(check())
+        for arg in (dict(client=42),dict(sender=8),dict(code=1),dict(signal=.65),
+                    dict(owner=8),dict(phase="pending")):
+            self.assertIn("desktop_exit_unexplained",check(**arg))
+        starts.append((18, app, 1, .9))
+        self.assertIn("desktop_exit_unexplained", check())
+
+    def test_windows_upgrade_requires_monitor_before_first_action(self):
+        case = dict(platform="windows", installation="upgrade", guest=["qa"])
+        with patch.object(collect, "windows_snapshot", return_value={}) as fetch:
+            with self.assertRaisesRegex(ValueError, "ProcessExitMonitor"):
+                collect.capture(case)
+            fetch.return_value = {"runtime_monitor":True}
+            self.assertTrue(collect.capture(case)["runtime_monitor"])
+            fetch.return_value = {"runtime_monitor":False}
+            self.assertFalse(collect.capture(dict(case, installation="clean"))["runtime_monitor"])
+
     def test_macos_switch_requires_launchd_signal_and_a_completed_relaunch(self):
         app, web = "nelomai-app", "com.apple.WebKit.Networking"
         es = [
@@ -1806,6 +1869,20 @@ class Desktop(unittest.TestCase):
             self.assertEqual("desktop_exit_unexplained" not in audit.desktop_exit_gaps(row, []), expected)
             if not expected:
                 self.assertEqual(row["unconfirmed_exits"][0]["evidence"], "renderer_shutdown_unconfirmed")
+
+    def test_guardian_many_anchors_constrain_long_switch(self):
+        def samples(rate, offsets):
+            return [(T+t, .005+t*rate, .005+t*rate+.00003) for t in offsets]
+        raw = T+.0046, T+.00462
+        for rate, offsets in [(-.00003, (-6,-4,-2,-.09,18,18.1,18.2,18.3)),
+                              (.00001, (-7,-5,-3,-1.7,32,32.01,32.02,32.03))]:
+            anchors = samples(rate, offsets)
+            adjusted = audit.macos_guardian.group_time(anchors, T, *raw, None)
+            self.assertIsNotNone(adjusted)
+            self.assertLess(adjusted[1], T)
+            self.assertIsNone(audit.macos_guardian.group_time(anchors,T,T+.0049,T+.0051,None))
+            self.assertIsNone(audit.macos_guardian.group_time(anchors,T,*raw,T-.1))
+            self.assertIsNone(audit.macos_guardian.group_time(anchors,T,T-1+.0051,T+.00462,None))
 
     def test_guardian_drift_requires_consistent_bracketing_and_completed_call(self):
         adjust = audit.macos_guardian.group_time

@@ -936,15 +936,23 @@ pub(crate) mod native {
         fn save(&mut self, value: Option<&DnsRecord>) -> io::Result<()> {
             let cleanup = self.pins.cleanup.get();
             self.pins.fence.require(cleanup)?;
+            #[cfg(test)]
+            let stage = std::cell::Cell::new("source preflight");
             let call = |window: &NativeBindingsWindow<'_>| -> io::Result<()> {
                 self.pins.fence.require(cleanup)?;
+                #[cfg(test)]
+                stage.set("child intent");
                 // The child callback checks actual Pair/ACK coverage; no SDK
                 // effect precedes it, and final G reattests the complete state.
                 self.pins
                     .gate
                     .verify_dns_intent(cleanup, self.expected.as_ref(), value)?;
                 self.pins.fence.require(cleanup)?;
+                #[cfg(test)]
+                stage.set("resource check");
                 self.pins.gate.authorize(cleanup, window, &Effect::Read)?;
+                #[cfg(test)]
+                stage.set("source postflight");
                 Ok(())
             };
             let run = |window: &NativeBindingsWindow<'_>| {
@@ -964,6 +972,18 @@ pub(crate) mod native {
             }
             .map_err(|_| conflict());
             if result.is_err() {
+                #[cfg(test)]
+                {
+                    let operation = match value {
+                        None => "delete",
+                        Some(r) if r.pending.is_some() => "prepare",
+                        Some(_) => "publish",
+                    };
+                    crate::windows::member_carrier_factory_test_os::trace_step(&format!(
+                        "DNS journal {operation} failed cleanup={cleanup} stage={}",
+                        stage.get()
+                    ));
+                }
                 self.pins.fence.revoked.set(true);
                 self.pins.fence.tainted.set(true);
             }

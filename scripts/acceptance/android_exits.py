@@ -351,12 +351,22 @@ def legacy_cohorts(row, reports):
                 if truncated and any(a["local"]["at"] > b["local"]["at"] for a, b in zip(pairs, pairs[1:])):
                     continue
                 signals = [p["local"] for p in pairs if p["local"].get("signal") == 9]
+                # A switch can stop the existing VPN, a short-lived second VPN
+                # and finally the runtime. Only a complete, timed, ordered
+                # snapshot can span the adjacent seconds in that case.
+                ordered_switch = (
+                    len(group) == 3 and all("legacy_elapsed_ms" in e for e in group)
+                    and len({e["legacy_snapshot"] for e in group}) == 1
+                    and [e["process"] for e in signals] == [VPN, VPN, RUNTIME]
+                    and signals[0]["at"] < signals[1]["at"] < signals[2]["at"]
+                    and int(signals[0]["at"]) + 1 == int(signals[1]["at"]) == int(signals[2]["at"])
+                )
                 if (sum(e["process"] == RUNTIME for e in signals) == 1
                         and any(e["process"] == VPN for e in signals)
                         and len({e["sender_pid"] for e in signals}) == 1
                         and len({p["local"]["pid"] for p in pairs}) == len(group)
                         and max(p["local"]["at"] for p in pairs)
-                        - min(p["local"]["at"] for p in pairs) < 1):
+                        - min(p["local"]["at"] for p in pairs) < (2 if ordered_switch else 1)):
                     groups_found.append(pairs)
                     for pair in pairs:
                         e = pair["local"]

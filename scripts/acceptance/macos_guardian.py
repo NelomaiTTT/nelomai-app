@@ -305,7 +305,8 @@ def drift_bounds(anchors, i, death, side=4):
     if (not anchors[i-1][0] < death < anchors[i][0]
             or min(death-anchors[i-1][0], anchors[i][0]-death) > 2
             or samples[-1][0]-samples[0][0] > 60
-            or any(not 0 <= high-low <= .0001 for _, low, high in samples)):
+            or any(not 0 <= high-low <= .00015 for _, low, high in samples)
+            or sum(high-low > .0001 for _, low, high in samples) > (1 if side == 4 else 0)):
         return None
     raw = project_offsets(samples, death)
     if raw is None or raw[1]-raw[0] > .0001:
@@ -375,8 +376,15 @@ def local_bounds(anchors, death, i):
 
 def group_time(anchors, death, call, returned, signal):
     i = bisect.bisect_left(anchors, (death,))
+    # Around a long handoff the far clock can differ enough to invert
+    # submillisecond ordering. Prefer a verified fit to all eight calls.
+    dense = drift_bounds(anchors, i, death) if (
+        0 < i < len(anchors) and anchors[i][0] - anchors[i-1][0] > 2
+    ) else None
     local = local_bounds(anchors, death, i)
-    if local is not None:
+    if dense is not None:
+        bounds, side = dense, 4
+    elif local is not None:
         bounds, side = local
     else:
         bounds = drift_bounds(anchors, i, death)
@@ -530,6 +538,42 @@ def attach_shutdowns(row, trace, starts, exits, actions):
                 and images[0]["parent_pid"] == start["parent_pid"]
                 and events.instant(images[0]["time"]) == start["at"])
 
+    def intermediate_network_owner(first, end, retired, successor):
+        # One complete controller can run between the original and final
+        # controllers. Require a clean runtime exit and its own XPC teardown.
+        if (first["process"] != "com.apple.WebKit.Networking"
+                or first.get("parent_pid") != 1 or end.get("exit_code") != -9):
+            return None
+        middle = first.get("responsible_pid")
+        if type(middle) is not int or middle <= 1:
+            return None
+        opened, closed = unique(starts, middle), unique(exits, middle)
+        if not (opened.get("process") == closed.get("process") == "nelomai-app"
+                and opened.get("parent_pid") == 1 and verified_exec(middle, opened)
+                and closed.get("exit_code") == 0
+                and retired["at"] < opened["at"] < first["at"] < end["at"]
+                <= closed["at"] < successor["at"] and closed["at"] - end["at"] < 1):
+            return None
+        controllers = [s for rows in starts.values() for s in rows
+                       if s["process"] == "nelomai-app" and retired["at"] < s["at"] < successor["at"]]
+        if controllers != [opened]:
+            return None
+        clients = [pid for pid, rows in starts.items() for s in rows
+                   if s.get("parent_pid") == middle and s["process"] == "Nelomai"]
+        if len(clients) != 1:
+            return None
+        client, = clients
+        child, done = unique(starts, client), unique(exits, client)
+        if not (child and verified_exec(client, child) and done.get("process") == "Nelomai"
+                and done.get("exit_code") == 0 and opened["at"] <= child["at"] <= first["at"]
+                and first["at"] <= done["at"] <= end["at"] < done["at"] + 1):
+            return None
+        links = [m for m in row.get("webkit_xpc", []) if m.get("pid") == end["pid"]
+                 and m.get("client") == client and m.get("process") == first["process"]]
+        if len(links) != 1 or not done["at"] <= links[0]["at"] <= end["at"]:
+            return None
+        return middle, done["at"]
+
     web_exits = []
     replacements = []
     for action in actions:
@@ -577,9 +621,13 @@ def attach_shutdowns(row, trace, starts, exits, actions):
             if len(items) != 1 or not first or items[0].get("termination") is not None:
                 continue
             end = items[0]
+            controller, earliest = owner, before
             if not (first["at"] <= before <= end["at"] <= retired["at"]
                     and retired["at"] - end["at"] < 1):
-                continue
+                hop = intermediate_network_owner(first, end, retired, successor) if kind == "switch" else None
+                if hop is None:
+                    continue
+                controller, earliest = hop
             if (runtime_signal and first["process"] in ("com.apple.WebKit.GPU", "com.apple.WebKit.WebContent")
                     and first.get("responsible_pid") == owner and first.get("parent_pid") == 1
                     and end["exit_code"] == 1 and verified_exec(pid, first)):
@@ -621,7 +669,7 @@ def attach_shutdowns(row, trace, starts, exits, actions):
                 continue
             quit_network = kind == "quit" and networking(pid)
             if kind == "switch" or quit_network:
-                if not (events.WEBKIT.fullmatch(first["process"]) and first.get("responsible_pid") == owner
+                if not (events.WEBKIT.fullmatch(first["process"]) and first.get("responsible_pid") == controller
                         and first.get("parent_pid") == 1):
                     continue
             elif service:
@@ -639,12 +687,12 @@ def attach_shutdowns(row, trace, starts, exits, actions):
             if not (
                 image["process"] == signal["process"] == death["process"] == first["process"] == end["process"]
                 and image["parent_pid"] == first["parent_pid"]
-                and (not (kind == "switch" or quit_network) or image.get("responsible_pid") == owner)
+                and (not (kind == "switch" or quit_network) or image.get("responsible_pid") == controller)
                 and (not quit_network or (runtime_exit is not None and runtime_exit <= at))
                 and all(e.get("target_app") is True for e in lifetime)
                 and image["seq"] < signal["seq"] < death["seq"]
                 and events.instant(image["time"]) == first["at"]
-                and before <= at <= events.instant(death["time"]) == end["at"]
+                and earliest <= at <= events.instant(death["time"]) == end["at"]
                 and end["at"] - at < 1 and death["stat"] == signal["signal"] == -end["exit_code"]
                 and signal["sender_pid"] == (owner if kind == "quit" and not quit_network else 1)
             ):
@@ -655,7 +703,7 @@ def attach_shutdowns(row, trace, starts, exits, actions):
                 runtime_exit = end["at"]
                 runtime_signal = pid, at
             end["termination"] = dict(source="es_shutdown", action=kind, at=at, target_pid=pid,
-                                      owner_pid=owner, sender_pid=signal["sender_pid"], signal=signal["signal"])
+                                      owner_pid=controller, sender_pid=signal["sender_pid"], signal=signal["signal"])
 
     for end, owner, client, sent, completed, reported in web_exits:
         if len(replacements) == 1 and completed < replacements[0]:

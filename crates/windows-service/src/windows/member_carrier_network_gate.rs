@@ -3963,7 +3963,7 @@ pub(crate) mod native {
                 }
                 // Original child coverage authenticates its key/backend/Pair
                 // bytes before retention; final complete continuity remains.
-                network.dns_transition(cleanup, expected, desired, native_dns.last())?;
+                network.dns_transition(cleanup, expected, desired, &native_dns)?;
                 // Retain actual child publication coverage before any later
                 // Source postflight can fail. This is not an out-of-band Pair
                 // CAS; the whole current record/revision stays unchanged.

@@ -1300,7 +1300,7 @@ fn dns_subjournal_is_covered_by_acknowledged_whole_pair_intent_without_revision_
     let span = store.network_intent(&pending).unwrap();
     let before = f.disk.0.borrow().bytes.clone();
     let writes = f.disk.0.borrow().writes;
-    span.dns_transition(false, None, Some(&initial), None)
+    span.dns_transition(false, None, Some(&initial), &[])
         .unwrap();
     let target = pending
         .network
@@ -1314,13 +1314,18 @@ fn dns_subjournal_is_covered_by_acknowledged_whole_pair_intent_without_revision_
         .unwrap();
     let mut preparing = initial.clone();
     preparing.pending = Some(target.clone());
-    span.dns_transition(false, Some(&initial), Some(&preparing), None)
+    span.dns_transition(false, Some(&initial), Some(&preparing), &[])
         .unwrap();
     let mut applied = preparing.clone();
     applied.current = target.clone();
     applied.pending = None;
-    span.dns_transition(false, Some(&preparing), Some(&applied), Some(&target))
-        .unwrap();
+    span.dns_transition(
+        false,
+        Some(&preparing),
+        Some(&applied),
+        std::slice::from_ref(&target),
+    )
+    .unwrap();
     assert_eq!(f.disk.0.borrow().bytes, before);
     assert_eq!(f.disk.0.borrow().writes, writes);
     assert_eq!(
@@ -1453,21 +1458,26 @@ fn master_dns_intent_rejects_wrong_phase_metadata_target_ack_and_live_removal() 
     applied.current = target.clone();
     applied.pending = None;
     assert!(span
-        .dns_transition(false, Some(&preparing), Some(&applied), None)
+        .dns_transition(false, Some(&preparing), Some(&applied), &[])
         .is_err());
     assert!(span
         .dns_transition(
             false,
             Some(&preparing),
             Some(&applied),
-            Some(&initial.current)
+            std::slice::from_ref(&initial.current)
         )
         .is_err());
     assert!(span
-        .dns_transition(false, Some(&initial), None, Some(&initial.current))
+        .dns_transition(
+            false,
+            Some(&initial),
+            None,
+            std::slice::from_ref(&initial.current)
+        )
         .is_err());
     assert!(span
-        .dns_transition(true, None, Some(&initial), None)
+        .dns_transition(true, None, Some(&initial), &[])
         .is_err());
     for case in 0..4 {
         let mut bad = preparing.clone();
@@ -1478,7 +1488,7 @@ fn master_dns_intent_rejects_wrong_phase_metadata_target_ack_and_live_removal() 
             _ => bad.current.interface.guid = [8; 16],
         }
         assert!(
-            span.dns_transition(false, Some(&initial), Some(&bad), None)
+            span.dns_transition(false, Some(&initial), Some(&bad), &[])
                 .is_err(),
             "{case}"
         );
@@ -1489,7 +1499,7 @@ fn master_dns_intent_rejects_wrong_phase_metadata_target_ack_and_live_removal() 
     };
     bad_span.record.revision += 1;
     assert!(bad_span
-        .dns_transition(false, None, Some(&initial), None)
+        .dns_transition(false, None, Some(&initial), &[])
         .is_err());
 }
 #[test]
@@ -1540,39 +1550,84 @@ fn cleanup_dns_span_restores_only_exact_baseline_then_accepts_acknowledged_retir
     old.current = target;
     let mut restoring = old.clone();
     restoring.pending = Some(initial.baseline.clone());
-    span.dns_transition(true, Some(&old), Some(&restoring), None)
+    span.dns_transition(true, Some(&old), Some(&restoring), &[])
         .unwrap();
     span.dns_transition(
         true,
         Some(&restoring),
         Some(&initial),
-        Some(&initial.baseline),
+        std::slice::from_ref(&initial.baseline),
     )
     .unwrap();
     span.dns_transition(
         true,
         Some(&initial),
         Some(&initial),
-        Some(&initial.baseline),
+        std::slice::from_ref(&initial.baseline),
     )
     .unwrap();
     assert!(span
-        .dns_transition(true, Some(&initial), Some(&initial), None)
+        .dns_transition(true, Some(&initial), Some(&initial), &[])
         .is_err());
     assert!(span
         .dns_transition(
             false,
             Some(&initial),
             Some(&initial),
-            Some(&initial.baseline)
+            std::slice::from_ref(&initial.baseline)
         )
         .is_err());
     assert!(span
-        .dns_transition(true, Some(&old), Some(&old), Some(&initial.baseline))
+        .dns_transition(
+            true,
+            Some(&old),
+            Some(&old),
+            std::slice::from_ref(&initial.baseline)
+        )
         .is_err());
-    span.dns_transition(true, Some(&initial), None, Some(&initial.baseline))
-        .unwrap();
+    span.dns_transition(
+        true,
+        Some(&initial),
+        None,
+        std::slice::from_ref(&initial.baseline),
+    )
+    .unwrap();
     assert!(span
-        .dns_transition(true, Some(&old), None, Some(&initial.baseline))
+        .dns_transition(
+            true,
+            Some(&old),
+            None,
+            std::slice::from_ref(&initial.baseline)
+        )
         .is_err());
+
+    // The SDK acknowledged restoration but the child journal update was
+    // interrupted. A fresh Stop now observes the baseline in both Pair slots.
+    let mut retry = current.clone();
+    retry.revision += 1;
+    retry.network.as_mut().unwrap().current = retry.network.as_ref().unwrap().baseline.clone();
+    store.compare_exchange(Some(&current), &retry).unwrap();
+    let span = store.network_intent(&retry).unwrap();
+    let history = [old.current.clone(), initial.baseline.clone()];
+    let finish = |prior: &crate::member_pair::DnsRecord, acks: &[crate::member_dns::Snapshot]| {
+        span.dns_transition(true, Some(prior), Some(&initial), acks)
+    };
+    assert!(finish(&restoring, &history[..1]).is_err());
+    assert!(finish(&restoring, &history[1..]).is_err());
+    assert!(finish(&old, &history).is_err());
+    let mut foreign = restoring.clone();
+    foreign.current.settings.domain = Some("foreign".into());
+    assert!(finish(&foreign, &history).is_err());
+    assert!(finish(
+        &foreign,
+        &[foreign.current.clone(), initial.baseline.clone()]
+    )
+    .is_err());
+    assert!(span
+        .dns_transition(true, Some(&restoring), None, &history)
+        .is_err());
+    assert!(span
+        .dns_transition(false, Some(&restoring), Some(&initial), &history)
+        .is_err());
+    finish(&restoring, &history).expect("same-owner DNS publication after interrupted cleanup");
 }

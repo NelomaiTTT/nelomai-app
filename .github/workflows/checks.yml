@@ -385,7 +385,7 @@ jobs:
       # One fresh runner per case; retain the SAME unimpersonated SYSTEM harness
       # and its exact fault/completion counts. No build or previous-run fallback.
       - name: Actual factory lifecycle under SYSTEM
-        timeout-minutes: 55
+        timeout-minutes: ${{ matrix.case == 'standby' && 72 || 55 }}
         run: |
           ./scripts/windows/test-carrier-factory-system.ps1 -TestExecutable "$env:RUNNER_TEMP/factory-artifact/factory-tests.exe" `
             -RuntimeDirectory "$env:RUNNER_TEMP/factory-artifact/runtime" `

@@ -14,7 +14,13 @@ use std::cell::{Cell, RefCell};
 use std::io;
 
 const MAX_PROTECTED_PAIR: usize = 65_536 + 1024;
+#[cfg_attr(all(windows, test), track_caller)]
 fn conflict() -> io::Error {
+    #[cfg(all(windows, test))]
+    crate::windows::member_carrier_factory_test_os::trace_step(&format!(
+        "pair store conflict at {}",
+        std::panic::Location::caller()
+    ));
     io::Error::other("carrier_pair_store_pending_or_conflict")
 }
 
@@ -377,7 +383,7 @@ impl NetworkIntent {
         cleanup: bool,
         expected: Option<&crate::member_pair::DnsRecord>,
         desired: Option<&crate::member_pair::DnsRecord>,
-        native_ack: Option<&crate::member_dns::Snapshot>,
+        native_acks: &[crate::member_dns::Snapshot],
     ) -> io::Result<()> {
         self.validate()?;
         if cleanup != (self.record.phase == Phase::Closing) {
@@ -391,6 +397,28 @@ impl NetworkIntent {
             .as_ref()
             .and_then(|v| v.dns.as_ref())
             .ok_or_else(conflict)?;
+        let native_ack = native_acks.last();
+        // A repeated Stop journals the freshly observed baseline as current.
+        // If restoration succeeded but its child ACK was not published, the
+        // old selected DNS is no longer in Pair. Only finish that exact child
+        // publication, backed by consecutive SDK receipts from this owner.
+        if let (true, Some(old), Some(next), [.., selected, restored]) =
+            (cleanup, expected, desired, native_acks)
+        {
+            if current == baseline
+                && restored == baseline
+                && selected != baseline
+                && &old.baseline == baseline
+                && &old.current == selected
+                && old.pending.as_ref() == Some(baseline)
+                && &next.baseline == baseline
+                && &next.current == baseline
+                && next.pending.is_none()
+                && baseline.with_servers(&self.record.dns).as_ref() == Ok(selected)
+            {
+                return Ok(());
+            }
+        }
         // Known full metadata is a comparison set, NOT native acknowledgement.
         let known = |v: &crate::member_dns::Snapshot| v == baseline || v == current || v == target;
         for value in [expected, desired].into_iter().flatten() {
@@ -1117,7 +1145,7 @@ pub(crate) mod native_store {
             cleanup: bool,
             expected: Option<&crate::member_pair::DnsRecord>,
             desired: Option<&crate::member_pair::DnsRecord>,
-            native_ack: Option<&crate::member_dns::Snapshot>,
+            native_acks: &[crate::member_dns::Snapshot],
         ) -> io::Result<()> {
             if self.busy.replace(true) {
                 self.revoked.set(true);
@@ -1128,7 +1156,7 @@ pub(crate) mod native_store {
                 completed: false,
             };
             self.span
-                .dns_transition(cleanup, expected, desired, native_ack)?;
+                .dns_transition(cleanup, expected, desired, native_acks)?;
             self.verify()?;
             call.completed = true;
             Ok(())

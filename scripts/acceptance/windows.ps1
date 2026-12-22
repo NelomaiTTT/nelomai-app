@@ -10,6 +10,19 @@ $result = [ordered]@{
     exits = @()
     processes = @{}
 }
+# Read only. The disposable VM driver configures this before launching the
+# baseline runtime and restores the VM after the final audit.
+if (APP_RECORD -eq 0) {
+    $root = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    $image = Get-ItemProperty "$root\Image File Execution Options\nelomai-runtime.exe" -ErrorAction SilentlyContinue
+    $monitor = Get-ItemProperty "$root\SilentProcessExit\nelomai-runtime.exe" -ErrorAction SilentlyContinue
+    $provider = Get-WinEvent -ListProvider Microsoft-Windows-ProcessExitMonitor -ErrorAction SilentlyContinue
+    $result.runtime_monitor = [bool](
+        ($image.GlobalFlag -band 512) -eq 512 -and $monitor.ReportingMode -eq 0 -and
+        $provider.LogLinks.LogName -contains 'Application' -and
+        $provider.Events.Id -contains 3000 -and $provider.Events.Id -contains 3001
+    )
+}
 foreach ($process in (Get-Process | Where-Object { $_.ProcessName -like 'nelomai*' })) {
     $result.processes[[string]$process.Id] = $process.ProcessName
 }

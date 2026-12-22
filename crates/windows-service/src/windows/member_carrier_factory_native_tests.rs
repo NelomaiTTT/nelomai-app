@@ -105,11 +105,12 @@ fn carrier_factory_selects_new_path_for_supported_pair() {
         // calls and a second session. This outer bound is not a native Calling
         // budget: every actual call keeps its unchanged 30s watchdog. Owned
         // files also prevent a full pipe from blocking the child before exit.
-        // Standby includes two Stop lifecycles and A→B→A. Observed timings
-        // on slower hosted runners project about 52 minutes. Leave
-        // time for the SYSTEM harness to collect results before its limit.
+        // Standby includes two Stop lifecycles, A→B→A, replacement and
+        // rebind. A slow hosted runner was still verifying final key absence
+        // at 53 minutes. Give the complete sequence headroom, never a single
+        // native call or Stop retry. Keep the SYSTEM and Actions limits above it.
         let case_budget = if case == "standby" {
-            std::time::Duration::from_secs(53 * 60)
+            std::time::Duration::from_secs(70 * 60)
         } else {
             default_case_budget
         };
