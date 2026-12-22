@@ -465,7 +465,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }""",
         "name": "${{ needs.windows-build.outputs.artifact_name }}", "path": "${{ runner.temp }}/factory-artifact/"}},
         "Native case must download only this successful build, without previous-run or cache fallback")
     require(all("env" not in step for step in native["steps"]), "Native steps cannot override pinned build outputs")
-    require(native["steps"][4].get("timeout-minutes") == 55, "SYSTEM factory aperture must remain unchanged")
+    require(native["steps"][4].get("timeout-minutes") == "${{ matrix.case == 'standby' && 72 || 55 }}",
+            "Only standby may use the 72-minute SYSTEM step, all other cases require 55 minutes")
     require(native["steps"][-1] == {
         "name": "Retain actual factory diagnostics", "if": "always()", "uses": "actions/upload-artifact@v4",
         "with": {

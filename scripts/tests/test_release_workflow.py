@@ -351,6 +351,9 @@ class ReleaseWorkflowTest(unittest.TestCase):
                 self.assertEqual(selected, expected)
         checker.assert_windows_factory_jobs(workflow, factory)
         mutations = (
+            lambda jobs: jobs["windows-native"]["steps"][4].update({"timeout-minutes": 55}),
+            lambda jobs: jobs["windows-native"]["steps"][4].update({"timeout-minutes": 72}),
+            lambda jobs: jobs["windows-native"]["steps"][4].pop("timeout-minutes"),
             lambda jobs: jobs["windows-build"].update(**{"runs-on": ["self-hosted", "Windows", "x64", "nelomai-040-worker-host"]}),
             lambda jobs: jobs["windows-build"]["steps"][-2].update(
                 run=jobs["windows-build"]["steps"][-2]["run"].replace("--release ", "")),
