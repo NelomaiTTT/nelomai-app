@@ -5845,7 +5845,15 @@ async fn android_start_bootstrap_uses_common_only_on_an_unchanged_route() {
 
 #[tokio::test(start_paused = true)]
 async fn android_probe_refresh_waits_for_a_usable_route_without_spending_another_post() {
-    for case in ["available", "changed", "cancel", "timeout", "rejected"] {
+    for case in [
+        "available",
+        "changed",
+        "cancel",
+        "timeout",
+        "rejected",
+        "rejected_after_handoff",
+        "rejected_after_gap",
+    ] {
         let api = Arc::new(MockApi::new(0));
         api.redundant_start.store(true, Ordering::SeqCst);
         let store = Arc::new(MemoryStore::new(auth()));
@@ -5867,7 +5875,16 @@ async fn android_probe_refresh_waits_for_a_usable_route_without_spending_another
         let mut initial = options();
         initial.probes = reserve_probe("initial");
         let measured_route = core.measured_start_route();
-        let rejected = case == "rejected";
+        let initial_gap = case == "rejected_after_gap";
+        let repeated = initial_gap || case == "rejected_after_handoff";
+        let rejected = case == "rejected" || repeated;
+        let reads = AtomicUsize::new(0);
+        if initial_gap {
+            route.store(0, Ordering::SeqCst);
+        }
+        if repeated {
+            handoff.send_replace(());
+        }
         if rejected {
             api.hold_start.store(true, Ordering::SeqCst);
             api.start_errors
@@ -5899,13 +5916,32 @@ async fn android_probe_refresh_waits_for_a_usable_route_without_spending_another
                 Some(StartProbeRetries {
                     measured_route,
                     valid_until: None,
-                    before_dispatch: Box::pin(measure()),
+                    before_dispatch: Box::new(|| Box::pin(async {
+                        if !repeated {
+                            return measure().await;
+                        }
+                        if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                            handoff.send_replace(());
+                            return Err(CoreApiError::Retryable.into());
+                        }
+                        Ok((reserve_probe("before"), None))
+                    })),
                     after_rejection: Box::pin(measure()),
                 }),
             ),
             async {
+                if initial_gap {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    assert_eq!(reads.load(Ordering::SeqCst), 0);
+                    route.store(1, Ordering::SeqCst);
+                    usable.send_replace(());
+                }
                 if rejected {
                     api.start_seen.notified().await;
+                    if repeated {
+                        assert_eq!(reads.load(Ordering::SeqCst), 2);
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                    }
                     route.store(0, Ordering::SeqCst);
                     api.hold_start.store(false, Ordering::SeqCst);
                     api.release_start.notify_one();
@@ -5945,7 +5981,7 @@ async fn android_probe_refresh_waits_for_a_usable_route_without_spending_another
             "cancel" | "timeout" => {
                 if case == "cancel" {
                     assert!(matches!(result, Err(CoreError::StartCancelled)));
-                    assert!(begun.elapsed() < Duration::from_secs(1));
+                    assert!(begun.elapsed() < Duration::from_secs(if repeated { 4 } else { 1 }));
                 } else {
                     assert!(matches!(
                         result,
@@ -5958,7 +5994,7 @@ async fn android_probe_refresh_waits_for_a_usable_route_without_spending_another
             }
             _ => {
                 result.unwrap();
-                assert!(begun.elapsed() < Duration::from_secs(1));
+                assert!(begun.elapsed() < Duration::from_secs(if repeated { 4 } else { 1 }));
                 assert_eq!(sent.len(), 1 + usize::from(rejected));
                 assert_eq!(sent.last().unwrap().probes, reserve_probe("fresh"));
                 if rejected {
@@ -5978,6 +6014,9 @@ async fn android_probe_expiry_and_handoff_share_one_refresh_before_the_first_pos
         "unknown",
         "handoff",
         "repeat_expired",
+        "unchanged_error",
+        "handoff_before_deadline",
+        "handoff_at_deadline",
     ] {
         let api = Arc::new(MockApi::new(0));
         api.redundant_start.store(true, Ordering::SeqCst);
@@ -6009,6 +6048,7 @@ async fn android_probe_expiry_and_handoff_share_one_refresh_before_the_first_pos
         if case == "handoff" {
             handoff.send_replace(());
         }
+        let reads = AtomicUsize::new(0);
         let result = core
             .start_recovery_v2_with_probe_retry(
                 initial,
@@ -6018,16 +6058,31 @@ async fn android_probe_expiry_and_handoff_share_one_refresh_before_the_first_pos
                 Some(StartProbeRetries {
                     measured_route,
                     valid_until: Some(deadline),
-                    before_dispatch: Box::pin(async {
-                        assert_ne!(case, "fresh");
-                        assert_eq!(api.start_calls.load(Ordering::SeqCst), 0);
-                        let now = tokio::time::Instant::now();
-                        let until = if case == "repeat_expired" {
-                            now
-                        } else {
-                            now + Duration::from_secs(1)
-                        };
-                        Ok((reserve_probe("new"), Some(until)))
+                    before_dispatch: Box::new(|| {
+                        Box::pin(async {
+                            assert_ne!(case, "fresh");
+                            let n = reads.fetch_add(1, Ordering::SeqCst);
+                            if case == "unchanged_error" {
+                                return Err(CoreApiError::Retryable.into());
+                            }
+                            if n == 0 && case.starts_with("handoff_") {
+                                let delay = Duration::from_millis(2500)
+                                    - Duration::from_nanos(u64::from(
+                                        case == "handoff_before_deadline",
+                                    ));
+                                tokio::time::advance(delay).await;
+                                handoff.send_replace(());
+                                return Err(CoreApiError::Retryable.into());
+                            }
+                            assert_eq!(api.start_calls.load(Ordering::SeqCst), 0);
+                            let now = tokio::time::Instant::now();
+                            let until = if case == "repeat_expired" {
+                                now
+                            } else {
+                                now + Duration::from_secs(1)
+                            };
+                            Ok((reserve_probe("new"), Some(until)))
+                        })
                     }),
                     after_rejection: Box::pin(async { panic!("no panel rejection") }),
                 }),
@@ -6035,7 +6090,16 @@ async fn android_probe_expiry_and_handoff_share_one_refresh_before_the_first_pos
             .await;
         core.finish_start_attempt();
         let sent = api.start_requests.lock().unwrap();
-        if case == "repeat_expired" {
+        let expected_reads = match case {
+            "fresh" => 0,
+            "handoff_before_deadline" => 2,
+            _ => 1,
+        };
+        assert_eq!(reads.load(Ordering::SeqCst), expected_reads, "{case}");
+        if matches!(
+            case,
+            "repeat_expired" | "unchanged_error" | "handoff_at_deadline"
+        ) {
             assert!(matches!(
                 result,
                 Err(CoreError::Api(CoreApiError::Retryable))
@@ -6101,7 +6165,9 @@ async fn android_measurement_rejection_retries_once_and_preserves_the_panel_erro
                 Some(StartProbeRetries {
                     measured_route: None,
                     valid_until: Some(tokio::time::Instant::now()),
-                    before_dispatch: Box::pin(async { Ok((reserve_probe("first"), None)) }),
+                    before_dispatch: Box::new(|| {
+                        Box::pin(async { Ok((reserve_probe("first"), None)) })
+                    }),
                     after_rejection: Box::pin(async {
                         assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
                         Ok((
@@ -6191,9 +6257,9 @@ async fn assert_android_start_replacement_after_handoff(code: &str) {
                 Some(StartProbeRetries {
                     valid_until: None,
                     measured_route: core.measured_start_route(),
-                    before_dispatch: Box::pin(async {
+                    before_dispatch: Box::new(|| Box::pin(async {
                         panic!("sent requests must be replayed unchanged")
-                    }),
+                    })),
                     after_rejection: Box::pin(async {
                         let sent = api.start_requests.lock().unwrap();
                         assert_eq!(sent.len(), 2);
@@ -6256,7 +6322,9 @@ async fn assert_android_start_replacement_after_handoff(code: &str) {
             Some(StartProbeRetries {
                 valid_until: Some(begun),
                 measured_route: Some(stale),
-                before_dispatch: Box::pin(async { panic!("durable replay must keep its probes") }),
+                before_dispatch: Box::new(|| {
+                    Box::pin(async { panic!("durable replay must keep its probes") })
+                }),
                 after_rejection: Box::pin(async { panic!("successful replay") }),
             }),
         )
@@ -6276,8 +6344,9 @@ async fn restart_during_android_probe_retry_never_replays_an_unsent_or_rejected_
 }
 
 async fn check_interrupted_android_probe_retry(reserve: bool) {
-    for stage in ["handoff", "retry_after", "remeasure"] {
-        let before_dispatch = stage == "handoff";
+    for stage in ["handoff", "second_handoff", "retry_after", "remeasure"] {
+        let before_dispatch = matches!(stage, "handoff" | "second_handoff");
+        let reads = AtomicUsize::new(0);
         let during_retry_after = stage == "retry_after";
         let api = Arc::new(MockApi::new(0));
         api.redundant_start.store(true, Ordering::SeqCst);
@@ -6324,11 +6393,16 @@ async fn check_interrupted_android_probe_retry(reserve: bool) {
                 Some(StartProbeRetries {
                     valid_until: None,
                     measured_route,
-                    before_dispatch: Box::pin(async {
+                    before_dispatch: Box::new(|| Box::pin(async {
                         assert!(before_dispatch);
+                        let first=reads.fetch_add(1,Ordering::SeqCst)==0;
+                        if first && stage=="second_handoff" {
+                            handoff.send_replace(());
+                            return Err(CoreApiError::Retryable.into());
+                        }
                         measuring.notify_one();
                         std::future::pending().await
-                    }),
+                    })),
                     after_rejection: Box::pin(async {
                         assert!(!before_dispatch && !during_retry_after);
                         measuring.notify_one();
@@ -6340,6 +6414,10 @@ async fn check_interrupted_android_probe_retry(reserve: bool) {
             _ = measuring.notified(), if !during_retry_after => {},
             _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("retry did not begin"),
         }
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            usize::from(before_dispatch) + usize::from(stage == "second_handoff")
+        );
         drop(core);
         let interrupted = store.load().unwrap().unwrap().pending_start.unwrap();
         assert_eq!(interrupted.reserve_enabled, Some(reserve));
@@ -6363,7 +6441,7 @@ async fn check_interrupted_android_probe_retry(reserve: bool) {
             Some(StartProbeRetries {
                 valid_until: None,
                 measured_route: next.measured_start_route(),
-                before_dispatch: Box::pin(async { panic!("no handoff") }),
+                before_dispatch: Box::new(|| Box::pin(async { panic!("no handoff") })),
                 after_rejection: Box::pin(async { panic!("new operation should succeed") }),
             }),
         )
@@ -6417,7 +6495,7 @@ async fn failed_transport_reset_after_probe_rejection_retires_the_rejected_start
             Some(StartProbeRetries {
                 valid_until: None,
                 measured_route: core.measured_start_route(),
-                before_dispatch: Box::pin(async { panic!("unchanged route") }),
+                before_dispatch: Box::new(|| Box::pin(async { panic!("unchanged route") })),
                 after_rejection: Box::pin(async { panic!("no usable transport") }),
             }),
         ),
@@ -6474,7 +6552,7 @@ async fn failed_transport_reset_retires_only_the_known_unsent_measurement() {
                 Some(StartProbeRetries {
                     valid_until: None,
                     measured_route,
-                    before_dispatch: Box::pin(async { panic!("no usable transport") }),
+                    before_dispatch: Box::new(|| Box::pin(async { panic!("no usable transport") })),
                     after_rejection: Box::pin(async { panic!("no POST") }),
                 }),
             )
@@ -6538,7 +6616,7 @@ async fn android_probe_retry_is_bounded_and_never_overwrites_a_cancel() {
                 Some(StartProbeRetries {
                     valid_until: None,
                     measured_route: core.measured_start_route(),
-                    before_dispatch: Box::pin(async { panic!("unchanged route") }),
+                    before_dispatch: Box::new(|| Box::pin(async { panic!("unchanged route") })),
                     after_rejection: Box::pin(async {
                         if cancel {
                             let mut state = store.load().unwrap().unwrap();

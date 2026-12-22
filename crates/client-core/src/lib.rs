@@ -862,7 +862,7 @@ pub struct MeasuredRoute {
 pub struct StartProbeRetries<'a> {
     pub measured_route: Option<MeasuredRoute>,
     pub valid_until: Option<tokio::time::Instant>,
-    pub before_dispatch: StartProbeRefresh<'a>,
+    pub before_dispatch: Box<dyn Fn() -> StartProbeRefresh<'a> + Send + Sync + 'a>,
     pub after_rejection: StartProbeRefresh<'a>,
 }
 
@@ -11171,7 +11171,8 @@ where
         let mut replayed_after_handoff = false;
         let mut replacement_probes: Option<(String, Vec<ProbeResult>)> = None;
         let mut replacement_code = None;
-        let mut probe_handoff_until = None;
+        let mut extra_read_until = None;
+        let mut interrupted = false;
         loop {
             let may_send = allowed();
             let cancelled = self.start_cancel_epoch.load(Ordering::SeqCst) != cancel_epoch.0;
@@ -11220,16 +11221,14 @@ where
             }
             // A route may first become available during preflight. Even on
             // an unchanged or unknown route, the measurements can expire.
-            let stale = || {
-                probes_expired(valid_until)
-                    || match probe_route.as_ref() {
-                        Some(route) => !self.measurement_network_unchanged(route),
-                        None => self
-                            .measured_start_route()
-                            .is_some_and(|route| route.id.is_some()),
-                    }
+            let route_changed = || match probe_route.as_ref() {
+                Some(route) => !self.measurement_network_unchanged(route),
+                None => self
+                    .measured_start_route()
+                    .is_some_and(|route| route.id.is_some()),
             };
-            let mut needs_measurement = checking_probes && stale();
+            let mut moved = checking_probes && (interrupted || route_changed());
+            let mut needs_measurement = checking_probes && (moved || probes_expired(valid_until));
             if checking_probes && !needs_measurement {
                 // Commit the replay identity and measurements together, after
                 // all transport and probe waits and before polling the POST.
@@ -11250,7 +11249,8 @@ where
                 }
                 // Expiry or a handoff can race the save. No POST was polled,
                 // so mark the journal again before awaiting another measurement.
-                needs_measurement = stale();
+                moved = route_changed();
+                needs_measurement = moved || probes_expired(valid_until);
                 if needs_measurement && dispatch_refresh.is_some() {
                     self.update_probe_start(request, ProbeStartUpdate::NeedsRefresh)?;
                     // Refresh the transport on the new route before probing.
@@ -11258,17 +11258,28 @@ where
                 }
             }
             if needs_measurement {
-                // Expiry and handoff share one refresh.
-                let Some(refresh) = dispatch_refresh.take() else {
+                // A Wi-Fi callback can invalidate the first batch and cellular
+                // loss can interrupt its replacement. Only a route change may
+                // spend the extra read, never expiry alone or a POST failure.
+                let Some(refresh) = dispatch_refresh.as_ref().filter(|_| {
+                    extra_read_until
+                        .is_none_or(|until| moved && tokio::time::Instant::now() < until)
+                }) else {
                     self.update_probe_start(request, ProbeStartUpdate::Retire)?;
                     return Err(CoreApiError::Retryable.into());
                 };
+                let refresh = refresh();
+                let last_read = extra_read_until.is_some();
+                interrupted = false;
+                if last_read {
+                    dispatch_refresh = None;
+                }
                 let route = match self
                     .prepare_probe_retry_route(
                         probe_route.as_ref(),
                         &mut network_changes,
                         cancel_epoch,
-                        &mut probe_handoff_until,
+                        &mut extra_read_until,
                     )
                     .await
                 {
@@ -11282,26 +11293,49 @@ where
                     self.update_probe_start(request, ProbeStartUpdate::Retire)?;
                     return Err(CoreError::RecoveryDeferred);
                 }
+                // Share the handoff wait. Bound admission of the last read,
+                // without aborting an in-flight credential refresh.
+                let now = tokio::time::Instant::now();
+                if last_read {
+                    if extra_read_until.is_some_and(|until| now >= until) {
+                        self.update_probe_start(request, ProbeStartUpdate::Retire)?;
+                        return Err(CoreApiError::Retryable.into());
+                    }
+                    self.logger.record(CoreLogEvent {
+                        kind: "connection.start_probe_handoff_retry",
+                        operation_id: Some(request.operation_id.clone()),
+                        request_id: None,
+                        code: None,
+                    });
+                } else {
+                    extra_read_until.get_or_insert(now + START_HANDOFF_GRACE);
+                }
                 let result = refresh.await;
-                let (probes, until) =
-                    match self.ensure_start_not_cancelled(cancel_epoch).and(result) {
-                        Ok(measured)
-                            if !network_changes
-                                .as_ref()
-                                .is_some_and(|changes| changes.has_changed().unwrap_or(true))
-                                && route.as_ref().is_none_or(|route| {
-                                    self.measurement_network_unchanged(route)
-                                }) =>
-                        {
-                            measured
-                        }
-                        other => {
-                            self.update_probe_start(request, ProbeStartUpdate::Retire)?;
-                            return Err(other
-                                .err()
-                                .unwrap_or_else(|| CoreApiError::Retryable.into()));
-                        }
-                    };
+                let result = self.ensure_start_not_cancelled(cancel_epoch).and(result);
+                let changed = network_changes
+                    .as_ref()
+                    .is_some_and(|c| c.has_changed().unwrap_or(true))
+                    || route
+                        .as_ref()
+                        .is_some_and(|r| !self.measurement_network_unchanged(r));
+                let (probes, until) = match result {
+                    Ok(measured) if !changed => measured,
+                    Ok(_) | Err(CoreError::Api(CoreApiError::Retryable))
+                        if changed && !last_read =>
+                    {
+                        // Keep the unsent journal marker. Re-enter the admission
+                        // and transport checks even if the old route returns.
+                        interrupted = true;
+                        probe_route = route;
+                        continue;
+                    }
+                    other => {
+                        self.update_probe_start(request, ProbeStartUpdate::Retire)?;
+                        return Err(other
+                            .err()
+                            .unwrap_or_else(|| CoreApiError::Retryable.into()));
+                    }
+                };
                 replacement_probes = Some((request.operation_id.clone(), probes));
                 probe_route = route;
                 valid_until = until;
@@ -11458,7 +11492,8 @@ where
                                     probe_route.as_ref(),
                                     &mut network_changes,
                                     cancel_epoch,
-                                    &mut probe_handoff_until,
+                                    // A definitive rejection starts its own wait after Retry-After.
+                                    &mut None,
                                 )
                                 .await
                             {

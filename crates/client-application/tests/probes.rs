@@ -1826,16 +1826,33 @@ async fn check_android_measured_route(reserve: bool) {
         "measurement",
         "measurement_return",
         "another_change",
+        "link_during_retry",
+        "handoff_during_retry",
+        "gap_during_retry",
+        "continuous_changes",
+        "cancel_last_refresh",
         "cancel",
         "rejection",
     ] {
+        let during_retry = matches!(
+            case,
+            "link_during_retry" | "handoff_during_retry" | "gap_during_retry"
+        );
+        let extra_read = during_retry
+            || matches!(
+                case,
+                "another_change"
+                    | "link_changed_twice"
+                    | "continuous_changes"
+                    | "cancel_last_refresh"
+            );
         let during_measurement = matches!(
             case,
             "measurement" | "measurement_return" | "link_during_measurement"
         );
         let (app, api) = application();
         let (handoff, changes) = tokio::sync::watch::channel(());
-        let (_usable, availability) = tokio::sync::watch::channel(());
+        let (usable, availability) = tokio::sync::watch::channel(());
         let route = Arc::new(AtomicUsize::new(usize::from(!matches!(
             case,
             "appeared" | "lost_again"
@@ -1902,17 +1919,55 @@ async fn check_android_measured_route(reserve: bool) {
                         assert!(app.signal_start_cancellation());
                         return;
                     }
-                    if case == "another_change" {
+                    if matches!(
+                        case,
+                        "another_change" | "continuous_changes" | "cancel_last_refresh"
+                    ) {
                         route.store(3, Ordering::SeqCst);
                         handoff.send_replace(());
                     }
                     if case == "link_changed_twice" {
                         link.store(13, Ordering::SeqCst);
                     }
+                    api.pause_measurements.store(during_retry, Ordering::SeqCst);
                     api.down_listed.store(true, Ordering::SeqCst);
                     api.all_probes_fail
                         .store(case == "rejection", Ordering::SeqCst);
                     api.candidates_release.notify_one();
+                    if during_retry {
+                        api.measurement_entered.notified().await;
+                        if case == "link_during_retry" {
+                            link.store(13, Ordering::SeqCst);
+                        } else {
+                            route.store(
+                                if case == "gap_during_retry" { 0 } else { 3 },
+                                Ordering::SeqCst,
+                            );
+                            handoff.send_replace(());
+                        }
+                        api.pause_measurements.store(false, Ordering::SeqCst);
+                        api.measurement_release.notify_waiters();
+                    }
+                    if case == "gap_during_retry" {
+                        // Losing cellular may precede the usable Wi-Fi callback.
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 2);
+                        assert!(api.start_requests.lock().unwrap().is_empty());
+                        route.store(3, Ordering::SeqCst);
+                        usable.send_replace(());
+                    }
+                    if extra_read {
+                        api.candidates_entered.notified().await;
+                        assert!(api.start_requests.lock().unwrap().is_empty());
+                        if case == "cancel_last_refresh" {
+                            assert!(app.signal_start_cancellation());
+                            return;
+                        }
+                        if case == "continuous_changes" {
+                            handoff.send_replace(());
+                        }
+                        api.candidates_release.notify_one();
+                    }
                     if case == "rejection" {
                         api.candidates_entered.notified().await;
                         assert_eq!(api.start_requests.lock().unwrap().len(), 1);
@@ -1927,11 +1982,14 @@ async fn check_android_measured_route(reserve: bool) {
         let sent = api.start_requests.lock().unwrap();
         assert_eq!(
             api.candidate_calls.load(Ordering::SeqCst),
-            2 + usize::from(case == "rejection")
+            2 + usize::from(case == "rejection" || extra_read)
         );
-        if matches!(case, "cancel" | "another_change" | "link_changed_twice") {
+        if matches!(
+            case,
+            "cancel" | "cancel_last_refresh" | "continuous_changes"
+        ) {
             assert!(sent.is_empty());
-            if case == "cancel" {
+            if case != "continuous_changes" {
                 assert!(matches!(
                     result,
                     Err(ApplicationError::Core(CoreError::StartCancelled))

@@ -2200,7 +2200,7 @@ where
                 let layer = options.layer;
                 let egress = options.egress_mode;
                 let refresh = if android_v2 {
-                    let measure = || -> StartProbeRefresh<'_> {
+                    let measure = move || -> StartProbeRefresh<'_> {
                         Box::pin(async move {
                             self.start_preflight.check_start_barrier()?;
                             let now = now_unix.saturating_add(started.elapsed().as_secs() as i64);
@@ -2234,7 +2234,7 @@ where
                     Some(StartProbeRetries {
                         measured_route: measurement.route,
                         valid_until: measurement.valid_until,
-                        before_dispatch: measure(),
+                        before_dispatch: Box::new(measure),
                         after_rejection: measure(),
                     })
                 } else {
