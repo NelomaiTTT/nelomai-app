@@ -2407,10 +2407,26 @@ where
         if !allowed() {
             return Err(ApplicationError::RecoveryDeferred);
         }
-        self.core.begin_start_attempt();
         options = options.normalized_for_layer();
+        let rejected = self.core.pending_start_rejected_probes(&options)?;
+        // A terminal reconciliation also removes the forced-refresh flag. Evict
+        // only the measurements actually sent, including any preflight replacement.
+        if let Some(sent) = &rejected {
+            let mut cache = self
+                .probe_cache
+                .lock()
+                .map_err(|_| ApplicationError::Storage)?;
+            if cache
+                .get(options.layer, options.egress_mode)
+                .is_some_and(|cached| &cached.results.probes == sent)
+            {
+                cache.set(options.layer, options.egress_mode, None);
+            }
+        }
+        self.core.check_start_cancellation(cancel_epoch)?;
+        self.core.begin_start_attempt();
         let mut measurement = StartMeasurement::default();
-        let refresh_pending_probes = self.core.pending_start_requires_probe_refresh(&options);
+        let refresh_pending_probes = rejected.is_some();
         options.probes = if options.layer == Layer::Tic
             && options.tic_connection_mode == TicConnectionMode::Personal
         {

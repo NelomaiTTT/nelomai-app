@@ -40,6 +40,8 @@ struct ProbeApi {
     start_request: Mutex<Option<ConnectionStartRequest>>,
     start_requests: Mutex<Vec<ConnectionStartRequest>>,
     next_start_error: Mutex<Option<CoreApiError>>,
+    retired_operation: Mutex<Option<String>>,
+    reconciled: Mutex<Vec<String>>,
     candidate_modes: Mutex<Vec<EgressMode>>,
     candidate_failure: AtomicBool,
     fail_first_candidates: AtomicBool,
@@ -59,6 +61,37 @@ struct ProbeApi {
 
 #[async_trait]
 impl CoreApi for ProbeApi {
+    async fn reconcile_operation(
+        &self,
+        _: &AccessSnapshot,
+        request: &nelomai_contracts::OperationReconcileRequest,
+    ) -> Result<nelomai_contracts::OperationReconcileResponse, CoreApiError> {
+        use nelomai_contracts::OperationState;
+        self.reconciled
+            .lock()
+            .unwrap()
+            .push(request.operation_id.clone());
+        assert!(!request.cancel_if_absent);
+        Ok(nelomai_contracts::OperationReconcileResponse {
+            api_version: ApiVersion::V1,
+            request_id: "reconcile".into(),
+            state: if self.retired_operation.lock().unwrap().as_ref() == Some(&request.operation_id)
+            {
+                OperationState::Terminal
+            } else {
+                OperationState::Pending
+            },
+            cancel_requested: false,
+            invalidated_lease_ids: Some(vec![]),
+            previous_warm_releases_unknown: false,
+            stop_acceptance: None,
+            lease_id: None,
+            lease_status: None,
+            retry_count: 0,
+            next_attempt_at: None,
+        })
+    }
+
     fn reset_transport(&self) -> Result<(), CoreApiError> {
         self.transport_generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -464,7 +497,11 @@ mod desktop_reserve_probes {
             panic!("no ordinary Stop")
         }
         async fn status(&self) -> Result<TunnelStatus, TunnelError> {
-            Ok(TunnelStatus::Running)
+            Ok(if self.0.lock().unwrap().primary_ready {
+                TunnelStatus::Running
+            } else {
+                TunnelStatus::Stopped
+            })
         }
         async fn desktop_redundancy_command(
             &self,
@@ -648,9 +685,67 @@ mod desktop_reserve_probes {
     }
 
     #[tokio::test]
+    async fn retired_pair_does_not_reuse_rejected_measurements_after_reconciliation() {
+        let (app, api, store, tunnel) = pair_application();
+        store.state.lock().unwrap().desktop_redundancy = None;
+        let options = ConnectOptions::unix_desktop_default();
+        *api.next_start_error.lock().unwrap() = Some(CoreApiError::Rejected {
+            code: "stale_probe_result".into(),
+            message: "expired".into(),
+            retry_after_seconds: None,
+        });
+        assert!(app
+            .desktop_connection_intent_attempt_guarded(options.clone(), 1_800_000_000, true, || {
+                true
+            })
+            .await
+            .is_err());
+        let first = api.start_request.lock().unwrap().take().unwrap();
+        // A live owner prevents even a read for replacement.
+        assert!(app
+            .desktop_connection_intent_attempt_guarded(options.clone(), 1_800_000_001, true, || {
+                true
+            })
+            .await
+            .is_err());
+        assert!(api.reconciled.lock().unwrap().is_empty());
+        assert!(api.start_request.lock().unwrap().is_none());
+        tunnel.0.lock().unwrap().primary_ready = false;
+        // No in-memory scheduler hint survives a cold Start.
+        *api.retired_operation.lock().unwrap() = Some(first.operation_id.clone());
+        *api.next_start_error.lock().unwrap() = Some(CoreApiError::Retryable);
+        api.all_probes_fail.store(true, Ordering::SeqCst);
+        assert!(app
+            .desktop_connection_intent_attempt_guarded(options.clone(), 1_800_000_002, true, || {
+                true
+            })
+            .await
+            .is_err());
+        assert!(
+            api.start_request.lock().unwrap().is_none(),
+            "no POST with rejected measurements"
+        );
+        api.all_probes_fail.store(false, Ordering::SeqCst);
+        *api.next_start_error.lock().unwrap() = Some(CoreApiError::Retryable);
+        assert!(app
+            .desktop_connection_intent_attempt_guarded(options, 1_800_000_004, true, || true)
+            .await
+            .is_err());
+        let second = api.start_request.lock().unwrap().take().unwrap();
+        assert_eq!(
+            *api.reconciled.lock().unwrap(),
+            [first.operation_id.clone()]
+        );
+        assert_ne!(second.operation_id, first.operation_id);
+        assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 4);
+        assert_ne!(second.probes, first.probes);
+    }
+
+    #[tokio::test]
     async fn redundant_start_with_rejected_probes_waits_for_new_measurements() {
         for code in ["stale_probe_result", "probe_targets_unreachable"] {
-            let (app, api, store, _) = pair_application();
+            let (app, api, store, tunnel) = pair_application();
+            tunnel.0.lock().unwrap().primary_ready = false;
             store.state.lock().unwrap().desktop_redundancy = None;
             let options = ConnectOptions::unix_desktop_default();
             let attempt = |now| {
@@ -2921,6 +3016,8 @@ fn application_with_preflight(
         start_request: Mutex::new(None),
         start_requests: Mutex::new(Vec::new()),
         next_start_error: Mutex::new(None),
+        retired_operation: Mutex::new(None),
+        reconciled: Mutex::new(Vec::new()),
         candidate_modes: Mutex::new(Vec::new()),
         candidate_failure: AtomicBool::new(false),
         fail_first_candidates: AtomicBool::new(false),

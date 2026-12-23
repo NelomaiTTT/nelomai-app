@@ -25204,6 +25204,81 @@ async fn guarded_pair_rejection_fences_the_unseen_start_before_a_measured_retry(
 
 #[cfg(not(target_os = "android"))]
 #[tokio::test(start_paused = true)]
+async fn measured_pair_reconciles_rejected_probes_before_reusing_an_operation() {
+    for (state, legacy) in [
+        (OperationState::Terminal, false),
+        (OperationState::Pending, false),
+        (OperationState::Pending, true),
+    ] {
+        let (core, api, store, tunnel) = desktop_pair_fixture();
+        api.start_errors
+            .lock()
+            .unwrap()
+            .push_back(CoreApiError::Rejected {
+                code: "probe_targets_unreachable".into(),
+                message: "no server answered".into(),
+                retry_after_seconds: None,
+            });
+        let Err(CoreError::Api(CoreApiError::Rejected { code, .. })) =
+            pair_attempt(&core, reserve_probe("expired"), 1_700_000_000).await
+        else {
+            panic!("expected retryable probe rejection");
+        };
+        assert_eq!(
+            classify_recovery(&code, RecoveryPolicyContext::default()),
+            RecoveryDecision::RetryAfter(2)
+        );
+        if legacy {
+            store
+                .value
+                .lock()
+                .unwrap()
+                .pending_start
+                .as_mut()
+                .unwrap()
+                .native_start_attempted = None;
+        }
+        let original = store.value.lock().unwrap().pending_start.clone().unwrap();
+        let failed = state == OperationState::Terminal;
+        if failed {
+            *tunnel.legacy.status.lock().unwrap() = TunnelStatus::Failed;
+        }
+        api.reconcile_outcomes.lock().unwrap().extend([
+            Err(CoreApiError::Retryable),
+            Ok(OperationReconcileResponse {
+                cancel_requested: false,
+                invalidated_lease_ids: Some(vec![]),
+                ..cleanup_reconciliation(state)
+            }),
+        ]);
+        assert!(pair_attempt(&core, reserve_probe("retry"), 1_700_000_004)
+            .await
+            .is_err());
+        assert_eq!(api.reconcile_requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            tunnel.legacy.stops.load(Ordering::SeqCst),
+            usize::from(failed)
+        );
+        assert_eq!(api.start_requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            store.value.lock().unwrap().pending_start.as_ref(),
+            Some(&original)
+        );
+        pair_attempt(&core, reserve_probe("fresh"), 1_700_000_009)
+            .await
+            .unwrap();
+        let requests = api.start_requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].operation_id == requests[1].operation_id,
+            state == OperationState::Pending
+        );
+        assert_eq!(requests[1].probes, reserve_probe("fresh"));
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
 async fn guarded_probe_refresh_requires_terminal_reconciliation_before_new_pair() {
     for state in [
         OperationState::Terminal,
@@ -25269,6 +25344,10 @@ async fn assert_guarded_probe_refresh(state: OperationState, retained: bool) {
             store.value.lock().unwrap().pending_start.as_ref(),
             Some(&original)
         );
+        api.reconcile_outcomes
+            .lock()
+            .unwrap()
+            .push_back(Ok(receipt(OperationState::Pending)));
         pair_attempt(&core, reserve_probe("fresh"), 1_700_000_009)
             .await
             .unwrap();

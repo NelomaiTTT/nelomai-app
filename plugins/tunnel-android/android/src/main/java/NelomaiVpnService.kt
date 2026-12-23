@@ -46,7 +46,14 @@ private const val LATE_SYSTEM_STOP_RECHECK_MILLIS = 60_000L
 private const val REDUNDANT_HEALTH_TICK_MILLIS = 1_000L
 private const val REDUNDANT_STOP_RETRY_MILLIS = 1_000L
 private const val BACKGROUND_REFRESH_WINDOW_SECONDS = 7L * 24 * 60 * 60
-private const val PROVISION_RESULT_MARGIN_MILLIS = 250L
+private const val OWNER_RESULT_MARGIN_MILLIS = 250L
+
+// Activation and recovery share one expiry, including time queued on the credential worker.
+internal fun NativeOwnerOperation.networkDeadlineNanos(): Long {
+    val remaining = (expiresAtUnixMs - System.currentTimeMillis() - OWNER_RESULT_MARGIN_MILLIS)
+        .coerceAtLeast(0)
+    return System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(remaining)
+}
 
 /** Serializes recovery-v2 work and coalesces high-frequency health/network callbacks. */
 internal class RedundantVpnWorkDispatcher(private val executor: Executor) {
@@ -4638,10 +4645,7 @@ class NelomaiVpnService(
         val ownerOperation = try {
             NativeOwnerOperation.fromJson(JSONObject(requireNotNull(intent.getStringExtra(EXTRA_OWNER_OPERATION))))
         } catch (_: Throwable) { receiver.sendError("background_owner_scope_mismatch"); return }
-        // Include time on the credential worker queue, leaving time to store the result and reply.
-        val remaining = (ownerOperation.expiresAtUnixMs - System.currentTimeMillis() - PROVISION_RESULT_MARGIN_MILLIS)
-            .coerceAtLeast(0)
-        val networkDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(remaining)
+        val networkDeadline = ownerOperation.networkDeadlineNanos()
         val request = try {
             require(intent.getIntExtra(EXTRA_API_VERSION, 0) == TUNNEL_API_VERSION)
             val store = AndroidBackgroundCredentialStores.open(applicationContext)
@@ -4848,35 +4852,40 @@ class NelomaiVpnService(
                 val store = AndroidBackgroundCredentialStores.open(applicationContext)
                 val ownerOperation = NativeOwnerOperation.fromJson(JSONObject(requireNotNull(intent.getStringExtra(EXTRA_OWNER_OPERATION))))
                 admitBackgroundRecovery(store, ownerOperation)
+                val operations = if (ownerOperation.scope.slot == "latest") {
+                    BackgroundOperationClient(BackgroundHttpApiTransport(
+                        ownerProvisionDeadlineNanos = ownerOperation.networkDeadlineNanos(),
+                    ))
+                } else BackgroundConnectionClient.operations
                 val recovered = store.withOwnerOperation(ownerOperation) {
-                val credential = backgroundCredentialForSessionRecovery(store) { envelope ->
-                    provisionBackgroundCredential(
-                        store = store,
-                        request = BackgroundUiProvisionRequest(
-                            expectedRevision = envelope.revision,
-                            deviceId = requireNotNull(envelope.deviceId),
-                            panelBase = requireNotNull(envelope.panelBase),
-                            accessToken = "pending-activation-replay",
-                            installSecret = installSecret,
-                            installGeneration = requireNotNull(envelope.installGeneration),
-                            capability = envelope.capability
-                                ?: BackgroundCapabilitySnapshot(0, false, 1),
-                            ownerScope = ownerOperation.scope,
-                        ),
-                        nowUnix = System.currentTimeMillis() / 1_000,
-                        operationIds = { error("pending activation must not mint operation IDs") },
-                        prepare = { _, _, _, _ ->
-                            error("pending activation must not prepare another token")
-                        },
-                        activate = BackgroundConnectionClient::activateToken,
-                    ).also { activated = true }
-                }
-                val result = BackgroundConnectionClient.recoverSession(
-                    credential,
-                    installSecret,
-                )
-                store.read().credentialOrThrow()
-                result
+                    val credential = backgroundCredentialForSessionRecovery(store) { envelope ->
+                        provisionBackgroundCredential(
+                            store = store,
+                            request = BackgroundUiProvisionRequest(
+                                expectedRevision = envelope.revision,
+                                deviceId = requireNotNull(envelope.deviceId),
+                                panelBase = requireNotNull(envelope.panelBase),
+                                accessToken = "pending-activation-replay",
+                                installSecret = installSecret,
+                                installGeneration = requireNotNull(envelope.installGeneration),
+                                capability = envelope.capability
+                                    ?: BackgroundCapabilitySnapshot(0, false, 1),
+                                ownerScope = ownerOperation.scope,
+                            ),
+                            nowUnix = System.currentTimeMillis() / 1_000,
+                            operationIds = { error("pending activation must not mint operation IDs") },
+                            prepare = { _, _, _, _ ->
+                                error("pending activation must not prepare another token")
+                            },
+                            activate = operations::activateToken,
+                        ).also { activated = true }
+                    }
+                    val result = operations.recoverSession(
+                        credential,
+                        installSecret,
+                    )
+                    store.read().credentialOrThrow()
+                    result
                 }
                 receiver?.send(
                     SERVICE_RESULT_OK,

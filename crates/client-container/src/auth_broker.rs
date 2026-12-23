@@ -4114,8 +4114,6 @@ impl AuthBroker {
         native: &dyn crate::ipc::PrivateBackgroundDispatcher,
         deadline: Instant,
     ) -> Result<(), BrokerError> {
-        use nelomai_client_api::{RecoverableRefreshRequest, RefreshModeV1};
-
         // An ordinary RuntimeReady must not wait behind background issuance.
         {
             let _state = self.state.lock().await;
@@ -4128,142 +4126,172 @@ impl AuthBroker {
         }
         timeout_at(deadline, async {
             let _issuance = self.issuance.lock().await;
-            let mut fallback_allowed = true;
-            loop {
-                let (ticket, request) = {
-                    let _state = self.state.lock().await;
-                    let mut auth = self.load()?;
-                    let meta = auth.broker.as_ref().ok_or(BrokerError::RecoveryRequired)?;
-                    let ticket = match meta.pending_recovery.as_ref() {
-                        Some(ticket) => ticket.clone(),
-                        None => {
-                            let Some(legacy) = Self::pending_legacy_refresh(meta) else {
-                                return Ok(());
-                            };
-                            // Keep the exact proof of a Refresh already bound
-                            // to a persisted transition.
-                            if Self::ensure_transition_issuance_allowed(&auth, None).is_err() {
-                                return Ok(());
-                            }
-                            if !Self::owns_ticket(&auth, legacy) {
-                                return Err(BrokerError::Cancelled);
-                            }
-                            Self::check_deadline(Some(deadline))?;
-                            self.begin_native_locked(&mut auth)?
-                        }
-                    };
-                    Self::active(&auth)?;
-                    Self::ensure_transition_issuance_allowed(&auth, None)?;
-                    let meta = auth.broker.as_ref().ok_or(BrokerError::RecoveryRequired)?;
-                    Self::check_native_ticket(&auth, meta, &ticket)?;
-                    // A native Recover can have followed a lost legacy refresh.
-                    // Never take over another operation with its own replay key.
-                    if meta.pending_request.as_ref().is_some_and(|pending| {
-                        pending.kind != BrokerRequestKind::Refresh || pending.refresh.is_some()
-                    }) {
-                        return Err(BrokerError::RecoveryRequired);
-                    }
-                    let request = RecoverableRefreshRequest {
-                        contract_version: 1,
-                        operation_id: ticket.operation_id.clone(),
-                        device_id: ticket
-                            .device_id
-                            .clone()
-                            .ok_or(BrokerError::RecoveryRequired)?,
-                        source_identity: ticket.identity.clone(),
-                        refresh_token: auth.refresh_token.ok_or(BrokerError::RecoveryRequired)?,
-                        install_secret: auth.install_secret,
-                        mode: if meta.pending_request.is_some() {
-                            RefreshModeV1::RecoverLegacyPending
-                        } else {
-                            RefreshModeV1::Refresh
-                        },
-                    };
-                    (ticket, request)
-                };
-
-                // The durable native ticket is the idempotency key. A lost reply
-                // keeps the original proof and request, including across restarts.
-                match self.api.refresh_for_runtime_switch(&request).await {
-                    Ok(response) => {
-                        return self
-                            .accept_background_recovery_inner(
-                                &ticket,
-                                response,
-                                Some(deadline),
-                                NativeRecoveryReply::FencedReplay,
-                            )
-                            .await
-                            .map(|_| ());
-                    }
-                    Err(ClientApiError::Api {
-                        status, ref code, ..
-                    }) if matches!(
-                        (status.as_u16(), code.as_str()),
-                        (401, "invalid_refresh_recovery") | (409, "refresh_result_stale")
-                    ) =>
-                    {
-                        if !fallback_allowed {
-                            return Err(BrokerError::RefreshPending);
-                        }
-                        fallback_allowed = false;
-                        // The native request could have already rotated the pair.
-                        // A fresh attempt supersedes the old callback at both owners.
-                        let native_request = {
-                            let _state = self.state.lock().await;
-                            let mut auth = self.load()?;
-                            Self::check_deadline(Some(deadline))?;
-                            let meta = auth.broker.as_ref().ok_or(BrokerError::RecoveryRequired)?;
-                            Self::check_native_ticket(&auth, meta, &ticket)?;
-                            let access = Self::snapshot(&auth)?;
-                            let next = self.begin_native_locked(&mut auth)?;
-                            NativeAuthRequest {
-                                ticket: next,
-                                access,
-                                install_secret: auth.install_secret,
-                                expires_at_unix_ms: Self::native_expiry(deadline)?,
-                                provision_predecessor: None,
-                            }
-                        };
-                        let next = native_request.ticket.clone();
-                        let response = match native
-                            .dispatch(native_request, crate::ipc::BackgroundAction::Recover)
-                            .await
-                        {
-                            Ok(Some(response)) => response,
-                            Err(NativeAuthFailure::AccessUnavailable) => {
-                                return Err(BrokerError::AccessUnavailable);
-                            }
-                            _ => return Err(BrokerError::RecoveryRequired),
-                        };
-                        match self
-                            .accept_background_recovery_inner(
-                                &next,
-                                response,
-                                Some(deadline),
-                                NativeRecoveryReply::FencePending,
-                            )
-                            .await
-                        {
-                            // Native Recover may supply the live credentials but
-                            // only the switch endpoint can protect them from a late Recover.
-                            Err(BrokerError::RefreshPending) => {}
-                            Err(error) => return Err(error),
-                            Ok(_) => return Err(BrokerError::RecoveryRequired),
-                        }
-                    }
-                    Err(ClientApiError::Api { status, .. })
-                        if status.is_client_error()
-                            && !matches!(status.as_u16(), 404 | 408 | 429) =>
-                    {
-                        return Err(BrokerError::RefreshRejected);
-                    }
-                    Err(_) => return Err(BrokerError::RefreshPending),
-                }
-            }
+            self.recover_native_locked(
+                |request| native.dispatch(request, crate::ipc::BackgroundAction::Recover),
+                deadline,
+                None,
+            )
+            .await
+            .map(|_| ())
         })
         .await
         .map_err(|_| BrokerError::RefreshPending)?
+    }
+
+    // Both startup and a live Latest retry hold issuance and enforce their own
+    // deadline. A persisted ticket can represent either Provision or Recover.
+    // Only the panel can safely confirm the token pair after an ambiguous exit.
+    #[cfg(any(target_os = "android", test))]
+    async fn recover_native_locked<F, Fut>(
+        &self,
+        dispatch: F,
+        deadline: Instant,
+        mut expected: Option<&RecoveryTicketV1>,
+    ) -> Result<Option<AccessSnapshot>, BrokerError>
+    where
+        F: FnOnce(NativeAuthRequest) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<TokenResponse>, NativeAuthFailure>>,
+    {
+        use nelomai_client_api::{RecoverableRefreshRequest, RefreshModeV1};
+        let live_retry = expected.is_some();
+        let mut fallback = Some(dispatch);
+        loop {
+            let (ticket, request) = {
+                let _state = self.state.lock().await;
+                let mut auth = self.load()?;
+                let meta = auth.broker.as_ref().ok_or(BrokerError::RecoveryRequired)?;
+                if let Some(expected) = expected.take() {
+                    Self::check_native_ticket(&auth, meta, expected)?;
+                }
+                let ticket = match meta.pending_recovery.as_ref() {
+                    Some(ticket) => ticket.clone(),
+                    None => {
+                        let Some(legacy) = Self::pending_legacy_refresh(meta) else {
+                            return Ok(None);
+                        };
+                        // Keep the exact proof of a Refresh already bound
+                        // to a persisted transition.
+                        if Self::ensure_transition_issuance_allowed(&auth, None).is_err() {
+                            return Ok(None);
+                        }
+                        if !Self::owns_ticket(&auth, legacy) {
+                            return Err(BrokerError::Cancelled);
+                        }
+                        Self::check_deadline(Some(deadline))?;
+                        self.begin_native_locked(&mut auth)?
+                    }
+                };
+                Self::active(&auth)?;
+                Self::ensure_transition_issuance_allowed(&auth, None)?;
+                let meta = auth.broker.as_ref().ok_or(BrokerError::RecoveryRequired)?;
+                Self::check_native_ticket(&auth, meta, &ticket)?;
+                // A native Recover can have followed a lost legacy refresh.
+                // Never take over another operation with its own replay key.
+                if meta.pending_request.as_ref().is_some_and(|pending| {
+                    pending.kind != BrokerRequestKind::Refresh || pending.refresh.is_some()
+                }) {
+                    return Err(BrokerError::RecoveryRequired);
+                }
+                let request = RecoverableRefreshRequest {
+                    contract_version: 1,
+                    operation_id: ticket.operation_id.clone(),
+                    device_id: ticket
+                        .device_id
+                        .clone()
+                        .ok_or(BrokerError::RecoveryRequired)?,
+                    source_identity: ticket.identity.clone(),
+                    refresh_token: auth.refresh_token.ok_or(BrokerError::RecoveryRequired)?,
+                    install_secret: auth.install_secret,
+                    mode: if meta.pending_request.is_some() {
+                        RefreshModeV1::RecoverLegacyPending
+                    } else {
+                        RefreshModeV1::Refresh
+                    },
+                };
+                (ticket, request)
+            };
+
+            // The durable native ticket is the idempotency key. A lost reply
+            // keeps the original proof and request, including across restarts.
+            match self.api.refresh_for_runtime_switch(&request).await {
+                Ok(response) => {
+                    return self
+                        .accept_background_recovery_inner(
+                            &ticket,
+                            response,
+                            Some(deadline),
+                            NativeRecoveryReply::FencedReplay,
+                        )
+                        .await
+                        .map(Some);
+                }
+                Err(ClientApiError::Api {
+                    status, ref code, ..
+                }) if matches!(
+                    (status.as_u16(), code.as_str()),
+                    (401, "invalid_refresh_recovery") | (409, "refresh_result_stale")
+                ) =>
+                {
+                    let dispatch = fallback.take().ok_or(BrokerError::RefreshPending)?;
+                    // The native request could have already rotated the pair.
+                    // A fresh attempt supersedes the old callback at both owners.
+                    let native_request = {
+                        let _state = self.state.lock().await;
+                        let mut auth = self.load()?;
+                        Self::check_deadline(Some(deadline))?;
+                        let meta = auth.broker.as_ref().ok_or(BrokerError::RecoveryRequired)?;
+                        Self::check_native_ticket(&auth, meta, &ticket)?;
+                        let access = Self::snapshot(&auth)?;
+                        let next = self.begin_native_locked(&mut auth)?;
+                        NativeAuthRequest {
+                            ticket: next,
+                            access,
+                            install_secret: auth.install_secret,
+                            expires_at_unix_ms: Self::native_expiry(deadline)?,
+                            provision_predecessor: None,
+                        }
+                    };
+                    let next = native_request.ticket.clone();
+                    let response = match dispatch(native_request).await {
+                        Ok(Some(response)) => response,
+                        Err(NativeAuthFailure::AccessUnavailable) => {
+                            return Err(BrokerError::AccessUnavailable);
+                        }
+                        Err(
+                            NativeAuthFailure::NotIssued
+                            | NativeAuthFailure::TemporarilyUnavailable,
+                        ) if live_retry => return Err(BrokerError::Timeout),
+                        _ => return Err(BrokerError::RecoveryRequired),
+                    };
+                    match self
+                        .accept_background_recovery_inner(
+                            &next,
+                            response,
+                            Some(deadline),
+                            NativeRecoveryReply::FencePending,
+                        )
+                        .await
+                    {
+                        // Native Recover may supply the live credentials but
+                        // only the switch endpoint can protect them from a late Recover.
+                        Err(BrokerError::RefreshPending) => {}
+                        Err(error) => return Err(error),
+                        Ok(_) => return Err(BrokerError::RecoveryRequired),
+                    }
+                }
+                Err(ClientApiError::Api { status, code, .. })
+                    if live_retry && status.as_u16() == 403 && code == "app_access_unavailable" =>
+                {
+                    return Err(BrokerError::AccessUnavailable);
+                }
+                Err(ClientApiError::Api { status, .. })
+                    if status.is_client_error() && !matches!(status.as_u16(), 404 | 408 | 429) =>
+                {
+                    return Err(BrokerError::RefreshRejected);
+                }
+                Err(_) => return Err(BrokerError::RefreshPending),
+            }
+        }
     }
 
     /// Owner-only: issue provenance before invoking a platform recovery. The
@@ -4431,6 +4459,18 @@ impl AuthBroker {
                 // Register under the same state lock as the durable logout
                 // fence, so cancellation cannot be lost before dispatch waits.
                 cancelled.as_mut().enable();
+                #[cfg(any(target_os = "android", test))]
+                if recover && access.identity().slot == nelomai_contracts::RuntimeSlot::Latest {
+                    if let Some(pending) = auth.broker.as_ref().and_then(|meta| meta.pending_recovery.as_ref()) {
+                        drop(_state);
+                        return tokio::select! {
+                            biased;
+                            _ = &mut cancelled => Err(BrokerError::Cancelled),
+                            settled = Box::pin(self.recover_native_locked(dispatch, deadline, Some(pending))) =>
+                                settled?.ok_or(BrokerError::Cancelled),
+                        };
+                    }
+                }
                 let ticket = self.begin_native_locked(&mut auth)?;
                 let provision_predecessor = if recover {
                     None
@@ -4474,6 +4514,17 @@ impl AuthBroker {
                         || meta.next_attempt != ticket.attempt
                     {
                         return Err(BrokerError::Cancelled);
+                    }
+                    // A fenced session may refuse native Recover. If an ordinary
+                    // Refresh also lost its reply, retain this key for the panel's
+                    // recovery protocol instead of falling back to the old proof.
+                    #[cfg(any(target_os = "android", test))]
+                    if recover
+                        && ticket.identity.slot == nelomai_contracts::RuntimeSlot::Latest
+                        && Self::pending_legacy_refresh(meta).is_some()
+                        && matches!(other, Err(NativeAuthFailure::NotIssued))
+                    {
+                        return Err(BrokerError::Timeout);
                     }
                     if !recover
                         || matches!(

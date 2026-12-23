@@ -1026,8 +1026,8 @@ fn runtime_readiness_error(error: nelomai_client_container::ipc::PrivateError) -
     }
 }
 
-// An early transport refusal is returned by Common after settling the
-// non-rotating provision ticket. Let the new default route settle once.
+// A transport refusal can take the entire native network budget. Retry the
+// non-rotating provision once after Common has replied, even on a slow route.
 // Never wrap dispatch, auth recovery, or a request with an unknown outcome.
 #[cfg(any(target_os = "android", test))]
 async fn retry_start_provision<F>(
@@ -1037,12 +1037,8 @@ async fn retry_start_provision<F>(
 where
     F: std::future::Future<Output = Result<(), CommandError>>,
 {
-    let started = Instant::now();
     match provision().await {
-        Err(error)
-            if error.code() == "private_timeout"
-                && started.elapsed() < std::time::Duration::from_secs(3) =>
-        {
+        Err(error) if error.code() == "private_timeout" => {
             current()?;
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             current()?;
@@ -7158,6 +7154,28 @@ mod tests {
         let ticket = coordinator.start_ticket();
         coordinator.dispatch_projected_clear(|| ());
         assert!(coordinator.ensure_current(ticket).is_err());
+    }
+
+    #[tokio::test]
+    async fn android_retries_settled_provision_after_slow_transport_timeout() {
+        let calls = std::cell::Cell::new(0);
+        retry_start_provision(
+            || async {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    return Err(CommandError::new(
+                        "private_timeout",
+                        "transport unavailable",
+                    ));
+                }
+                Ok(())
+            },
+            || Ok(()),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("unexpected failure: {}", e.code()));
+        assert_eq!(calls.get(), 2);
     }
 
     #[tokio::test]

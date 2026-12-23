@@ -4353,7 +4353,8 @@ where
             return Err(TunnelError::Backend("desktop_redundancy_unsupported".into()).into());
         }
         self.ensure_start_not_cancelled(cancel_epoch)?;
-        self.start_internal(
+        // Keep the large Start future off the desktop scheduler's stack.
+        Box::pin(self.start_internal(
             options,
             now_unix,
             StartRetries::Disabled,
@@ -4368,7 +4369,7 @@ where
             },
             cancel_epoch,
             admission,
-        )
+        ))
         .await
     }
 
@@ -4495,6 +4496,37 @@ where
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
         }
+        // A V2 probe rejection can retire the operation. Read the journal on
+        // every retry (also after restart), before final route and access checks.
+        #[cfg(not(target_os = "android"))]
+        let rejected_pair = stored
+            .pending_start
+            .as_ref()
+            .is_some_and(|p| p.refresh_probes_on_retry && p.recovery_contract_version == Some(2));
+        #[cfg(not(target_os = "android"))]
+        let no_pair_samples =
+            rejected_pair && !options.probes.iter().any(|p| p.latency_ms.is_some());
+        #[cfg(not(target_os = "android"))]
+        if rejected_pair && !no_pair_samples {
+            let pending = stored.pending_start.as_ref().ok_or(CoreError::Storage)?;
+            // Keep the large reconciliation future off the normal Start stack.
+            Box::pin(async {
+                self.prepare_pending_start_cleanup(pending, cancel_epoch)
+                    .await?;
+                self.reconcile_start_for_retry(pending.clone(), cancel_epoch, allowed, true)
+                    .await
+            })
+            .await?;
+            self.ensure_start_not_cancelled(cancel_epoch)?;
+            if !allowed() {
+                return Err(CoreError::RecoveryDeferred);
+            }
+            let current = self.load_runtime()?;
+            if current.pending_start.as_ref().is_some_and(|p| p != pending) {
+                return Err(unresolved_start_operation_error());
+            }
+            stored = current;
+        }
         let access_token = self.access_snapshot().await?;
         let initial_killswitch = self.starting_killswitch().await?;
         // Service preflight, cleanup and gate waits can outlive the network
@@ -4502,10 +4534,11 @@ where
         #[cfg(not(target_os = "android"))]
         let options = {
             let mut options = options;
-            if stored
-                .pending_start
-                .as_ref()
-                .is_none_or(|pending| pending.refresh_probes_on_retry)
+            if !no_pair_samples
+                && stored
+                    .pending_start
+                    .as_ref()
+                    .is_none_or(|pending| pending.refresh_probes_on_retry)
             {
                 if let Some(check) = admission.desktop_probe_check() {
                     options.probes = self
@@ -4633,7 +4666,11 @@ where
                 .pending_start
                 .as_ref()
                 .is_some_and(|pending| pending.refresh_probes_on_retry);
-        if refresh_pending_probes
+        #[cfg(not(target_os = "android"))]
+        let require_fresh_probes = refresh_pending_probes || (rejected_pair && !panel_selection);
+        #[cfg(target_os = "android")]
+        let require_fresh_probes = refresh_pending_probes;
+        if require_fresh_probes
             && !options
                 .probes
                 .iter()
@@ -5697,14 +5734,19 @@ where
     }
 
     #[cfg(not(target_os = "android"))]
-    pub fn pending_start_requires_probe_refresh(&self, options: &ConnectOptions) -> bool {
-        self.load_runtime().is_ok_and(|stored| {
-            stored.pending_start.as_ref().is_some_and(|pending| {
+    pub fn pending_start_rejected_probes(
+        &self,
+        options: &ConnectOptions,
+    ) -> Result<Option<Vec<ProbeResult>>, CoreError> {
+        Ok(self
+            .load_runtime()?
+            .pending_start
+            .filter(|pending| {
                 pending.refresh_probes_on_retry
                     && pending.cancel_operation_id.is_none()
                     && pending_start_matches_options(pending, options)
             })
-        })
+            .map(|pending| pending.probes))
     }
 
     async fn require_core_stop_ownership(
@@ -6187,7 +6229,7 @@ where
                 )
                 .await;
         }
-        let Some(mut pending) = stored.pending_start.clone() else {
+        let Some(mut pending) = stored.pending_start else {
             return Ok(());
         };
         let epoch = self.start_cancellation_epoch();
@@ -6197,6 +6239,18 @@ where
                 .await
                 .map(|_| ());
         }
+        self.reconcile_start_for_retry(pending, epoch, allowed, false)
+            .await
+    }
+
+    #[cfg(not(target_os = "android"))]
+    async fn reconcile_start_for_retry(
+        &self,
+        mut pending: StoredPendingStart,
+        epoch: StartCancellationEpoch,
+        allowed: &(dyn Fn() -> bool + Sync),
+        refreshing_probes: bool,
+    ) -> Result<(), CoreError> {
         let (contract_version, request_fingerprint) = match (
             pending.recovery_contract_version,
             pending.request_fingerprint.clone(),
@@ -6212,7 +6266,11 @@ where
         let mut auth_refresh_used = false;
         let (access_token, reconciliation) = self
             .reconcile_operation(
-                ReconcileScope::Unscoped,
+                if refreshing_probes {
+                    ReconcileScope::PendingStart(&pending, epoch)
+                } else {
+                    ReconcileScope::Unscoped
+                },
                 OperationReconcileRequest {
                     operation_id: pending.operation_id.clone(),
                     kind: match contract_version {
@@ -6240,7 +6298,10 @@ where
         }
         let client_pair = contract_version == 2
             && pending.reserve_enabled == Some(true)
-            && pending.native_start_attempted == Some(false)
+            // Older journals lack this marker. Only a definitive rejection
+            // before issuance permits their measured retry without a lease.
+            && (pending.native_start_attempted == Some(false)
+                || (pending.native_start_attempted.is_none() && pending.refresh_probes_on_retry))
             && pending.issued_lease_id.is_none()
             && !reconciliation.cancel_requested;
         if client_pair
@@ -6262,6 +6323,11 @@ where
             && reconciliation.lease_id.is_none()
             && reconciliation.lease_status.is_none()
         {
+            // A measured retry already holds the writers and has usable probes.
+            // Only a blocked retry needs cancellation to switch selection mode.
+            if refreshing_probes {
+                return Ok(());
+            }
             // A rejected measurement can leave legacy warm cleanup waiting for
             // another client POST. A worker alone cannot advance this Start.
             let guard = self

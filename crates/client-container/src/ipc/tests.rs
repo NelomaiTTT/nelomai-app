@@ -4471,6 +4471,248 @@ async fn interrupted_native_recovery_does_not_use_unfenced_panel_route() {
     server.abort();
 }
 
+fn latest_response() -> nelomai_client_api::TokenResponse {
+    let mut response = recovered_response_json();
+    response["device"]["runtime_slot"] = "latest".into();
+    response["device"]["platform"] = "android".into();
+    serde_json::from_value(response).unwrap()
+}
+
+async fn latest_recovery_panel(
+    refusals: &'static [u16],
+) -> (
+    ClientApi,
+    Arc<Mutex<Vec<serde_json::Value>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = ClientApi::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let observed = requests.clone();
+    let router = axum::Router::new().route(
+        "/api/client/v1/auth/refresh-recoverable/runtime-switch",
+        axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+            let mut calls = observed.lock().unwrap();
+            calls.push(request);
+            let result = if let Some(&status) = refusals.get(calls.len() - 1) {
+                let code = match status {
+                    403 => "app_access_unavailable",
+                    401 => "invalid_refresh_recovery",
+                    _ => unreachable!(),
+                };
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    serde_json::json!({
+                        "request_id":"synthetic","code":code,"message":"rejected"
+                    }),
+                )
+            } else {
+                let mut response = recovered_response_json();
+                response["device"]["runtime_slot"] = "latest".into();
+                response["device"]["platform"] = "android".into();
+                response["access_token"] = "confirmed-access".into();
+                (axum::http::StatusCode::OK, response)
+            };
+            async move { (result.0, axum::Json(result.1)) }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (api, requests, server)
+}
+
+#[tokio::test]
+async fn interrupted_latest_provision_without_native_credential_recovers_on_restart() {
+    let (api, requests, server) = latest_recovery_panel(&[]).await;
+    let initial = Fixture::new(api.clone(), true);
+    let restart = || {
+        Fixture::from_records_with_commands(
+            tempfile::tempdir().unwrap(),
+            api.clone(),
+            initial.auth_backend.clone(),
+            initial.runtime_backend.clone(),
+            Some(Arc::new(RefuseRecovery(false))),
+            None,
+            Some(Arc::new(LogoutReady::default())),
+        )
+    };
+    let first = restart();
+    let mut auth = first.auth.load().unwrap().unwrap();
+    auth.broker.as_mut().unwrap().confirmed_device_id = Some("device".into());
+    first.auth.save(&auth).unwrap();
+    first
+        .parent
+        .admit_empty_current(&first.broker)
+        .await
+        .unwrap();
+    let pending = {
+        let mut provision = Box::pin(first.broker.native_auth(
+            |_| Ok(()),
+            |_| std::future::pending(),
+            false,
+        ));
+        poll_pending(provision.as_mut()).await;
+        first
+            .auth
+            .load()
+            .unwrap()
+            .unwrap()
+            .broker
+            .unwrap()
+            .pending_recovery
+            .unwrap()
+    };
+    drop(first);
+    let second = restart();
+    second
+        .client
+        .background(BackgroundAction::Recover)
+        .await
+        .unwrap();
+    assert_eq!(
+        second.client.access(None).await.unwrap().access_token(),
+        "confirmed-access"
+    );
+    // The panel fences a late native Recover for this generation. If a
+    // subsequent ordinary Refresh loses its reply, NotIssued must still
+    // leave an idempotent route to resolve the interrupted Refresh.
+    let mut auth = second.auth.load().unwrap().unwrap();
+    let meta = auth.broker.as_mut().unwrap();
+    meta.next_attempt += 1;
+    meta.pending_request = Some(BrokerRequestV1 {
+        kind: BrokerRequestKind::Refresh,
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        attempt: meta.next_attempt,
+        auth_epoch: auth.auth_epoch,
+        source_identity: auth.confirmed_identity.clone(),
+        source_device_id: meta.confirmed_device_id.clone(),
+        prior_login_outcome_unknown: false,
+        resume: None,
+        refresh: None,
+    });
+    second.auth.save(&auth).unwrap();
+    drop(second);
+    let third = restart();
+    assert!(matches!(
+        third.client.background(BackgroundAction::Recover).await,
+        Err(PrivateError::Timeout)
+    ));
+    third
+        .client
+        .background(BackgroundAction::Recover)
+        .await
+        .unwrap();
+    assert_eq!(
+        third.client.access(None).await.unwrap().access_token(),
+        "confirmed-access"
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1]["mode"], "recover_legacy_pending");
+    assert_eq!(requests[0]["operation_id"], pending.operation_id);
+    server.abort();
+}
+
+#[tokio::test]
+async fn stalled_latest_recovery_keeps_channel_and_fences_old_scope_for_retry() {
+    struct StallOnce(AtomicUsize);
+    #[async_trait::async_trait]
+    impl PrivateBackgroundDispatcher for StallOnce {
+        async fn prepare_revocation(&self, _: u64) -> Result<(), crate::BrokerError> {
+            Ok(())
+        }
+        async fn dispatch(
+            &self,
+            _: crate::NativeAuthRequest,
+            action: BackgroundAction,
+        ) -> Result<Option<nelomai_client_api::TokenResponse>, crate::NativeAuthFailure> {
+            assert!(matches!(action, BackgroundAction::Recover));
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => std::future::pending().await,
+                1 => Err(crate::NativeAuthFailure::NotIssued),
+                2 => Err(crate::NativeAuthFailure::AccessUnavailable),
+                _ => Ok(Some(latest_response())),
+            }
+        }
+    }
+    let (api, requests, server) = latest_recovery_panel(&[403, 401, 401, 401]).await;
+    let initial = Fixture::new(api.clone(), true);
+    let native = Arc::new(StallOnce(AtomicUsize::new(0)));
+    let fixture = Fixture::from_records_with_commands(
+        tempfile::tempdir().unwrap(),
+        api,
+        initial.auth_backend.clone(),
+        initial.runtime_backend.clone(),
+        Some(native.clone()),
+        None,
+        Some(Arc::new(LogoutReady::default())),
+    );
+    drop(initial);
+    let mut auth = fixture.auth.load().unwrap().unwrap();
+    auth.broker.as_mut().unwrap().confirmed_device_id = Some("device".into());
+    fixture.auth.save(&auth).unwrap();
+    fixture
+        .parent
+        .admit_empty_current(&fixture.broker)
+        .await
+        .unwrap();
+    let original = fixture.client.access(None).await.unwrap();
+    assert!(matches!(
+        fixture.client.background(BackgroundAction::Recover).await,
+        Err(PrivateError::Timeout)
+    ));
+    assert!(!fixture.client.is_channel_closed());
+    assert!(fixture.child.check(&transport::scope(&original)).is_err());
+    let saved = fixture.auth.load().unwrap().unwrap();
+    let expired = saved.broker.unwrap().pending_recovery.unwrap();
+    assert_eq!(saved.refresh_token, auth.refresh_token);
+
+    // Refusal of a later attempt proves nothing about the first rotation.
+    for expected in [
+        PrivateError::AccessUnavailable,
+        PrivateError::Timeout,
+        PrivateError::AccessUnavailable,
+    ] {
+        let reply = fixture.client.background(BackgroundAction::Recover).await;
+        assert!(fixture.child.check(&transport::scope(&original)).is_err());
+        assert_eq!(reply.unwrap_err(), expected);
+        let saved = fixture.auth.load().unwrap().unwrap();
+        assert!(saved.broker.unwrap().pending_recovery.is_some());
+        assert_eq!(saved.refresh_token, auth.refresh_token);
+        assert!(fixture.broker.observe().await.unwrap().access.is_none());
+    }
+
+    fixture
+        .client
+        .background(BackgroundAction::Recover)
+        .await
+        .unwrap();
+    assert_eq!(native.0.load(Ordering::SeqCst), 4);
+    assert_eq!(requests.lock().unwrap().len(), 5);
+    assert_eq!(
+        requests.lock().unwrap()[0]["operation_id"],
+        expired.operation_id
+    );
+    server.abort();
+    assert!(fixture
+        .broker
+        .accept_background_recovery(&expired, latest_response())
+        .await
+        .is_err());
+    assert_eq!(
+        fixture.client.access(None).await.unwrap().access_token(),
+        "confirmed-access"
+    );
+    assert!(fixture
+        .auth
+        .load()
+        .unwrap()
+        .unwrap()
+        .broker
+        .unwrap()
+        .pending_recovery
+        .is_none());
+}
+
 struct TemporaryRecovery;
 #[async_trait::async_trait]
 impl PrivateBackgroundDispatcher for TemporaryRecovery {

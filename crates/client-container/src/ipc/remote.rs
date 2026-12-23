@@ -733,7 +733,7 @@ impl RemoteOwner {
         legacy: Option<&dyn LegacyRuntimeRecords>,
         deadline: Instant,
     ) -> Result<(), PrivateError> {
-        let io_deadline = self.android_logout_io_deadline(deadline);
+        let io_deadline = self.android_auth_io_deadline(deadline);
         let control_deadline = io_deadline.unwrap_or(deadline);
         // Only observation/lock acquisition is cancellable here. Once native
         // cleanup is dispatched, retain the original deadline for its proof.
@@ -783,7 +783,7 @@ impl RemoteOwner {
             .await
             .map_err(broker_error)
     }
-    fn android_logout_io_deadline(&self, deadline: Instant) -> Option<Instant> {
+    fn android_auth_io_deadline(&self, deadline: Instant) -> Option<Instant> {
         (self.profile.platform == Platform::Android
             && self.binding.target.runtime_slot == nelomai_contracts::RuntimeSlot::Latest)
             .then(|| deadline - AUTH_REPLY_MARGIN)
@@ -1193,7 +1193,7 @@ impl RemoteOwner {
                         .filter(|(original, _)| original == &stamp)
                         .and_then(|(_, ticket)| ticket.clone())
                 };
-                let io_deadline = self.android_logout_io_deadline(deadline);
+                let io_deadline = self.android_auth_io_deadline(deadline);
                 let logout =
                     broker.logout_pending_login_fenced(&stamp, pending.as_ref(), io_deadline);
                 let result = if io_deadline.is_some() {
@@ -1221,6 +1221,13 @@ impl RemoteOwner {
             }
             AuthRequestV1::BackgroundCredential { stamp, action } => {
                 let stamp = stamp.ok_or(PrivateError::Cancelled)?;
+                // Recover may rotate credentials. Keep the durable ticket on timeout,
+                // but leave time to abort admission and reply before the IPC peer expires.
+                let recovery_deadline = if matches!(action, BackgroundAction::Recover) {
+                    self.android_auth_io_deadline(deadline)
+                } else {
+                    None
+                };
                 // A background Provision can start after AccessToken but before
                 // ReadStartBootstrap. Its pending ticket temporarily hides the
                 // snapshot. Wait within this request's budget, then validate the
@@ -1235,6 +1242,10 @@ impl RemoteOwner {
                     )
                     .await
                     .map_err(|_| PrivateError::RefreshPending)?
+                } else if let Some(limit) = recovery_deadline {
+                    timeout_at(limit, broker.observe_stamped())
+                        .await
+                        .map_err(|_| PrivateError::Timeout)?
                 } else {
                     broker.observe_stamped().await
                 }
@@ -1443,7 +1454,7 @@ impl RemoteOwner {
                             }
                         },
                         matches!(action, BackgroundAction::Recover),
-                        deadline,
+                        recovery_deadline.unwrap_or(deadline),
                     )
                     .await;
                 let access = match recovered {

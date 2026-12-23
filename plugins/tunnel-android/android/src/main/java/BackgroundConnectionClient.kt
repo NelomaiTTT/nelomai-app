@@ -851,6 +851,19 @@ private fun CredentialStoreResult<BackgroundCredentialEnvelope>.provisionEnvelop
 internal class BackgroundOperationClient(
     private val transport: BackgroundApiTransport,
 ) {
+    fun recoverSession(
+        credential: BackgroundCredential,
+        installSecret: String,
+    ): BackgroundSessionRecoveryResult {
+        val payload = transport.execute(
+            credential,
+            "POST",
+            "background/auth/recover",
+            backgroundRecoveryPayload(installSecret),
+        )
+        return BackgroundSessionRecoveryResult.fromPayload(payload)
+    }
+
     fun capabilities(credential: BackgroundCredential): BackgroundCapabilitySnapshot {
         val payload = try {
             transport.execute(credential, "GET", "background/capabilities")
@@ -1678,18 +1691,6 @@ internal object BackgroundConnectionClient {
         credential: BackgroundCredential,
         payload: JSONObject,
     ): JSONObject = execute(credential, "background/diagnostics", payload)
-
-    fun recoverSession(
-        credential: BackgroundCredential,
-        installSecret: String,
-    ): BackgroundSessionRecoveryResult {
-        val payload = execute(
-            credential,
-            "background/auth/recover",
-            backgroundRecoveryPayload(installSecret),
-        )
-        return BackgroundSessionRecoveryResult.fromPayload(payload)
-    }
 
     fun capabilities(credential: BackgroundCredential): BackgroundCapabilitySnapshot =
         operations.capabilities(credential)

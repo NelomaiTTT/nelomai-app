@@ -6,6 +6,31 @@ import org.junit.Test
 import okhttp3.ResponseBody.Companion.toResponseBody
 
 class NativeAuthScopeTest {
+    @Test fun recoverySharesTheOwnerDeadlineEvenAfterWaitingForActivation() {
+        val scope = operation().scope.copy(slot = "latest")
+        val owner = operation().copy(scope = scope, expiresAtUnixMs = System.currentTimeMillis() + 2_000)
+        val credential = BackgroundCredential(scope.deviceId, "https://synthetic.invalid", "device", 9999999999, scope)
+        val calls = mutableListOf<okhttp3.Request>()
+        var timeoutNanos = 0L
+        val client = backgroundHttpClient.newBuilder().addInterceptor { chain ->
+            calls.add(chain.request())
+            timeoutNanos = chain.call().timeout().timeoutNanos()
+            throw java.net.SocketTimeoutException()
+        }.build()
+        for (request in listOf(owner, owner.copy(expiresAtUnixMs = System.currentTimeMillis()))) {
+            val operations = BackgroundOperationClient(BackgroundHttpApiTransport(
+                ownerProvisionDeadlineNanos = request.networkDeadlineNanos(),
+                newCall = client::newCall,
+            ))
+            val error = runCatching { operations.recoverSession(credential, "install") }.exceptionOrNull()
+            assertEquals("background_transport_unavailable", (error as BackgroundConnectionException).code)
+            assertEquals(1, calls.size)
+            assertEquals("POST", calls.single().method)
+            assertEquals("/api/client/v1/background/auth/recover", calls.single().url.encodedPath)
+            assertTrue(timeoutNanos in 1..2_000_000_000L)
+        }
+    }
+
     @Test fun readFailureKeepsCredentialAndMutationFailureReplaysPending() {
         val store = BackgroundCredentialStore(MemoryBackend())
         val owner = operation()
