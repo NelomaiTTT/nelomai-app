@@ -1198,6 +1198,23 @@ class Desktop(unittest.TestCase):
         self.assertFalse(batched(-.1))
         report = dict(id="11223344", sha256="b"*64, events=[], trigger="manual")
         reply = dict(receipt=True, reports=[report])
+        # Candidate 369: WMI reported the controller one timestamp tick
+        # before both runtime starts and the donor exit in the next batch.
+        nearby = dict(row, windows_exits=[record(9, .05), runtime],
+                      observed_starts=[dict(owner[0], at=T+.08-.00000024), start,
+                                       dict(starts[2], at=start["at"]), starts[3]],
+                      observed_exits=[end, dict(exits[1], exit_code=0), *exits[2:]])
+        self.assertEqual(audit.compare(nearby, reply)["status"], "PASS")
+        for invalid in (
+            dict(nearby, observed_starts=[dict(owner[0], at=T+.08-.000002), *nearby["observed_starts"][1:]]),
+            dict(nearby, observed_starts=[*nearby["observed_starts"][:2],
+                                          dict(starts[2], at=start["at"]+.00000024), starts[3]]),
+            dict(nearby, observed_exits=[dict(end, at=T+1.14), *nearby["observed_exits"][1:]]),
+            dict(nearby, windows_exits=[runtime]),
+            dict(nearby, windows_exits=[record(9, .05), record(9, .05), runtime]),
+            dict(nearby, windows_exits=[dict(record(9, .05), values=[*donor["values"][:-1], "7"]), runtime]),
+        ):
+            self.assertEqual(audit.compare(invalid, reply)["status"], "INCOMPLETE")
         # The controller was observed earlier, but both runtime starts and
         # retirement of the suspended donor arrived together ~1.02s later.
         batch = dict(row, observed_starts=[starts[0], dict(starts[1], at=T+1.02),

@@ -479,7 +479,12 @@ def windows_termination(row, start, end, owner, installer, action=None, *, child
     # WMI can batch the controller and donor starts after the independent
     # termination record, then publish the donor exit in the next batch.
     batched_donor = (
-        action is None and owner[0]["at"] == start["at"]
+        action is None
+        # A sub-microsecond skew is only evidence of batching if both
+        # runtime starts were observed together (Windows run 369).
+        and (owner[0]["at"] == start["at"] or (
+            child_start == start["at"] and 0 < start["at"] - owner[0]["at"] <= 1e-6
+        ))
         and 0 <= start["at"] - when <= .1
         and 0 <= end["at"] - start["at"] <= 1.05
     )
