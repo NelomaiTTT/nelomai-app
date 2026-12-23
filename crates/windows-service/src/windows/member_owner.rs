@@ -899,6 +899,9 @@ impl OriginalMemberStartNative for NativeOriginalCalls<'_> {
         {
             return Err(OwnerError::Conflict);
         }
+        // The original handle keeps this PID occupied. Open a separate
+        // synchronizable handle without changing the owner's access rights.
+        super::install::observe_tunnel_exit(service, Some(birth.pid));
         Ok(())
     }
 }
@@ -1189,7 +1192,11 @@ impl OriginalMemberNative for NativeOriginalCalls<'_> {
         service
             .start(&[] as &[&str])
             .map_err(|_| OwnerError::Native)?;
-        super::install::wait_until_running(service).map_err(|_| OwnerError::Native)
+        super::install::wait_for_tunnel(
+            service,
+            std::time::Instant::now() + crate::SCM_START_TIMEOUT,
+        )
+        .map_err(|_| OwnerError::Native)
     }
     fn delete(&mut self, service: &Service) -> Result<()> {
         #[cfg(all(windows, test))]

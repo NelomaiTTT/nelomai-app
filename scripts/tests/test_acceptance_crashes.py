@@ -1198,6 +1198,21 @@ class Desktop(unittest.TestCase):
         self.assertFalse(batched(-.1))
         report = dict(id="11223344", sha256="b"*64, events=[], trigger="manual")
         reply = dict(receipt=True, reports=[report])
+        # The controller was observed earlier, but both runtime starts and
+        # retirement of the suspended donor arrived together ~1.02s later.
+        batch = dict(row, observed_starts=[starts[0], dict(starts[1], at=T+1.02),
+                                           dict(starts[2], at=T+1.02), starts[3]],
+                     observed_exits=[dict(exits[0], at=T+1.020001), dict(exits[1], exit_code=0), *exits[2:]])
+        self.assertEqual(audit.compare(batch, reply)["status"], "PASS")
+        foreign = dict(donor, values=[*donor["values"][:-1], "7"])
+        for invalid in (
+            dict(batch, windows_exits=[foreign, runtime]),
+            dict(batch, observed_starts=batch["observed_starts"]+[dict(starts[1], at=T+2)]),
+            dict(batch, observed_starts=[starts[0], batch["observed_starts"][1],
+                                         dict(starts[2], at=T+1.020001), starts[3]]),
+            dict(batch, observed_exits=[dict(exits[0], at=T+1.03), *exits[1:]]),
+        ):
+            self.assertEqual(audit.compare(invalid, reply)["status"], "INCOMPLETE")
         self.assertEqual(audit.compare(row, reply)["status"], "PASS")
         self.assertEqual([e["pid"] for e in row["windows_runtime_trees"][0]["confirmed"]], [9, 10])
         delayed = dict(row, observed_exits=[exits[0], dict(exits[1], exit_code=0),
@@ -1905,6 +1920,22 @@ class Desktop(unittest.TestCase):
         late = T+.06164, T+.06166
         self.assertIsNone(adjust(anchors, T, *late, None))
 
+    def test_guardian_long_idle_needs_direct_group_delivery_and_tight_drift(self):
+        adjust = audit.macos_guardian.group_time
+        anchors = [(T-1.549,-.006321,-.006278), (T-.034,-.006327,-.006155),
+                   (T+38.534,-.006353,-.006300), (T+38.539,-.006368,-.006327)]
+        raw = T-.008402, T-.008270
+        signal = T-.002067
+        a, b = adjust(anchors, T, *raw, signal)
+        self.assertLessEqual(a, signal)
+        self.assertGreaterEqual(b, signal)
+        self.assertLess(b, T)
+        self.assertEqual(adjust(anchors, T, *raw, None), raw)
+        for bad in (anchors[1:], anchors[:-1], anchors[:3]+[(T+62,-.006368,-.006327)],
+                    anchors[:2]+[(T+38.534,.009,.00901)]+anchors[3:]):
+            self.assertEqual(adjust(bad, T, *raw, signal), raw)
+        self.assertIsNone(adjust(anchors, T, *raw, T-.001))
+
     def test_guardian_sparse_clock_requires_four_precise_anchors(self):
         adjust = audit.macos_guardian.group_time
         anchors = [(T+t, .0043, .00432) for t in (-1.6, -.09)]
@@ -2323,6 +2354,163 @@ class CrossCheck(unittest.TestCase):
 
     def compare(self, reports):
         return audit.compare(self.row, {"receipt": True, "reports": reports})
+
+    def test_windows_tunnel_access_violation_survives_successful_stop(self):
+        name = "nelomai-windows-service"
+        self.row.update(platform="windows", observed_starts=[
+            dict(pid=4692, process=name, at=T-5, parent_pid=856)],
+            observed_exits=[dict(pid=4692, process=name, at=T, exit_code=0xC0000005)])
+        result = self.compare([self.report])
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["local_only"][0]["pid"], 4692)
+        line = f"{T} tunnel process exit: pid=4692 code=3221225477 exit_ms={T}760"
+        self.report["events"] = events.report(
+            dict(helper_log=line), "windows", T-30, T+20, 0)
+        result = self.compare([self.report])
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(len(result["matched"]), 1)
+        # A PID-less Application Error could be a different service instance.
+        self.row["events"] = events.native(
+            "windows", "Application Error", 1000, "Faulting application name: Nelomai-Windows-Service.exe", T+.1)
+        for field in ("observed_starts", "observed_exits"):
+            self.row[field][0]["process"] = "NELOMAI-WINDOWS-SERVICE.EXE"
+        result = self.compare([self.report])
+        self.assertEqual(result["status"], "FAIL")
+        self.assertEqual(result["local_only"], self.row["events"])
+        self.assertEqual(result["matched"][0]["local"]["pid"], 4692)
+        self.row["events"] = []
+        self.assertEqual(self.compare([])["status"], "FAIL")
+        self.assertFalse(events.report(dict(helper_log=line), "windows", T-1, T+.7, 0))
+        self.assertEqual(events.report(dict(helper_log=line), "windows", T+.5, T+1, 0)[0]["at"], T+.76)
+        for malformed in (line+" extra", line.replace("4692", "0"), line.replace(f"{T} ", f"{T+1} "),
+                          line.replace("3221225477", "0"), line.replace(str(T), str(T-100))):
+            self.assertFalse(events.report(dict(helper_log=malformed), "windows", T-30, T+20, 0))
+        self.row["observed_exits"][0]["exit_code"] = 1
+        self.assertEqual(self.compare([dict(self.report, events=[])])["status"], "INCOMPLETE")
+
+    def test_windows_tunnel_other_failures_and_late_errors(self):
+        name = "nelomai-windows-service"
+        self.row.update(platform="windows")
+        for code, verdict in [(0xc0000409, "FAIL"), (0xc0000374, "FAIL"), (1, "INCOMPLETE")]:
+            line = f"{T} tunnel process exit: pid=77 code={code} exit_ms={T}000"
+            hits = events.report(dict(helper_log=line), "windows", T-30, T+20, 0)
+            self.assertEqual(self.compare([dict(self.report, events=hits)])["status"], verdict)
+            self.row.update(observed_starts=[dict(pid=77, process=name, at=T-5, parent_pid=856)],
+                            observed_exits=[dict(pid=77, process=name, at=T, exit_code=code-2**32 if code>1 else code)])
+            self.assertEqual(self.compare([])["status"], verdict)
+            together = self.compare([dict(self.report, events=hits)])
+            self.assertEqual(together["status"], verdict)
+            self.assertEqual(len(together["matched"]), 1)
+            self.assertFalse(together["local_only"] or together["panel_only"])
+            for other in (dict(exit_code=2), dict(pid=78), dict(at=T+3)):
+                mismatch = self.compare([dict(self.report, events=[dict(hits[0], **other)])])
+                self.assertFalse(mismatch["matched"])
+            self.row.update(observed_starts=[], observed_exits=[])
+        late = events.native("windows", "Application Error", 1000, name+".exe", T+22)[0]
+        self.assertTrue(audit.in_interval(late, self.row, set()))
+        self.row["events"] = [late]
+        self.assertEqual(self.compare([])["status"], "INCOMPLETE")
+        self.assertFalse(audit.in_interval(dict(late, created=T+21), self.row, set()))
+
+    def test_reused_service_pid_keeps_panel_exit_in_its_own_lifetime(self):
+        name = "nelomai-windows-service"
+        start = dict(pid=77, process=name, at=T-5, parent_pid=856)
+        end = dict(pid=77, process=name, at=T, exit_code=0xC0000005)
+        self.row.update(platform="windows", observed_starts=[start, dict(start, at=T+.2)],
+                        observed_exits=[end, dict(end, at=T+.5)])
+        # A newer process may already have exited before its WMI start
+        # was delivered. A panel time in that overlap proves neither exit.
+        ambiguous = events.windows_service_exit(T-.1, 77, end["exit_code"], "helper_log")
+        self.assertFalse(self.compare([dict(self.report, events=[ambiguous])])["matched"])
+        fault = dict(events.native("windows", "Application Error", 1000, name+".exe", T+.2)[0],
+                     pid=77, created=T-5, exit_code=end["exit_code"])
+        self.row["events"] = [fault]
+        overlap = dict(ambiguous, at=T+.1)
+        self.assertFalse(self.compare([dict(self.report, events=[overlap])])["matched"])
+        self.row["events"] = []
+        for delta in (0, .0005):
+            self.row["observed_starts"][1]["at"] = T+delta
+            self.assertFalse(self.compare([dict(self.report, events=[dict(ambiguous, at=T)])])["matched"])
+        self.row["observed_starts"][1]["at"] = T+.2
+        for actual, other in [(T+.5, T), (T, T+1.5)]:
+            if actual == T:
+                self.row["observed_starts"][1]["at"] = T+1.2
+                self.row["observed_exits"][1]["at"] = other
+            hit = events.windows_service_exit(actual, 77, end["exit_code"], "helper_log")
+            result = self.compare([dict(self.report, events=[hit])])
+            self.assertEqual(result["status"], "FAIL")
+            self.assertEqual(result["matched"][0]["local"]["at"], actual)
+            self.assertEqual(result["local_only"][0]["at"], other)
+            self.assertFalse(self.compare([dict(self.report, events=[dict(hit, at=T+.1)])])["matched"])
+
+    def test_windows_service_report_cannot_predate_application_error_process(self):
+        name = "nelomai-windows-service"
+        fault = dict(events.native("windows", "Application Error", 1000, name+".exe", T+1)[0],
+                     pid=77, created=T+.5, exit_code=0xC0000005)
+        self.row.update(platform="windows", events=[fault])
+        hit = events.windows_service_exit(T, 77, fault["exit_code"], "helper_log")
+        self.row["events"] = [events.native("windows", "Application Error", 1000, name+".exe", T)[0]]
+        unlinked = self.compare([dict(self.report, events=[hit])])
+        self.assertFalse(unlinked["matched"])
+        self.assertEqual(len(unlinked["local_only"]), 1)
+        self.assertEqual(unlinked["panel_only"], [hit])
+        self.row["events"] = [fault]
+        self.assertFalse(self.compare([dict(self.report, events=[hit])])["matched"])
+        self.assertTrue(self.compare([dict(self.report, events=[dict(hit, at=T+.9)])])["matched"])
+        self.row.update(observed_starts=[dict(pid=77, process=name, at=T+.6, parent_pid=856)],
+                        observed_exits=[dict(pid=77, process=name, at=T+1, exit_code=fault["exit_code"])])
+        self.assertFalse(self.compare([dict(self.report, events=[hit])])["matched"])
+        self.assertTrue(self.compare([dict(self.report, events=[dict(hit, at=T+.9)])])["matched"])
+
+    def test_delayed_service_error_needs_the_same_windows_lifetime(self):
+        name = "nelomai-windows-service"
+        start = dict(pid=77, process=name, at=T-5, parent_pid=856)
+        end = dict(pid=77, process=name, at=T, exit_code=0xC0000005)
+        self.row.update(platform="windows", observed_starts=[start], observed_exits=[end])
+        before = dict(node="qa", boot=1, application=1, system=1)
+        stamp = hex((T-5)*10_000_000 + 116444736000000000)
+        error = dict(source="Application Error", id=1000, text=name+".exe", at=T+3,
+                     pid=77, creation=stamp, exception="c0000005")
+        self.report["events"] = [dict(events.hit(T, name, "crash", "helper_log"), pid=77)]
+
+        def check(**changes):
+            now = dict(before, firstApplication=1, firstSystem=1, events=[dict(error, **changes)])
+            self.row["events"] = collect.windows(now, before)
+            result = self.compare([self.report])
+            self.assertEqual(result["status"], "FAIL")
+            self.assertEqual(len(result["matched"]), 1)
+            return result["local_only"]
+
+        self.assertEqual(check(), [])
+        for bad in (dict(pid=88), dict(creation=None), dict(exception="c0000409"),
+                    dict(creation=hex(int(stamp, 16)-100_000_000))):
+            self.assertEqual(len(check(**bad)), 1)
+            self.assertEqual(len(check(at=T+.1, **bad)), 1)
+        self.assertEqual(check(at=T+.1), [])
+        self.assertEqual(check(at=T-.1), [])
+        self.assertEqual(len(check(at=T-6)), 1)
+        self.assertEqual(check(at=T+22), [])
+        self.assertTrue(audit.in_interval(self.row["events"][0], self.row, set()))
+        for source in ("wmi", "helper_log"):
+            first = dict(events.hit(T, name, "crash", source), pid=77)
+            second = dict(first, at=T+.4)
+            self.assertEqual(audit.distinct([first, second, first.copy()]), [first, second])
+        # A service already running at the start has no WMI start in the
+        # interval. Only its actual creation FILETIME identifies that lifetime.
+        self.row.update(processes_before={"77": name}, observed_starts=[])
+        old_ticks = int(stamp, 16)-600_000_000
+        self.row["service_created"] = {"77": str(old_ticks)}
+        self.assertEqual(check(creation=hex(old_ticks)), [])
+        self.assertEqual(len(check(creation=hex(old_ticks-1))), 1)
+        self.row.update(observed_starts=[dict(start, at=T+10)],
+                        observed_exits=[end, dict(end, at=T+12, exit_code=0)])
+        self.report["events"][0]["exit_code"] = end["exit_code"]
+        self.assertEqual(check(creation=hex(old_ticks)), [])
+        self.assertEqual(len(check(creation=hex(old_ticks-1))), 1)
+        self.row.update(processes_before={}, observed_starts=[start], observed_exits=[end], service_created={})
+        self.row["observed_starts"].append(dict(start, at=T+1.2))
+        self.row["observed_exits"].append(dict(end, at=T+2, exit_code=0))
+        self.assertEqual(len(check()), 1)
 
     def test_silent_vpn_crash_after_successful_driver_is_red_even_without_panel(self):
         self.row["events"] = [self.fatal]

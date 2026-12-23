@@ -73,6 +73,51 @@ def click_macos_tray(action, *, open_menu, hover, capture, ocr, press, attempts=
     raise TimeoutError("macOS tray item disappeared or changed before click")
 
 
+def click_macos_vnc(action, client, *, icon, capture, ocr, size=(2560, 1600)):
+    """Send exactly one tray command through a live Retina VNC client.
+
+    capture(client) returns a fresh RGB frame. Start the HTTPS observer
+    before calling this function, never between opening the menu and pressing.
+    """
+    def read():
+        return capture(client)
+
+    def read_menu(frame):
+        return ocr(frame) if frame.size == size else ""
+
+    def open_menu():
+        x, y = icon
+        client.mouseMove(x, 1)
+        time.sleep(.8)
+        client.mouseMove(x, y)
+        time.sleep(.1)
+        # A retry may follow a resolution change. Do not send an icon
+        # click using the previous Retina geometry on a smaller desktop.
+        if read().size != size:
+            return ""
+        press(hold=0)
+        time.sleep(.8)
+        return read_menu(read())
+
+    def hover(x, y):
+        client.mouseMove(x, y)
+        time.sleep(.6)
+
+    def press(hold=.095):
+        stamp = time.time_ns() // 1_000_000
+        try:
+            # A timeout can follow delivery. Release once and propagate the failure.
+            client.mouseDown(1)
+            if hold:
+                time.sleep(hold)
+        finally:
+            client.mouseUp(1)
+        return stamp
+
+    return click_macos_tray(action, open_menu=open_menu, hover=hover, capture=read,
+                            ocr=read_menu, press=press)
+
+
 def tap_tile(adb, node, action):
     """Tap a visible System UI tile on the selected QA guest, time inside adb shell."""
     expected = {"start": "Nelomai, Off", "stop": "Nelomai, On"}[action]

@@ -186,6 +186,25 @@ fn timing(line: &str) -> Option<String> {
     Some(result)
 }
 
+// Keep failures independent of the worker timing cap. The stopped engine
+// fallback must not expose arbitrary service messages, paths or arguments.
+#[cfg(any(windows, test))]
+fn tunnel_exit(line: &str) -> Option<String> {
+    let (time, rest) = line
+        .trim_start_matches('\u{feff}')
+        .split_once(" tunnel process exit: pid=")?;
+    let (pid, code) = rest.split_once(" code=")?;
+    let (code, ms) = code.split_once(" exit_ms=")?;
+    let ms = ms.parse::<u64>().ok()?;
+    let (time, pid, code) = (
+        time.parse::<u64>().ok()?,
+        pid.parse::<u32>().ok()?,
+        code.parse::<u32>().ok()?,
+    );
+    (pid != 0 && code != 0 && ms / 1000 == time)
+        .then(|| format!("{time} tunnel process exit: pid={pid} code={code} exit_ms={ms}"))
+}
+
 #[cfg(any(windows, test))]
 pub(crate) fn projected_log(log: &str) -> String {
     use std::fmt::Write as _;
@@ -194,15 +213,17 @@ pub(crate) fn projected_log(log: &str) -> String {
     let service = service
         .strip_prefix("[nelomai.service]\n")
         .unwrap_or(service);
-    let recent: Vec<_> = service
-        .split("\n[")
-        .next()
-        .unwrap_or_default()
+    let service = service.split("\n[").next().unwrap_or_default();
+    let exits: Vec<_> = service
         .lines()
         .rev()
-        .filter_map(timing)
-        .take(6)
+        .filter_map(tunnel_exit)
+        .take(4)
         .collect();
+    for line in exits.iter().rev() {
+        let _ = writeln!(result, "{line}");
+    }
+    let recent: Vec<_> = service.lines().rev().filter_map(timing).take(6).collect();
     for line in recent.iter().rev() {
         let _ = writeln!(result, "{line}");
     }
@@ -387,6 +408,21 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_engine_retains_only_bounded_numeric_tunnel_exits() {
+        let failure =
+            "1797978981 tunnel process exit: pid=4692 code=3221225477 exit_ms=1797978981760";
+        let log = format!("[nelomai.service]\n{failure}\n{failure} secret\n1 tunnel process exit: pid=4 code=0\n[other]\n{failure}");
+        assert_eq!(projected_log(&log), format!("{failure}\n"));
+        assert!(projected_log(&failure.replace("1760", "2760")).is_empty());
+        assert_eq!(
+            projected_log(&format!("{failure}\n").repeat(8))
+                .lines()
+                .count(),
+            4
+        );
+    }
 
     #[test]
     fn only_typed_worker_timings_from_service_are_exported() {

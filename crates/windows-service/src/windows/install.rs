@@ -771,17 +771,24 @@ pub(crate) fn read_service_diagnostics() -> Result<String, ServiceError> {
 }
 
 pub(crate) fn record_service_message(context: &str, message: &str) {
-    let timestamp = SystemTime::now()
+    record_service_message_at(context, message, diagnostic_timestamp());
+}
+
+fn diagnostic_timestamp() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default();
-    record_service_message_at(context, message, timestamp);
+        .unwrap_or_default()
+        .as_secs()
 }
 
 pub(crate) fn record_service_message_at(context: &str, message: &str, timestamp: u64) {
     let Ok(root) = state_directory() else {
         return;
     };
+    append_service_message(&root, context, message, timestamp);
+}
+
+fn append_service_message(root: &Path, context: &str, message: &str, timestamp: u64) {
     let path = root.join(DIAGNOSTIC_LOG_FILE);
     let truncate = fs::metadata(&path)
         .map(|metadata| metadata.len() >= MAX_DIAGNOSTIC_LOG_SIZE)
@@ -842,7 +849,7 @@ pub(crate) fn engine_primitive(
             service
                 .start(&[] as &[&str])
                 .map_err(|error| platform_error("start versioned tunnel", error))?;
-            wait_until_running(&service)
+            wait_for_tunnel(&service, Instant::now() + crate::SCM_START_TIMEOUT)
         }
         EnginePrimitive::StopServices => remove_all_owned_tunnel_services(),
         EnginePrimitive::RebindService => {
@@ -855,7 +862,7 @@ pub(crate) fn engine_primitive(
             service
                 .start(&[] as &[&str])
                 .map_err(|error| platform_error("restart tunnel for rebind", error))?;
-            wait_until_running_until(&service, deadline)
+            wait_for_tunnel(&service, deadline)
         }
         _ => Err(ServiceError::InvalidRequest),
     })();
@@ -894,7 +901,7 @@ impl SlotServiceControl for NativeSlotServices<'_> {
         service
             .start(&[] as &[&str])
             .map_err(|error| platform_error("restart slot", error))?;
-        wait_until_running_until(&service, deadline)
+        wait_for_tunnel(&service, deadline)
     }
 }
 
@@ -972,7 +979,7 @@ pub(super) fn finish_created_slot_service(service: &Service) -> Result<(), Servi
     service
         .start(&[] as &[&str])
         .map_err(|error| platform_error("start slot service", error))?;
-    wait_until_running(service)
+    wait_for_tunnel(service, Instant::now() + crate::SCM_START_TIMEOUT)
 }
 
 pub(crate) fn installation_directory() -> Result<PathBuf, ServiceError> {
@@ -1185,6 +1192,142 @@ pub(crate) fn wait_until_stopped_until(
     Err(ServiceError::Backend(
         "Windows service did not stop before the deadline".to_string(),
     ))
+}
+
+pub(super) fn wait_for_tunnel(service: &Service, deadline: Instant) -> Result<(), ServiceError> {
+    wait_until_running_until(service, deadline)?;
+    observe_tunnel_exit(service, None);
+    Ok(())
+}
+
+pub(super) fn observe_tunnel_exit(service: &Service, expected_pid: Option<u32>) {
+    // SCM can report STOPPED before the service process actually exits.
+    // Observe the exact process, without adding a wait to the Stop path.
+    if start_exit_observer(service, expected_pid).is_none() {
+        record_service_message("tunnel process", "exit observation unavailable");
+    }
+}
+
+static OBSERVERS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static OBSERVERS_IDLE: std::sync::Condvar = std::sync::Condvar::new();
+struct ExitObserver;
+
+impl Drop for ExitObserver {
+    fn drop(&mut self) {
+        let mut active = OBSERVERS.lock().unwrap_or_else(|e| e.into_inner());
+        *active -= 1;
+        if *active == 0 {
+            OBSERVERS_IDLE.notify_all();
+        }
+    }
+}
+
+// Scoped observers live in the engine, which exits as soon as the manager
+// closes its pipe. Give all pending writes one shared budget after cleanup.
+// Neither a surviving process nor a stalled diagnostic sink can block Stop.
+pub(super) fn finish_exit_observers() {
+    let active = OBSERVERS.lock().unwrap_or_else(|e| e.into_inner());
+    let _outcome =
+        OBSERVERS_IDLE.wait_timeout_while(active, Duration::from_millis(150), |n| *n != 0);
+}
+
+fn start_exit_observer(service: &Service, expected_pid: Option<u32>) -> Option<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, WaitForSingleObject, INFINITE,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
+
+    let running_pid = || {
+        let status = service.query_status().ok()?;
+        status
+            .process_id
+            .filter(|pid| *pid != 0 && status.current_state == ServiceState::Running)
+    };
+    let pid = running_pid()?;
+    if expected_pid.is_some_and(|expected| expected != pid) {
+        return None;
+    }
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: OpenProcess returned a new, non-null handle. Revalidate the
+    // service association before transferring ownership to the observer.
+    let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if running_pid()? != pid {
+        return None;
+    }
+    // A native fixture's private state root is local to the launching thread.
+    let root = state_directory().ok()?;
+    // Register before spawning so shutdown also covers a thread that has
+    // not run yet. On spawn failure dropping the closure releases the slot.
+    *OBSERVERS.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    let observer = ExitObserver;
+    thread::Builder::new()
+        .name("nelomai-tunnel-exit".into())
+        .spawn(move || {
+            let _observer = observer;
+            let mut code = 0;
+            if unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0
+                || unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } == 0
+            {
+                append_service_message(
+                    &root,
+                    "tunnel process",
+                    "exit observation failed",
+                    diagnostic_timestamp(),
+                );
+            } else if code != 0 {
+                if let Some(ms) = process_exit_ms(&process) {
+                    append_service_message(
+                        &root,
+                        "tunnel process exit",
+                        &format!("pid={pid} code={code} exit_ms={ms}"),
+                        ms / 1000,
+                    );
+                } else {
+                    append_service_message(
+                        &root,
+                        "tunnel process",
+                        &format!("pid={pid} code={code} exit time unavailable"),
+                        diagnostic_timestamp(),
+                    );
+                }
+            }
+        })
+        .ok()?;
+    Some(())
+}
+
+// A delayed observer can run during the next session. Timestamp the exit
+// from the signalled process handle, never from the observer's wall clock.
+fn process_exit_ms(process: &std::os::windows::io::OwnedHandle) -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading::GetProcessTimes};
+
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    if unsafe {
+        GetProcessTimes(
+            process.as_raw_handle(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let ticks = (u64::from(exited.dwHighDateTime) << 32) | u64::from(exited.dwLowDateTime);
+    Some(ticks.checked_sub(116_444_736_000_000_000)? / 10_000)
 }
 
 pub(crate) fn wait_until_running(service: &Service) -> Result<(), ServiceError> {

@@ -9,6 +9,7 @@ $result = [ordered]@{
     events = @()
     exits = @()
     processes = @{}
+    service_created = @{}
 }
 # Read only. The disposable VM driver configures this before launching the
 # baseline runtime and restores the VM after the final audit.
@@ -25,6 +26,12 @@ if (APP_RECORD -eq 0) {
 }
 foreach ($process in (Get-Process | Where-Object { $_.ProcessName -like 'nelomai*' })) {
     $result.processes[[string]$process.Id] = $process.ProcessName
+    if (APP_RECORD -eq 0 -and $process.ProcessName -eq 'nelomai-windows-service') {
+        # An exiting process may no longer expose StartTime.
+        try {
+            $result.service_created[[string]$process.Id] = [string]$process.StartTime.ToFileTimeUtc()
+        } catch { }
+    }
 }
 foreach ($process in (Get-Process | Where-Object { $_.ProcessName -eq 'uninstall' })) {
     if ($process.Path -match '\\(AppData\\Local|Program Files( \(x86\))?)\\Nelomai\\uninstall\.exe$') {
@@ -93,6 +100,17 @@ foreach ($channel in @('Application','System')) {
             $data = ($item.Properties | ForEach-Object { [string]$_.Value }) -join ' '
             if ($data -notmatch 'nelomai|msedgewebview2\.exe') { continue }
             $faultPid = $null
+            $creation = $exception = $null
+            if ($item.Id -eq 1000 -and $item.ProviderName -eq 'Application Error' -and
+                $data -match '^nelomai-windows-service\.exe\b') {
+                foreach ($value in ([xml]$item.ToXml()).Event.EventData.Data) {
+                    if ($value.Name -eq 'ProcessId' -and $value.InnerText -match '^(0x[0-9a-f]{1,8}|[0-9]{1,10})$') {
+                        $faultPid = [long]$value.InnerText
+                    }
+                    if ($value.Name -eq 'ProcessCreationTime') { $creation = $value.InnerText }
+                    if ($value.Name -eq 'ExceptionCode') { $exception = $value.InnerText }
+                }
+            }
             if ($item.Id -eq 1001 -and $item.ProviderName -eq 'Windows Error Reporting') {
                 # P1 is the faulting application for the supported crash signatures.
                 # Other fields can mention a second executable or an install path.
@@ -115,6 +133,8 @@ foreach ($channel in @('Application','System')) {
             }
             $result.events += [ordered]@{
                 pid = $faultPid
+                creation = $creation
+                exception = $exception
                 at = ([DateTimeOffset]$item.TimeCreated).ToUnixTimeMilliseconds() / 1000
                 source = $item.ProviderName
                 id = $item.Id

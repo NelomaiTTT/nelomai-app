@@ -382,6 +382,21 @@ def group_time(anchors, death, call, returned, signal):
         0 < i < len(anchors) and anchors[i][0] - anchors[i-1][0] > 2
     ) else None
     local = local_bounds(anchors, death, i)
+    if dense is None and local is None and signal is not None and 2 <= i <= len(anchors)-2:
+        # A long idle period can separate two short bursts. Only an independently
+        # observed delivery from this guardian to its leader permits this fit.
+        # Keep all four syscall intervals, including a descheduled nearest call.
+        samples = anchors[i-2:i+2]
+        left, right = samples[1:3]
+        if (left[0] < death < right[0] and min(death-left[0], right[0]-death) <= .125
+                and samples[-1][0]-samples[0][0] <= 60
+                and max(left[0]-samples[0][0], samples[-1][0]-right[0]) <= 2
+                and all(0 <= high-low <= .0002 for _, low, high in samples)
+                and sum(high-low > .0001 for _, low, high in samples) <= 1
+                and max(s[2] for s in samples)-min(s[1] for s in samples) <= .0005):
+            fit = project_offsets(samples, death)
+            if fit is not None and fit[1]-fit[0] <= .0001:
+                local = fit, 2
     if dense is not None:
         bounds, side = dense, 4
     elif local is not None:

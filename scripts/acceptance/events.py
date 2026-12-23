@@ -233,6 +233,24 @@ def exit_history(raw, begin, end, offset):
     return list(exit_findings(exit_records(raw, begin, end, offset)))
 
 
+WINDOWS_SERVICE = "nelomai-windows-service"
+# Access violation, illegal instruction, integer divide by zero, stack overflow,
+# heap corruption, fast fail and fatal application exit. Other exits need review.
+WINDOWS_CRASH_CODES = {0xC0000005, 0xC000001D, 0xC0000094, 0xC00000FD,
+                       0xC0000374, 0xC0000409, 0x40000015}
+
+
+def windows_service_exit(when, pid, code, source):
+    kind = "crash" if code in WINDOWS_CRASH_CODES else "unexplained_exit"
+    return dict(hit(when, WINDOWS_SERVICE, kind, source), pid=pid, exit_code=code)
+
+
+def windows_process_name(name):
+    if name.lower().removesuffix(".exe") == WINDOWS_SERVICE:
+        return WINDOWS_SERVICE
+    return name
+
+
 def native(platform, source, number, message, when):
     # Prefer the executable to a parent directory such as /opt/Nelomai/.
     proc = next(
@@ -251,6 +269,7 @@ def native(platform, source, number, message, when):
         "nelomai-uninstaller" if uninstall else image[1] if image else (proc or child)[0].lower()
     )
     if platform == "windows":
+        application = windows_process_name(application)
         allowed = {
             "application error": (1000,),
             "windows error reporting": (1001,),
@@ -320,6 +339,18 @@ def report(body, platform, begin, end, offset):
             raw = body.get(key)
             if isinstance(raw, str):
                 found.extend(android_log(raw, begin, end, offset))
+    if platform == "windows" and isinstance(body.get("helper_log"), str):
+        for line in body["helper_log"].splitlines():
+            match = re.fullmatch(
+                r"([0-9]{10}) tunnel process exit: pid=([1-9][0-9]{0,9}) code=([1-9][0-9]{0,9}) exit_ms=([0-9]{13})",
+                line.lstrip("\ufeff"),
+            )
+            if (match and int(match[2]) <= 0xffffffff and int(match[3]) <= 0xffffffff
+                    and match[4].startswith(match[1])):
+                when = int(match[4]) / 1000
+                code = int(match[3])
+                if begin <= when <= end:
+                    found.append(windows_service_exit(when, int(match[2]), code, "helper_log"))
     for src in ("application_log", "helper_log", "network_incidents"):
         for j in records(body.get(src)):
             name = str(j.get("kind") or j.get("event") or "").lower()

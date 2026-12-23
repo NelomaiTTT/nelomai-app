@@ -442,6 +442,18 @@ def windows(row, before, errors=None):
                 )
             continue
         hits = events.native("windows", item["source"], item["id"], item["text"], item["at"])
+        if item["id"] == 1000 and type(item.get("pid")) is int and 0 < item["pid"] <= 0xffffffff:
+            for hit in hits:
+                if hit["process"] == events.WINDOWS_SERVICE:
+                    hit["pid"] = item["pid"]
+                    ticks = str(item.get("creation"))
+                    exception = str(item.get("exception"))
+                    if re.fullmatch(r"(?:0x)?[0-9a-f]{8}", exception, re.I):
+                        hit["exit_code"] = int(exception, 16)
+                    if re.fullmatch(r"0x[0-9a-f]{1,16}|[0-9]{17,19}", ticks, re.I):
+                        filetime = int(ticks, 16 if ticks.lower().startswith("0x") else 10)
+                        hit["creation_filetime"] = str(filetime)
+                        hit["created"] = (filetime - 116444736000000000) / 1e7
         if item["id"] == 1001:
             for hit in hits:
                 hit["delivery_time_only"] = True

@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "acceptance"))
 import action_timings as timings
@@ -46,6 +46,72 @@ class MacTray(unittest.TestCase):
             capture=map(self.Frame, frames).__next__, ocr=lambda _: self.menu,
             press=press, attempts=len(menus),
         )
+
+    def test_other_consistent_retina_size(self):
+        with patch.object(self.Frame, "size", (2880, 1800)):
+            self.assertEqual(self.click([self.menu], [b"stop", b"stop"], lambda: 123), 123)
+            pointer = Mock()
+            with patch.object(start_button.time, "sleep"):
+                start_button.click_macos_vnc(
+                    "stop", pointer, icon=(2012, 29), size=(2880, 1800),
+                    capture=lambda _: self.Frame(b"stop"), ocr=lambda _: self.menu)
+            self.assertEqual(pointer.mouseDown.call_count, 2)
+
+    def test_vnc_rechecks_after_hover_before_the_only_dispatch(self):
+        actions = []
+        class Pointer:
+            def mouseMove(self, x, y):
+                actions.append((x, y))
+
+            def mouseDown(self, button):
+                actions.append("down")
+
+            def mouseUp(self, button):
+                actions.append("up")
+
+        pointer = Pointer()
+        resized = self.Frame(b"stop")
+        resized.size = (1280, 720)
+        frames = iter([self.Frame(b"desktop"), self.Frame(b"open"), resized,
+                       self.Frame(b"desktop"), self.Frame(b"open"), self.Frame(b"stop"), self.Frame(b""),
+                       self.Frame(b"desktop"), self.Frame(b"open"), self.Frame(b"stop"), self.Frame(b"stop")])
+
+        def capture(client):
+            self.assertIs(client, pointer)
+            actions.append("capture")
+            return next(frames)
+
+        with patch.object(start_button.time, "sleep"), patch.object(
+                start_button.time, "time_ns", return_value=1234000000):
+            stamp = start_button.click_macos_vnc(
+                "stop", pointer, icon=(2012, 29), capture=capture, ocr=lambda _: self.menu)
+        self.assertEqual(stamp, 1234)
+        self.assertEqual(actions.count((2012, 29)), 3)
+        self.assertEqual(actions.count("down"), 4)
+        self.assertEqual(actions.count("up"), 4)
+        self.assertEqual(actions[-5:], [(2102, 145), "capture", "capture", "down", "up"])
+
+    def test_vnc_resize_before_open_does_not_press_the_icon(self):
+        pointer = Mock()
+        resized = self.Frame(b"other")
+        resized.size = (1280, 720)
+        with patch.object(start_button.time, "sleep"), self.assertRaises(TimeoutError):
+            start_button.click_macos_vnc(
+                "stop", pointer, icon=(2012, 29), capture=lambda _: resized, ocr=self.fail)
+        pointer.mouseDown.assert_not_called()
+        pointer.mouseUp.assert_not_called()
+
+    def test_lost_mouse_down_reply_releases_without_retrying(self):
+        for lost in (1, 2):
+            pointer = Mock()
+            pointer.mouseDown.side_effect = [None] * (lost - 1) + [TimeoutError("lost reply")]
+            with patch.object(start_button.time, "sleep"), self.assertRaisesRegex(TimeoutError, "lost reply"):
+                start_button.click_macos_vnc(
+                    "stop", pointer, icon=(2012, 29), capture=lambda _: self.Frame(b"stop"),
+                    ocr=lambda _: self.menu)
+            self.assertEqual(pointer.mouseDown.call_count, lost)
+            self.assertEqual(pointer.mouseUp.call_count, lost)
+            pointer.mouseUp.assert_called_with(1)
 
     def test_closed_before_hover_and_closed_during_ocr_are_not_clicks(self):
         calls = []

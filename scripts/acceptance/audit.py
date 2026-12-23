@@ -156,6 +156,32 @@ def same_event(a, b, *, duplicate=False):
     )
     if not isolated and a["process"] != b["process"]:
         return False
+    if a["process"] == events.WINDOWS_SERVICE and (a.get("pid") or b.get("pid")):
+        # Several tunnel services can fail together. Publication time alone
+        # cannot link a PID-less OS entry to a particular process on the panel.
+        if not a.get("pid") or not b.get("pid"):
+            return False
+        # A proven WMI/Application Error pair was already joined by lifetime.
+        # Never merge separate exits on PID and temporal proximity alone.
+        if duplicate:
+            return a == b
+        if "created" in a and b["at"] < a["created"] - .001:
+            return False
+        if "exit_code" in a and "exit_code" in b:
+            if "reused_pid_start" in a:
+                # The panel truncates to milliseconds. At a PID handoff
+                # even a 1 ms tolerance can borrow the previous exit.
+                start = a["reused_pid_start"]
+                if start is None or not start < b["at"] <= a["at"]:
+                    return False
+                # A later WMI start can already have occurred up to one
+                # batch earlier. Do not assign an exit inside that overlap.
+                if "next_pid_start" in a and b["at"] >= a["next_pid_start"] - 1.051:
+                    return False
+            return (a["pid"] == b["pid"] and a["exit_code"] == b["exit_code"]
+                    and a["kind"] in ("crash", "unexplained_exit")
+                    and b["kind"] in ("crash", "unexplained_exit")
+                    and abs(a["at"] - b["at"]) <= 2)
     if a["kind"] in ("expected_exit", "unexplained_exit"):
         # A legacy, second-resolution report cannot borrow another PID's evidence.
         if a["at"] != b["at"] or a.get("pid") != b.get("pid"):
@@ -400,7 +426,7 @@ def confirmed_termination(platform, start, end, history, interval_end, consumed)
     return sender == end["pid"] and proof.get("signal_group") == leader and proof.get("group") == leader
 
 
-def windows_termination(row, start, end, owner, installer, action=None):
+def windows_termination(row, start, end, owner, installer, action=None, *, child_start=None):
     """Match the controller request to a unique WMI lifetime and final exit code."""
     matching = []
     for event in row.get("windows_exits", []):
@@ -457,12 +483,20 @@ def windows_termination(row, start, end, owner, installer, action=None):
         and 0 <= start["at"] - when <= .1
         and 0 <= end["at"] - start["at"] <= 1.05
     )
+    # Allow the same WMI scheduling margin only for a single batch
+    # containing both starts and the donor exit after the recorded kill.
+    paired_starts = (
+        action is None and child_start == start["at"]
+        and owner[0]["at"] <= created <= when < start["at"]
+        and 0 <= end["at"] - start["at"] <= .001
+        and start["at"] - created <= 1.05
+    )
     return (image == "nelomai-runtime.exe" and caller == "nelomai-app.exe"
             and sender == str(owner[0]["pid"]) and code == "1"
             and row["begin"] <= created <= when < installer
             and (action is None or action["requested_at"] <= when <= action["completed_at"])
             and owner[0]["at"] - 1 <= created <= start["at"] + .001
-            and start["at"] - created <= 1
+            and (start["at"] - created <= 1 or paired_starts)
             and (abs(when - end["at"]) <= 1 or batched_donor) and when <= owner[1]["at"] + 1)
 
 
@@ -513,7 +547,7 @@ def windows_baseline_review(row, history):
         tree = dict(controller=owner[1]["pid"], short_lived_parent=donor[1]["pid"],
                     runtime=runtime[1]["pid"], evidence="observed_tree_only", confirmed=[])
         review.append(tree)
-        if boundary and windows_termination(row, *donor, owner, boundary):
+        if boundary and windows_termination(row, *donor, owner, boundary, child_start=start["at"]):
             tree["evidence"] = "process_exit_monitor"
             tree["confirmed"].append(dict(pid=donor[1]["pid"], at=donor[1]["at"], reason="donor_retired"))
             quits = [a for a in row.get("windows_actions", [])
@@ -529,6 +563,40 @@ def windows_baseline_review(row, history):
                     and windows_termination(row, *runtime, owner, boundary, action)):
                 tree["confirmed"].append(dict(pid=start["pid"], at=runtime[1]["at"], reason="runtime_quit"))
     return review
+
+
+def add_windows_service_exit(row, history, start, end, local_events):
+    """Join one WMI exit to independently recorded service lifetime evidence."""
+    pid = end["pid"]
+    event = events.windows_service_exit(end["at"], pid, end["exit_code"] & 0xffffffff, "wmi")
+    baseline = None
+    if (not start and history[0][0] == "observed_starts" and "pid" not in history[0][1]
+            and events.windows_process_name(history[0][1]["process"]) == events.WINDOWS_SERVICE
+            and not any(field == "observed_exits" and e is not end and e["at"] <= end["at"]
+                        for field, e in history)):
+        start = history[0][1]
+        baseline = row.get("service_created", {}).get(str(pid))
+    if len(history) > 2:
+        event["reused_pid_start"] = start["at"] if start and (
+            events.windows_process_name(start["process"]) == events.WINDOWS_SERVICE) else None
+        following = [e["at"] for field, e in history
+                     if field == "observed_starts" and e is not start and e["at"] >= end["at"]]
+        if following:
+            event["next_pid_start"] = min(following)
+
+    # Event 1000 can be published before or after WMI records the exit.
+    # An exact baseline FILETIME stays valid even if the PID is later reused.
+    if start and (baseline or (len(history) == 2 and "pid" in start and start["process"] == end["process"])):
+        matches = [e for e in local_events if e["source"] == "windows"
+                   and e["process"] == events.WINDOWS_SERVICE and e["kind"] == "crash"
+                   and e.get("pid") == pid and "created" in e and e.get("exit_code") == event["exit_code"]
+                   and e["created"] <= min(end["at"], e["at"])
+                   and (baseline == e.get("creation_filetime") if baseline else
+                        row["begin"] <= e["created"] and -.001 <= start["at"] - e["created"] <= 1.05)]
+        if len(matches) == 1:
+            event.update(kind="crash", created=matches[0]["created"], application_error_at=matches[0]["at"])
+            local_events.remove(matches[0])
+    local_events.append(event)
 
 
 def desktop_exit_gaps(row, local_events):
@@ -661,6 +729,10 @@ def desktop_exit_gaps(row, local_events):
                 start = process_at(history, item["pid"], row["begin"])
             if live.pop(pid, None) != name:
                 gaps.append("desktop_process_history_incomplete")
+            if (row["platform"] == "windows" and events.windows_process_name(name) == events.WINDOWS_SERVICE
+                    and type(item.get("exit_code")) is int and -2**31 <= item["exit_code"] < 2**32
+                    and item["exit_code"] != 0):
+                add_windows_service_exit(row, history[pid], start, item, local_events)
             if type(item.get("exit_code")) is not int or (
                 item["exit_code"] != 0
                 and (item["pid"], item["at"]) not in confirmed
@@ -718,7 +790,9 @@ def compare(row, reply):
     # Report creation time alone cannot assign an incident to this run.
     # WebView events already have independent in-interval PID evidence.
     for index, event in enumerate(local_events):
-        if event.get("delivery_time_only") and event["source"] != "webview":
+        if (event.get("delivery_time_only") and event["source"] != "webview"
+                or event["source"] == "windows" and event["process"] == events.WINDOWS_SERVICE
+                and event["at"] > row["end"]):
             local_events[index] = {**event, "reported_kind": event["kind"], "kind": "unattributed"}
     if any(r["trigger"] == "tunnel_interrupted" for r in reports):
         gaps.append("interruption_requires_review")
@@ -740,7 +814,13 @@ def compare(row, reply):
             remote = android_exits.owned_faults(remote, processes)
     remote = distinct(remote)
     matched = []
+    # An unjoined Application Error cannot override a rejected WMI match
+    # for the same PID. Its timestamp describes publication, not exit.
+    traced = {e["pid"] for e in local if e["source"] == "wmi" and e["process"] == events.WINDOWS_SERVICE}
     for a in list(local):
+        if (traced and a["process"] == events.WINDOWS_SERVICE and a["source"] == "windows"
+                and (not a.get("pid") or a["pid"] in traced)):
+            continue
         match = next((b for b in remote if same_event(a, b)), None)
         if match:
             local.remove(a)
@@ -957,6 +1037,11 @@ def reconcile(plan, row, folder, wait):
 def in_interval(event, row, gaps):
     if row["begin"] <= event["at"] <= row["end"]:
         return True
+    # Late service errors may still prove an in-interval WMI crash. If the
+    # process itself started later, it cannot belong to this scenario.
+    if (event["at"] > row["end"] and event["source"] == "windows"
+            and event.get("process") == events.WINDOWS_SERVICE and event.get("kind") == "crash"):
+        return event.get("created", row["begin"]) <= row["end"]
     # Delayed coredumps with a known incident time belong to one case only.
     # A report with just its delivery time cannot establish that boundary.
     if event["at"] > row["end"] and event.get("delivery_time_only"):
@@ -992,6 +1077,8 @@ def run(plan, case, folder, row):
         events=[],
         processes_before=before.get("processes", {}),
     )
+    if row.get("platform") == "windows":
+        row["service_created"] = before.get("service_created", {})
     save(folder / "started.json", row)
     env = dict(os.environ, NELOMAI_RECEIPT=str(folder / "receipt.json"))
     observed_through_settle = False

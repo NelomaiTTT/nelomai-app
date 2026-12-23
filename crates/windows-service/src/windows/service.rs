@@ -23,7 +23,6 @@ use windows_service::service::{
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_dispatcher;
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
-use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
     LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
@@ -828,6 +827,7 @@ impl<B: crate::ServiceTunnelBackend> nelomai_client_tunnel::redundancy::engine_c
         if state != crate::ServiceTunnelState::Stopped {
             return Err(std::io::Error::other("engine_cleanup_pending"));
         }
+        super::install::finish_exit_observers();
         self.stopped = true;
         Ok(())
     }
@@ -894,14 +894,13 @@ fn set_status(
         .map_err(|error| platform_error("update manager service status", error))
 }
 
-pub fn run_wireguard_service(configuration: &Path) -> Result<(), ServiceError> {
-    record_service_message(
-        "WireGuard tunnel lifecycle",
-        &format!("started pid={}", std::process::id()),
-    );
+// Both embedded tunnel libraries are Go c-shared images. The service entry
+// returning does not join the Go runtime threads. Keep the loader reference
+// until Windows tears down this dedicated service process, even on failure.
+fn tunnel_entry(filename: &str) -> Result<unsafe extern "system" fn() -> isize, ServiceError> {
     let tunnel_dll = std::env::current_exe()
         .map_err(|error| platform_error("resolve tunnel service executable", error))?
-        .with_file_name("tunnel.dll");
+        .with_file_name(filename);
     let tunnel_dll = wide(tunnel_dll.as_os_str());
     let module = unsafe {
         LoadLibraryExW(
@@ -911,29 +910,28 @@ pub fn run_wireguard_service(configuration: &Path) -> Result<(), ServiceError> {
         )
     };
     if module.is_null() {
-        return Err(platform_error(
-            "load tunnel.dll",
-            std::io::Error::last_os_error(),
-        ));
+        return Err(platform_error(filename, std::io::Error::last_os_error()));
     }
     let procedure = unsafe { GetProcAddress(module, c"WireGuardTunnelService".as_ptr().cast()) };
-    let Some(procedure) = procedure else {
-        unsafe {
-            FreeLibrary(module);
-        }
-        return Err(platform_error(
+    procedure.ok_or_else(|| {
+        platform_error(
             "resolve WireGuardTunnelService",
             std::io::Error::last_os_error(),
-        ));
-    };
+        )
+    })
+}
+
+pub fn run_wireguard_service(configuration: &Path) -> Result<(), ServiceError> {
+    record_service_message(
+        "WireGuard tunnel lifecycle",
+        &format!("started pid={}", std::process::id()),
+    );
+    let procedure = tunnel_entry("tunnel.dll")?;
     type WireGuardTunnelService = unsafe extern "C" fn(*const u16) -> bool;
     let service: WireGuardTunnelService =
         unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, _>(procedure) };
     let configuration = wide(configuration.as_os_str());
     let succeeded = unsafe { service(configuration.as_ptr()) };
-    unsafe {
-        FreeLibrary(module);
-    }
     if succeeded {
         record_service_message(
             "WireGuard tunnel lifecycle",
@@ -994,33 +992,7 @@ fn run_named_amneziawg_service(
     crate::redundancy::prepare_awg_route_supervision(service_name, || {
         start_amneziawg_endpoint_route_watchdog(endpoint)
     })?;
-    let tunnel_dll = std::env::current_exe()
-        .map_err(|error| platform_error("resolve tunnel service executable", error))?
-        .with_file_name("amneziawg-tunnel.dll");
-    let tunnel_dll = wide(tunnel_dll.as_os_str());
-    let module = unsafe {
-        LoadLibraryExW(
-            tunnel_dll.as_ptr(),
-            std::ptr::null_mut(),
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-        )
-    };
-    if module.is_null() {
-        return Err(platform_error(
-            "load amneziawg-tunnel.dll",
-            std::io::Error::last_os_error(),
-        ));
-    }
-    let procedure = unsafe { GetProcAddress(module, c"WireGuardTunnelService".as_ptr().cast()) };
-    let Some(procedure) = procedure else {
-        unsafe {
-            FreeLibrary(module);
-        }
-        return Err(platform_error(
-            "resolve AmneziaWG tunnel service",
-            std::io::Error::last_os_error(),
-        ));
-    };
+    let procedure = tunnel_entry("amneziawg-tunnel.dll")?;
     type AmneziaWgTunnelService = unsafe extern "C" fn(*const u16, *const u16) -> bool;
     let service: AmneziaWgTunnelService =
         unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, _>(procedure) };
@@ -1028,9 +1000,6 @@ fn run_named_amneziawg_service(
         zeroize::Zeroizing::new(wide(std::ffi::OsStr::new(configuration_text.as_str())));
     let service_name = wide(std::ffi::OsStr::new(service_name));
     let succeeded = unsafe { service(configuration_text.as_ptr(), service_name.as_ptr()) };
-    unsafe {
-        FreeLibrary(module);
-    }
     if succeeded {
         record_service_message(
             "AmneziaWG tunnel lifecycle",
