@@ -1203,6 +1203,15 @@ impl ClientApi {
         let _ = enabled;
     }
 
+    /// Only for measuring candidates. The panel and its relay keep their own connections.
+    #[cfg(any(windows, test))]
+    pub fn isolated_probe_client(&self) -> Result<Self, ClientApiError> {
+        Ok(Self {
+            http: ResettableHttpClient::new()?,
+            ..self.clone()
+        })
+    }
+
     pub fn reset_transport(&self) -> Result<(), ClientApiError> {
         self.http.reset()
     }
@@ -2670,6 +2679,42 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("close"),
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[tokio::test]
+    async fn standby_probes_open_new_sockets_without_resetting_the_original_pool() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn respond(stream: &mut tokio::net::TcpStream) {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/probe", listener.local_addr().unwrap());
+        let client = ClientApi::new("https://nelomai.ru").unwrap();
+        let server = async {
+            let (mut original, _) = listener.accept().await.unwrap();
+            respond(&mut original).await;
+            let (mut isolated, _) = listener.accept().await.unwrap();
+            respond(&mut isolated).await;
+            respond(&mut original).await;
+        };
+        let requests = async {
+            client.probe_candidate_sample(&url).await.unwrap();
+            let batch = client.isolated_probe_client().unwrap();
+            let (_, path) = batch.probe_candidate_sample(&url).await.unwrap();
+            assert_eq!(path.unwrap().remote, listener.local_addr().unwrap());
+            client.probe_candidate_sample(&url).await.unwrap();
+        };
+        tokio::join!(server, requests);
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]

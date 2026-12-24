@@ -79,6 +79,11 @@ pub type LoginParameters = RuntimeLogin;
 
 #[async_trait]
 pub trait ApplicationApi: CoreApi {
+    #[cfg(not(target_os = "android"))]
+    fn standby_probe_batch(self: Arc<Self>) -> Result<Arc<Self>, CoreApiError> {
+        Ok(self)
+    }
+
     async fn peer_options(
         &self,
         access_token: &AccessSnapshot,
@@ -202,6 +207,13 @@ pub trait ApplicationApi: CoreApi {
 
 #[async_trait]
 impl ApplicationApi for ClientApi {
+    #[cfg(windows)]
+    fn standby_probe_batch(self: Arc<Self>) -> Result<Arc<Self>, CoreApiError> {
+        // Pre-VPN sockets can still be pooled after Windows changes routes.
+        // Leave WFP and the control transport intact, and measure on new sockets.
+        Ok(Arc::new(self.isolated_probe_client()?))
+    }
+
     async fn peer_options(
         &self,
         access_token: &AccessSnapshot,
@@ -552,6 +564,8 @@ fn start_probe_deadline(
 
 enum ProbeRefresh<'a> {
     Normal,
+    #[cfg(not(target_os = "android"))]
+    Standby,
     Start(StartCancellationEpoch, &'a mut StartMeasurement),
     AndroidWarmup(StartCancellationEpoch, AccessSnapshot),
     AndroidStart {
@@ -1620,7 +1634,7 @@ where
                         egress_mode,
                         now_unix,
                         &allowed,
-                        ProbeRefresh::Normal,
+                        ProbeRefresh::Standby,
                     )
                     .await;
                 if !allowed() {
@@ -2634,6 +2648,8 @@ where
         allowed: &(impl Fn() -> bool + Sync),
         refresh: ProbeRefresh<'_>,
     ) -> Result<ProbeResults, ApplicationError> {
+        #[cfg(not(target_os = "android"))]
+        let standby = matches!(refresh, ProbeRefresh::Standby);
         let mut warm_access = None;
         let android_start = matches!(
             &refresh,
@@ -2642,6 +2658,8 @@ where
         let measurement_start = tokio::time::Instant::now();
         let (cancel_epoch, use_cache, mut measurement) = match refresh {
             ProbeRefresh::Normal => (None, true, None),
+            #[cfg(not(target_os = "android"))]
+            ProbeRefresh::Standby => (None, true, None),
             ProbeRefresh::AndroidWarmup(epoch, access) => {
                 warm_access = Some(access);
                 (Some(epoch), true, None)
@@ -2763,8 +2781,15 @@ where
                 Some((candidate, expires_at))
             })
             .collect::<Vec<_>>();
+        let api = self.api.clone();
+        #[cfg(not(target_os = "android"))]
+        let api = if standby && !candidates.is_empty() {
+            api.standby_probe_batch()?
+        } else {
+            api
+        };
         let measurements = stream::iter(candidates.into_iter().map(|(candidate, expires_at)| {
-            let api = self.api.clone();
+            let api = api.clone();
             let measured_at = measured_at.clone();
             async move {
                 if !allowed() {

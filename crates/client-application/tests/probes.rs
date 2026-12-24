@@ -29,6 +29,7 @@ struct ProbeApi {
     altered_probe_source: AtomicBool,
     bind_requests: Mutex<Vec<BindPeerRequest>>,
     binding_revision: AtomicUsize,
+    standby_batches: AtomicUsize,
     candidate_calls: AtomicUsize,
     transport_generation: AtomicUsize,
     measured_generations: Mutex<Vec<usize>>,
@@ -181,6 +182,12 @@ impl CoreApi for ProbeApi {
 
 #[async_trait]
 impl ApplicationApi for ProbeApi {
+    #[cfg(not(target_os = "android"))]
+    fn standby_probe_batch(self: Arc<Self>) -> Result<Arc<Self>, CoreApiError> {
+        self.standby_batches.fetch_add(1, Ordering::SeqCst);
+        Ok(self)
+    }
+
     async fn peer_options(
         &self,
         _access_token: &AccessSnapshot,
@@ -784,7 +791,9 @@ mod desktop_reserve_probes {
             .refresh_probes(Layer::Stray, EgressMode::Ipv4, 1_800_000_000)
             .await
             .unwrap();
+        assert_eq!(api.standby_batches.load(Ordering::SeqCst), 0);
         assert!(app.desktop_redundancy_tick(1_800_000_600).await.is_err()); // synthetic acquire failure
+        assert_eq!(api.standby_batches.load(Ordering::SeqCst), 1);
         assert_eq!(api.candidate_calls.load(Ordering::SeqCst), 2);
         let requests = api.acquire_requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
@@ -3005,6 +3014,7 @@ fn application_with_preflight(
         altered_probe_source: AtomicBool::new(false),
         bind_requests: Mutex::new(Vec::new()),
         binding_revision: AtomicUsize::new(1),
+        standby_batches: AtomicUsize::new(0),
         candidate_calls: AtomicUsize::new(0),
         transport_generation: AtomicUsize::new(0),
         measured_generations: Mutex::new(Vec::new()),
