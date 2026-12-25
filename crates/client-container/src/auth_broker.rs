@@ -4418,6 +4418,7 @@ impl AuthBroker {
             check_admission,
             dispatch,
             recover,
+            None,
             tokio::time::Instant::now() + REQUEST_TIMEOUT,
         )
         .await
@@ -4428,6 +4429,7 @@ impl AuthBroker {
         check_admission: C,
         dispatch: F,
         recover: bool,
+        issue_until: Option<tokio::time::Instant>,
         deadline: tokio::time::Instant,
     ) -> Result<AccessSnapshot, BrokerError>
     where
@@ -4435,15 +4437,21 @@ impl AuthBroker {
         F: FnOnce(NativeAuthRequest) -> Fut,
         Fut: std::future::Future<Output = Result<Option<TokenResponse>, NativeAuthFailure>>,
     {
-        Self::check_deadline(Some(deadline))?;
+        // Preserve the tail of the IPC budget for settling an issued
+        // credential. Queueing alone must never create a durable ticket.
+        let admission = issue_until.unwrap_or(deadline).min(deadline);
+        Self::check_deadline(Some(admission))?;
         tokio::time::timeout_at(deadline, async {
-            let fence = self.capture_login_fence().await?;
-            let _issuance = self.issuance.lock().await;
+            let (fence, _issuance) = tokio::time::timeout_at(admission, async {
+                let fence = self.capture_login_fence().await?;
+                Ok::<_, BrokerError>((fence, self.issuance.lock().await))
+            }).await.map_err(|_| BrokerError::Timeout)??;
             let cancelled = self.logout_started.notified();
             tokio::pin!(cancelled);
             let request = {
-                let _state = self.state.lock().await;
-                Self::check_deadline(Some(deadline))?;
+                let _state = tokio::time::timeout_at(admission, self.state.lock()).await
+                    .map_err(|_| BrokerError::Timeout)?;
+                Self::check_deadline(Some(admission))?;
                 let mut auth = self.load()?;
                 if auth.auth_epoch != fence.epoch
                     || auth.broker.as_ref().map(|m| m.family.as_str())
@@ -4471,6 +4479,7 @@ impl AuthBroker {
                         };
                     }
                 }
+                Self::check_deadline(Some(admission))?;
                 let ticket = self.begin_native_locked(&mut auth)?;
                 let provision_predecessor = if recover {
                     None

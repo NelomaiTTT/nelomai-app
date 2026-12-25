@@ -302,14 +302,18 @@ def drift_bounds(anchors, i, death, side=4):
     if i < side or i + side > len(anchors):
         return None
     samples = anchors[i-side:i+side]
+    # For an idle guest require double precision from the fit across
+    # all eight independent calls. Never extrapolate from just one burst.
+    near = min(death-anchors[i-1][0], anchors[i][0]-death)
+    extended = side == 4 and (near > 2 or any(high-low > .00015 for _, low, high in samples))
     if (not anchors[i-1][0] < death < anchors[i][0]
-            or min(death-anchors[i-1][0], anchors[i][0]-death) > 2
+            or near > (5 if extended else 2)
             or samples[-1][0]-samples[0][0] > 60
-            or any(not 0 <= high-low <= .00015 for _, low, high in samples)
+            or any(not 0 <= high-low <= (.0002 if extended else .00015) for _, low, high in samples)
             or sum(high-low > .0001 for _, low, high in samples) > (1 if side == 4 else 0)):
         return None
     raw = project_offsets(samples, death)
-    if raw is None or raw[1]-raw[0] > .0001:
+    if raw is None or raw[1]-raw[0] > (.00005 if extended else .0001):
         return None
     return raw
 
@@ -551,6 +555,8 @@ def attach_shutdowns(row, trace, starts, exits, actions):
         return (len(images) == 1 and images[0].get("target_app") is True
                 and images[0]["process"] == start["process"]
                 and images[0]["parent_pid"] == start["parent_pid"]
+                and (not events.WEBKIT.fullmatch(start["process"])
+                     or images[0].get("responsible_pid") == start.get("responsible_pid"))
                 and events.instant(images[0]["time"]) == start["at"])
 
     def intermediate_network_owner(first, end, retired, successor):
@@ -589,6 +595,93 @@ def attach_shutdowns(row, trace, starts, exits, actions):
             return None
         return middle, done["at"]
 
+    notices = row.get("webkit_xpc", [])
+
+    def marker(pid, kind, low, high, client=None):
+        hits = [e for e in notices if e["pid"] == pid and e.get("marker") == kind
+                and e["client"] == client and low <= e["at"] <= high]
+        return hits[0]["at"] if len(hits) == 1 else None
+
+    def guest_quit_start(owner, retired, before):
+        # Older drivers dated the confirmation screenshot on the host.
+        # Only recover a misordered receipt from the guest AppKit action
+        # and clean exit of its own controller, never from the signal itself.
+        if (row.get("installation") != "upgrade" or not retired
+                or not retired["at"] < before <= retired["at"] + 1):
+            return None
+        runtimes = [s for rows in starts.values() for s in rows
+                    if s.get("parent_pid") == owner and s["process"] == "Nelomai"]
+        if len(runtimes) != 1:
+            return None
+        child = runtimes[0]
+        if not verified_exec(child["pid"], child):
+            return None
+        menu = marker(child["pid"], "menu", max(row["begin"], child["at"], before-5), retired["at"])
+        handler = marker(owner, "exit_handler", retired["at"]-1, retired["at"])
+        gone = unique(exits, child["pid"])
+        if (menu is None or handler is None or not gone
+                or not menu <= gone["at"] <= handler <= retired["at"]):
+            return None
+        return menu
+
+    def switched_webcontent(pid, first, end, owner, before, retired, after):
+        # launchd can publish the client's ES exit *after* its renderer.
+        # Require two sources for the exact XPC pair, a clean client,
+        # and independent teardown of the client's Networking connection.
+        if (first["process"] != "com.apple.WebKit.WebContent" or first.get("responsible_pid") != owner
+                or first.get("parent_pid") != 1 or end["exit_code"] != 1 or not verified_exec(pid, first)):
+            return
+        lifetime = [e for e in trace[pid] if e["kind"] != "signal" or e["signal"]]
+        renderer = [e for e in notices if e["pid"] == pid and e["process"] == first["process"]]
+        links = [e for e in renderer if "launchd" in e]
+        if (len(links) != 1 or links[0].get("launchd") != [0, 0, 256]
+                or [e["kind"] for e in lifetime] != ["exec", "exit"]
+                or not all(e.get("target_app") is True for e in lifetime)
+                or lifetime[0].get("responsible_pid") != owner or lifetime[1]["stat"] != 256
+                or events.instant(lifetime[1]["time"]) != end["at"]):
+            return
+        client = links[0]["client"]
+        if any(e["client"] not in (client, None) for e in renderer):
+            return
+        runtime, done = unique(starts, client), unique(exits, client)
+        if not (runtime.get("parent_pid") == owner and runtime.get("process") == done.get("process") == "Nelomai"
+                and verified_exec(client, runtime) and done.get("exit_code") == 0
+                and runtime["at"] <= first["at"] <= before
+                and end["at"] <= done["at"] <= min(end["at"] + .05, retired["at"])
+                and end["at"] <= links[0]["at"] <= min(after, end["at"] + 1)):
+            return
+        exited = marker(client, "exit_handler", max(before, end["at"]-1), end["at"])
+        inactive = marker(client, "inactive", max(before, end["at"]-1), end["at"])
+        reports = [e for e in notices if e["pid"] == pid and e.get("marker") == "web_exit"]
+        if exited is None or inactive is None or not exited <= inactive or len(reports) != 1:
+            return
+        reported, ran_ms = reports[0]["at"], reports[0].get("ran_ms")
+        # launchd starts its service timer separately from ES exec.
+        # A conflicting lifetime invalidates the apparent PID pair.
+        if not (reports[0]["client"] == client and end["at"] <= reported <= links[0]["at"]
+                and type(ran_ms) is int and ran_ms > 0
+                and runtime["at"] <= reported - ran_ms / 1000
+                and abs(reported - ran_ms / 1000 - first["at"]) <= 1):
+            return
+        network = [e for e in notices if e["client"] == client and e["process"] == "com.apple.WebKit.Networking"
+                   and inactive <= e["at"] <= end["at"]]
+        if len(network) != 1:
+            return
+        sibling = network[0]["pid"]
+        opened, closed = unique(starts, sibling), unique(exits, sibling)
+        if not opened or not closed or any(
+            e["client"] not in (client, None) for e in notices
+            if e["pid"] == sibling and e["process"] == network[0]["process"]
+            and opened["at"] <= e["at"] <= closed["at"]
+        ):
+            return
+        if (opened.get("responsible_pid") == owner and opened.get("parent_pid") == 1
+                and opened.get("process") == closed.get("process") == network[0]["process"]
+                and verified_exec(sibling, opened) and closed.get("exit_code") == 0
+                and runtime["at"] <= opened["at"] <= before and end["at"] <= closed["at"] <= retired["at"]):
+            end["termination"] = dict(source="webkit_switch", sender_pid=client, target_pid=pid,
+                                      owner_pid=owner, at=inactive, reported_at=reported)
+
     web_exits = []
     replacements = []
     for action in actions:
@@ -598,11 +691,16 @@ def attach_shutdowns(row, trace, starts, exits, actions):
         before, after = action["requested_at"], action["completed_at"]
         if not (type(owner) is int and owner > 1 and type(before) in (float, int)
                 and type(after) in (float, int) and row["begin"] <= before < after <= row["end"]
-                and after - before <= 60):
+                and after - before <= (90 if kind == "replace_service" else 60)):
             continue
         service = kind == "replace_service"
         app = "nelomai-unix-service" if service else "nelomai-app"
         origin, retired = unique(starts, owner), unique(exits, owner)
+        if kind == "quit" and retired and before > retired["at"]:
+            guest = guest_quit_start(owner, retired, before)
+            if guest is None or after - guest > 60:
+                continue
+            before = guest
         if not (origin.get("process") == app == retired.get("process") and verified_exec(owner, origin)
                 and origin["at"] <= before <= retired["at"] <= after
                 and retired.get("exit_code") == (-15 if service else 0)):
@@ -616,6 +714,14 @@ def attach_shutdowns(row, trace, starts, exits, actions):
                 continue
             if service:
                 if row.get("installation") != "upgrade" or origin.get("parent_pid") != 1:
+                    continue
+                # A slow installer may include a subsequent UI readiness
+                # wait. Only a unique immediate launchd replacement qualifies.
+                if after - before > 60 and (
+                    successor["at"] - retired["at"] > .25
+                    or [s for rows in starts.values() for s in rows if s["process"] == app
+                        and s.get("parent_pid") == 1 and before <= s["at"] <= after] != [successor]
+                ):
                     continue
             elif (action.get("phase") != "complete"
                   or (action.get("from"), action.get("to")) not in (("latest", "stable"), ("stable", "latest"))):
@@ -643,6 +749,9 @@ def attach_shutdowns(row, trace, starts, exits, actions):
                 if hop is None:
                     continue
                 controller, earliest = hop
+            if kind == "switch" and controller == owner and end["exit_code"] == 1:
+                switched_webcontent(pid, first, end, owner, before, retired, after)
+                continue
             if (runtime_signal and first["process"] in ("com.apple.WebKit.GPU", "com.apple.WebKit.WebContent")
                     and first.get("responsible_pid") == owner and first.get("parent_pid") == 1
                     and end["exit_code"] == 1 and verified_exec(pid, first)):

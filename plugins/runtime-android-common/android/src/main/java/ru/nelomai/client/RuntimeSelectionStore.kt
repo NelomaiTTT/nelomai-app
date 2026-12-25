@@ -162,6 +162,15 @@ class RuntimeSelectionStore @JvmOverloads constructor(
         }
     }
 
+    /** A quick tile can outlive a slot switch. Never pin the retiring
+     * owner after delivering its last snapshot, or cancel queued clicks. */
+    fun releaseIdleTileBinding(snapshot: RuntimeSelectionV1?) {
+        // LocalStopped can outlive pendingSlot after selection is committed.
+        // The retiring owner still reports VPN authorization as blocked.
+        if (snapshot != null && snapshot.pendingSlot == null && snapshot.vpnAuthorization?.blocked != true) return
+        if (readOffMain && vpnProcessToken == null && pending.size() == 0) invalidateBinding()
+    }
+
     /** Discard the in-flight result, keeping its readers in the next batch. */
     fun invalidatePendingSnapshot() {
         readVersion++

@@ -360,7 +360,7 @@ def confirmed_termination(platform, start, end, history, interval_end, consumed)
         return False
     if platform == "macos" and proof.get("source") == "es_guardian":
         return macos_guardian.confirmed(start, end, history, process_at)
-    if platform == "macos" and proof.get("source") in ("webkit_xpc", "webkit_quit"):
+    if platform == "macos" and proof.get("source") in ("webkit_xpc", "webkit_quit", "webkit_switch"):
         client = process_at(history, sender, at)
         return bool(
             client and client["process"] == "Nelomai" and end["exit_code"] == 1
@@ -462,6 +462,7 @@ def windows_termination(row, start, end, owner, installer, action=None, *, child
     when = event.get("at")
     if type(when) not in (int, float):
         return False
+    batched_quit = False
     if len(matching) == 2:
         # A concurrent ExitProcess(0) can be logged after TerminateProcess(1).
         # Only accept this for a confirmed Quit, never for a suspended donor.
@@ -474,6 +475,12 @@ def windows_termination(row, start, end, owner, installer, action=None, *, child
                 and type(at) in (int, float) and when <= at <= end["at"]
                 and at <= action["completed_at"] and at < installer):
             return False
+        # A delayed WMI batch is independently corroborated only when
+        # consecutive ExitMonitor records identify the same incarnation
+        # and both the runtime and its owner retired in one provider tick.
+        batched_quit = (second == first + 1 and at - when <= .01
+                        and 1 < end["at"] - when <= 1.25
+                        and 0 <= owner[1]["at"] - end["at"] <= .001)
     # Win32_ProcessStartTrace and StopTrace can be delivered in a single
     # one-second batch. The provider timestamps creation independently.
     # WMI can batch the controller and donor starts after the independent
@@ -502,7 +509,7 @@ def windows_termination(row, start, end, owner, installer, action=None, *, child
             and (action is None or action["requested_at"] <= when <= action["completed_at"])
             and owner[0]["at"] - 1 <= created <= start["at"] + .001
             and (start["at"] - created <= 1 or paired_starts)
-            and (abs(when - end["at"]) <= 1 or batched_donor) and when <= owner[1]["at"] + 1)
+            and (abs(when - end["at"]) <= 1 or batched_donor or batched_quit) and when <= owner[1]["at"] + 1)
 
 
 def windows_installer(row, history):
@@ -916,7 +923,7 @@ def reconcile(plan, row, folder, wait):
         # Reconstruct proofs from the OS evidence, never from a driver's verdict.
         for item in row.get("observed_exits", []):
             proof = item.get("termination") if isinstance(item, dict) else None
-            if isinstance(proof, dict) and proof.get("source") in ("es_guardian", "ktrace_group", "es_shutdown", "webkit_xpc", "webkit_quit"):
+            if isinstance(proof, dict) and proof.get("source") in ("es_guardian", "ktrace_group", "es_shutdown", "webkit_xpc", "webkit_quit", "webkit_switch"):
                 item.pop("termination")
         mode = row.get("installation")
         trace = folder / "macos-es.jsonl"

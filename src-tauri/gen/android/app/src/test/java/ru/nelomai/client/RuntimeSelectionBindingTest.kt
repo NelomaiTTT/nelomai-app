@@ -68,6 +68,35 @@ class RuntimeSelectionBindingTest {
         }
     }
 
+    @Test fun tileReleasesBothBindingsAfterFinalReadAndCanBindAgain() {
+        val context = BindingContext()
+        RuntimeSelectionStore(context, readOffMain = true).use { store ->
+            repeat(2) { index ->
+                var replies = 0
+                store.read { result ->
+                    val active = result.getOrThrow()
+                    store.releaseIdleTileBinding(active)
+                    assertEquals(2, context.active.size)
+                    val stopped = org.json.JSONObject(RuntimeSelectionStore.encode(active))
+                        .put("vpn_authorization", org.json.JSONObject().put("blocked", true))
+                    store.releaseIdleTileBinding(RuntimeSelectionStore.decode(stopped.toString()))
+                    replies++
+                }
+                store.releaseIdleTileBinding(null)
+                assertEquals(2, context.active.size)
+                context.connect()
+                val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+                while (replies == 0 && System.nanoTime() < limit) {
+                    shadowOf(Looper.getMainLooper()).idle()
+                    Thread.sleep(5)
+                }
+                assertEquals(1, replies)
+                assertTrue(context.active.isEmpty())
+                assertEquals((index + 1) * 2, context.removed.size)
+            }
+        }
+    }
+
     @Test fun readsRetainNormalPriorityAndFreezerBindingUntilClose() {
         val context = BindingContext()
         val store = RuntimeSelectionStore(context)

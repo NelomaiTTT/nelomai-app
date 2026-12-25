@@ -212,6 +212,11 @@ pub struct FrameV1 {
     pub version: u32,
     pub id: u64,
     pub remaining_ms: u64,
+    // Latest Android requests only. Stable sends the original V1 shape and
+    // must never receive this extension in responses or controls.
+    #[cfg(any(target_os = "android", test))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deadline_ns: Option<u64>,
     pub message: MessageV1,
 }
 impl FrameV1 {
@@ -220,6 +225,8 @@ impl FrameV1 {
             version: 1,
             id,
             remaining_ms: 10_000,
+            #[cfg(any(target_os = "android", test))]
+            deadline_ns: None,
             message,
         }
     }

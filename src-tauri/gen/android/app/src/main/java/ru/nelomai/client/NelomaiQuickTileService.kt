@@ -124,7 +124,7 @@ class NelomaiQuickTileService : TileService() {
             return
         }
         val startOwner = click.owner?.takeIf { !click.stop && it.slot == "latest" }
-        selection.read { result ->
+        readTileSelection { result ->
             try {
                 result.onSuccess { selected ->
                     runCatching {
@@ -179,11 +179,18 @@ class NelomaiQuickTileService : TileService() {
         }
     }
 
+    private fun readTileSelection(callback: (Result<RuntimeSelectionV1>) -> Unit) {
+        selection.read { result ->
+            selection.releaseIdleTileBinding(result.getOrNull())
+            callback(result)
+        }
+    }
+
     private fun updateTile() {
         val session = listeningSession ?: return
         // Selection reads may complete after listening stopped or was restarted.
-        selection.read { result -> qsTile?.apply {
-            if (listeningSession !== session) return@read
+        readTileSelection { result -> qsTile?.apply {
+            if (listeningSession !== session) return@readTileSelection
             label = getString(R.string.app_name)
             val selected = result.getOrNull()
             observeStableState(selected)

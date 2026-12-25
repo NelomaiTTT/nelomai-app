@@ -352,6 +352,144 @@ async fn twenty_candidates_start_together_and_keep_the_only_reachable_server() {
 }
 
 #[tokio::test]
+async fn android_start_bootstrap_revalidates_the_same_default_after_loss() {
+    let f = bootstrap_socket_fixture().await;
+    f.replies
+        .lock()
+        .unwrap()
+        .push_back(BootstrapSocketReply::Disconnect(Duration::from_millis(10)));
+    let epoch = f.application.begin_start_attempt();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            f.application.bootstrap_for_android_start(NOW, epoch),
+            async {
+                f.disconnected.notified().await;
+                f.route.store(0, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(3_100)).await;
+                assert_eq!(f.peers.lock().unwrap().len(), 2);
+                f.route.store(2, Ordering::SeqCst);
+                f._availability.send_replace(());
+            }
+        )
+    })
+    .await
+    .expect("same-network validation did not wake the interrupted read");
+    result.unwrap();
+    assert_eq!(f.peers.lock().unwrap().len(), 3);
+    f.application.finish_start_attempt();
+    f.server.abort();
+}
+
+#[tokio::test]
+async fn android_start_bootstrap_ignores_a_stale_usable_event_after_a_second_loss() {
+    let f = bootstrap_socket_fixture().await;
+    f.replies
+        .lock()
+        .unwrap()
+        .push_back(BootstrapSocketReply::Disconnect(Duration::from_millis(100)));
+    let epoch = f.application.begin_start_attempt();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            f.application.bootstrap_for_android_start(NOW, epoch),
+            async {
+                while f.peers.lock().unwrap().len() < 2 {
+                    tokio::task::yield_now().await;
+                }
+                f.route.store(2, Ordering::SeqCst);
+                f._availability.send_replace(());
+                f.route.store(0, Ordering::SeqCst);
+                f.disconnected.notified().await;
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                assert_eq!(
+                    f.peers.lock().unwrap().len(),
+                    2,
+                    "replayed on a retired route"
+                );
+                f.route.store(3, Ordering::SeqCst);
+                f._availability.send_replace(());
+            }
+        )
+    })
+    .await
+    .expect("lost the second validation");
+    result.unwrap();
+    assert_eq!(f.peers.lock().unwrap().len(), 3);
+    f.application.finish_start_attempt();
+    f.server.abort();
+}
+
+#[tokio::test]
+async fn android_start_bootstrap_validation_wait_has_a_single_deadline() {
+    let f = bootstrap_socket_fixture().await;
+    f.route.store(0, Ordering::SeqCst);
+    f.replies
+        .lock()
+        .unwrap()
+        .push_back(BootstrapSocketReply::Disconnect(Duration::from_millis(10)));
+    let epoch = f.application.begin_start_attempt();
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        f.application.bootstrap_for_android_start(NOW, epoch),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        result,
+        Err(ApplicationError::Core(CoreError::Api(_)))
+    ));
+    assert!(started.elapsed() >= Duration::from_millis(8500));
+    assert_eq!(f.peers.lock().unwrap().len(), 2);
+    f.application.finish_start_attempt();
+    f.server.abort();
+}
+
+#[tokio::test]
+async fn android_start_bootstrap_survives_a_late_validated_route_but_remains_cancellable() {
+    for cancel in [false, true] {
+        let f = bootstrap_socket_fixture().await;
+        // The mobile network disappeared during the owner read, before
+        // the first fallback GET. There is no validated default yet.
+        f.route.store(0, Ordering::SeqCst);
+        f.replies
+            .lock()
+            .unwrap()
+            .push_back(BootstrapSocketReply::Disconnect(Duration::from_millis(10)));
+        let epoch = f.application.begin_start_attempt();
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                f.application.bootstrap_for_android_start(NOW, epoch),
+                async {
+                    f.disconnected.notified().await;
+                    tokio::time::sleep(Duration::from_millis(3_100)).await;
+                    assert_eq!(f.peers.lock().unwrap().len(), 2);
+                    if cancel {
+                        f.application.signal_start_cancellation();
+                    } else {
+                        f.route.store(2, Ordering::SeqCst);
+                        f._availability.send_replace(());
+                    }
+                }
+            )
+        })
+        .await
+        .expect("late validation or Stop must wake the pending GET");
+        if cancel {
+            assert!(matches!(
+                result,
+                Err(ApplicationError::Core(CoreError::StartCancelled))
+            ));
+            assert_eq!(f.peers.lock().unwrap().len(), 2);
+        } else {
+            result.unwrap();
+            assert_eq!(f.peers.lock().unwrap().len(), 3);
+        }
+        f.application.finish_start_attempt();
+        f.server.abort();
+    }
+}
+
+#[tokio::test]
 async fn android_start_bootstrap_waits_briefly_for_a_handoff_after_transport_failure() {
     let BootstrapSocketFixture {
         application,

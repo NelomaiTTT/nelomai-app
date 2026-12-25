@@ -99,15 +99,23 @@ pub struct RemoteOwner {
     binding: LaunchBinding,
     profile: RuntimeClientProfile,
     pub(super) outbox: Arc<Outbox>,
-    acks: Arc<Pending<ControlAckV1>>,
+    acks: Arc<Pending<(ControlAckV1, Instant)>>,
     incoming: Mutex<Option<mpsc::Receiver<(FrameV1, Instant)>>>,
     pub(super) logins: Mutex<HashMap<u64, (ScopeStamp, Option<BrokerRequestV1>)>>,
     background: Option<Arc<dyn PrivateBackgroundDispatcher>>,
     commands: Option<Arc<dyn crate::host::PrivateOwnerCommands>>,
 }
 #[cfg(test)]
+pub(super) fn queued_frames(owner: &RemoteOwner) -> usize {
+    owner.incoming.lock().unwrap().as_ref().unwrap().len()
+}
+
+#[cfg(test)]
 pub(super) fn acknowledge_test_control(owner: &RemoteOwner, id: u64, ack: ControlAckV1) {
-    owner.acks.finish(id, ack).unwrap();
+    owner
+        .acks
+        .finish(id, (ack, Instant::now() + REQUEST_BUDGET))
+        .unwrap();
 }
 struct LoginAssociation<'a> {
     owner: &'a RemoteOwner,
@@ -195,6 +203,51 @@ impl Drop for RemoteOwner {
     fn drop(&mut self) {
         self.outbox.close();
     }
+}
+
+// Android can suspend the owner while a tile session is being adopted.
+// Drain only correlated background replies. Never extend the deadline for
+// work, use late access, retry a refresh, or accept an unanswered request.
+fn tile_read(request: &AuthRequestV1) -> bool {
+    use crate::host::{HostRequestV1, UpdateCheckReason, UpdateRequestV2};
+    matches!(
+        request,
+        AuthRequestV1::State
+            | AuthRequestV1::AccessToken { stale: None, .. }
+            | AuthRequestV1::BackgroundCredential {
+                action: BackgroundAction::Status,
+                ..
+            }
+            | AuthRequestV1::Owner {
+                request: HostRequestV1::RuntimeStatus
+            }
+            | AuthRequestV1::Owner {
+                request: HostRequestV1::UpdateV2 {
+                    request: UpdateRequestV2::Status {}
+                        | UpdateRequestV2::Check {
+                            reason: UpdateCheckReason::Startup
+                                | UpdateCheckReason::Foreground
+                                | UpdateCheckReason::Timer,
+                        },
+                },
+            }
+    )
+}
+
+// Shared absolute bound for draining a reply and retiring an issued provision.
+// Work, ticket validity and authorization still expire at their original deadlines.
+fn drain_deadline(deadline: Instant) -> Instant {
+    deadline + AUTH_REPLY_MARGIN * 2
+}
+
+fn provision_request(request: &AuthRequestV1) -> bool {
+    matches!(
+        request,
+        AuthRequestV1::BackgroundCredential {
+            action: BackgroundAction::Provision | BackgroundAction::ProvisionStart { .. },
+            ..
+        }
+    )
 }
 
 fn can_start_after_eof(request: &AuthRequestV1) -> bool {
@@ -302,17 +355,41 @@ impl RemoteOwner {
             complete: false,
         };
         let id = self.outbox.id()?;
-        let receiver = self.acks.insert(id)?;
+        let receiver = self.acks.insert(id, deadline)?;
+        let check_scope = self.android_auth_io_deadline(deadline).is_some()
+            && matches!(control, ControlV1::CheckScope { .. });
+        let ack_deadline = if check_scope {
+            drain_deadline(deadline)
+        } else {
+            deadline
+        };
         self.outbox
             .enqueue(FrameV1::new(id, MessageV1::Control(control)), deadline)?;
         let mut cancel = self.outbox.cancellation();
-        let result = tokio::select! { biased;
+        let ((result, frame_deadline), delivered) = tokio::select! { biased;
             _ = closed(&mut cancel) => Err(PrivateError::Closed),
-            result = timeout_at(deadline, receiver) => result.map_err(|_| {
+            result = timeout_at(ack_deadline, receiver) => result.map_err(|_| {
                 self.outbox.close_with_reason("request_timeout");
                 PrivateError::Timeout
             })?.map_err(|_| PrivateError::Closed),
         }?;
+        // A ready receiver can win timeout_at after suspension. Check when
+        // the reader actually delivered the correlated frame.
+        if check_scope && delivered >= ack_deadline {
+            self.outbox.close_with_reason("request_timeout");
+            return Err(PrivateError::Timeout);
+        }
+        // A decoded ACK may have waited in the queue past its own
+        // shorter wire budget even while the original control is live.
+        if Instant::now() >= deadline.min(frame_deadline)
+            && self.android_auth_io_deadline(deadline).is_some()
+        {
+            // A correlated but late CheckScope is a refusal, never a grant.
+            // Missing ACKs and expired mutating controls still close the peer.
+            lifetime.complete =
+                check_scope && matches!(result, ControlAckV1::Done | ControlAckV1::Error { .. });
+            return Err(PrivateError::Timeout);
+        }
         if matches!(&result, ControlAckV1::Prepared { lease } if lease.request != id || lease.incarnation != self.binding.incarnation)
         {
             return Err(PrivateError::Protocol);
@@ -365,8 +442,43 @@ impl RemoteOwner {
                     },
                     frame = incoming.recv() => match frame { Some(frame) => frame, None => break },
                 };
-                if Instant::now() >= deadline {
+                let latest = owner.android_auth_io_deadline(deadline).is_some();
+                let can_drain = latest
+                    && match &frame.message {
+                        MessageV1::Request(request) => {
+                            tile_read(request) || provision_request(request)
+                        }
+                        // control() checks the original deadline and rejects late ACKs.
+                        MessageV1::Ack(_) => true,
+                        _ => false,
+                    };
+                let error_deadline = if can_drain {
+                    drain_deadline(deadline)
+                } else {
+                    deadline
+                };
+                if Instant::now() >= error_deadline {
                     break;
+                }
+                if Instant::now() >= deadline && matches!(frame.message, MessageV1::Request(_)) {
+                    // Decoded before suspension, never dispatched. Retire the id
+                    // with an error without executing the expired request.
+                    if owner
+                        .outbox
+                        .enqueue(
+                            FrameV1::new(
+                                frame.id,
+                                MessageV1::Response(AuthResponseV1::Error {
+                                    error: PrivateError::Timeout,
+                                }),
+                            ),
+                            error_deadline,
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
                 }
                 if full && matches!(frame.message, MessageV1::Request(_)) {
                     if waiting.len() >= MAX_PENDING {
@@ -377,11 +489,13 @@ impl RemoteOwner {
                 }
                 match frame.message {
                     MessageV1::Ack(ack) => {
-                        if owner.acks.finish(frame.id, ack).is_err() {
+                        if owner.acks.finish(frame.id, (ack, deadline)).is_err() {
                             break;
                         }
                     }
                     MessageV1::Request(request) => {
+                        let drain_scope =
+                            can_drain && !matches!(request, AuthRequestV1::Owner { .. });
                         let owns_completion = owns_completion(&request, owner.profile.platform);
                         let owner = owner.clone();
                         let broker = broker.clone();
@@ -391,7 +505,11 @@ impl RemoteOwner {
                             // delivered; sharing the wire deadline would close the
                             // entire auth channel before the user can retry. Keep
                             // fail-closed cancellation for dropped requests/I/O.
-                            let work_deadline = if matches!(request, AuthRequestV1::Logout { .. }) {
+                            let work_deadline = if drain_scope {
+                                // Let the pending scope check or ticket settle. The
+                                // handler itself always receives the original bound.
+                                error_deadline
+                            } else if matches!(request, AuthRequestV1::Logout { .. }) {
                                 deadline
                                     - Duration::from_secs(1)
                                         .min(deadline.saturating_duration_since(Instant::now()) / 4)
@@ -410,7 +528,7 @@ impl RemoteOwner {
                                         frame.id,
                                         MessageV1::Response(AuthResponseV1::Error { error }),
                                     ),
-                                    deadline,
+                                    error_deadline,
                                 );
                             }
                         };
@@ -1064,6 +1182,7 @@ impl RemoteOwner {
                         .map_err(|_| PrivateError::RefreshPending)?
                         .map_err(broker_error)?;
                 if observation.state == BrokerAuthState::LoggedOut {
+                    self.live(deadline)?;
                     // A completed logout has no token by design, not because
                     // protected storage needs recovery. Preserve that state so
                     // bootstrap can show sign-in without granting any access.
@@ -1221,6 +1340,14 @@ impl RemoteOwner {
             }
             AuthRequestV1::BackgroundCredential { stamp, action } => {
                 let stamp = stamp.ok_or(PrivateError::Cancelled)?;
+                // The queue and broker snapshot share the same deadline as
+                // native work. Don't spend the reply margin waiting for them.
+                let provision_until = matches!(
+                    action,
+                    BackgroundAction::Provision | BackgroundAction::ProvisionStart { .. }
+                )
+                .then(|| self.android_auth_io_deadline(deadline))
+                .flatten();
                 // Recover may rotate credentials. Keep the durable ticket on timeout,
                 // but leave time to abort admission and reply before the IPC peer expires.
                 let recovery_deadline = if matches!(action, BackgroundAction::Recover) {
@@ -1242,7 +1369,7 @@ impl RemoteOwner {
                     )
                     .await
                     .map_err(|_| PrivateError::RefreshPending)?
-                } else if let Some(limit) = recovery_deadline {
+                } else if let Some(limit) = recovery_deadline.or(provision_until) {
                     timeout_at(limit, broker.observe_stamped())
                         .await
                         .map_err(|_| PrivateError::Timeout)?
@@ -1304,6 +1431,7 @@ impl RemoteOwner {
                             .enqueue_current_state(broker, access, frame, deadline)
                             .await;
                     }
+                    self.live(deadline)?;
                     return self.outbox.enqueue(frame, deadline);
                 }
                 let native = self
@@ -1384,6 +1512,11 @@ impl RemoteOwner {
                         Err(error) => Err(broker_error(error)),
                     };
                 }
+                let settle_until = if provision_until.is_some() {
+                    drain_deadline(deadline)
+                } else {
+                    recovery_deadline.unwrap_or(deadline)
+                };
                 let recovered = broker
                     .native_auth_until(
                         |access| {
@@ -1403,8 +1536,9 @@ impl RemoteOwner {
                                 // ticket and return an error without killing the runtime channel.
                                 // Pass the earlier expiry to native too: late callbacks must
                                 // not persist credentials after this attempt has expired.
-                                let margin = Duration::from_secs(1);
-                                let dispatch_deadline = deadline - margin;
+                                let dispatch_deadline = provision_until
+                                    .unwrap_or_else(|| deadline - Duration::from_secs(1));
+                                let margin = settle_until - dispatch_deadline;
                                 if Instant::now() >= dispatch_deadline {
                                     return Err(crate::NativeAuthFailure::NotIssued);
                                 }
@@ -1454,9 +1588,14 @@ impl RemoteOwner {
                             }
                         },
                         matches!(action, BackgroundAction::Recover),
-                        recovery_deadline.unwrap_or(deadline),
+                        provision_until,
+                        settle_until,
                     )
                     .await;
+                // The original wire deadline still governs successful replies.
+                if provision_until.is_some() && Instant::now() >= deadline {
+                    return Err(PrivateError::Timeout);
+                }
                 let access = match recovered {
                     Ok(access) => access,
                     Err(error) => {
@@ -1512,6 +1651,7 @@ impl RemoteOwner {
                     .map_err(broker_error);
             }
         };
+        self.live(deadline)?;
         self.outbox
             .enqueue(FrameV1::new(id, MessageV1::Response(response)), deadline)
     }
@@ -1595,6 +1735,11 @@ impl Drop for PrivateRuntimeAuthClient {
     }
 }
 impl PrivateRuntimeAuthClient {
+    #[cfg(test)]
+    pub(super) fn response_delivered(&self, id: u64) -> bool {
+        !self.pending.contains(id)
+    }
+
     /// Local fixed diagnostic code only; never exposes private frame contents.
     pub async fn wait_for_channel_close(&self) -> &'static str {
         let mut receiver = self.outbox.cancellation();
@@ -1690,6 +1835,24 @@ impl PrivateRuntimeAuthClient {
                 }
                 match frame.message {
                     MessageV1::Response(response) => {
+                        // Retire late replies before they can influence admission
+                        // or establish logout evidence for a subsequent EOF.
+                        if !matches!(response, AuthResponseV1::Error { .. })
+                            && !client_pending.live(frame.id)
+                        {
+                            if client_pending
+                                .finish(
+                                    frame.id,
+                                    AuthResponseV1::Error {
+                                        error: PrivateError::Timeout,
+                                    },
+                                )
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
                         if let AuthResponseV1::Access { stamp, access } = &response {
                             if *stamp != ScopeStamp::from_access(access) {
                                 break;
@@ -1899,7 +2062,7 @@ impl PrivateRuntimeAuthClient {
                 // Keep stop evidence already decoded by the reader. Ordinary
                 // replies cannot grant admission after the transport closes.
                 incoming.close();
-                while let Some((frame, _)) = incoming.recv().await {
+                while let Some((frame, deadline)) = incoming.recv().await {
                     match frame.message {
                         MessageV1::Control(ControlV1::Revoke | ControlV1::Stop) => {
                             confirmed_logout = true;
@@ -1914,7 +2077,12 @@ impl PrivateRuntimeAuthClient {
                         MessageV1::Response(AuthResponseV1::State {
                             state: RuntimeAuthState::LoggedOut,
                             ..
-                        }) if !admission_seen => observed_logout = true,
+                        }) if !admission_seen
+                            && Instant::now() < deadline
+                            && client_pending.live(frame.id) =>
+                        {
+                            observed_logout = true
+                        }
                         MessageV1::Response(_) | MessageV1::Control(_) => {}
                         _ => peer_eof = false,
                     }
@@ -1965,6 +2133,12 @@ impl PrivateRuntimeAuthClient {
             }
             _ => None,
         };
+        let drain_read = cfg!(any(target_os = "android", test)) && tile_read(&request);
+        let reply_deadline = if provision_request(&request) || drain_read {
+            drain_deadline(deadline)
+        } else {
+            deadline
+        };
         let scoped_status = matches!(
             &request,
             AuthRequestV1::BackgroundCredential {
@@ -1998,7 +2172,7 @@ impl PrivateRuntimeAuthClient {
         let (receiver, login_id) = {
             let _send = self.send_gate.lock().map_err(|_| PrivateError::Closed)?;
             let id = self.outbox.id()?;
-            let receiver = self.pending.insert(id).inspect_err(|_| {
+            let receiver = self.pending.insert(id, deadline).inspect_err(|_| {
                 self.outbox.close_with_reason("pending_invariant_failed");
             })?;
             let login_id = if matches!(request, AuthRequestV1::Login { .. }) {
@@ -2014,22 +2188,43 @@ impl PrivateRuntimeAuthClient {
             } else {
                 None
             };
-            self.outbox
-                .enqueue(FrameV1::new(id, MessageV1::Request(request)), deadline)?;
+            let frame = FrameV1::new(id, MessageV1::Request(request));
+            #[cfg(any(target_os = "android", test))]
+            let frame = if reply_deadline > deadline {
+                FrameV1 {
+                    deadline_ns: Some(wire_deadline(deadline)?),
+                    ..frame
+                }
+            } else {
+                frame
+            };
+            self.outbox.enqueue(frame, deadline)?;
             (receiver, login_id)
         };
         let _association = ClientLoginAssociation {
             pending: &self.pending_login,
             id: login_id,
         };
-        let response = tokio::select! { biased;
+        let (response, delivered) = tokio::select! { biased;
             _ = closed(&mut cancel) => Err(PrivateError::Closed),
-            result = timeout_at(deadline, receiver) => result.map_err(|_| {
+            result = timeout_at(reply_deadline, receiver) => result.map_err(|_| {
                 self.outbox.close_with_reason("request_timeout");
                 PrivateError::Timeout
             })?.map_err(|_| PrivateError::Closed),
         }?;
+        // A ready receiver can win timeout_at after suspension. Check when
+        // the reader actually delivered the correlated frame.
+        if reply_deadline > deadline && delivered >= reply_deadline {
+            self.outbox.close_with_reason("request_timeout");
+            return Err(PrivateError::Timeout);
+        }
         lifetime.complete = true;
+        if reply_deadline > deadline
+            && Instant::now() >= deadline
+            && !matches!(response, AuthResponseV1::Error { .. })
+        {
+            return Err(PrivateError::Timeout);
+        }
         // Login/logout may advance the broker epoch even when they fail.
         // Re-observe before retry, and fence delayed pre-mutation State replies.
         // Discarding cache authority never grants a new scope.

@@ -47,7 +47,16 @@ impl<T> OwnerEntry<T> {
 }
 
 impl<T: Send + Sync + 'static> OwnerEntry<T> {
-    pub(crate) fn close(self: &Arc<Self>, timeout: Duration) -> bool {
+    #[cfg(test)]
+    fn close(self: &Arc<Self>, timeout: Duration) -> bool {
+        self.close_with_late_ack(timeout, || {})
+    }
+
+    pub(crate) fn close_with_late_ack(
+        self: &Arc<Self>,
+        timeout: Duration,
+        late_ack: impl FnOnce() + Send + 'static,
+    ) -> bool {
         let mut state = match self.state.lock() {
             Ok(state) => state,
             Err(_) => return false,
@@ -58,7 +67,9 @@ impl<T: Send + Sync + 'static> OwnerEntry<T> {
         state.closing = true;
         drop(state);
 
-        let (closed, acknowledgement) = std::sync::mpsc::sync_channel(1);
+        // A rendezvous makes the synchronous ACK and the late callback
+        // mutually exclusive even if the last lease drops at the deadline.
+        let (closed, acknowledgement) = std::sync::mpsc::sync_channel(0);
         let entry = self.clone();
         std::thread::spawn(move || {
             let owner = {
@@ -74,7 +85,9 @@ impl<T: Send + Sync + 'static> OwnerEntry<T> {
                 state.owner.take()
             };
             drop(owner);
-            let _ = closed.send(());
+            if closed.send(()).is_err() {
+                late_ack();
+            }
         });
         acknowledgement.recv_timeout(timeout).is_ok()
     }
@@ -125,7 +138,14 @@ mod tests {
         let entry = Arc::new(OwnerEntry::new(DropProbe(dropped.clone())));
         let lease = entry.acquire().expect("owner call starts before close");
 
-        assert!(!entry.close(Duration::from_millis(20)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = dropped.clone();
+        assert!(
+            !entry.close_with_late_ack(Duration::from_millis(20), move || {
+                tx.send(probe.load(Ordering::SeqCst)).unwrap();
+            })
+        );
+        assert!(rx.try_recv().is_err());
         assert!(!dropped.load(Ordering::SeqCst));
         assert!(
             entry.acquire().is_err(),
@@ -133,12 +153,7 @@ mod tests {
         );
 
         drop(lease);
-        for _ in 0..100 {
-            if dropped.load(Ordering::SeqCst) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        assert!(rx.recv_timeout(Duration::from_secs(1)).unwrap());
         assert!(
             dropped.load(Ordering::SeqCst),
             "the retained owner is destroyed only after its final lease"

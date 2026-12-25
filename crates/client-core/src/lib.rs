@@ -2140,6 +2140,9 @@ struct StartBootstrapTransport {
 }
 
 const START_HANDOFF_GRACE: Duration = Duration::from_millis(2_500);
+// A default network can take several seconds to reach VALIDATED after
+// mobile loss. Keep one absolute limit across warm-pool and auth retries.
+const START_BOOTSTRAP_VALIDATION_GRACE: Duration = Duration::from_secs(6);
 
 enum BootstrapRetry {
     Handoff,
@@ -2178,6 +2181,94 @@ async fn wait_for_start_network(
         Ok(()) = handoff.changed() => BootstrapRetry::Handoff,
         Ok(()) = availability => BootstrapRetry::Available,
         else => std::future::pending().await,
+    }
+}
+
+// Only the interrupted GET may wait past the warm pool deadline. Keep
+// its notification pending until the same poll sees a usable default.
+// Never borrow extra time from a delayed executor or a second auth read.
+async fn interrupted_bootstrap_wake(
+    handoff: &watch::Receiver<()>,
+    available: Option<&watch::Receiver<()>>,
+    grace: tokio::time::Instant,
+    warm: bool,
+    route_ready: impl Fn() -> bool,
+) -> Option<BootstrapRetry> {
+    use tokio::time::{sleep_until, Instant};
+    let limit = grace + START_BOOTSTRAP_VALIDATION_GRACE;
+    let mut changes = handoff.clone();
+    let mut usable = available.cloned();
+    let mut pending = None;
+    loop {
+        let now = Instant::now();
+        if now >= limit {
+            return None;
+        }
+        let expired = now >= grace;
+        if (expired || pending.is_some()) && route_ready() {
+            if Instant::now() >= limit {
+                return None;
+            }
+            if handoff.has_changed().unwrap_or(false) {
+                return Some(BootstrapRetry::Handoff);
+            }
+            if available.is_some_and(|rx| rx.has_changed().unwrap_or(false)) {
+                return Some(BootstrapRetry::Available);
+            }
+            return pending.or_else(|| warm.then_some(BootstrapRetry::WarmPoolExpired));
+        }
+        let boundary = if expired { limit } else { grace };
+        // At the short boundary recheck the route even if Kotlin is
+        // still draining the callback that woke us.
+        let check = if pending.is_some() {
+            boundary.min(now + Duration::from_millis(75))
+        } else {
+            boundary
+        };
+        tokio::select! {
+            _ = sleep_until(check) => {}
+            wake = wait_for_start_network(&mut changes, usable.as_mut()) => pending = Some(wake),
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn interrupted_bootstrap_checks_pending_validation_at_both_deadlines() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::time::{advance, Instant};
+    for late in [false, true] {
+        let (_tx, changes) = watch::channel(());
+        let (notify, usable) = watch::channel(());
+        let ready = AtomicBool::new(false);
+        let grace = Instant::now() + START_HANDOFF_GRACE;
+        let delta = if late {
+            START_BOOTSTRAP_VALIDATION_GRACE
+        } else {
+            Duration::ZERO
+        };
+        let wake = interrupted_bootstrap_wake(&changes, Some(&usable), grace, false, || {
+            ready.load(Ordering::SeqCst)
+        });
+        tokio::pin!(wake);
+        let poll = |mut future: std::pin::Pin<
+            &mut (dyn Future<Output = Option<BootstrapRetry>> + Send),
+        >| {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+        };
+        poll(wake.as_mut());
+        advance(START_HANDOFF_GRACE + delta - Duration::from_millis(40)).await;
+        notify.send_replace(());
+        poll(wake.as_mut());
+        ready.store(true, Ordering::SeqCst);
+        advance(Duration::from_millis(40)).await;
+        let result = wake.await;
+        if late {
+            assert!(result.is_none());
+        } else {
+            assert!(matches!(result, Some(BootstrapRetry::Available)));
+        }
     }
 }
 
@@ -3467,6 +3558,29 @@ where
             .await
     }
 
+    async fn bootstrap_network_wake(
+        &self,
+        handoff: &watch::Receiver<()>,
+        available: Option<&watch::Receiver<()>>,
+    ) -> BootstrapRetry {
+        // A notification can already be stale, or arrive before Kotlin
+        // has drained the callback that makes the route observable. Keep
+        // the original cursors if the GET completes during this check.
+        let mut changes = handoff.clone();
+        let mut usable = available.cloned();
+        let wake = wait_for_start_network(&mut changes, usable.as_mut()).await;
+        if let Some(read) = &self.android_start_route {
+            while read().is_none() {
+                tokio::time::sleep(Duration::from_millis(75)).await;
+            }
+        }
+        if handoff.has_changed().unwrap_or(false) {
+            BootstrapRetry::Handoff
+        } else {
+            wake
+        }
+    }
+
     async fn bootstrap_request_for_access(
         &self,
         access: &AccessSnapshot,
@@ -3492,8 +3606,8 @@ where
             if start.replayed_handoff {
                 break;
             }
-            let mut availability = available
-                .as_mut()
+            let availability = available
+                .as_ref()
                 .filter(|_| !start.replayed_availability && observed.route.is_none());
             let mut retry_warm_pool = start.handoff_grace_until.is_none() && *reused;
             let handoff_grace_until = *start
@@ -3503,9 +3617,9 @@ where
             let wake = self
                 .await_with_start_cancellation(Some(epoch), async {
                     let mut request = std::pin::pin!(self.send_start_bootstrap_get(access, &status));
-                    let mut network_wake = std::pin::pin!(wait_for_start_network(
-                        &mut observed.last_reset,
-                        availability.as_deref_mut(),
+                    let mut network_wake = std::pin::pin!(self.bootstrap_network_wake(
+                        &observed.last_reset,
+                        availability,
                     ));
                     tokio::select! {
                         biased;
@@ -3524,17 +3638,28 @@ where
                 .await?;
             let wake = match wake {
                 Ok(get) if get.interrupted && !bootstrap_refused(&status) => {
-                    // A retired socket can fail before Android validates the replacement.
-                    // The initial GET's deadline puts a single bound on this wait.
+                    // Preserve the short deadline on a working network. Only
+                    // a failed read without a usable default may wait longer.
+                    // A previously known default can also disappear and
+                    // return with the same Network handle. Android reports
+                    // that as usable, not changed. Only listen for it once
+                    // the original read failed, never race a healthy GET.
+                    let availability = available.as_ref().filter(|_| !start.replayed_availability);
                     let next = self
-                        .await_with_start_cancellation(Some(epoch), async {
-                            tokio::select! {
-                                biased;
-                                wake = wait_for_start_network(&mut observed.last_reset, availability) => Some(wake),
-                                _ = tokio::time::sleep_until(handoff_grace_until) =>
-                                    retry_warm_pool.then_some(BootstrapRetry::WarmPoolExpired),
-                            }
-                        })
+                        .await_with_start_cancellation(
+                            Some(epoch),
+                            interrupted_bootstrap_wake(
+                                &observed.last_reset,
+                                availability,
+                                handoff_grace_until,
+                                retry_warm_pool,
+                                || {
+                                    self.android_start_route
+                                        .as_ref()
+                                        .is_none_or(|read| read().is_some())
+                                },
+                            ),
+                        )
                         .await?;
                     let Some(next) = next else {
                         return Ok(get.response);

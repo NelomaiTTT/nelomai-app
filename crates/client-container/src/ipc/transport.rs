@@ -6,6 +6,57 @@ use std::sync::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
+// Instant has no portable epoch. Android's CLOCK_MONOTONIC is shared
+// by the runtime and broker, including time spent frozen by the OS.
+#[cfg(target_os = "android")]
+fn monotonic_ns() -> Option<u64> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts is a writable timespec for the duration of this call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return None;
+    }
+    u64::try_from(ts.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(ts.tv_nsec).ok()?)
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+fn monotonic_ns() -> Option<u64> {
+    static ORIGIN: std::sync::LazyLock<Instant> =
+        std::sync::LazyLock::new(|| std::time::Instant::now().into());
+    Instant::now()
+        .saturating_duration_since(*ORIGIN)
+        .as_nanos()
+        .try_into()
+        .ok()
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(super) fn wire_deadline(deadline: Instant) -> Result<u64, PrivateError> {
+    // Sample the shared clock first so preemption can only shorten the budget.
+    let now = monotonic_ns().ok_or(PrivateError::Service)?;
+    let left = deadline
+        .saturating_duration_since(Instant::now())
+        .min(REQUEST_BUDGET);
+    now.checked_add(left.as_nanos() as u64)
+        .ok_or(PrivateError::Timeout)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn local_deadline(end: u64) -> Option<Instant> {
+    let local = Instant::now();
+    let now = monotonic_ns()?;
+    if end >= now {
+        local.checked_add(Duration::from_nanos(end - now))
+    } else {
+        local.checked_sub(Duration::from_nanos(now - end))
+    }
+}
+
 type Queued = (FrameV1, Instant);
 pub(super) struct Outbox {
     sender: mpsc::Sender<Queued>,
@@ -129,7 +180,24 @@ where
                 },
             };
             let deadline = started + Duration::from_millis(frame.remaining_ms);
-            if Instant::now() >= deadline || incoming.try_send((frame, deadline)).is_err() {
+            if Instant::now() >= deadline {
+                reader_box.close_with_reason("incoming_expired_or_full");
+                break;
+            }
+            // A frame buffered before the first read must not restart work.
+            // The owner can still retire its ID within the bounded reply margin.
+            #[cfg(any(target_os = "android", test))]
+            let deadline = match frame.deadline_ns {
+                Some(end) if matches!(frame.message, MessageV1::Request(_)) => {
+                    let Some(limit) = local_deadline(end) else {
+                        break;
+                    };
+                    deadline.min(limit)
+                }
+                Some(_) => break,
+                None => deadline,
+            };
+            if incoming.try_send((frame, deadline)).is_err() {
                 reader_box.close_with_reason("incoming_expired_or_full");
                 break;
             }
@@ -162,8 +230,12 @@ where
     (outbox, frames)
 }
 
+struct PendingReply<T> {
+    deadline: Instant,
+    sender: oneshot::Sender<(T, Instant)>,
+}
 pub(super) struct Pending<T> {
-    entries: Mutex<HashMap<u64, oneshot::Sender<T>>>,
+    entries: Mutex<HashMap<u64, PendingReply<T>>>,
 }
 impl<T> Default for Pending<T> {
     fn default() -> Self {
@@ -173,14 +245,29 @@ impl<T> Default for Pending<T> {
     }
 }
 impl<T> Pending<T> {
-    pub fn insert(&self, id: u64) -> Result<oneshot::Receiver<T>, PrivateError> {
+    pub fn insert(
+        &self,
+        id: u64,
+        deadline: Instant,
+    ) -> Result<oneshot::Receiver<(T, Instant)>, PrivateError> {
         let mut entries = self.entries.lock().map_err(|_| PrivateError::Closed)?;
         if entries.len() >= MAX_PENDING || entries.contains_key(&id) {
             return Err(PrivateError::Closed);
         }
         let (sender, receiver) = oneshot::channel();
-        entries.insert(id, sender);
+        entries.insert(id, PendingReply { deadline, sender });
         Ok(receiver)
+    }
+    #[cfg(test)]
+    pub fn contains(&self, id: u64) -> bool {
+        self.entries.lock().unwrap().contains_key(&id)
+    }
+    pub fn live(&self, id: u64) -> bool {
+        self.entries.lock().is_ok_and(|entries| {
+            entries
+                .get(&id)
+                .is_some_and(|entry| Instant::now() < entry.deadline)
+        })
     }
     pub fn finish(&self, id: u64, value: T) -> Result<(), PrivateError> {
         self.entries
@@ -188,7 +275,8 @@ impl<T> Pending<T> {
             .map_err(|_| PrivateError::Closed)?
             .remove(&id)
             .ok_or(PrivateError::Protocol)?
-            .send(value)
+            .sender
+            .send((value, Instant::now()))
             .map_err(|_| PrivateError::Cancelled)
     }
     pub fn clear(&self) {

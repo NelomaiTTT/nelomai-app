@@ -715,6 +715,17 @@ pub extern "system" fn Java_ru_nelomai_client_RuntimeNativeHost_nativeSelection(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_ru_nelomai_client_RuntimeNativeHost_nativeRuntimeDisconnected(
+    _: JNIEnv,
+    _: JObject,
+    id: jlong,
+) -> jboolean {
+    host(id)
+        .is_ok_and(|host| host.owner.android_runtime_disconnected())
+        .into()
+}
+
+#[no_mangle]
 pub extern "system" fn Java_ru_nelomai_client_RuntimeNativeHost_nativeUpdateUiForeground(
     _: JNIEnv,
     _: JObject,
@@ -772,10 +783,14 @@ pub extern "system" fn Java_ru_nelomai_client_RuntimeNativeHost_nativeAttach(
 
 #[no_mangle]
 pub extern "system" fn Java_ru_nelomai_client_RuntimeNativeHost_nativeClose(
-    _: JNIEnv,
+    env: JNIEnv,
     _: JObject,
     id: jlong,
+    late_ack: JObject,
 ) -> jboolean {
+    let callback = env
+        .get_java_vm()
+        .and_then(|vm| env.new_global_ref(late_ack).map(|ack| (vm, ack)));
     let removed = hosts()
         .lock()
         .ok()
@@ -785,5 +800,14 @@ pub extern "system" fn Java_ru_nelomai_client_RuntimeNativeHost_nativeClose(
     };
     // Closing fences calls that already obtained the registry entry, waits for
     // every active lease, and ACKs only after CommonHost/runtime destruction.
-    host.close(std::time::Duration::from_secs(2)).into()
+    host.close_with_late_ack(Duration::from_secs(2), move || {
+        if let Ok((vm, ack)) = callback {
+            if let Ok(mut env) = vm.attach_current_thread() {
+                if env.call_method(ack.as_obj(), "run", "()V", &[]).is_err() {
+                    let _ = env.exception_clear();
+                }
+            }
+        }
+    })
+    .into()
 }

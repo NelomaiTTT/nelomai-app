@@ -57,6 +57,127 @@ class RuntimeDispatcherTest {
         assertThrows(IllegalArgumentException::class.java) { RuntimeDispatchPolicy.library(selected.copy(slot = "../../anything")) }
     }
 
+    @Test fun delayedActivityManagerExitIsBoundedAndNeverAssumed() {
+        var elapsed = 0L
+        fun wait(death: Long) = RuntimeRelaunchOrder.awaitExit(
+            now = { TimeUnit.MILLISECONDS.toNanos(elapsed) },
+            sleep = { elapsed += it },
+            gone = { elapsed >= death },
+        )
+        assertTrue(wait(4163))
+        assertEquals(4175L, elapsed)
+        elapsed = 0L
+        assertTrue(RuntimeRelaunchOrder.RELEASE_SECONDS > RuntimeRelaunchOrder.FOREGROUND_SECONDS +
+            RuntimeRelaunchOrder.BRIDGE_SECONDS + RuntimeRelaunchOrder.VPN_EXIT_SECONDS +
+            RuntimeRelaunchOrder.RUNTIME_EXIT_SECONDS + 2L)
+        assertFalse(wait(8000))
+        assertEquals(8000L, elapsed)
+    }
+
+    @Test fun recoveryAfterKillIsScopedToTheRetiredRuntimeAndOwner() {
+        val gate = RuntimeOwnerReloadGate
+        assertNull(gate.pendingRuntime())
+        assertFalse(RuntimeRelaunchOrder.retired(41, 12, listOf(12, 41)))
+        assertFalse(RuntimeRelaunchOrder.retired(41, 12, emptyList()))
+        // A different cached :runtime is fenced from admission by the broker.
+        assertTrue(RuntimeRelaunchOrder.retired(41, 12, listOf(12, 42)))
+        var disconnected = false
+        gate.runtimeKilled(41) { disconnected }
+        val retry = requireNotNull(gate.pendingRuntime())
+        try {
+            assertFalse(gate.canRetry(retry))
+            assertFalse(gate.begin(retry))
+            disconnected = true
+            assertFalse(gate.begin(RuntimeOwnerReloadGate.Retirement(41)))
+            assertTrue(gate.begin(retry))
+            assertFalse(gate.begin(retry))
+            val ack = gate.closing(101L)
+            assertFalse(gate.awaitStopped(0, TimeUnit.SECONDS))
+            gate.finish()
+            assertTrue(gate.begin(retry))
+            var stops = 0
+            val thread = Thread { ack.run() }.also { it.start() }
+            assertTrue(gate.closeAndAwait { stops++; false })
+            thread.join()
+            assertEquals(0, stops)
+            gate.finish()
+            assertNull(gate.pendingRuntime())
+            assertFalse(gate.begin(retry))
+        } finally {
+            gate.closing(103L).run()
+            gate.finish()
+        }
+    }
+
+    @Test fun releaseClaimsRetiredOwnerBeforeLauncherRetry() {
+        val gate = RuntimeOwnerReloadGate
+        val attempt = requireNotNull(RuntimeRelaunchGate.begin(41))
+        gate.runtimeKilled(41) { true }
+        val retry = requireNotNull(gate.pendingRuntime())
+        try {
+            RuntimeRelaunchGate.complete(41, true)
+            assertTrue(RuntimeRelaunchGate.awaitRelease(attempt, 0, TimeUnit.SECONDS, gate::beginReleased))
+            assertFalse(gate.begin(retry))
+            gate.closing(101L).run()
+            gate.ownerReady(true)
+            gate.finish()
+            assertFalse(gate.beginReleased(41))
+            assertFalse(gate.begin(retry))
+        } finally {
+            RuntimeRelaunchGate.abort(41)
+            gate.finish()
+        }
+    }
+
+    @Test fun duplicateReleaseWaitersCannotBothClaimTheSameRestart() {
+        val gate = RuntimeRelaunchGate
+        val attempt = requireNotNull(gate.begin(41))
+        val entered = java.util.concurrent.CountDownLatch(2)
+        val results = java.util.concurrent.ConcurrentLinkedQueue<Boolean>()
+        val waiters = List(2) {
+            Thread {
+                entered.countDown()
+                results.add(gate.awaitRelease(attempt, 5, TimeUnit.SECONDS))
+            }.also { it.start() }
+        }
+        try {
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (waiters.any { it.state != Thread.State.TIMED_WAITING } && System.nanoTime() < until) {
+                Thread.yield()
+            }
+            assertTrue(waiters.all { it.state == Thread.State.TIMED_WAITING })
+            gate.complete(41, true)
+            waiters.forEach { it.join(2000) }
+            assertEquals(2, results.size)
+            assertEquals(1, results.count { it })
+        } finally {
+            gate.abort(41)
+        }
+    }
+
+    @Test fun lateAckBetweenLauncherAndRetrySkipsSecondStopAndCannotRetireAnotherOwner() {
+        val gate = RuntimeOwnerReloadGate
+        gate.runtimeKilled(41) { true }
+        val retry = requireNotNull(gate.pendingRuntime())
+        gate.closing(104L).run()
+        assertNull(gate.pendingRuntime())
+        assertSame(retry, gate.retry(retry.token))
+        assertTrue(gate.begin(retry))
+        try {
+            var stopped = false
+            assertTrue(gate.closeAndAwait { stopped = true; true })
+            assertFalse(stopped)
+        } finally {
+            gate.finish()
+        }
+        assertFalse(gate.begin(retry))
+        gate.runtimeKilled(41) { true }
+        assertNull(gate.retry(retry.token))
+        assertFalse(gate.begin(retry))
+        gate.closing(105L).run()
+    }
+
     @Test fun relaunchWaitsForForegroundAndOldRuntimeExitBeforeReleasingBootstrap() {
         val events = mutableListOf<String>()
         assertTrue(RuntimeRelaunchOrder.run(
@@ -212,7 +333,7 @@ class RuntimeDispatcherTest {
         RuntimeOwnerReloadGate.finish()
         assertTrue(RuntimeOwnerReloadGate.begin())
         assertFalse(RuntimeOwnerReloadGate.begin())
-        RuntimeOwnerReloadGate.ownerStopped(true)
+        RuntimeOwnerReloadGate.closing(102L).run()
         assertTrue(RuntimeOwnerReloadGate.awaitStopped(1, java.util.concurrent.TimeUnit.SECONDS))
         RuntimeOwnerReloadGate.ownerReady(true)
         assertTrue(RuntimeOwnerReloadGate.awaitReady(1, java.util.concurrent.TimeUnit.SECONDS))

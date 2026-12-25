@@ -37,6 +37,13 @@ class RuntimeAuthBrokerService : Service() {
         return RuntimeUpdateVisibility.isForeground(attempt.owner.probe) &&
             synchronized(updateUiLock) { updateUiAdmission === attempt.owner && switchAttempt === attempt }
     }
+    fun retireRuntime(pid: Int) = synchronized(updateUiLock) {
+        val owner = host
+        check(owner != 0L && updateUiAdmission?.pid == pid)
+        Process.killProcess(pid)
+        RuntimeOwnerReloadGate.runtimeKilled(pid) { RuntimeNativeHost.nativeRuntimeDisconnected(owner) }
+    }
+
     fun postRuntimeSwitchFailure(runtimePid: Int): Boolean {
         val attempt = synchronized(updateUiLock) {
             switchAttempt?.takeIf { it.owner.pid == runtimePid && it.owner === updateUiAdmission }
@@ -77,6 +84,7 @@ class RuntimeAuthBrokerService : Service() {
                     true
                 }
                 ATTACH -> synchronized(updateUiLock) {
+                    check(RuntimeOwnerReloadGate.pendingRuntime() == null) { RESTART_PENDING }
                     val request = requireNotNull(data.readString())
                     require(data.dataAvail() == 0)
                     val active = RuntimeSelectionStore.decode(RuntimeNativeHost.nativeSelection(host))
@@ -110,6 +118,9 @@ class RuntimeAuthBrokerService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        // The tile can bind while the previous native owner is draining.
+        // Never install a second owner or publish a dead Binder.
+        if (RuntimeOwnerReloadGate.closingOwner()) return
         host = runCatching {
             var started = SystemClock.elapsedRealtime()
             val resources = RuntimeContainerAssets.prepare(this)
@@ -125,23 +136,38 @@ class RuntimeAuthBrokerService : Service() {
         RuntimeOwnerReloadGate.ownerReady(host != 0L)
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (host != 0L) {
+            // A tile may have reopened the broker after the late ACK.
+            RuntimeOwnerReloadGate.ownerReady(true)
+            return START_STICKY
+        }
+        // A failed native open must not leave a sticky, unusable broker
+        // behind. A later explicit launch needs a fresh onCreate.
+        stopSelf(startId)
+        return START_NOT_STICKY
+    }
 
     override fun onBind(intent: Intent?): IBinder? =
-        if (intent != null && intent.component?.packageName == packageName && intent.component?.className == javaClass.name && intent.action == null) binder else null
+        if (host != 0L && intent != null && intent.component?.packageName == packageName &&
+            intent.component?.className == javaClass.name && intent.action == null) binder else null
 
     override fun onDestroy() {
         provisionNetwork?.stop()
         provisionNetwork = null
         synchronized(updateUiLock) { updateUiAdmission = null }
         RuntimeSwitchConfirmation.cancelPending()
-        val ownerClosed = host != 0L && RuntimeNativeHost.nativeClose(host)
+        val closing = host
         host = 0
-        RuntimeOwnerReloadGate.ownerStopped(ownerClosed)
+        if (closing != 0L) {
+            val ack = RuntimeOwnerReloadGate.closing(closing)
+            if (RuntimeNativeHost.nativeClose(closing, ack)) ack.run()
+        }
         super.onDestroy()
     }
 
     companion object {
+        const val RESTART_PENDING = "runtime_restart_pending"
         const val DESCRIPTOR = RuntimeOwnerProtocol.DESCRIPTOR
         const val SELECTION = RuntimeOwnerProtocol.SELECTION
         const val ATTACH = RuntimeOwnerProtocol.ATTACH

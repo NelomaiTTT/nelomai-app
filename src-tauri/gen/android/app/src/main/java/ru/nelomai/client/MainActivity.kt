@@ -30,6 +30,16 @@ class MainActivity : Activity() {
         launchStarted = true
         var stage = SupportStartupStage.LAUNCHER_OWNER_START
         runCatching {
+            // Never reopen the retired slot against a broker still waiting
+            // for the previous handoff. A fresh process has no such marker.
+            RuntimeOwnerReloadGate.pendingRuntime()?.let { retired ->
+                startActivity(Intent(this, RuntimeRestartActivity::class.java)
+                    .putExtra(RuntimeRestartActivity.EXTRA_RETRY, retired.token)
+                    .putExtra("nelomai_update_launch_session", updateLaunchSession)
+                    .addFlags(RuntimeRestartLaunchPolicy.handoffFlags()))
+                finish()
+                return
+            }
             startService(Intent(this, RuntimeAuthBrokerService::class.java))
             stage = SupportStartupStage.LAUNCHER_OWNER_READ
             selection?.read { result ->
@@ -105,6 +115,16 @@ class RuntimeBootstrapActivity : Activity() {
         readOwner()
     }
 
+    private fun returnToLauncher() {
+        // Only propagate the fact of an undelivered explicit launch. The
+        // exported launcher always creates its own ID and trusts no extras.
+        val next = Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (intent.getStringExtra("nelomai_update_launch_session") != null) {
+            next.action = Intent.ACTION_MAIN
+        }
+        startActivity(next)
+    }
+
     private fun readOwner() {
         selection.read { result ->
             if (isFinishing || isDestroyed) return@read
@@ -124,7 +144,7 @@ class RuntimeBootstrapActivity : Activity() {
                         check(!intent.getBooleanExtra(RuntimeActivityRecovery.MANUAL_RETRY, false)) {
                             "runtime_recovery_process_conflict"
                         }
-                        startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        returnToLauncher()
                         android.util.Log.i("NelomaiExit", "runtime.relaunch")
                         android.os.Process.killProcess(android.os.Process.myPid())
                         return@runCatching
@@ -134,10 +154,13 @@ class RuntimeBootstrapActivity : Activity() {
                         startActivity(Intent().setClassName(packageName, RuntimeAdapters.activity(selected)))
                         return@runCatching
                     }
-                    RuntimeProcessSelection.claim(selected)
                     stage = SupportStartupStage.BOOTSTRAP_OWNER_ATTACH
                     val (fd, bootstrap) = selection.attach(selected)
                     fd.use {
+                        // A rejected Binder attach has loaded no runtime.
+                        // Leave that process free to claim the next owner.
+                        stage = SupportStartupStage.BOOTSTRAP_PROCESS_CLAIM
+                        RuntimeProcessSelection.claim(selected)
                         val launch = Intent().setClassName(packageName, RuntimeAdapters.activity(selected))
                             .putExtra("runtime_endpoint_v1", fd).putExtra("runtime_bootstrap_v1", bootstrap)
                             .putExtra("runtime_selection_v1", RuntimeSelectionStore.encode(selected))
@@ -149,6 +172,17 @@ class RuntimeBootstrapActivity : Activity() {
                         startActivity(launch)
                     }
                 }.onFailure {
+                    // Recents can restore an Activity into a new, unadmitted
+                    // process during a failed switch. Release its binding so
+                    // the common launcher can finish closing the old owner.
+                    if (stage == SupportStartupStage.BOOTSTRAP_OWNER_ATTACH &&
+                        it is IllegalStateException && it.message == RuntimeAuthBrokerService.RESTART_PENDING
+                    ) {
+                        selection.close()
+                        returnToLauncher()
+                        finish()
+                        return@read
+                    }
                     showFailure(stage, it)
                     return@read
                 }

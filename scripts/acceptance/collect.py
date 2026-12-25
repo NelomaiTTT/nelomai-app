@@ -327,6 +327,32 @@ def journal(raw, cursor, errors=None, *, shutdown=None):
     return found
 
 
+def apple_shutdown(row, at, image, message):
+    """Retain only typed guest-clock markers, never unified log contents."""
+    sender, pid = row.get("senderImagePath"), row.get("processID")
+    name = Path(image).name
+    if type(pid) is not int or pid < 1:
+        return None
+    if pid == 1 and image == sender == "/sbin/launchd":
+        inactive = re.fullmatch(r"service inactive: com\.apple\.xpc\.launchd\.unmanaged\.Nelomai\.(\d+)", message)
+        if inactive:
+            return dict(pid=int(inactive[1]), at=at, process="launchd", client=None, marker="inactive")
+        scope = re.fullmatch(r"pid/(\d+)/com\.apple\.WebKit\.WebContent\.[A-Fa-f0-9-]{36} \[(\d+)\]",
+                             str(row.get("subsystem")))
+        exited = re.fullmatch(r"exited due to exit\(1\), ran for (\d{1,12})ms", message)
+        if scope and exited:
+            return dict(pid=int(scope[2]), at=at, process="launchd", client=int(scope[1]),
+                        marker="web_exit", ran_ms=int(exited[1]))
+    if name in ("Nelomai", "nelomai-app") and image.endswith("/Contents/MacOS/" + name):
+        if (message == "Exiting exit handler." and row.get("subsystem") == "com.apple.CoreAnalytics"
+                and sender == "/System/Library/PrivateFrameworks/CoreAnalytics.framework/Versions/A/CoreAnalytics"):
+            return dict(pid=pid, at=at, process=name, client=None, marker="exit_handler")
+        if (name == "Nelomai" and message == "perform action for menu item"
+                and sender == "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit"):
+            return dict(pid=pid, at=at, process=name, client=None, marker="menu")
+    return None
+
+
 def apple(log, previous, current, begin, end, errors=None, xpc=None):
     found = []
     for name in set(current) - set(previous):
@@ -387,6 +413,10 @@ def apple(log, previous, current, begin, end, errors=None, xpc=None):
             continue
         if begin <= at <= end:
             image = str(row.get("processImagePath", ""))
+            if xpc is not None:
+                marker = apple_shutdown(row, at, image, str(row["eventMessage"]))
+                if marker:
+                    xpc.append(marker)
             if xpc is not None and image == "/usr/libexec/runningboardd":
                 # Bind the launchd wait status to the client of this XPC service.
                 match = re.fullmatch(
@@ -764,7 +794,7 @@ def capture(case, before=None):
             "unified_log",
             "/usr/bin/log show --style ndjson --start "
             + shlex.quote(before["local"])
-            + """ --predicate 'eventMessage CONTAINS[c] "nelomai" OR processImagePath CONTAINS[c] "nelomai" OR eventMessage CONTAINS[c] "amneziawg-go" OR eventMessage CONTAINS[c] "wireguard-go" OR (processImagePath CONTAINS "com.apple.WebKit." AND (eventMessage CONTAINS "invalidated because the client process" OR eventMessage == "Exiting: Received XPC event type: XPC_ERROR_CONNECTION_INVALID"))' """,
+            + """ --predicate 'eventMessage CONTAINS[c] "nelomai" OR processImagePath CONTAINS[c] "nelomai" OR eventMessage CONTAINS[c] "amneziawg-go" OR eventMessage CONTAINS[c] "wireguard-go" OR (processID == 1 AND subsystem CONTAINS "com.apple.WebKit.WebContent." AND eventMessage BEGINSWITH "exited due to exit(1)") OR (processImagePath CONTAINS "com.apple.WebKit." AND (eventMessage CONTAINS "invalidated because the client process" OR eventMessage == "Exiting: Received XPC event type: XPC_ERROR_CONNECTION_INVALID"))' """,
         )
         end = int(at) + 1
         xpc = []

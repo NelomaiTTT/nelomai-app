@@ -71,7 +71,7 @@ class RuntimeNativeCallbacks(private val context: RuntimeAuthBrokerService) {
             override fun success(value: String) { completed.complete(value) }
             override fun failure(code: String) { completed.completeExceptionally(IllegalStateException(code)) }
         })
-        return completed.get(10, TimeUnit.SECONDS)
+        return completed.get(RuntimeRelaunchOrder.BRIDGE_SECONDS, TimeUnit.SECONDS)
     }
     fun prepareRevocation(cancelEpoch: Long): Boolean {
         ru.nelomai.runtime.v1.RuntimePushGate(context.filesDir).revoke(cancelEpoch)
@@ -175,7 +175,7 @@ class RuntimeNativeCallbacks(private val context: RuntimeAuthBrokerService) {
         // Android may retain the process after service destruction; force-stop
         // owns the final process boundary, verified independently of IPC EOF.
         pids().forEach(Process::killProcess)
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(RuntimeRelaunchOrder.VPN_EXIT_SECONDS)
         while (System.nanoTime() < deadline) {
             if (pids().isEmpty()) return true
             Thread.sleep(25)
@@ -200,7 +200,7 @@ class RuntimeNativeCallbacks(private val context: RuntimeAuthBrokerService) {
                 RuntimeRelaunchGate.abort(runtimePid)
                 return@foreground false
             }
-            val foreground = RuntimeRelaunchGate.awaitForeground(runtimePid, 2, TimeUnit.SECONDS)
+            val foreground = RuntimeRelaunchGate.awaitForeground(runtimePid, RuntimeRelaunchOrder.FOREGROUND_SECONDS, TimeUnit.SECONDS)
             if (!foreground) RuntimeRelaunchGate.abort(runtimePid)
             foreground
         },
@@ -212,19 +212,8 @@ class RuntimeNativeCallbacks(private val context: RuntimeAuthBrokerService) {
                 RuntimeDispatchPolicy.vpnLogoutEpoch(selected) == null
             stopVpn(force = alreadyStopped)
         },
-        kill = Process::killProcess,
-        waitUntilGone = { pid ->
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
-            var gone = false
-            while (System.nanoTime() < deadline) {
-                if (runtimeProcesses()[pid] == null) {
-                    gone = true
-                    break
-                }
-                Thread.sleep(25)
-            }
-            gone
-        },
+        kill = context::retireRuntime,
+        waitUntilGone = { pid -> RuntimeRelaunchOrder.awaitExit { runtimeExited(context, pid) } },
         foregroundStillVisible = { RuntimeRelaunchGate.isForeground(runtimePid) },
         finishRuntimeStop = { success ->
             if (!success) RuntimeRelaunchGate.complete(runtimePid, false)
@@ -243,7 +232,42 @@ class RuntimeNativeCallbacks(private val context: RuntimeAuthBrokerService) {
 
 data class RuntimeProcessInfo(val uid: Int, val name: String)
 
+// An unavailable ActivityManager snapshot is not proof of death.
+internal fun runtimeExited(context: Context, pid: Int): Boolean {
+    val processes = context.getSystemService(ActivityManager::class.java).runningAppProcesses ?: return false
+    // Android can already have recreated an unadmitted :runtime from
+    // Recents. ATTACH is fenced until reload and EOF is checked separately.
+    return RuntimeRelaunchOrder.retired(pid, Process.myPid(), processes.map { it.pid })
+}
+
 object RuntimeRelaunchOrder {
+    internal fun retired(pid: Int, owner: Int, live: List<Int>): Boolean = owner in live && pid !in live
+
+    internal const val FOREGROUND_SECONDS = 2L
+    internal const val BRIDGE_SECONDS = 10L
+    internal const val VPN_EXIT_SECONDS = 2L
+    internal const val RUNTIME_EXIT_SECONDS = 8L
+    // host.rs waits up to two more seconds for EOF after native relaunch.
+    private const val PEER_EXIT_SECONDS = 2L
+    internal const val RELEASE_SECONDS = FOREGROUND_SECONDS + BRIDGE_SECONDS + VPN_EXIT_SECONDS +
+        RUNTIME_EXIT_SECONDS + PEER_EXIT_SECONDS + 1L
+
+    // ActivityManager can report death several seconds after killProcess.
+    // Keep this inside the foreground handoff and still require peer EOF.
+    internal fun awaitExit(
+        now: () -> Long = System::nanoTime,
+        sleep: (Long) -> Unit = { Thread.sleep(it) },
+        gone: () -> Boolean,
+    ): Boolean {
+        val started = now()
+        val limit = TimeUnit.SECONDS.toNanos(RUNTIME_EXIT_SECONDS)
+        while (now() - started < limit) {
+            if (gone()) return now() - started < limit
+            sleep(25)
+        }
+        return false
+    }
+
     fun run(
         runtimePid: Int,
         ownUid: Int,
@@ -281,6 +305,8 @@ object RuntimeRelaunchGate {
     )
     private var handoff: Handoff? = null
 
+    @Synchronized fun inProgress(): Boolean = handoff != null
+
     @Synchronized fun begin(runtimePid: Int): String? {
         if (runtimePid <= 0 || handoff != null) return null
         return Handoff(runtimePid).also { handoff = it }.attempt
@@ -314,11 +340,20 @@ object RuntimeRelaunchGate {
         handoff?.takeIf { it.runtimePid == runtimePid }?.release?.complete(success)
     }
 
-    fun awaitRelease(attempt: String, timeout: Long, unit: TimeUnit): Boolean {
+    fun awaitRelease(
+        attempt: String,
+        timeout: Long,
+        unit: TimeUnit,
+        claim: (Int) -> Boolean = { true },
+    ): Boolean {
         val current = synchronized(this) { handoff?.takeIf { it.attempt == attempt } }
             ?: return false
         val released = runCatching { current.release.get(timeout, unit) }.getOrDefault(false)
-        synchronized(this) { if (handoff === current) handoff = null }
-        return released
+        return synchronized(this) {
+            if (handoff !== current) return false
+            // Claim the old owner before a launcher retry can observe an idle handoff.
+            handoff = null
+            released && claim(current.runtimePid)
+        }
     }
 }

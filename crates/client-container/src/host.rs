@@ -2196,6 +2196,14 @@ impl CommonHost {
             .map(|(selection, _)| selection)
     }
 
+    /// Recheck a failed restart after Android has finally reaped the
+    /// runtime. The Binder owner fences replacement attachments on its
+    /// side until this same host is closed.
+    pub fn android_runtime_disconnected(&self) -> bool {
+        self.profile.platform == nelomai_contracts::Platform::Android
+            && self.bridge.peer().is_ok_and(|peer| !peer.is_connected())
+    }
+
     pub async fn android_selection(
         &self,
     ) -> Result<(RuntimeBootstrapV1, AndroidVpnAuthorization), HostError> {

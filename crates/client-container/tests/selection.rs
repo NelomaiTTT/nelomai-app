@@ -1933,11 +1933,13 @@ async fn android_runtime_selection_cannot_start_without_an_owner_confirmation() 
             );
             assert_eq!(*relaunch.calls.lock().unwrap(), [999]);
             assert!(relaunch.released.lock().unwrap().is_empty());
+            assert!(!host.android_runtime_disconnected());
             drop(client);
             tokio::time::timeout(Duration::from_secs(2), relaunch.release.notified())
                 .await
                 .unwrap();
             assert_eq!(*relaunch.released.lock().unwrap(), [(999, true)]);
+            assert!(host.android_runtime_disconnected());
         }
     }
 }
