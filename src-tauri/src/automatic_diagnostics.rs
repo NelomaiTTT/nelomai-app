@@ -494,13 +494,12 @@ impl DesktopAutomaticDiagnostics {
         }
         state.interval_ends.remove(&seal.report_id);
         state.pending_seal = state.waiting_stops.pop_front();
-        if let Err(error) = self.save_state(&state) {
-            #[cfg(target_os = "macos")]
-            {
-                *state = previous;
-            }
-            return Err(error);
+        let saved = self.save_state(&state);
+        #[cfg(target_os = "macos")]
+        if saved.is_err() {
+            *state = previous;
         }
+        saved?;
         #[cfg(target_os = "macos")]
         {
             // The final report and queue advance have both been committed.
