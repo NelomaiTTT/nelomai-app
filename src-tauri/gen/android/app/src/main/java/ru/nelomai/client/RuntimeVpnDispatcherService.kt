@@ -89,6 +89,7 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
     }
     override val service: VpnService get() = this
     private lateinit var selection: RuntimeSelectionStore
+    private lateinit var startupDispatch: AutoCloseable
     @Volatile private var engine: RuntimeVpnEngineV1? = null
     @Volatile private var destroyed = false
     private var selectionVerificationInFlight = false
@@ -183,6 +184,9 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
 
     override fun onCreate() {
         super.onCreate()
+        // The previous engine can still recycle this process until the new
+        // engine exists. Selection waits on Binder even for a cold CLIENT_STOP.
+        startupDispatch = RuntimeDispatchGuard.begin()
         processToken.changed = { stableStopReplies.forEach { it.schedule() } }
         selection = RuntimeSelectionStore(this, vpnProcessToken = processToken)
         handler.post(verifySelection)
@@ -371,7 +375,9 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
                         engineWasLoaded = true
                         RuntimeAdapters.engine(active, this)
                     }.also {
-                        engine = it; it.create()
+                        engine = it
+                        it.create()
+                        startupDispatch.close()
                     }
                     if (active.slot == "latest" && RuntimeDispatchPolicy.vpnLogoutEpoch(active) != null) {
                         retireVpn(active)
@@ -836,6 +842,8 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
         selectionVerificationInFlight = false
         handler.removeCallbacks(verifySelection)
         val current = engine
+        // Idempotent if startup completed. Release before destroy schedules its own recycle.
+        startupDispatch.close()
         current?.destroy()
         processToken.changed = null
         stableStopReplies.toList().forEach { it.run() }

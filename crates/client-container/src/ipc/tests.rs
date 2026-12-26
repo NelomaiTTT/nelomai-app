@@ -2307,8 +2307,15 @@ async fn saturated_client_waits_before_dispatch_without_closing_the_channel() {
         Err(PrivateError::Timeout)
     ));
     assert!(!client.is_channel_closed());
+    // Resume a waiter with its timer expired and a slot ready.
+    let mut late = Box::pin(client.request(
+        AuthRequestV1::State,
+        Instant::now() + Duration::from_millis(100),
+    ));
+    poll_pending(late.as_mut()).await;
     let mut queued = Box::pin(client.request(AuthRequestV1::State, deadline));
     poll_pending(queued.as_mut()).await;
+    tokio::time::advance(Duration::from_millis(50)).await;
     let (id, first) = requests.remove(0);
     write_frame(
         &mut peer,
@@ -2318,6 +2325,8 @@ async fn saturated_client_waits_before_dispatch_without_closing_the_channel() {
     .await
     .unwrap();
     assert!(matches!(first.await, Ok(AuthResponseV1::Done)));
+    assert!(matches!(late.await, Err(PrivateError::Timeout)));
+    assert!(!client.is_channel_closed());
     poll_pending(queued.as_mut()).await;
     let next = read_frame(&mut peer, deadline).await.unwrap();
     assert_eq!(next.id, (MAX_PENDING + 1) as u64);
@@ -7221,8 +7230,12 @@ async fn successor_can_logout_a_rejected_transition_source_over_ipc() {
     server.abort();
 }
 
-#[tokio::test]
-async fn same_client_logout_cancels_its_login_after_ticket_and_real_http_started() {
+async fn stalled_login_fixture() -> (
+    Fixture,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+    tokio::task::JoinHandle<()>,
+) {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let entered_server = entered.clone();
@@ -7243,6 +7256,54 @@ async fn same_client_logout_cancels_its_login_after_ticket_and_real_http_started
     });
     let fixture = Fixture::new(api, false);
     fixture.client.state().await.unwrap();
+    (fixture, entered, release, server)
+}
+
+#[tokio::test]
+async fn same_client_queued_logout_cancels_queued_login() {
+    let (fixture, entered, release, server) = stalled_login_fixture().await;
+    let mut held = Vec::new();
+    for _ in 0..MAX_PENDING {
+        let mut call = Box::pin(fixture.client.state());
+        poll_pending(call.as_mut()).await;
+        held.push(call);
+    }
+    let mut login = Box::pin(fixture.client.login(RuntimeLogin {
+        login: "synthetic".into(),
+        password: "synthetic".into(),
+        device_name: "fixture".into(),
+    }));
+    poll_pending(login.as_mut()).await;
+    let mut logout = Box::pin(fixture.client.logout());
+    poll_pending(logout.as_mut()).await;
+    held.pop().unwrap().await.unwrap();
+    poll_pending(login.as_mut()).await;
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .unwrap();
+    let issued = fixture.auth.load().unwrap().unwrap();
+    assert_eq!(issued.auth_epoch, 1);
+    held.pop().unwrap().await.unwrap();
+    assert!(logout.await.is_err());
+    assert_eq!(
+        fixture.auth.load().unwrap().unwrap().logout_state,
+        LogoutState::Pending
+    );
+    release.notify_one();
+    assert!(login.await.is_err());
+    assert_eq!(
+        fixture.auth.load().unwrap().unwrap().logout_state,
+        LogoutState::LoggedOut
+    );
+    for call in held {
+        let _ = call.await;
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn same_client_logout_cancels_its_login_after_ticket_and_real_http_started() {
+    let (fixture, entered, release, server) = stalled_login_fixture().await;
     let client = fixture.client.clone();
     let login = tokio::spawn(async move {
         client

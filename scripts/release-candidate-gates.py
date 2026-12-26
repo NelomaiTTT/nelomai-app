@@ -25,8 +25,8 @@ BASE = "632cc4b40872c559a75e5d7104b72bae17ac91c3"
 VERSION = json.loads((Path(__file__).resolve().parents[1] / "package.json").read_text())["version"]
 if VERSION.startswith("0.5.") and VERSION not in ("0.5.0", "0.5.1", "0.5.2"):
     STABLE_VERSION = "0.5.2"
-    STABLE_SOURCE = "d0715ed0398a077db43365d4e3aa581d3e92f804"
-    STABLE_ROOT_SHA256 = "1ff1767462f158aa45593cc4f3210726cbcc89e86fefe57a5f6c5e5ff624a74e"
+    STABLE_SOURCE = "9f3abf18fb52a69aa14c33040cf96d17e2242daf"
+    STABLE_ROOT_SHA256 = "5f644ec3b256c64de5aa4819795263778b6dd04bea771ed4c2519e7f873c4c07"
 elif VERSION.startswith("0.5."):
     STABLE_VERSION = "0.5.0"
     STABLE_SOURCE = "45969664a3985f82747324e36d04edc38e82363b"

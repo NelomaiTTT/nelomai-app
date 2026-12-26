@@ -122,7 +122,12 @@ fn install_manifest_platform(
     std::fs::create_dir_all(resources).unwrap();
     let mut slots = vec![artifact(version, RuntimeSlot::Latest)];
     let (stable_release_set_sha256, stable_platform_manifest_sha256) = if stable {
-        slots.push(artifact("0.2.15", RuntimeSlot::Stable));
+        let stable_version = if version == "0.5.3" {
+            "0.5.2"
+        } else {
+            "0.2.15"
+        };
+        slots.push(artifact(stable_version, RuntimeSlot::Stable));
         (Some("b".repeat(64)), Some("c".repeat(64)))
     } else {
         (None, None)
@@ -2215,45 +2220,37 @@ fn first_start_persists_latest_only_after_real_storage_startup_succeeds() {
 #[cfg(unix)]
 #[tokio::test]
 async fn common_host_admits_real_private_child_and_preserves_generation_without_access() {
-    common_host_restart_case(
-        false,
-        false,
-        false,
-        false,
-        None,
-        Some(ConsentTiming::Immediate),
-    )
-    .await;
+    common_host_restart_case(false, None, false, None, Some(ConsentTiming::Immediate)).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn common_host_finishes_an_approved_runtime_switch_past_the_v1_reply_deadline() {
-    common_host_restart_case(false, false, false, false, None, Some(ConsentTiming::Late)).await;
+    common_host_restart_case(false, None, false, None, Some(ConsentTiming::Late)).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn common_host_cancels_prepared_apply_before_restart_without_resurrecting_stable() {
-    common_host_restart_case(true, false, false, false, None, None).await;
+    common_host_restart_case(true, None, false, None, None).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn common_host_retries_selected_binding_when_exact_old_source_clear_failed() {
-    common_host_restart_case(false, true, false, false, None, None).await;
+    common_host_restart_case(false, Some(SourceFault::Clear), false, None, None).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn common_host_rejects_changed_source_before_binding_selected_empty_runtime() {
-    common_host_restart_case(false, false, true, false, None, None).await;
+    common_host_restart_case(false, Some(SourceFault::Changed), false, None, None).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn common_host_recovers_pending_refresh_before_real_runtime_ready_admission() {
-    common_host_restart_case(false, false, false, true, None, None).await;
+    common_host_restart_case(false, None, true, None, None).await;
 }
 
 #[cfg(unix)]
@@ -2270,8 +2267,7 @@ enum PendingRuntimeReadyHttp {
 async fn common_host_pending_reconcile_after_restart_keeps_ipc_and_start_barrier() {
     common_host_restart_case(
         false,
-        false,
-        false,
+        None,
         false,
         Some(PendingRuntimeReadyHttp::Reconcile),
         None,
@@ -2284,8 +2280,7 @@ async fn common_host_pending_reconcile_after_restart_keeps_ipc_and_start_barrier
 async fn common_host_pending_resume_after_restart_keeps_ipc_and_replays_exact_ticket() {
     common_host_restart_case(
         false,
-        false,
-        false,
+        None,
         false,
         Some(PendingRuntimeReadyHttp::Resume),
         None,
@@ -2298,8 +2293,7 @@ async fn common_host_pending_resume_after_restart_keeps_ipc_and_replays_exact_ti
 async fn common_host_pending_reconcile_leaves_time_for_native_completion() {
     common_host_restart_case(
         false,
-        false,
-        false,
+        None,
         false,
         Some(PendingRuntimeReadyHttp::ReconcileThenNative),
         None,
@@ -2312,8 +2306,7 @@ async fn common_host_pending_reconcile_leaves_time_for_native_completion() {
 async fn common_host_runtime_ready_while_selection_holds_execution_keeps_channel_usable() {
     common_host_restart_case(
         false,
-        false,
-        false,
+        None,
         false,
         Some(PendingRuntimeReadyHttp::ConcurrentSelection),
         None,
@@ -2329,10 +2322,42 @@ enum ConsentTiming {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn common_host_logout_replays_latest_cleanup_after_stable_binding() {
+    check_logout_after_bind(RuntimeSlot::Latest).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn common_host_logout_replays_stable_cleanup_after_latest_binding() {
+    check_logout_after_bind(RuntimeSlot::Stable).await;
+}
+
+#[cfg(unix)]
+async fn check_logout_after_bind(from: RuntimeSlot) {
+    for fault in [
+        SourceFault::Logout(from),
+        SourceFault::LogoutReplay(from),
+        SourceFault::LogoutChanged(from),
+    ] {
+        common_host_restart_case(false, Some(fault), false, None, None).await;
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq)]
+enum SourceFault {
+    Changed,
+    Clear,
+    Logout(RuntimeSlot),
+    LogoutReplay(RuntimeSlot),
+    LogoutChanged(RuntimeSlot),
+}
+
+#[cfg(unix)]
 async fn common_host_restart_case(
     cancel_before_restart: bool,
-    fail_source_clear: bool,
-    change_source: bool,
+    source_fault: Option<SourceFault>,
     pending_refresh: bool,
     pending_http: Option<PendingRuntimeReadyHttp>,
     consent_timing: Option<ConsentTiming>,
@@ -2386,7 +2411,30 @@ async fn common_host_restart_case(
     let release_stop = delayed_switch.then(|| Arc::new(tokio::sync::Notify::new()));
     let data = tempfile::tempdir().unwrap();
     let resources = tempfile::tempdir().unwrap();
-    let key = install_manifest_platform(resources.path(), "0.2.16", true, "android", "aarch64");
+    let (from, logout_after_bind) = match source_fault {
+        Some(
+            SourceFault::Logout(slot)
+            | SourceFault::LogoutReplay(slot)
+            | SourceFault::LogoutChanged(slot),
+        ) => (slot, true),
+        _ => (RuntimeSlot::Latest, false),
+    };
+    let to = match from {
+        RuntimeSlot::Latest => RuntimeSlot::Stable,
+        RuntimeSlot::Stable => RuntimeSlot::Latest,
+    };
+    let version = if logout_after_bind { "0.5.3" } else { "0.2.16" };
+    let key = install_manifest_platform(resources.path(), version, true, "android", "aarch64");
+    if from == RuntimeSlot::Stable {
+        let selection = selection_path(data.path());
+        std::fs::create_dir_all(selection.parent().unwrap()).unwrap();
+        let state = SlotSelectionV1 {
+            container_version: version.into(),
+            selected_slot: from,
+            pending_slot: None,
+        };
+        std::fs::write(selection, state.to_persisted_bytes().unwrap()).unwrap();
+    }
     let records = Records::default();
     let resume_calls = Arc::new(AtomicUsize::new(0));
     let counted = resume_calls.clone();
@@ -2406,6 +2454,11 @@ async fn common_host_restart_case(
     let resume_requests = Arc::new(Mutex::new(Vec::<Value>::new()));
     let captured_resume = resume_requests.clone();
     let router = Router::new()
+        .route("/api/client/v1/auth/logout-runtime", post(|| async {
+            Json(json!({"api_version":"1","request_id":"synthetic",
+                "code":"session_revoked_cleanup_accepted",
+                "cleanup_reconcile_operation_id":"22222222-2222-4222-8222-222222222222"}))
+        }))
         .route("/api/client/v1/auth/refresh-recoverable", post(move |Json(body): Json<Value>| {
             let count = refresh_counted.clone();
             async move {
@@ -2500,6 +2553,7 @@ async fn common_host_restart_case(
     )
     .unwrap();
     let initial = host.selection().await.unwrap();
+    assert_eq!(initial.target.runtime_slot, from);
     let auth = ProtectedAuthStore::new(records.record("auth-v1"));
     let mut state = auth.load().unwrap().unwrap();
     state.refresh_token = Some("synthetic-refresh".into());
@@ -2650,6 +2704,27 @@ async fn common_host_restart_case(
         }
     }
     assert!(record.cleanup_snapshot().unwrap().auth_scope.is_some());
+    if logout_after_bind {
+        let mut state = record.operational().load().unwrap().unwrap();
+        state.saved_connection = Some(StoredConnection {
+            lease_id: "original-lease".into(),
+            pool_id: None,
+            layer: StoredLayer::Tic,
+            tic_connection_mode: StoredTicConnectionMode::Dynamic,
+            route_mode: StoredRouteMode::ViaTak,
+            egress_mode: StoredEgressMode::Ipv4,
+            probe_url: None,
+            kind: match from {
+                RuntimeSlot::Latest => {
+                    StoredConnectionKind::SessionOnly("11111111-1111-4111-8111-111111111111".into())
+                }
+                RuntimeSlot::Stable => StoredConnectionKind::DynamicWarm,
+            },
+            configuration: "synthetic".into(),
+            valid_until_unix: (from == RuntimeSlot::Stable).then_some(2_000_000_000),
+        });
+        record.operational().save(&state).unwrap();
+    }
     if matches!(
         pending_http,
         Some(
@@ -2671,9 +2746,7 @@ async fn common_host_restart_case(
         tokio::time::pause();
     }
     let reply = client
-        .owner_request(HostRequestV1::RuntimeSelect {
-            slot: RuntimeSlot::Stable,
-        })
+        .owner_request(HostRequestV1::RuntimeSelect { slot: to })
         .await;
     assert_eq!(consent.calls.load(Ordering::SeqCst), 1);
     if let Some(release_stop) = release_stop {
@@ -2717,7 +2790,7 @@ async fn common_host_restart_case(
     );
     assert_eq!(auth.load().unwrap().unwrap().session_generation, Some(7));
     let pending = host.selection().await.unwrap();
-    assert_eq!(pending.pending_slot, Some(RuntimeSlot::Stable));
+    assert_eq!(pending.pending_slot, Some(to));
     assert_eq!(pending.target, installed);
     assert_eq!(
         host.native_target(),
@@ -2777,13 +2850,9 @@ async fn common_host_restart_case(
         .expect("runtime restart must not wait for pending server work")
         .unwrap();
         assert!(prepared.local_stop_confirmed());
-        assert_eq!(prepared.selected_slot, RuntimeSlot::Stable);
+        assert_eq!(prepared.selected_slot, to);
     }
-    let expected_slot = if cancel_before_restart {
-        RuntimeSlot::Latest
-    } else {
-        RuntimeSlot::Stable
-    };
+    let expected_slot = if cancel_before_restart { from } else { to };
     let old_incarnation = pending.incarnation;
     drop(client);
     drop(host);
@@ -2833,7 +2902,7 @@ async fn common_host_restart_case(
         .unwrap();
     let source_namespace = paths
         .iter()
-        .find(|path| path.slot() == RuntimeSlot::Latest)
+        .find(|path| path.slot() == from)
         .unwrap()
         .namespace()
         .to_owned();
@@ -2848,7 +2917,7 @@ async fn common_host_restart_case(
         .collect();
     let selected = owners.remove(selected_index);
     let selected_record = selected.clone();
-    if change_source {
+    if source_fault == Some(SourceFault::Changed) {
         let mut state = record.operational().load().unwrap().unwrap();
         state.pending_compensation_stop = Some(StoredPendingCompensationStop {
             restore_killswitch_off: false,
@@ -2885,7 +2954,7 @@ async fn common_host_restart_case(
     .await
     .unwrap();
     let client = PrivateRuntimeAuthClient::new(child_socket, child, Arc::new(NoNativeWork));
-    if change_source {
+    if source_fault == Some(SourceFault::Changed) {
         assert!(client
             .owner_request(HostRequestV1::RuntimeReady)
             .await
@@ -2900,7 +2969,7 @@ async fn common_host_restart_case(
         server.abort();
         return;
     }
-    if fail_source_clear {
+    if source_fault == Some(SourceFault::Clear) || logout_after_bind {
         *records.fail_once.lock().unwrap() = Some(source_namespace);
         assert!(client
             .owner_request(HostRequestV1::RuntimeReady)
@@ -2912,6 +2981,123 @@ async fn common_host_restart_case(
         );
         assert_eq!(resume_calls.load(Ordering::SeqCst), 1);
         assert!(client.check_start_barrier().is_err());
+    }
+    if logout_after_bind {
+        let bound = selected_record.cleanup_snapshot().unwrap();
+        let target = bound.auth_scope.as_ref().unwrap();
+        assert_eq!(target.identity.slot, to);
+        let frozen = record.cleanup_snapshot().unwrap();
+        assert_eq!(frozen.slot, from);
+        assert_eq!(frozen.lease_ids, ["original-lease"]);
+        let (source_version, target_version) = match from {
+            RuntimeSlot::Latest => ("0.5.3", "0.5.2"),
+            RuntimeSlot::Stable => ("0.5.2", "0.5.3"),
+        };
+        assert_eq!(frozen.runtime_version, source_version);
+        assert_eq!(target.identity.runtime_version, target_version);
+        let journal = host.coordinator().snapshot().unwrap().unwrap();
+        assert_eq!(json!(&journal)["runtime_snapshot"], json!(&frozen));
+
+        client.logout().await.unwrap();
+        // A desktop receipt may arrive after local Logout.
+        let current_receipt = || auth.load().unwrap().unwrap().completed_runtime_logout;
+        let receipt = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(receipt) = current_receipt() {
+                    break receipt;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(receipt.source.identity.as_ref(), Some(&target.identity));
+        let ready = || client.owner_request(HostRequestV1::RuntimeReady);
+        let assert_pending = || {
+            assert!(client.check_start_barrier().is_err());
+            let saved = host.coordinator().snapshot().unwrap();
+            assert_eq!(saved.as_ref(), Some(&journal));
+            assert_eq!(current_receipt().as_ref(), Some(&receipt));
+        };
+
+        // Hold one real writer until the owner has started recovery.
+        let writer = ready_gates.lifecycle().lock_owned().await;
+        let mut pending = Box::pin(ready());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), &mut pending)
+                .await
+                .is_err()
+        );
+        assert_pending();
+        assert_eq!(selected_record.cleanup_snapshot().unwrap(), bound);
+        assert_eq!(record.cleanup_snapshot().unwrap(), frozen);
+        if source_fault == Some(SourceFault::LogoutChanged(from)) {
+            // A later operation in the old namespace is outside this handoff.
+            let original = record.operational().load().unwrap().unwrap();
+            let mut changed = original.clone();
+            changed.saved_connection.as_mut().unwrap().lease_id = "other-lease".into();
+            record.operational().save(&changed).unwrap();
+            drop(writer);
+            assert!(
+                pending.await.is_err(),
+                "changed source must keep the recovery fence"
+            );
+            assert_eq!(record.operational().load().unwrap().unwrap(), changed);
+            assert_eq!(selected_record.cleanup_snapshot().unwrap(), bound);
+            assert_pending();
+
+            // Even the original source cannot authorize replacing a new target.
+            record.operational().save(&original).unwrap();
+            selected_record.complete_empty_logout(&bound).unwrap();
+            let mut next = target.clone();
+            next.auth_epoch += 1;
+            next.family = "next-login".into();
+            selected_record.bind_empty_scope(&next).unwrap();
+            assert!(ready().await.is_err());
+            selected_record.check_scope(&next).unwrap();
+            assert_eq!(record.cleanup_snapshot().unwrap(), frozen);
+            assert_pending();
+            server.abort();
+            return;
+        }
+
+        let replay = source_fault == Some(SourceFault::LogoutReplay(from));
+        if replay {
+            // Fail after clearing the source, before the second lease clears the target.
+            *records.fail_once.lock().unwrap() = Some(selected_record.paths().namespace().into());
+            drop(writer);
+            assert!(pending.await.is_err());
+            assert!(records.fail_once.lock().unwrap().is_none());
+            record.check_completed_cleanup(None).unwrap();
+            assert_eq!(selected_record.cleanup_snapshot().unwrap(), bound);
+            assert_pending();
+
+            // Retry through both leases, then lose the last auth write.
+            *records.fail_once.lock().unwrap() = Some("auth-v1".into());
+            assert!(ready().await.is_err());
+            assert!(records.fail_once.lock().unwrap().is_none());
+        } else {
+            drop(writer);
+            assert!(matches!(pending.await, Ok(HostResponseV1::Done)));
+        }
+        record.check_completed_cleanup(None).unwrap();
+        selected_record.check_completed_cleanup(None).unwrap();
+        assert!(host.coordinator().snapshot().unwrap().is_none());
+        assert_eq!(current_receipt().as_ref(), replay.then_some(&receipt));
+        for _ in 0..2 {
+            assert!(matches!(ready().await, Ok(HostResponseV1::Done)));
+            record.check_completed_cleanup(None).unwrap();
+            selected_record.check_completed_cleanup(None).unwrap();
+            assert!(client.check_start_barrier().is_err());
+            assert!(host.coordinator().snapshot().unwrap().is_none());
+            assert!(current_receipt().is_none());
+            assert_eq!(
+                client.state().await.unwrap(),
+                nelomai_client_api::RuntimeAuthState::LoggedOut
+            );
+        }
+        server.abort();
+        return;
     }
     if matches!(
         pending_http,

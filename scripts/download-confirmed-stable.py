@@ -18,11 +18,10 @@ spec.loader.exec_module(gates)
 STABLE_ARCHIVE_RUN_ID = "43317076057"
 STABLE_ARCHIVE_SOURCE = "44cad72fc9579012d7fbb26c174ffbc50f12660c"
 
-# 0.5.2 was signed without a public release. The original signing job ran
-# on attempt 1, before the successful packaging retry of the same run.
-STABLE_052_RUN_ID = "48656207656"
-STABLE_052_ARTIFACT_ID = 16462916554
-STABLE_052_ZIP_SHA256 = "f9c07eb6b29697489e2a8299f0b036c64342a35af51a090f799820c05fc6004a"
+# The internal 0.5.2 rebuild is retained as signed-runtime/release/.
+STABLE_052_RUN_ID = "51982487694"
+STABLE_052_ARTIFACT_ID = 17926756821
+STABLE_052_ZIP_SHA256 = "df09492b2e2523f50321b49d9625667014b71a714e746b87233910c9f553bfaa"
 
 
 def download_signed_release(repository, directory):

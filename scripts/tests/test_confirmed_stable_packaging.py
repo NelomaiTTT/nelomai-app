@@ -161,7 +161,8 @@ class ConfirmedStablePackagingTest(ArtifactFixture):
         output = self.root / "downloaded"
         with patch.multiple(downloader.gates, VERSION="0.5.3", STABLE_VERSION="0.5.2",
                             STABLE_SOURCE=SOURCE, STABLE_ROOT_SHA256=digest, github_get=responses.__getitem__), \
-             patch.object(downloader, "STABLE_052_ZIP_SHA256", checksum), \
+             patch.multiple(downloader, STABLE_052_RUN_ID=str(run["id"]), STABLE_052_ARTIFACT_ID=artifact["id"],
+                            STABLE_052_ZIP_SHA256=checksum), \
              patch.object(downloader.subprocess, "run", side_effect=download_zip):
             with patch.dict(artifact, id=1), self.assertRaisesRegex(ValueError, "artifact"):
                 downloader.download(output, self.public)

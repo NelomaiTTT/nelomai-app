@@ -2707,6 +2707,7 @@ describe("foreground native state callback", () => {
         ["panelUnavailable", "connectedHeading"].includes(decl.name.getText(ast))));
     const read = new Function("context", `with(context) {
       const $derived = (value) => value;
+      ${ts.transpile(sharedFunctions, { target: ts.ScriptTarget.ES2022 })}
       ${declarations.map(declaration => declaration.getText(ast)).join("\n")}
       return [${status[1]}, ${status[2]}, connectedHeading];
     }`);
@@ -2714,6 +2715,12 @@ describe("foreground native state callback", () => {
       bootstrap: { device: { platform: "linux" }, binding: {} },
       startupPending: false, protectionStatus: null, connectionPresentation: { statusText: "Подключено" },
     });
+    for (const metrics of [null, { latencyMs: null, packetLossPercent: null, panelUnavailable: false }]) {
+      context.nativeClient.state = async () => ({ ...state, metrics });
+      await synchronize(context, false);
+      expect(read(context)).toEqual(["connected", "Подключено", "VPN подключён"]);
+      expect(read({ ...context, bootstrap: { device: { platform: "android" } } })[2]).toBe("Интернет защищён");
+    }
     const metrics = { latencyMs: null, packetLossPercent: 63, panelUnavailable: true };
     context.nativeClient.state = async () => ({ ...state, metrics });
     await synchronize(context, false);

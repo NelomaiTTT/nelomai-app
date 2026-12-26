@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use nelomai_client_api::{LoginRequest, RuntimeTarget};
 use nelomai_client_core::{CoreError, RuntimeAuthProvider};
 use nelomai_client_storage::BrokerRequestV1;
-use nelomai_contracts::{Bootstrap, ConnectionIntentCapability, Platform};
+use nelomai_contracts::{Bootstrap, ConnectionIntentCapability, Platform, RuntimeSlot};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -866,12 +866,12 @@ impl RemoteOwner {
         else {
             return Ok(());
         };
-        let lease = self.prepare(control_deadline).await?;
-        let _held = AdmissionLease {
+        let hold = |lease| AdmissionLease {
             owner: self,
-            lease: lease.clone(),
+            lease,
             granted: false,
         };
+        let mut held = hold(self.prepare(control_deadline).await?);
         broker
             .stop_runtime_logout_cleanup(&receipt, io_deadline)
             .await
@@ -883,9 +883,55 @@ impl RemoteOwner {
         .await
         .map_err(|_| PrivateError::RecoveryRequired)?
         .map_err(|_| PrivateError::RecoveryRequired)?;
+        // Resume can bind the target before the source clear reaches disk.
+        // The covered switch has two records, but Logout V1 names only the target.
+        if let Some((snapshot, identity)) = interrupted
+            .as_ref()
+            .zip(receipt.source.identity.as_ref())
+            .filter(|(snapshot, identity)| {
+                matches!(
+                    (
+                        snapshot.slot,
+                        snapshot.runtime_version.as_str(),
+                        identity.slot,
+                        identity.runtime_version.as_str(),
+                    ),
+                    (RuntimeSlot::Latest, "0.5.3", RuntimeSlot::Stable, "0.5.2")
+                        | (RuntimeSlot::Stable, "0.5.2", RuntimeSlot::Latest, "0.5.3")
+                )
+            })
+        {
+            if RuntimeTarget::from_identity(identity) != self.binding.target
+                || !snapshot.auth_scope.as_ref().is_some_and(|source| {
+                    source.family == receipt.source.family
+                        && source.auth_epoch == receipt.source.auth_epoch
+                })
+            {
+                return Err(PrivateError::RecoveryRequired);
+            }
+            let cleanup = ControlV1::CompleteCleanup {
+                lease: held.lease.clone(),
+                snapshot: snapshot.clone(),
+                scope: RuntimeAuthScope {
+                    identity: identity.clone(),
+                    family: receipt.source.family.clone(),
+                    auth_epoch: receipt.source.auth_epoch,
+                },
+            };
+            if !matches!(
+                self.control(cleanup, control_deadline).await?,
+                ControlAckV1::Committed
+            ) {
+                return Err(PrivateError::RecoveryRequired);
+            }
+            // A committed lease cannot accept Logout. Abort without granting
+            // access, then reacquire under the original lock and deadline.
+            drop(held);
+            held = hold(self.prepare(control_deadline).await?);
+        }
         self.complete_logout_under_lease(
             broker,
-            lease,
+            held.lease.clone(),
             &receipt,
             interrupted.as_ref(),
             legacy,
@@ -1721,7 +1767,7 @@ pub struct PrivateRuntimeAuthClient {
     pending: Arc<Pending<AuthResponseV1>>,
     request_slots: Semaphore,
     stamp: Mutex<CachedScopeStamp>,
-    send_gate: Mutex<()>,
+    send_gate: tokio::sync::Mutex<()>,
     pub(super) pending_login: Mutex<Option<u64>>,
     child: Arc<ChildAdmission>,
     login_failure_observer: Option<LoginFailureObserver>,
@@ -2110,7 +2156,7 @@ impl PrivateRuntimeAuthClient {
             pending,
             request_slots: Semaphore::new(MAX_PENDING),
             stamp: Mutex::new(CachedScopeStamp::default()),
-            send_gate: Mutex::new(()),
+            send_gate: tokio::sync::Mutex::new(()),
             pending_login: Mutex::new(None),
             child,
             login_failure_observer: None,
@@ -2120,7 +2166,7 @@ impl PrivateRuntimeAuthClient {
     }
     pub(super) async fn request(
         &self,
-        request: AuthRequestV1,
+        mut request: AuthRequestV1,
         deadline: Instant,
     ) -> Result<AuthResponseV1, PrivateError> {
         let logout_stamp = match &request {
@@ -2157,12 +2203,19 @@ impl PrivateRuntimeAuthClient {
         let mut cancel = self.outbox.cancellation();
         let now = Instant::now();
         let queue_deadline = now + deadline.saturating_duration_since(now) / 4;
-        let _slot = tokio::select! { biased;
+        // Preserve dispatch order even when multiple slots become free at once.
+        // Release the send gate before waiting for a response.
+        let ready = async {
+            let send = self.send_gate.lock().await;
+            self.request_slots.acquire().await.map(|slot| (send, slot))
+        };
+        let (send, _slot) = tokio::select! { biased;
             _ = closed(&mut cancel) => return Err(PrivateError::Closed),
-            result = timeout_at(queue_deadline, self.request_slots.acquire()) =>
+            result = timeout_at(queue_deadline, ready) =>
                 result.map_err(|_| PrivateError::Timeout)?.map_err(|_| PrivateError::Closed)?,
         };
-        if Instant::now() >= deadline {
+        // A late poll can see a ready permit before Tokio checks its timer.
+        if Instant::now() >= queue_deadline {
             return Err(PrivateError::Timeout);
         }
         let mut lifetime = RequestLifetime {
@@ -2170,7 +2223,20 @@ impl PrivateRuntimeAuthClient {
             complete: false,
         };
         let (receiver, login_id) = {
-            let _send = self.send_gate.lock().map_err(|_| PrivateError::Closed)?;
+            // An earlier Login may have acquired its wire id while Logout
+            // was queued. Only that preceding request may be cancelled.
+            if let AuthRequestV1::Logout {
+                cancel_login_request,
+                ..
+            } = &mut request
+            {
+                if cancel_login_request.is_none() {
+                    *cancel_login_request = *self
+                        .pending_login
+                        .lock()
+                        .map_err(|_| PrivateError::Closed)?;
+                }
+            }
             let id = self.outbox.id()?;
             let receiver = self.pending.insert(id, deadline).inspect_err(|_| {
                 self.outbox.close_with_reason("pending_invariant_failed");
@@ -2201,6 +2267,7 @@ impl PrivateRuntimeAuthClient {
             self.outbox.enqueue(frame, deadline)?;
             (receiver, login_id)
         };
+        drop(send);
         let _association = ClientLoginAssociation {
             pending: &self.pending_login,
             id: login_id,
@@ -2499,15 +2566,11 @@ impl PrivateRuntimeAuthClient {
         stamp: Option<ScopeStamp>,
         deadline: Instant,
     ) -> Result<(), PrivateError> {
-        let cancel_login_request = *self
-            .pending_login
-            .lock()
-            .map_err(|_| PrivateError::Closed)?;
         match self
             .request(
                 AuthRequestV1::Logout {
                     stamp,
-                    cancel_login_request,
+                    cancel_login_request: None,
                 },
                 deadline,
             )

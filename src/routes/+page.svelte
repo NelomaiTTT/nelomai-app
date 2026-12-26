@@ -345,7 +345,8 @@
   }));
   const panelUnavailable = $derived(phase === "connected" && connectionMetrics?.panelUnavailable === true);
   let connectedHeading = $derived(
-    panelUnavailable || protectionStatus?.state === "blocked" || (protectionStatus?.enabled && protectionStatus.state !== "armed")
+    panelUnavailable || (!isAndroidRuntime() && connectionMetrics?.latencyMs == null) ||
+      protectionStatus?.state === "blocked" || (protectionStatus?.enabled && protectionStatus.state !== "armed")
       ? "VPN подключён"
       : "Интернет защищён",
   );

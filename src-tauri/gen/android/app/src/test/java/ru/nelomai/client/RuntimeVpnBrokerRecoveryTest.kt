@@ -265,7 +265,8 @@ class RuntimeVpnBrokerRecoveryTest {
     }
 
     @Test fun watchRechecksAuthorizationAtDelivery() {
-        val service = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create().get()
+        val controller = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        val service = controller.get()
         val context = RuntimeEnvironment.getApplication()
         val watch = RuntimeSelectionStore.encodeVpnRecoveryOwner(original)
         val rejected = listOf(
@@ -293,6 +294,7 @@ class RuntimeVpnBrokerRecoveryTest {
         assertEquals("old job has no proof of account scope", listOf(RuntimeServiceIntents.TASK_REMOVAL_REJECTED),
             prepareWatch(service, RuntimeSelectionStore.encode(original)))
         assertNull(shadowOf(context).nextStartedService)
+        controller.destroy()
     }
 
     @Test fun earlySwitchRetriesTheWatchAtPreparationAndDeliveryUntilAdmissionReturns() {
@@ -879,11 +881,7 @@ class RuntimeVpnBrokerRecoveryTest {
         }
     }
 
-    @Test fun completedStopSurvivesLostAckAndVpnServiceExitWithBrokerOffline() {
-        val old = connectedService()
-        val vpn = old.get()
-        vpn.getSharedPreferences("nelomai-kill-switch-device-v1", 0)
-            .edit().putBoolean("enabled", true).putBoolean("disclosed", true).commit()
+    private fun installEmptyRecoveryStore(): Class<*> {
         val encryptedBackend = Class.forName("ru.nelomai.tunnel.EncryptedRecordBackend")
         val bootIdentity = Class.forName("ru.nelomai.tunnel.BootIdentityProvider")
         val storage = Class.forName("ru.nelomai.tunnel.AndroidRecoveryStores")
@@ -903,6 +901,100 @@ class RuntimeVpnBrokerRecoveryTest {
             encryptedBackend, bootIdentity, Function0::class.java, Function0::class.java,
         ).newInstance(backend, boot, android.os.SystemClock::elapsedRealtime, System::currentTimeMillis)
         ReflectionHelpers.setStaticField(storage, "instance", records)
+        return storage
+    }
+
+    @Test fun dispatcherReleasesOnlyItsOwnIdleFenceIfDestroyedBeforeSelection() {
+        val first = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        val second = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+        assertTrue(RuntimeDispatchGuard.hasPending())
+        first.destroy()
+        assertTrue(RuntimeDispatchGuard.hasPending())
+        second.destroy()
+        assertFalse(RuntimeDispatchGuard.hasPending())
+    }
+
+    @Test fun idleRecycleStillRunsWhenNoCommandArrives() = checkIdleRecycle(false)
+
+    @Test fun idleRecycleCannotKillAnAcceptedStopWaitingForSelection() = checkIdleRecycle(true)
+
+    @Test fun idleRecycleResumesAfterAColdStopCannotReadSelection() =
+        checkIdleRecycle(dispatchStop = true, selectionFails = true)
+
+    @Test fun idleRecycleCannotKillATileHandoffBeforeDispatcherCreation() =
+        checkIdleRecycle(dispatchStop = true, tileHandoff = true)
+
+    private fun checkIdleRecycle(
+        dispatchStop: Boolean,
+        selectionFails: Boolean = false,
+        tileHandoff: Boolean = false,
+    ) {
+        val storage = installEmptyRecoveryStore()
+        try {
+            val old = connectedService()
+            val adapter = LatestRuntimeVpnEngineV1(old.get())
+            adapter.create()
+            ReflectionHelpers.setField(old.get(), "engine", adapter)
+            old.destroy()
+            val main = shadowOf(Looper.getMainLooper())
+            main.idleFor(Duration.ofMillis(9950))
+            assertFalse(ShadowProcess.wasKilled(Process.myPid()))
+            if (!dispatchStop) {
+                main.idleFor(Duration.ofMillis(100))
+                assertTrue(ShadowProcess.wasKilled(Process.myPid()))
+                return
+            }
+            if (tileHandoff) {
+                // A tile dispatch can finish before Android creates the service it requested.
+                RuntimeDispatchGuard.begin().close()
+                main.idleFor(Duration.ofMillis(100))
+                assertFalse(ShadowProcess.wasKilled(Process.myPid()))
+            }
+            val pending = mutableListOf<(Result<RuntimeSelectionV1>) -> Unit>()
+            BrokerRecoverySelectionShadow.pending = pending
+            val next = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+            try {
+                val beforeStop = pending.size
+                next.get().onStartCommand(Intent(RuntimeServiceIntents.CLIENT_STOP)
+                    .putExtra("api_version", RuntimeServiceIntents.VPN_API_VERSION), 0, 1)
+                assertEquals(beforeStop + 1, pending.size)
+                main.idleFor(Duration.ofMillis(100))
+                assertFalse(ShadowProcess.wasKilled(Process.myPid()))
+                if (selectionFails) {
+                    pending[beforeStop].invoke(Result.failure(IllegalStateException("runtime_owner_unavailable")))
+                    assertEquals(1, shadowOf(next.get()).stopSelfId)
+                } else {
+                    // The upload retry limit must never apply to a pending command.
+                    main.idleFor(Duration.ofSeconds(60))
+                    assertFalse(ShadowProcess.wasKilled(Process.myPid()))
+                    pending[beforeStop].invoke(Result.success(original))
+                    assertEquals(RuntimeServiceIntents.CLIENT_STOP, BrokerRecoveryAdaptersShadow.actions.last())
+                    assertFalse(RuntimeDispatchGuard.hasPending())
+                }
+            } finally {
+                next.destroy()
+            }
+            if (selectionFails) {
+                assertFalse(RuntimeDispatchGuard.hasPending())
+                repeat(7) {
+                    RuntimeDispatchGuard.begin().close()
+                    main.idleFor(Duration.ofSeconds(10))
+                    assertFalse(ShadowProcess.wasKilled(Process.myPid()))
+                }
+                main.idleFor(Duration.ofSeconds(10))
+                assertTrue(ShadowProcess.wasKilled(Process.myPid()))
+            }
+        } finally {
+            ReflectionHelpers.setStaticField(storage, "instance", null)
+        }
+    }
+
+    @Test fun completedStopSurvivesLostAckAndVpnServiceExitWithBrokerOffline() {
+        val old = connectedService()
+        val vpn = old.get()
+        vpn.getSharedPreferences("nelomai-kill-switch-device-v1", 0)
+            .edit().putBoolean("enabled", true).putBoolean("disclosed", true).commit()
+        val storage = installEmptyRecoveryStore()
         val adapter = LatestRuntimeVpnEngineV1(vpn)
         adapter.create()
         ReflectionHelpers.setField(vpn, "engine", adapter)
