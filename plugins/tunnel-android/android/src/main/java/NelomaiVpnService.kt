@@ -4590,19 +4590,25 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
         )
         val processId = Process.myPid()
         var attempts = 0
+        var dispatchRevision = RuntimeDispatchGuard.completedRevision()
         lateinit var recycle: Runnable
         recycle = Runnable {
             if (serviceGeneration != VPN_PROCESS_SERVICE_GENERATION.get() ||
                 activeService != null ||
                 TunnelRuntime.state() != SessionState.STOPPED ||
-                QuickTunnelController.desiredActive(applicationContext) ||
-                RuntimeDispatchGuard.hasPending() ||
-                hasPendingOrUnknownRecoveryWork()
+                QuickTunnelController.desiredActive(applicationContext)
             ) {
                 return@Runnable
             }
-            if (AutomaticDiagnostics.hasActiveUpload() && attempts < 6) {
-                attempts += 1
+            // The tile can finish dispatch before Android delivers CREATE_SERVICE.
+            // Require one quiet interval before recycling, even on a retry.
+            val pending = RuntimeDispatchGuard.hasPending()
+            val completed = RuntimeDispatchGuard.completedRevision()
+            val dispatchBusy = pending || completed != dispatchRevision
+            dispatchRevision = completed
+            if (!dispatchBusy && hasPendingOrUnknownRecoveryWork()) return@Runnable
+            if (dispatchBusy || (attempts < 6 && AutomaticDiagnostics.hasActiveUpload())) {
+                if (!dispatchBusy) attempts += 1
                 restoreHandler.postDelayed(recycle, IDLE_PROCESS_RECYCLE_DELAY_MILLIS)
                 return@Runnable
             }

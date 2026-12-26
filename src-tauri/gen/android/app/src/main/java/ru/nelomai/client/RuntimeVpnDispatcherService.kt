@@ -35,6 +35,7 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
     }
     override val service: VpnService get() = this
     private lateinit var selection: RuntimeSelectionStore
+    private var startupDispatch: AutoCloseable? = null
     @Volatile private var engine: RuntimeVpnEngineV1? = null
     @Volatile private var destroyed = false
     private var selectionVerificationInFlight = false
@@ -90,6 +91,11 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
 
     override fun onCreate() {
         super.onCreate()
+        // Only a previously loaded 0.5.2 engine can have scheduled our idle retry.
+        // Leave the separately pinned 0.5.0 fallback's lifecycle unchanged.
+        if (RuntimeProcessSelection.tileOwner()?.slot == "latest") {
+            startupDispatch = RuntimeDispatchGuard.begin()
+        }
         selection = RuntimeSelectionStore(this, vpnProcessToken = processToken)
         handler.post(verifySelection)
     }
@@ -228,7 +234,9 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
                         engineWasLoaded = true
                         RuntimeAdapters.engine(active, this)
                     }.also {
-                        engine = it; it.create()
+                        engine = it
+                        it.create()
+                        startupDispatch?.close()
                     }
                     if (active.slot == "latest" && RuntimeDispatchPolicy.vpnLogoutEpoch(active) != null) {
                         retireVpn(active)
@@ -658,6 +666,7 @@ class RuntimeVpnDispatcherService : VpnService(), RuntimeVpnHostV1, RuntimeVpnAu
         selectionVerificationInFlight = false
         handler.removeCallbacks(verifySelection)
         val current = engine
+        startupDispatch?.close()
         current?.destroy()
         synchronized(watchdogLock) {
             if ((current as? RuntimeVpnTransportV1)?.localTransportClosed() == true) {

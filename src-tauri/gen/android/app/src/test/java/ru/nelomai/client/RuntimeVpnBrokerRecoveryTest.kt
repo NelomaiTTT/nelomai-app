@@ -35,6 +35,7 @@ import ru.nelomai.runtime.v1.RuntimeVpnAuthorityV1
 import ru.nelomai.runtime.v1.RuntimeVpnEngineV1
 import ru.nelomai.runtime.v1.RuntimeVpnHostV1
 import ru.nelomai.runtime.v1.RuntimeVpnTransportV1
+import ru.nelomai.tunnel.LatestRuntimeVpnEngineV1
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class, shadows = [
@@ -89,6 +90,94 @@ class RuntimeVpnBrokerRecoveryTest {
             ))
             assertEquals(1, BrokerRecoveryAdaptersShadow.established)
         }
+
+    private fun installEmptyRecoveryStore(): Class<*> {
+        val encryptedBackend = Class.forName("ru.nelomai.tunnel.EncryptedRecordBackend")
+        val bootIdentity = Class.forName("ru.nelomai.tunnel.BootIdentityProvider")
+        val storage = Class.forName("ru.nelomai.tunnel.AndroidRecoveryStores")
+        var encoded: ByteArray? = null
+        val backend = java.lang.reflect.Proxy.newProxyInstance(encryptedBackend.classLoader, arrayOf(encryptedBackend)) { _, method, args ->
+            when (method.name) {
+                "read" -> encoded?.copyOf()
+                "write" -> true.also { encoded = (args!![0] as ByteArray).copyOf() }
+                else -> error(method.name)
+            }
+        }
+        val boot = java.lang.reflect.Proxy.newProxyInstance(bootIdentity.classLoader, arrayOf(bootIdentity)) { _, method, _ ->
+            check(method.name == "bootCount")
+            7L
+        }
+        val records = Class.forName("ru.nelomai.tunnel.AndroidRecoveryStore").getConstructor(
+            encryptedBackend, bootIdentity, Function0::class.java, Function0::class.java,
+        ).newInstance(backend, boot, android.os.SystemClock::elapsedRealtime, System::currentTimeMillis)
+        ReflectionHelpers.setStaticField(storage, "instance", records)
+        return storage
+    }
+
+    @Config(shadows = [BrokerRecoveryNativeLibraryShadow::class])
+    @Test fun rejectedDispatchDoesNotCancelAnIdleRecyclePermanently() = checkRecycleAfterRejection(false)
+
+    @Config(shadows = [BrokerRecoveryNativeLibraryShadow::class])
+    @Test fun retryCannotKillASecondCommandWhileReadingSelection() = checkRecycleAfterRejection(true)
+
+    @Config(shadows = [BrokerRecoveryNativeLibraryShadow::class])
+    @Test fun retryCannotKillATileHandoffBeforeDispatcherCreation() =
+        checkRecycleAfterRejection(restart = true, tileHandoff = true)
+
+    private fun checkRecycleAfterRejection(restart: Boolean, tileHandoff: Boolean = false) {
+        val storage = installEmptyRecoveryStore()
+        try {
+            val old = connectedService()
+            val adapter = LatestRuntimeVpnEngineV1(old.get())
+            adapter.create()
+            ReflectionHelpers.setField(old.get(), "engine", adapter)
+            old.destroy()
+            val main = shadowOf(Looper.getMainLooper())
+            main.idleFor(Duration.ofMillis(9950))
+            RuntimeDispatchGuard.begin().use {
+                main.idleFor(Duration.ofMillis(100))
+                assertFalse(ShadowProcess.wasKilled(Process.myPid()))
+            }
+            if (!restart) {
+                // Rejected clicks must not consume the upload retry budget.
+                repeat(7) {
+                    RuntimeDispatchGuard.begin().close()
+                    main.idleFor(Duration.ofSeconds(10))
+                    assertFalse(ShadowProcess.wasKilled(Process.myPid()))
+                }
+                main.idleFor(Duration.ofSeconds(10))
+                assertTrue(ShadowProcess.wasKilled(Process.myPid()))
+                return
+            }
+            // The previous guard closed just after 10s, so the 20s retry already sees its completion.
+            main.idleFor(Duration.ofMillis(19_900))
+            if (tileHandoff) {
+                // startForegroundService returned but CREATE_SERVICE is behind the due retry.
+                RuntimeDispatchGuard.begin().close()
+                main.idleFor(Duration.ofMillis(100))
+                assertFalse(ShadowProcess.wasKilled(Process.myPid()))
+            }
+            val pending = mutableListOf<(Result<RuntimeSelectionV1>) -> Unit>()
+            BrokerRecoverySelectionShadow.pending = pending
+            val next = Robolectric.buildService(RuntimeVpnDispatcherService::class.java).create()
+            try {
+                val index = pending.size
+                next.get().onStartCommand(
+                    RuntimeServiceIntents.foreground(Intent("ru.nelomai.tunnel.CLIENT_START")), 0, 1,
+                )
+                assertEquals(index + 1, pending.size)
+                main.idleFor(Duration.ofMillis(100))
+                assertFalse(ShadowProcess.wasKilled(Process.myPid()))
+                pending[index].invoke(Result.success(original))
+                assertEquals(2, BrokerRecoveryAdaptersShadow.established)
+                assertFalse(RuntimeDispatchGuard.hasPending())
+            } finally {
+                next.destroy()
+            }
+        } finally {
+            ReflectionHelpers.setStaticField(storage, "instance", null)
+        }
+    }
 
     private fun reconcileNewOwner() {
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
@@ -916,4 +1005,11 @@ class BrokerRecoveryAdaptersShadow {
 class BrokerRecoveryBuilderShadow {
     @Implementation fun establish(): ParcelFileDescriptor =
         ParcelFileDescriptor.createPipe().let { (read, write) -> write.close(); read }
+}
+
+@Implements(className = "org.amnezia.awg.util.SharedLibraryLoader", isInAndroidSdk = false)
+class BrokerRecoveryNativeLibraryShadow {
+    companion object {
+        @JvmStatic @Implementation fun loadSharedLibrary(context: Context, name: String) = Unit
+    }
 }
