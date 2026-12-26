@@ -67,13 +67,21 @@ def require_disposable_runner():
         raise RuntimeError(error)
     if env.get("RUNNER_ENVIRONMENT") == "github-hosted":
         return
+    workflow = env.get("GITHUB_WORKFLOW_REF")
+    stable_candidate = (
+        workflow == "NelomaiTTT/nelomai-app/.github/workflows/release.yml@refs/heads/Future/stable-050-selector-cancel"
+        and env.get("RELEASE_REQUESTED_MODE") == "sign_candidate"
+        and env.get("RELEASE_LOCAL_MACOS") == "true"
+        and env.get("RELEASE_VERSION") == "0.5.2"
+        and env.get("RELEASE_SCOPE") == "all"
+    )
     # Only the named disposable VM is opted into the native release rollback tests.
     if (env.get("RUNNER_ENVIRONMENT") == "self-hosted"
             and env.get("NELOMAI_MACOS_ROLLBACK_RELEASE_VM") == "true"
             and env.get("RUNNER_NAME") == "nelomai-macos-release-vm"
             and env.get("RUNNER_ARCH") == "ARM64"
             and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
-            and env.get("GITHUB_WORKFLOW_REF") == "NelomaiTTT/nelomai-app/.github/workflows/release.yml@refs/heads/main"
+            and (workflow == "NelomaiTTT/nelomai-app/.github/workflows/release.yml@refs/heads/main" or stable_candidate)
             and subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.hv_vmm_present"], text=True).strip() == "1"):
         return
     raise RuntimeError(error)

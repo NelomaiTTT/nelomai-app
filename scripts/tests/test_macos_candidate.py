@@ -346,22 +346,35 @@ class MacosCandidateWorkflowTest(unittest.TestCase):
             'GITHUB_WORKFLOW_REF': 'NelomaiTTT/nelomai-app/.github/workflows/release.yml@refs/heads/main',
             'NELOMAI_MACOS_ROLLBACK_RELEASE_VM': 'true',
         }
-        with patch.object(runner.sys, 'platform', 'darwin'):
-            for replaced in ({}, {'RUNNER_NAME': 'different-vm'}, {'RUNNER_ARCH': 'X64'},
-                             {'GITHUB_EVENT_NAME': 'pull_request'}, {'GITHUB_WORKFLOW_REF': 'different'},
-                             {'NELOMAI_MACOS_ROLLBACK_RELEASE_VM': 'false'}):
-                with (self.subTest(replaced=replaced), patch.dict(os.environ, {**env, **replaced}, clear=True),
-                      patch.object(runner.subprocess, 'check_output', return_value='1\n') as sysctl):
-                    if replaced:
-                        with self.assertRaisesRegex(RuntimeError, 'disposable'):
+        stable = {
+            'GITHUB_WORKFLOW_REF': 'NelomaiTTT/nelomai-app/.github/workflows/release.yml@refs/heads/Future/stable-050-selector-cancel',
+            'RELEASE_REQUESTED_MODE': 'sign_candidate', 'RELEASE_LOCAL_MACOS': 'true',
+            'RELEASE_VERSION': '0.5.2', 'RELEASE_SCOPE': 'all',
+        }
+        for source in (env, {**env, **stable}):
+            with self.subTest(workflow=source['GITHUB_WORKFLOW_REF']), patch.object(runner.sys, 'platform', 'darwin'):
+                for replaced in ({}, {'RUNNER_NAME': 'different-vm'}, {'RUNNER_ARCH': 'X64'},
+                                 {'GITHUB_EVENT_NAME': 'pull_request'}, {'GITHUB_WORKFLOW_REF': 'different'},
+                                 {'NELOMAI_MACOS_ROLLBACK_RELEASE_VM': 'false'}):
+                    with (self.subTest(replaced=replaced), patch.dict(os.environ, {**source, **replaced}, clear=True),
+                          patch.object(runner.subprocess, 'check_output', return_value='1\n') as sysctl):
+                        if replaced:
+                            with self.assertRaisesRegex(RuntimeError, 'disposable'):
+                                runner.require_disposable_runner()
+                            sysctl.assert_not_called()
+                        else:
                             runner.require_disposable_runner()
-                        sysctl.assert_not_called()
-                    else:
+                with (patch.dict(os.environ, source, clear=True),
+                      patch.object(runner.subprocess, 'check_output', return_value='0\n')):
+                    with self.assertRaisesRegex(RuntimeError, 'disposable'):
                         runner.require_disposable_runner()
-            with (patch.dict(os.environ, env, clear=True),
-                  patch.object(runner.subprocess, 'check_output', return_value='0\n')):
-                with self.assertRaisesRegex(RuntimeError, 'disposable'):
-                    runner.require_disposable_runner()
+        for invalid in ({'RELEASE_REQUESTED_MODE': 'build_and_publish'}, {'RELEASE_VERSION': '0.5.3'},
+                        {'RELEASE_SCOPE': 'desktop'}, {'RELEASE_LOCAL_MACOS': 'false'}):
+            with (self.subTest(invalid=invalid), patch.object(runner.sys, 'platform', 'darwin'),
+                  patch.dict(os.environ, {**env, **stable, **invalid}, clear=True),
+                  patch.object(runner.subprocess, 'check_output', return_value='1\n'),
+                  self.assertRaisesRegex(RuntimeError, 'disposable')):
+                runner.require_disposable_runner()
 
     def test_rollback_regressions_run_on_native_macos_jobs(self):
         for workflow_file, job_name in (('checks.yml', 'macos-development'),

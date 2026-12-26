@@ -74,7 +74,7 @@ env:
   NELOMAI_UPDATER_PUBLIC_KEY: "${{ secrets.NELOMAI_UPDATER_PUBLIC_KEY }}"
 jobs:
   verify:
-    if: "github.repository == 'NelomaiTTT/nelomai-app' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/Future/stable-050-selector-cancel' && inputs.mode == 'sign_candidate' && inputs.version == '0.5.2' && inputs.release_scope == 'all' && !inputs.macos_local_vm)) && github.event_name == 'workflow_dispatch' && github.sha == inputs.source_sha && (inputs.mode != 'publish_approved_candidate')"
+    if: "github.repository == 'NelomaiTTT/nelomai-app' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/Future/stable-050-selector-cancel' && inputs.mode == 'sign_candidate' && inputs.version == '0.5.2' && inputs.release_scope == 'all')) && github.event_name == 'workflow_dispatch' && github.sha == inputs.source_sha && (inputs.mode != 'publish_approved_candidate')"
     runs-on: "ubuntu-22.04"
     steps:
       -
@@ -91,7 +91,7 @@ jobs:
           test "$GITHUB_REPOSITORY" = NelomaiTTT/nelomai-app
           if ! test "$GITHUB_REF" = refs/heads/main; then
             test "$GITHUB_REF:$RELEASE_SCOPE:$RELEASE_VERSION:$RELEASE_REQUESTED_MODE" = refs/heads/Future/stable-050-selector-cancel:all:0.5.2:sign_candidate
-            test "$RELEASE_LOCAL_MACOS" = false
+            [[ "$RELEASE_LOCAL_MACOS" == false || "$RELEASE_LOCAL_MACOS" == true ]]
           fi
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$SOURCE_SHA" = "$GITHUB_SHA"
@@ -145,7 +145,7 @@ jobs:
       -
         run: "python -m unittest discover -s scripts/tests"
   native_drafts:
-    if: "github.repository == 'NelomaiTTT/nelomai-app' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/Future/stable-050-selector-cancel' && inputs.mode == 'sign_candidate' && inputs.version == '0.5.2' && inputs.release_scope == 'all' && !inputs.macos_local_vm)) && github.event_name == 'workflow_dispatch' && github.sha == inputs.source_sha && (inputs.mode != 'publish_approved_candidate')"
+    if: "github.repository == 'NelomaiTTT/nelomai-app' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/Future/stable-050-selector-cancel' && inputs.mode == 'sign_candidate' && inputs.version == '0.5.2' && inputs.release_scope == 'all')) && github.event_name == 'workflow_dispatch' && github.sha == inputs.source_sha && (inputs.mode != 'publish_approved_candidate')"
     strategy:
       fail-fast: false
       matrix:
@@ -169,7 +169,7 @@ jobs:
           test "$GITHUB_REPOSITORY" = NelomaiTTT/nelomai-app
           if ! test "$GITHUB_REF" = refs/heads/main; then
             test "$GITHUB_REF:$RELEASE_SCOPE:$RELEASE_VERSION:$RELEASE_REQUESTED_MODE" = refs/heads/Future/stable-050-selector-cancel:all:0.5.2:sign_candidate
-            test "$RELEASE_LOCAL_MACOS" = false
+            [[ "$RELEASE_LOCAL_MACOS" == false || "$RELEASE_LOCAL_MACOS" == true ]]
           fi
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$SOURCE_SHA" = "$GITHUB_SHA"
@@ -240,7 +240,7 @@ jobs:
           overwrite: true
           retention-days: 14
   sign:
-    if: "github.repository == 'NelomaiTTT/nelomai-app' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/Future/stable-050-selector-cancel' && inputs.mode == 'sign_candidate' && inputs.version == '0.5.2' && inputs.release_scope == 'all' && !inputs.macos_local_vm)) && github.event_name == 'workflow_dispatch' && github.sha == inputs.source_sha"
+    if: "github.repository == 'NelomaiTTT/nelomai-app' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/Future/stable-050-selector-cancel' && inputs.mode == 'sign_candidate' && inputs.version == '0.5.2' && inputs.release_scope == 'all')) && github.event_name == 'workflow_dispatch' && github.sha == inputs.source_sha"
     needs:
       - "verify"
       - "native_drafts"
@@ -263,7 +263,7 @@ jobs:
           test "$GITHUB_REPOSITORY" = NelomaiTTT/nelomai-app
           if ! test "$GITHUB_REF" = refs/heads/main; then
             test "$GITHUB_REF:$RELEASE_SCOPE:$RELEASE_VERSION:$RELEASE_REQUESTED_MODE" = refs/heads/Future/stable-050-selector-cancel:all:0.5.2:sign_candidate
-            test "$RELEASE_LOCAL_MACOS" = false
+            [[ "$RELEASE_LOCAL_MACOS" == false || "$RELEASE_LOCAL_MACOS" == true ]]
           fi
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$SOURCE_SHA" = "$GITHUB_SHA"
@@ -328,7 +328,7 @@ jobs:
           overwrite: true
           retention-days: "${{ github.ref == 'refs/heads/Future/stable-050-selector-cancel' && 90 || 14 }}"
   native_packages:
-    if: "github.repository == 'NelomaiTTT/nelomai-app' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/Future/stable-050-selector-cancel' && inputs.mode == 'sign_candidate' && inputs.version == '0.5.2' && inputs.release_scope == 'all' && !inputs.macos_local_vm)) && github.event_name == 'workflow_dispatch' && github.sha == inputs.source_sha"
+    if: "github.repository == 'NelomaiTTT/nelomai-app' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/Future/stable-050-selector-cancel' && inputs.mode == 'sign_candidate' && inputs.version == '0.5.2' && inputs.release_scope == 'all')) && github.event_name == 'workflow_dispatch' && github.sha == inputs.source_sha"
     needs:
       - "native_drafts"
       - "sign"
@@ -356,7 +356,7 @@ jobs:
           test "$GITHUB_REPOSITORY" = NelomaiTTT/nelomai-app
           if ! test "$GITHUB_REF" = refs/heads/main; then
             test "$GITHUB_REF:$RELEASE_SCOPE:$RELEASE_VERSION:$RELEASE_REQUESTED_MODE" = refs/heads/Future/stable-050-selector-cancel:all:0.5.2:sign_candidate
-            test "$RELEASE_LOCAL_MACOS" = false
+            [[ "$RELEASE_LOCAL_MACOS" == false || "$RELEASE_LOCAL_MACOS" == true ]]
           fi
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$SOURCE_SHA" = "$GITHUB_SHA"
@@ -432,7 +432,7 @@ jobs:
           overwrite: true
           retention-days: 14
   macos_common_sign:
-    if: "github.repository == 'NelomaiTTT/nelomai-app' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/Future/stable-050-selector-cancel' && inputs.mode == 'sign_candidate' && inputs.version == '0.5.2' && inputs.release_scope == 'all' && !inputs.macos_local_vm)) && github.event_name == 'workflow_dispatch' && github.sha == inputs.source_sha && (inputs.release_scope == 'desktop' || (inputs.release_scope == 'all' && startsWith(inputs.version, '0.5.'))) && (inputs.mode != 'publish_approved_candidate')"
+    if: "github.repository == 'NelomaiTTT/nelomai-app' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/Future/stable-050-selector-cancel' && inputs.mode == 'sign_candidate' && inputs.version == '0.5.2' && inputs.release_scope == 'all')) && github.event_name == 'workflow_dispatch' && github.sha == inputs.source_sha && (inputs.release_scope == 'desktop' || (inputs.release_scope == 'all' && startsWith(inputs.version, '0.5.'))) && (inputs.mode != 'publish_approved_candidate')"
     needs:
       - "native_packages"
       - "sign"
@@ -454,7 +454,7 @@ jobs:
           test "$GITHUB_REPOSITORY" = NelomaiTTT/nelomai-app
           if ! test "$GITHUB_REF" = refs/heads/main; then
             test "$GITHUB_REF:$RELEASE_SCOPE:$RELEASE_VERSION:$RELEASE_REQUESTED_MODE" = refs/heads/Future/stable-050-selector-cancel:all:0.5.2:sign_candidate
-            test "$RELEASE_LOCAL_MACOS" = false
+            [[ "$RELEASE_LOCAL_MACOS" == false || "$RELEASE_LOCAL_MACOS" == true ]]
           fi
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$SOURCE_SHA" = "$GITHUB_SHA"
@@ -502,7 +502,7 @@ jobs:
           overwrite: true
           retention-days: 14
   finalize:
-    if: "always() && !cancelled() && needs.native_packages.result == 'success' && needs.sign.result == 'success' && (!(inputs.release_scope == 'desktop' || (inputs.release_scope == 'all' && startsWith(inputs.version, '0.5.'))) || needs.macos_common_sign.result == 'success') && github.repository == 'NelomaiTTT/nelomai-app' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/Future/stable-050-selector-cancel' && inputs.mode == 'sign_candidate' && inputs.version == '0.5.2' && inputs.release_scope == 'all' && !inputs.macos_local_vm)) && github.event_name == 'workflow_dispatch' && github.sha == inputs.source_sha"
+    if: "always() && !cancelled() && needs.native_packages.result == 'success' && needs.sign.result == 'success' && (!(inputs.release_scope == 'desktop' || (inputs.release_scope == 'all' && startsWith(inputs.version, '0.5.'))) || needs.macos_common_sign.result == 'success') && github.repository == 'NelomaiTTT/nelomai-app' && (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/Future/stable-050-selector-cancel' && inputs.mode == 'sign_candidate' && inputs.version == '0.5.2' && inputs.release_scope == 'all')) && github.event_name == 'workflow_dispatch' && github.sha == inputs.source_sha"
     needs:
       - "native_packages"
       - "sign"
@@ -533,7 +533,7 @@ jobs:
           test "$GITHUB_REPOSITORY" = NelomaiTTT/nelomai-app
           if ! test "$GITHUB_REF" = refs/heads/main; then
             test "$GITHUB_REF:$RELEASE_SCOPE:$RELEASE_VERSION:$RELEASE_REQUESTED_MODE" = refs/heads/Future/stable-050-selector-cancel:all:0.5.2:sign_candidate
-            test "$RELEASE_LOCAL_MACOS" = false
+            [[ "$RELEASE_LOCAL_MACOS" == false || "$RELEASE_LOCAL_MACOS" == true ]]
           fi
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$SOURCE_SHA" = "$GITHUB_SHA"

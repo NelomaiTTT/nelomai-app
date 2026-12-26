@@ -91,15 +91,17 @@ class DesktopReleaseTest(ArtifactFixture):
         self.assertEqual(run({"RELEASE_SCOPE": "all", "RELEASE_VERSION": "0.5.1"}), 0)
         maintenance = {"GITHUB_REF": "refs/heads/Future/stable-050-selector-cancel",
                        "RELEASE_SCOPE": "all", "RELEASE_VERSION": "0.5.2"}
-        self.assertEqual(run(maintenance), 0)
-        self.assertNotEqual(run(maintenance, jobs["publish"]["steps"][1]["run"]), 0)
-        for changes in ({"RELEASE_REQUESTED_MODE": "build_and_publish"},
-                        {"RELEASE_REQUESTED_MODE": "publish_approved_candidate"},
-                        {"RELEASE_REQUESTED_MODE": "build_only"}, {"RELEASE_VERSION": "0.5.3"},
-                        {"RELEASE_SCOPE": "desktop"}, {"GITHUB_SHA": "a" * 40},
-                        {"RELEASE_LOCAL_MACOS": "true"}):
-            with self.subTest(maintenance_changes=changes):
-                self.assertNotEqual(run({**maintenance, **changes}), 0)
+        for local in ("false", "true"):
+            candidate = {**maintenance, "RELEASE_LOCAL_MACOS": local}
+            self.assertEqual(run(candidate), 0)
+            self.assertNotEqual(run(candidate, jobs["publish"]["steps"][1]["run"]), 0)
+            for changes in ({"RELEASE_REQUESTED_MODE": "build_and_publish"},
+                            {"RELEASE_REQUESTED_MODE": "publish_approved_candidate"},
+                            {"RELEASE_REQUESTED_MODE": "build_only"}, {"RELEASE_VERSION": "0.5.3"},
+                            {"RELEASE_SCOPE": "desktop"}, {"GITHUB_SHA": "a" * 40}):
+                with self.subTest(local=local, maintenance_changes=changes):
+                    self.assertNotEqual(run({**candidate, **changes}), 0)
+        self.assertNotEqual(run({**maintenance, "RELEASE_LOCAL_MACOS": "other"}), 0)
         for changes in ({"GITHUB_EVENT_NAME": "push"}, {"GITHUB_REPOSITORY": "foreign/repo"},
                         {"GITHUB_REF": "refs/heads/Future/desktop-0.4.0"}, {"GITHUB_REF": "refs/tags/v0.4.0"},
                         {"SOURCE_SHA": "a" * 40}, {"GITHUB_SHA": "a" * 40}, {"SOURCE_SHA": "main"},

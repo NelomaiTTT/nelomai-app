@@ -518,14 +518,14 @@ class ReleaseWorkflowTest(unittest.TestCase):
             }
             return {name for name, job in jobs.items()
                     if self.expression(job["if"], mode=mode, context=context)}
-        self.assertEqual(selected(), set(jobs) - {"publish"})
-        for changes in ({"mode": "build_and_publish"}, {"mode": "publish_approved_candidate"},
-                        {"mode": "build_only"}, {"version": "0.5.3"}, {"scope": "desktop"},
-                        {"ref": "refs/heads/Future/other"}, {"ref": "refs/tags/v0.5.2"},
-                        {"event": "push"}, {"event_sha": "b" * 40}, {"repository": "fork/nelomai-app"},
-                        {"local_macos": True}):
-            with self.subTest(changes=changes):
-                self.assertEqual(selected(**changes), set())
+        for local in (False, True):
+            self.assertEqual(selected(local_macos=local), set(jobs) - {"publish"})
+            for changes in ({"mode": "build_and_publish"}, {"mode": "publish_approved_candidate"},
+                            {"mode": "build_only"}, {"version": "0.5.3"}, {"scope": "desktop"},
+                            {"ref": "refs/heads/Future/other"}, {"ref": "refs/tags/v0.5.2"},
+                            {"event": "push"}, {"event_sha": "b" * 40}, {"repository": "fork/nelomai-app"}):
+                with self.subTest(local=local, changes=changes):
+                    self.assertEqual(selected(local_macos=local, **changes), set())
         self.assertIn("publish", selected(ref="refs/heads/main", mode="build_and_publish"))
 
     def test_build_and_publish_uses_existing_signed_candidate_pipeline(self):
