@@ -6273,7 +6273,7 @@ where
         {
             return Ok(None);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(not(target_os = "android"))]
         if stored.pending_compensation_stop.is_none()
             && stored
                 .pending_start
