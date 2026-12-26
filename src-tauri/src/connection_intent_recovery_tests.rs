@@ -7,7 +7,7 @@ use nelomai_client_application::{ApplicationApi, ClientApplication};
 use nelomai_client_core::{CoreApi, CoreLocalStop, NoopLogger, RuntimeAuthProvider};
 use nelomai_client_storage::{
     RuntimeAuthScope, RuntimePaths, RuntimeStateStore, RuntimeStateV1, StorageError,
-    StoredDesktopRedundancy,
+    StoredConnection, StoredConnectionKind, StoredDesktopRedundancy,
 };
 use nelomai_client_tunnel::{
     redundancy::{protocol::Command, session::SessionState, SessionScope, Slot},
@@ -64,7 +64,10 @@ impl RuntimeStateStore for Journal {
 struct Panel {
     stopped: Connection,
     current: Connection,
+    base: bool,
+    successor: AtomicBool,
     fail_stop: AtomicBool,
+    start_error: StdMutex<Option<CoreApiError>>,
     fail_unbind: AtomicBool,
     async_stop: AtomicBool,
     starts: StdMutex<Vec<ConnectionStartRequest>>,
@@ -86,7 +89,10 @@ impl CoreApi for Panel {
         request: &ConnectionStartRequest,
     ) -> Result<ConnectionStartResponse, CoreApiError> {
         self.starts.lock().unwrap().push(request.clone());
-        if self.current.session_id.is_none() {
+        if let Some(error) = self.start_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        if self.current.session_id.is_none() && request.reserve_enabled != Some(false) {
             let mut response: ConnectionStartResponse = serde_json::from_str(include_str!(
                 "../../contracts/fixtures/valid/connection-start-response.json"
             ))
@@ -106,7 +112,20 @@ impl CoreApi for Panel {
         let session = response.redundancy.as_mut().unwrap();
         session.session_id = "40000000-0000-4000-8000-000000000001".into();
         session.standby = None;
-        response.connection.lease_id = "40000000-0000-4000-8000-000000000002".into();
+        if self.base || request.reserve_enabled == Some(false) {
+            assert_eq!(request.recovery_contract_version, Some(2));
+            assert_eq!(request.reserve_enabled, Some(false));
+            session.state = RedundancyState::Disabled;
+            session.standby_desired = false;
+            session.async_stop_v1 = self.base;
+            response.health_probe = None;
+        }
+        if self.current.pinned {
+            response.connection = self.current.clone();
+            response.connection.status = LeaseStatus::Issued;
+        } else {
+            response.connection.lease_id = "40000000-0000-4000-8000-000000000002".into();
+        }
         response.connection.session_id = Some(session.session_id.clone());
         response
             .configuration
@@ -153,6 +172,7 @@ impl CoreApi for Panel {
         &self,
         _: &AccessSnapshot,
         request: &RedundantStopRequest,
+        _: Option<nelomai_client_api::SessionStopHint>,
     ) -> Result<ConnectionOperationResponse, CoreApiError> {
         self.requests.lock().unwrap().push(request.clone());
         if self.fail_stop.load(Ordering::SeqCst) {
@@ -175,6 +195,14 @@ impl CoreApi for Panel {
                 let mut accepted = self.current.clone();
                 accepted.lease_id = request.lease_id.clone();
                 accepted.status = LeaseStatus::Issued;
+                if self.base {
+                    // A Stop receipt is scoped independently of the current
+                    // lease view, which may have lost or changed its session.
+                    accepted.session_id = self
+                        .successor
+                        .load(Ordering::SeqCst)
+                        .then(|| "60000000-0000-4000-8000-000000000001".into());
+                }
                 accepted
             } else if request.lease_id == self.stopped.lease_id {
                 self.stopped.clone()
@@ -218,10 +246,18 @@ impl ApplicationApi for Panel {
         _: Layer,
         _: EgressMode,
     ) -> Result<ServerCandidatesResponse, CoreApiError> {
+        // Measure the initial replacement. The replay has to reuse its
+        // journaled probes even when a fresh candidate read is unavailable.
+        if self.start_error.lock().unwrap().is_some() {
+            return Ok(serde_json::from_str(include_str!(
+                "../../contracts/fixtures/valid/server-candidates.json"
+            ))
+            .unwrap());
+        }
         Err(CoreApiError::Retryable)
     }
     async fn probe_latency_ms(&self, _: &str) -> Option<f64> {
-        panic!("no probes")
+        Some(10.0)
     }
 }
 
@@ -235,8 +271,9 @@ struct Helper {
 }
 #[async_trait]
 impl TunnelController for Helper {
-    async fn start(&self, _: TunnelStartRequest) -> Result<(), TunnelError> {
+    async fn start(&self, request: TunnelStartRequest) -> Result<(), TunnelError> {
         assert!(!self.reserve);
+        assert!(request.redundancy.is_none());
         self.crashed.store(false, Ordering::SeqCst);
         self.starts.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -315,6 +352,14 @@ impl TunnelController for Helper {
         assert_eq!(command.scope(), &snapshot.session.scope);
         match command {
             Command::Status { .. } => (),
+            #[cfg(target_os = "macos")]
+            Command::PrepareStop { .. } if !snapshot.stalled && snapshot.standby_ready => {
+                assert_eq!(snapshot.session.phase, SessionPhase::Running);
+                snapshot.session.phase = SessionPhase::Stopping;
+                snapshot.session.local_revision += 1;
+                snapshot.primary_ready = false;
+                snapshot.standby_ready = false;
+            }
             Command::PrepareRecoveryStop {
                 expected_revision,
                 expected_network_epoch,
@@ -337,7 +382,7 @@ impl TunnelController for Helper {
                 snapshot.session.committed = [false; 2];
                 snapshot.session.local_revision += 1;
             }
-            _ => panic!("no manual freeze, adoption or native Start"),
+            _ => panic!("unexpected redundancy command"),
         }
         Ok(snapshot.clone())
     }
@@ -362,13 +407,18 @@ fn fixture_for_reserve(lose_ack: bool, reserve: bool) -> Fixture {
 }
 
 fn fixture_with_connection(lose_ack: bool, reserve: bool, pinned: bool) -> Fixture {
+    session_fixture(lose_ack, reserve, pinned, false)
+}
+
+fn session_fixture(lose_ack: bool, reserve: bool, pinned: bool, base: bool) -> Fixture {
     let response: ConnectionStartResponse = serde_json::from_str(include_str!(
         "../../contracts/fixtures/valid/connection-start-redundant-response.json"
     ))
     .unwrap();
     let session = response.redundancy.unwrap();
     let mut current = response.connection;
-    current.session_id = reserve.then(|| session.session_id.clone());
+    current.session_id = (reserve || base).then(|| session.session_id.clone());
+    current.async_stop_v1 = base;
     current.pinned = pinned;
     let session_id = session.session_id.clone();
     current.status = LeaseStatus::Connected;
@@ -405,6 +455,20 @@ fn fixture_with_connection(lose_ack: bool, reserve: bool, pinned: bool) -> Fixtu
     )
     .unwrap();
     let mut value = RuntimeStateV1::empty(&paths, false);
+    if base {
+        value.saved_connection = Some(StoredConnection {
+            lease_id: current.lease_id.clone(),
+            pool_id: current.pool_id.clone(),
+            layer: current.layer,
+            tic_connection_mode: current.tic_connection_mode,
+            route_mode: current.route_mode,
+            egress_mode: current.egress_mode,
+            probe_url: current.probe_url.clone(),
+            kind: StoredConnectionKind::SessionOnly(session_id.clone()),
+            configuration: response.configuration,
+            valid_until_unix: None,
+        });
+    }
     value.auth_scope = Some(RuntimeAuthScope {
         auth_epoch: access.auth_epoch(),
         family: access.family().into(),
@@ -466,9 +530,12 @@ fn fixture_with_connection(lose_ack: bool, reserve: bool, pinned: bool) -> Fixtu
     let panel = Arc::new(Panel {
         stopped,
         current: current.clone(),
+        base,
+        successor: AtomicBool::new(false),
         fail_stop: AtomicBool::new(false),
+        start_error: StdMutex::new(None),
         fail_unbind: AtomicBool::new(false),
-        async_stop: AtomicBool::new(false),
+        async_stop: AtomicBool::new(base),
         starts: StdMutex::new(Vec::new()),
         requests: StdMutex::new(Vec::new()),
     });
@@ -779,12 +846,10 @@ async fn engine_crash_cleanup_preserves_original_start_cancellation_epoch() {
     let completion = f.app.retry_pending_stop().await.unwrap().unwrap();
     let mut intent = f.state.lock().await;
     intent.pending_redundant_recovery = None;
-    assert!(queue_engine_recovery(
-        &mut intent,
-        f.generation,
-        &completion,
-        22
-    ));
+    assert_eq!(
+        pending_stop_action(&mut intent, f.generation, &completion, true, 22),
+        Some(StopCompletionAction::Recover)
+    );
     assert_eq!(intent.cancel_epoch, Some(original_epoch));
     assert_eq!(intent.next_retry_at_unix, Some(22));
     assert!(intent.reserve_requested);
@@ -859,6 +924,90 @@ async fn manual_stop_cleanup_does_not_arm_engine_recovery() {
             &completion,
             22
         ));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn manual_stop_cleanup_refreshes_only_the_completed_generation() {
+    for reserve in [false, true] {
+        let f = fixture_for_reserve(false, reserve);
+        f.helper.fail_close.store(false, Ordering::SeqCst);
+        if reserve {
+            let mut snapshot = f.helper.snapshot.lock().unwrap();
+            snapshot.stalled = false;
+            snapshot.primary_ready = true;
+            snapshot.standby_ready = true;
+            snapshot.standby_failed = false;
+            let mut stored = f.journal.value.lock().unwrap();
+            stored
+                .desktop_redundancy
+                .as_mut()
+                .unwrap()
+                .session
+                .async_stop_v1 = true;
+        }
+        f.app
+            .bootstrap_without_refresh(1_800_000_000)
+            .await
+            .unwrap();
+        assert_eq!(f.app.state().await.phase, Phase::Connected);
+        {
+            let mut state = f.state.lock().await;
+            assert!(state.coordinator.cancel_intent(f.generation));
+            state.armed = false;
+            state.cancel_epoch = None;
+            state.pending_redundant_recovery = None;
+            state.next_retry_at_unix = None;
+        }
+        f.panel.async_stop.store(true, Ordering::SeqCst);
+        f.app.stop().await.unwrap();
+        assert!(f.app.local_stop_pending_cleanup().await);
+        let retry = || {
+            f.app
+                .retry_pending_stop_observed(pending_stop_generation(&f.state))
+        };
+        if !reserve {
+            // Only the pair advertises asynchronous acceptance. A singleton
+            // still reported as connected must wait for the next receipt.
+            assert!(matches!(
+                retry().await,
+                Err(ApplicationError::Core(CoreError::Api(CoreApiError::Rejected { code, .. })))
+                    if code == "connection_release_pending"
+            ));
+            assert_eq!(f.app.state().await.phase, Phase::Stopping);
+            f.panel.async_stop.store(false, Ordering::SeqCst);
+        }
+        let (generation, mut completion) = retry().await.unwrap().unwrap();
+        assert_eq!(f.app.state().await.phase, Phase::Ready);
+        assert!(retry().await.unwrap().is_none());
+        let mut state = f.state.lock().await;
+        let pair = completion.cleaned_pair.take();
+        let single = std::mem::take(&mut completion.cleaned_singleton);
+        assert_eq!(
+            pending_stop_action(&mut state, generation, &completion, true, 21),
+            None
+        );
+        completion.cleaned_pair = pair;
+        completion.cleaned_singleton = single;
+        let mut observe = |generation| {
+            pending_stop_action(
+                &mut state,
+                generation,
+                &completion,
+                f.app
+                    .check_start_cancellation(completion.cancel_epoch)
+                    .is_ok(),
+                22,
+            )
+        };
+        assert_eq!(observe(f.generation), None);
+        assert_eq!(observe(generation), Some(StopCompletionAction::Refresh));
+        f.app.signal_start_cancellation();
+        assert_eq!(observe(generation), None);
+        assert!(!state.armed);
+        assert_eq!(state.coordinator.status(), ConnectionIntentStatus::None);
+        assert!(state.next_retry_at_unix.is_none());
     }
 }
 
@@ -958,6 +1107,280 @@ async fn engine_cleanup_receipt_rejects_changed_session_and_intent() {
 }
 
 #[tokio::test]
+async fn base_stall_replays_pending_start_after_accepted_stop() {
+    for failure in [
+        CoreApiError::Retryable,
+        CoreApiError::Rejected {
+            code: "connection_retryable".into(),
+            message: "retry".into(),
+            retry_after_seconds: Some(2),
+        },
+    ] {
+        let f = session_fixture(false, false, false, true);
+        let now = 1_780_000_000;
+        if failure == CoreApiError::Retryable {
+            let mut journal = f.journal.value.lock().unwrap();
+            journal
+                .saved_connection
+                .as_mut()
+                .unwrap()
+                .configuration
+                .push_str("HeaderProtectionKey = test\nContentPaddingAddition = 3\n");
+        }
+        f.app.bootstrap_without_refresh(now).await.unwrap();
+        f.helper.crashed.store(true, Ordering::SeqCst);
+        *f.panel.start_error.lock().unwrap() = Some(failure.clone());
+        let mut state = f.state.lock().await;
+        let options = state.options.clone().unwrap();
+        let epoch = state.cancel_epoch.unwrap();
+        #[cfg(target_os = "macos")]
+        let admission = nelomai_client_core::MacosStartWake::new(None, || true);
+        #[cfg(not(target_os = "macos"))]
+        let admission = || true;
+        let plan = state
+            .coordinator
+            .handle_stall(
+                f.generation,
+                StallTrigger {
+                    options: options.clone(),
+                    pinned: false,
+                    transport: f
+                        .app
+                        .connection_recovery_transport(&f.panel.current.lease_id)
+                        .unwrap(),
+                },
+            )
+            .unwrap();
+        state.attempt_kind = attempt_kind_for_stall_plan(plan);
+        assert_eq!(state.attempt_kind, AttemptKind::StallReplacement);
+        if failure == CoreApiError::Retryable {
+            f.panel.fail_stop.store(true, Ordering::SeqCst);
+            assert!(state.coordinator.begin_attempt(f.generation));
+            let error = f
+                .app
+                .replace_stalled_connection_at_epoch(options.clone(), now, epoch, &admission)
+                .await
+                .unwrap_err();
+            assert_eq!(stable_error_code(&error), "transport_error");
+            let current = f.app.state().await;
+            assert_eq!(current.connection.as_ref(), Some(&f.panel.current));
+            advance_stall_retry(&mut state, f.generation, &current, &error);
+            assert_eq!(state.attempt_kind, AttemptKind::StallReplacement);
+            assert!(f.panel.starts.lock().unwrap().is_empty());
+            assert!(f
+                .journal
+                .value
+                .lock()
+                .unwrap()
+                .pending_compensation_stop
+                .is_some());
+            assert_eq!(
+                state.coordinator.accept_result(f.generation),
+                RecoveryDecision::Accept
+            );
+            f.panel.fail_stop.store(false, Ordering::SeqCst);
+        }
+        assert!(state.coordinator.begin_attempt(f.generation));
+        let error = f
+            .app
+            .replace_stalled_connection_at_epoch(options, now, epoch, &admission)
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, ApplicationError::Core(CoreError::Api(e)) if *e == failure));
+        let current = f.app.state().await;
+        assert_eq!(current.phase, Phase::ServerUnavailable);
+        assert!(current.connection.is_none());
+        let stop_count = f.panel.requests.lock().unwrap().len();
+        assert_eq!(f.panel.starts.lock().unwrap().len(), 1);
+        let pending = {
+            let journal = f.journal.value.lock().unwrap();
+            assert!(journal.pending_compensation_stop.is_none());
+            assert!(journal.saved_connection.is_none());
+            journal.pending_start.clone().unwrap()
+        };
+        assert_eq!(pending.native_start_attempted, Some(false));
+        assert_eq!(pending.reserve_enabled, Some(false));
+        assert!(pending.allow_alternate && !pending.probes.is_empty());
+        advance_stall_retry(&mut state, f.generation, &current, &error);
+        assert_eq!(state.attempt_kind, AttemptKind::Start);
+        assert_eq!(
+            state.coordinator.accept_result(f.generation),
+            RecoveryDecision::Accept
+        );
+        assert!(state.coordinator.begin_attempt(f.generation));
+        let replacement = f
+            .app
+            .desktop_connection_intent_attempt_at_epoch(
+                state.options.clone().unwrap(),
+                now + 2,
+                state.reserve_requested,
+                epoch,
+                &admission,
+            )
+            .await
+            .unwrap();
+        assert_ne!(replacement.session_id, f.panel.current.session_id);
+        assert_eq!(
+            state.coordinator.mark_connected(f.generation, replacement),
+            RecoveryDecision::Accept
+        );
+        assert_eq!(f.app.state().await.phase, Phase::Connected);
+        assert!(f.journal.value.lock().unwrap().pending_start.is_none());
+        assert_eq!(f.helper.starts.load(Ordering::SeqCst), 1);
+        let stops = f.panel.requests.lock().unwrap();
+        assert_eq!(stops.len(), stop_count);
+        assert!(stops[0].background_cleanup);
+        assert!(stops.iter().all(|request| request == &stops[0]));
+        if failure != CoreApiError::Retryable {
+            assert_eq!(stops.len(), 1);
+        }
+        let starts = f.panel.starts.lock().unwrap();
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[0].operation_id, pending.operation_id);
+        assert_eq!(starts[0], starts[1]);
+    }
+}
+
+#[tokio::test]
+async fn base_stop_restarts_only_the_original_session_after_confirmed_cleanup() {
+    for successor in [false, true] {
+        let f = session_fixture(false, false, false, true);
+        f.app
+            .bootstrap_without_refresh(1_800_000_000)
+            .await
+            .unwrap();
+        assert_eq!(f.app.state().await.phase, Phase::Connected);
+        f.panel.successor.store(successor, Ordering::SeqCst);
+        f.helper.crashed.store(true, Ordering::SeqCst);
+        let (generation, mut completion) = f
+            .app
+            .retry_pending_stop_observed(pending_stop_generation(&f.state))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.app.state().await.phase, Phase::Ready);
+        assert!(!f.app.has_pending_stop_cleanup().unwrap());
+        assert!(completion.cleaned_pair.is_none());
+        assert!(!completion.cleaned_singleton);
+        let mut state = f.state.lock().await;
+        let mut receipt = completion.cleaned_base.take().unwrap();
+        assert!(receipt.can_recover);
+        assert_eq!(receipt.lease_id, f.panel.current.lease_id);
+        assert_eq!(
+            Some(&receipt.session_id),
+            f.panel.current.session_id.as_ref()
+        );
+        assert!(!queue_engine_recovery(
+            &mut state,
+            generation,
+            &completion,
+            21
+        ));
+        receipt.session_id.push('x');
+        completion.cleaned_base = Some(receipt);
+        assert!(!queue_engine_recovery(
+            &mut state,
+            generation,
+            &completion,
+            21
+        ));
+        let receipt = completion.cleaned_base.as_mut().unwrap();
+        receipt.session_id.pop();
+        receipt.can_recover = false;
+        assert!(!queue_engine_recovery(
+            &mut state,
+            generation,
+            &completion,
+            21
+        ));
+        completion.cleaned_base.as_mut().unwrap().can_recover = true;
+        assert_eq!(
+            pending_stop_action(&mut state, generation, &completion, true, 22),
+            Some(StopCompletionAction::Recover)
+        );
+        assert!(!queue_engine_recovery(
+            &mut state,
+            generation,
+            &completion,
+            23
+        ));
+        assert!(state.coordinator.begin_attempt(generation));
+        let options = state.options.clone().unwrap();
+        let epoch = state.cancel_epoch.unwrap();
+        drop(state);
+        f.app.reconcile_pending_operation_for_retry().await.unwrap();
+        let started = f
+            .app
+            .desktop_connection_intent_attempt_at_epoch(
+                options,
+                1_800_000_001,
+                false,
+                epoch,
+                &|| true,
+            )
+            .await
+            .unwrap();
+        assert_ne!(started.session_id, f.panel.current.session_id);
+        assert!(started.async_stop_v1);
+        assert_eq!(f.helper.starts.load(Ordering::SeqCst), 1);
+        assert!(f.journal.value.lock().unwrap().desktop_redundancy.is_none());
+        let requests = f.panel.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].background_cleanup);
+        assert_eq!(
+            requests[0].session_id,
+            f.panel.current.session_id.as_deref().unwrap()
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn base_stop_manual_refresh_does_not_rearm_the_owned_intent() {
+    let f = session_fixture(false, false, false, true);
+    f.app
+        .bootstrap_without_refresh(1_800_000_000)
+        .await
+        .unwrap();
+    {
+        let mut state = f.state.lock().await;
+        assert!(state.coordinator.cancel_intent(f.generation));
+        state.armed = false;
+        state.cancel_epoch = None;
+    }
+    f.app.stop().await.unwrap();
+    assert!(f.app.local_stop_pending_cleanup().await);
+    f.panel.fail_stop.store(true, Ordering::SeqCst);
+    assert!(f.app.retry_pending_stop().await.is_err());
+    assert!(f.app.has_pending_stop_cleanup().unwrap());
+    f.panel.fail_stop.store(false, Ordering::SeqCst);
+    let (generation, completion) = f
+        .app
+        .retry_pending_stop_observed(pending_stop_generation(&f.state))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.app.state().await.phase, Phase::Ready);
+    assert!(f.app.retry_pending_stop().await.unwrap().is_none());
+    let mut state = f.state.lock().await;
+    assert_eq!(
+        pending_stop_action(&mut state, f.generation, &completion, true, 22),
+        None
+    );
+    assert_eq!(
+        pending_stop_action(&mut state, generation, &completion, false, 22),
+        None
+    );
+    assert_eq!(
+        pending_stop_action(&mut state, generation, &completion, true, 22),
+        Some(StopCompletionAction::Refresh)
+    );
+    assert!(!state.armed && state.next_retry_at_unix.is_none());
+    let requests = f.panel.requests.lock().unwrap();
+    assert!(requests.len() >= 2 && requests.iter().all(|request| request == &requests[0]));
+}
+
+#[tokio::test]
 async fn singleton_engine_crash_restarts_the_same_intent_without_a_foreground_poll() {
     let f = fixture_for_reserve(false, false);
     f.app
@@ -1018,13 +1441,26 @@ async fn singleton_engine_crash_restarts_the_same_intent_without_a_foreground_po
         )
         .await
         .unwrap();
-    assert_eq!(connection.session_id, None);
+    assert!(connection.session_id.is_some());
+    assert!(!connection.async_stop_v1);
     assert_eq!(f.app.state().await.phase, Phase::Connected);
     assert_eq!(f.helper.starts.load(Ordering::SeqCst), 1);
-    let starts = f.panel.starts.lock().unwrap();
-    assert_eq!(starts.len(), 1);
-    assert_eq!(starts[0].layer, Layer::Stray);
-    assert_eq!(starts[0].reserve_enabled, None);
+    {
+        let starts = f.panel.starts.lock().unwrap();
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0].layer, Layer::Stray);
+        assert_eq!(starts[0].recovery_contract_version, Some(2));
+        assert_eq!(starts[0].reserve_enabled, Some(false));
+    }
+    // A V2 panel without async_stop_v1 still needs full-session, blocking Stop.
+    f.app.stop().await.unwrap();
+    let completion = f.app.retry_pending_stop().await.unwrap().unwrap();
+    let base = completion.cleaned_base.unwrap();
+    assert_eq!(Some(base.session_id), connection.session_id);
+    assert_eq!(completion.connection.status, LeaseStatus::Released);
+    let requests = f.panel.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].background_cleanup);
 }
 
 #[tokio::test]

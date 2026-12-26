@@ -1,6 +1,6 @@
 mod support;
 use async_trait::async_trait;
-use nelomai_client_api::AccessSnapshot;
+use nelomai_client_api::{AccessSnapshot, SessionStopHint};
 use nelomai_client_api::{AuthDevice, BackgroundTokenResponse, TokenResponse};
 #[cfg(target_os = "macos")]
 use nelomai_client_core::StalledDataPlaneRestartOutcome;
@@ -927,7 +927,10 @@ struct MockApi {
     stop_errors: Mutex<VecDeque<CoreApiError>>,
     redundant_stop_calls: AtomicUsize,
     redundant_stop_requests: Mutex<Vec<RedundantStopRequest>>,
+    session_stop_hints: Mutex<Vec<Option<SessionStopHint>>>,
     desktop_role_responses: Mutex<VecDeque<nelomai_contracts::RedundantRoleResponse>>,
+    desktop_role_requests: Mutex<Vec<nelomai_contracts::RedundantRoleRequest>>,
+    desktop_role_seen: Notify,
     desktop_acquire_responses: Mutex<VecDeque<nelomai_contracts::RedundantStandbyAcquireResponse>>,
     desktop_acquire_errors: Mutex<VecDeque<CoreApiError>>,
     desktop_acquire_block: AtomicBool,
@@ -964,10 +967,12 @@ struct MockApi {
     desktop_endpoint_override: Mutex<Option<String>>,
     mismatched_egress: AtomicBool,
     start_lease_override: Mutex<Option<String>>,
+    single_session_id: Mutex<String>,
     bootstrap_connection: Mutex<Option<Connection>>,
     bootstrap_binding_without_connection: AtomicBool,
     bootstrap_reply: Mutex<Option<Bootstrap>>,
     pin_calls: AtomicUsize,
+    pin_requests: Mutex<Vec<ConnectionOperationRequest>>,
     hold_pin: AtomicBool,
     pin_entered: Notify,
     pin_release: Notify,
@@ -1014,7 +1019,10 @@ impl MockApi {
             stop_errors: Mutex::new(VecDeque::new()),
             redundant_stop_calls: AtomicUsize::new(0),
             redundant_stop_requests: Mutex::new(Vec::new()),
+            session_stop_hints: Mutex::new(Vec::new()),
             desktop_role_responses: Mutex::new(VecDeque::new()),
+            desktop_role_requests: Mutex::new(Vec::new()),
+            desktop_role_seen: Notify::new(),
             desktop_acquire_responses: Mutex::new(VecDeque::new()),
             desktop_acquire_errors: Mutex::new(VecDeque::new()),
             desktop_acquire_block: AtomicBool::new(false),
@@ -1051,10 +1059,12 @@ impl MockApi {
             desktop_endpoint_override: Mutex::new(None),
             mismatched_egress: AtomicBool::new(false),
             start_lease_override: Mutex::new(None),
+            single_session_id: Mutex::new(uuid::Uuid::new_v4().to_string()),
             bootstrap_connection: Mutex::new(None),
             bootstrap_binding_without_connection: AtomicBool::new(false),
             bootstrap_reply: Mutex::new(None),
             pin_calls: AtomicUsize::new(0),
+            pin_requests: Mutex::new(Vec::new()),
             hold_pin: AtomicBool::new(false),
             pin_entered: Notify::new(),
             pin_release: Notify::new(),
@@ -1102,6 +1112,10 @@ impl CoreApi for MockApi {
         }
         let mut response = bootstrap();
         response.connection = self.bootstrap_connection.lock().unwrap().clone();
+        response.pinned_stray = response
+            .connection
+            .clone()
+            .filter(|connection| connection.layer == Layer::Stray && connection.pinned);
         if response.connection.is_some()
             || self
                 .bootstrap_binding_without_connection
@@ -1260,18 +1274,25 @@ impl CoreApi for MockApi {
         if self.warm_start.load(Ordering::SeqCst) {
             response.connection.status = LeaseStatus::Warm;
         }
-        if self.redundant_start.load(Ordering::SeqCst) {
-            response = serde_json::from_str(include_str!(
+        if self.redundant_start.load(Ordering::SeqCst) || request.reserve_enabled == Some(false) {
+            let mut pair: ConnectionStartResponse = serde_json::from_str(include_str!(
                 "../../../contracts/fixtures/valid/connection-start-redundant-response.json"
             ))
             .unwrap();
             if request.reserve_enabled == Some(false) {
-                let single = response.redundancy.as_mut().unwrap();
+                // Keep the requested singleton's configuration and transport.
+                // Only the envelope supplies its identity and async Stop capability.
+                let mut single = pair.redundancy.take().unwrap();
+                single.session_id = self.single_session_id.lock().unwrap().clone();
+                single.async_stop_v1 = self.async_stop_start.load(Ordering::SeqCst);
+                single.warm_stop_v1 = true;
                 single.state = nelomai_contracts::RedundancyState::Disabled;
                 single.standby = None;
                 single.standby_desired = false;
-                response.health_probe = None;
+                response.redundancy = Some(single);
+                return Ok(response);
             }
+            response = pair;
             response.redundancy.as_mut().unwrap().async_stop_v1 =
                 self.async_stop_start.load(Ordering::SeqCst);
             response.redundancy.as_mut().unwrap().invalidated_lease_ids =
@@ -1401,6 +1422,11 @@ impl CoreApi for MockApi {
         request: &nelomai_contracts::RedundantRoleRequest,
     ) -> Result<nelomai_contracts::RedundantRoleResponse, CoreApiError> {
         self.desktop_role_calls.fetch_add(1, Ordering::SeqCst);
+        self.desktop_role_requests
+            .lock()
+            .unwrap()
+            .push(request.clone());
+        self.desktop_role_seen.notify_one();
         if self.transport_resets.load(Ordering::SeqCst)
             < self
                 .desktop_role_required_transport_resets
@@ -1469,7 +1495,9 @@ impl CoreApi for MockApi {
         &self,
         _access_token: &AccessSnapshot,
         request: &RedundantStopRequest,
+        hint: Option<SessionStopHint>,
     ) -> Result<ConnectionOperationResponse, CoreApiError> {
+        self.session_stop_hints.lock().unwrap().push(hint);
         self.redundant_stop_calls.fetch_add(1, Ordering::SeqCst);
         self.redundant_stop_requests
             .lock()
@@ -1493,6 +1521,7 @@ impl CoreApi for MockApi {
         if self.accept_async_stop.load(Ordering::SeqCst) && request.background_cleanup {
             let mut active = connection(&request.lease_id);
             active.session_id = Some(request.session_id.clone());
+            active.pinned = self.pinned_start.load(Ordering::SeqCst);
             return Ok(ConnectionOperationResponse {
                 stop_acceptance: Some(nelomai_contracts::StopAcceptance {
                     operation_id: request.operation_id.clone(),
@@ -1524,6 +1553,7 @@ impl CoreApi for MockApi {
         request: &ConnectionOperationRequest,
     ) -> Result<ConnectionOperationResponse, CoreApiError> {
         self.pin_calls.fetch_add(1, Ordering::SeqCst);
+        self.pin_requests.lock().unwrap().push(request.clone());
         if self.hold_pin.load(Ordering::SeqCst) {
             self.pin_entered.notify_one();
             self.pin_release.notified().await;
@@ -1552,6 +1582,7 @@ impl CoreApi for MockApi {
         request: &ConnectionOperationRequest,
     ) -> Result<ConnectionOperationResponse, CoreApiError> {
         self.unpin_calls.fetch_add(1, Ordering::SeqCst);
+        self.pin_requests.lock().unwrap().push(request.clone());
         if self.hold_pin.load(Ordering::SeqCst) {
             self.pin_entered.notify_one();
             self.pin_release.notified().await;
@@ -2992,6 +3023,28 @@ async fn desktop_primary_becomes_connected_without_waiting_for_or_starting_reser
     }
 }
 
+fn desktop_runtime_store() -> Arc<PairRuntime> {
+    let access = support::snapshot("access");
+    let paths = nelomai_client_storage::RuntimePaths::new(
+        "/synthetic-no-filesystem-access",
+        access.identity().slot,
+        &access.identity().runtime_version,
+    )
+    .unwrap();
+    let mut value = nelomai_client_storage::RuntimeStateV1::empty(&paths, false);
+    value.auth_scope = Some(nelomai_client_storage::RuntimeAuthScope {
+        auth_epoch: access.auth_epoch(),
+        family: access.family().into(),
+        identity: access.identity().clone(),
+    });
+    Arc::new(PairRuntime {
+        paths,
+        value: Mutex::new(value),
+        reject_next_save: AtomicBool::new(false),
+        lose_next_save_ack: AtomicBool::new(false),
+    })
+}
+
 type PairCore =
     nelomai_client_core::ClientCore<MockApi, PairRuntime, DesktopPairTunnel, MemoryLogger>;
 fn desktop_pair_fixture() -> (
@@ -3009,25 +3062,7 @@ fn desktop_pair_fixture() -> (
         Arc::new(MemoryStore::new(auth())),
         local.clone(),
     ));
-    let access = support::snapshot("access");
-    let paths = nelomai_client_storage::RuntimePaths::new(
-        "/synthetic-no-filesystem-access",
-        access.identity().slot,
-        &access.identity().runtime_version,
-    )
-    .unwrap();
-    let mut value = nelomai_client_storage::RuntimeStateV1::empty(&paths, false);
-    value.auth_scope = Some(nelomai_client_storage::RuntimeAuthScope {
-        auth_epoch: access.auth_epoch(),
-        family: access.family().into(),
-        identity: access.identity().clone(),
-    });
-    let store = Arc::new(PairRuntime {
-        paths,
-        value: Mutex::new(value),
-        reject_next_save: AtomicBool::new(false),
-        lose_next_save_ack: AtomicBool::new(false),
-    });
+    let store = desktop_runtime_store();
     let core = PairCore::new(
         api.clone(),
         store.clone(),
@@ -3239,6 +3274,56 @@ impl nelomai_client_core::RuntimeAuthProvider for PendingRefreshAuth {
         let refreshed = self.inner.access(Some(stale)).await?;
         *pending = None;
         Ok(refreshed)
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(start_paused = true)]
+async fn macos_stop_worker_only_skips_a_confirmed_terminal_pair() {
+    use nelomai_client_tunnel::redundancy::session::SessionPhase;
+
+    for (phase, cleanup_pending, must_close) in [
+        (SessionPhase::Stopped, false, false),
+        (SessionPhase::Stopped, true, true),
+        (SessionPhase::Stopping, false, true),
+    ] {
+        let (core, api, _, tunnel) = desktop_pair_fixture();
+        let epoch = core.begin_start_attempt();
+        core.desktop_connection_intent_attempt_with_cancellation_epoch(
+            options(),
+            1_700_000_000,
+            true,
+            epoch,
+        )
+        .await
+        .unwrap();
+        core.finish_start_attempt();
+        core.stop_locally().await.unwrap();
+        assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 0);
+        {
+            let mut pair = tunnel.pair.lock().unwrap();
+            let pair = pair.as_mut().unwrap();
+            assert_eq!(pair.session.phase, SessionPhase::Stopped);
+            pair.session.phase = phase;
+            pair.cleanup_pending = cleanup_pending;
+        }
+        tunnel.commands.lock().unwrap().clear();
+        tunnel.fail_pair_close.store(true, Ordering::SeqCst);
+        let result = core.retry_pending_stop_cleanup().await;
+        if must_close {
+            assert!(result.is_err());
+            assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 0);
+            assert!(core.has_pending_stop_cleanup().unwrap());
+            tunnel.fail_pair_close.store(false, Ordering::SeqCst);
+            core.retry_pending_stop_cleanup().await.unwrap().unwrap();
+        } else {
+            result.unwrap().unwrap();
+        }
+        let commands = tunnel.commands.lock().unwrap();
+        assert!(commands.iter().any(|cmd| cmd == "status"));
+        assert_eq!(commands.iter().any(|cmd| cmd == "stop_pair"), must_close);
+        assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 1);
+        assert!(!core.has_pending_stop_cleanup().unwrap());
     }
 }
 
@@ -3592,6 +3677,7 @@ async fn desktop_cold_recovery_uses_the_negotiated_async_cleanup() {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].background_cleanup, expected_async);
         assert!(!requests[0].retain_active_peer);
+        assert_eq!(*api.session_stop_hints.lock().unwrap(), [None]);
         assert_eq!(requests[0].operation_id, stop.operation_id);
         assert_eq!(requests[0].lease_id, stop.active_lease_id);
     }
@@ -8683,7 +8769,8 @@ async fn accepted_initial_awg3_start_defers_queued_rebind_and_remains_cancellabl
                 Err(CoreError::StartCancelled)
             ));
             assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
-            assert_eq!(api.stop_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 1);
             assert_eq!(tunnel.rebinds.load(Ordering::SeqCst), 0);
         } else {
             tunnel
@@ -11198,6 +11285,27 @@ fn pending_explicit_start() -> StoredPendingStart {
     }
 }
 
+// A Start that was dispatched by an earlier desktop runtime must retain
+// its V1 replay, selection and cleanup rules even after the upgrade.
+#[cfg(not(target_os = "android"))]
+fn pending_desktop_v1() -> StoredPendingStart {
+    StoredPendingStart {
+        native_start_attempted: Some(false),
+        recovery_contract_version: Some(1),
+        request_fingerprint: Some(
+            "b359819586b12285e3c8636ac51d823ade7f87a084f4097bf3f3735bae8c3c39".into(),
+        ),
+        ..pending_explicit_start()
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn auth_with_pending_desktop_v1() -> StoredAuth {
+    let mut previous = auth();
+    previous.pending_start = Some(pending_desktop_v1());
+    previous
+}
+
 fn pending_redundant_cleanup() -> StoredPendingStart {
     StoredPendingStart {
         recovery_contract_version: Some(2),
@@ -11400,7 +11508,7 @@ async fn unresolved_v2_start_blocks_offline_cache_with_or_without_cancel_marker(
                 pending.cancel_operation_id = None;
             }
             stored.pending_start = Some(pending);
-            let cache = cached_stray_connection("cached-lease", kind);
+            let cache = cached_stray_connection("cached-lease", kind.clone());
             match kind {
                 StoredConnectionKind::Pinned => stored.pinned_connection = Some(cache),
                 _ => stored.saved_connection = Some(cache),
@@ -17249,8 +17357,12 @@ async fn retry_same_and_retry_after_policy_replay_the_exact_start_operation() {
             Arc::new(MemoryLogger::default()),
         );
 
+        let measured = ConnectOptions {
+            probes: reserve_probe("measured"),
+            ..options()
+        };
         assert!(core
-            .connection_intent_attempt(options(), 1_700_000_000)
+            .connection_intent_attempt(measured.clone(), 1_700_000_000)
             .await
             .is_err());
         let durable = store
@@ -17259,7 +17371,7 @@ async fn retry_same_and_retry_after_policy_replay_the_exact_start_operation() {
             .unwrap()
             .pending_start
             .expect("retryable server operation must remain durable");
-        assert_eq!(durable.recovery_contract_version, Some(1), "code={code}");
+        assert_eq!(durable.recovery_contract_version, Some(2), "code={code}");
         assert!(
             durable
                 .request_fingerprint
@@ -17268,7 +17380,17 @@ async fn retry_same_and_retry_after_policy_replay_the_exact_start_operation() {
             "code={code}"
         );
 
-        core.connection_intent_attempt(options(), 1_700_000_017)
+        if durable.refresh_probes_on_retry {
+            api.reconcile_responses
+                .lock()
+                .unwrap()
+                .push_back(OperationReconcileResponse {
+                    cancel_requested: false,
+                    invalidated_lease_ids: Some(vec![]),
+                    ..cleanup_reconciliation(OperationState::Pending)
+                });
+        }
+        core.connection_intent_attempt(measured, 1_700_000_017)
             .await
             .unwrap();
 
@@ -19433,10 +19555,10 @@ async fn connection_intent_core_attempt_leaves_retries_to_the_coordinator() {
     assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
     let request = api.start_requests.lock().unwrap()[0].clone();
     assert!(request.require_measured_selection);
-    assert_eq!(request.recovery_contract_version, Some(1));
+    assert_eq!(request.recovery_contract_version, Some(2));
     assert_eq!(
         request.request_fingerprint.as_deref(),
-        Some("b359819586b12285e3c8636ac51d823ade7f87a084f4097bf3f3735bae8c3c39")
+        Some("a476f93c67f4f7c4c0c8a5a6fa316b871ab11e653c5ec63d64d7d61543daf281")
     );
 }
 
@@ -19561,7 +19683,9 @@ async fn cleanup_retry_updates_probes_and_keeps_the_new_request_on_response_loss
         .lock()
         .unwrap()
         .extend([waiting, CoreApiError::Retryable]);
-    let store = Arc::new(MemoryStore::new(auth()));
+    let mut previous = auth_with_pending_desktop_v1();
+    previous.pending_start.as_mut().unwrap().probes = reserve_probe("wireguard-only");
+    let store = Arc::new(MemoryStore::new(previous));
     let make_core = || {
         support::core(
             api.clone(),
@@ -19926,7 +20050,7 @@ async fn cancellation_polls_server_owned_unknown_start_until_authoritative_termi
                 request_id: "reconcile-pending".to_string(),
                 state: nonterminal,
                 cancel_requested: true,
-                invalidated_lease_ids: None,
+                invalidated_lease_ids: Some(vec![]),
                 previous_warm_releases_unknown: false,
                 lease_id: Some("server-owned-lease".to_string()),
                 lease_status: Some(LeaseStatus::Issued),
@@ -19939,7 +20063,7 @@ async fn cancellation_polls_server_owned_unknown_start_until_authoritative_termi
                 request_id: "reconcile-terminal".to_string(),
                 state: OperationState::Terminal,
                 cancel_requested: false,
-                invalidated_lease_ids: None,
+                invalidated_lease_ids: Some(vec![]),
                 previous_warm_releases_unknown: false,
                 lease_id: Some("server-owned-lease".to_string()),
                 lease_status: Some(LeaseStatus::Failed),
@@ -19978,6 +20102,23 @@ async fn cancellation_polls_server_owned_unknown_start_until_authoritative_termi
         assert_eq!(recorded, pending, "state={nonterminal:?}");
         assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
 
+        // A terminal lease view alone does not confirm cancellation of the
+        // V2 session. Keep the exact operation until the cancellation is confirmed.
+        assert!(matches!(core.retry_pending_stop_cleanup().await,
+            Err(CoreError::Api(CoreApiError::Rejected { code, .. })) if code == "invalid_client_api_response"));
+        assert_eq!(
+            store.load().unwrap().unwrap().pending_start.as_ref(),
+            Some(&pending)
+        );
+        api.reconcile_responses
+            .lock()
+            .unwrap()
+            .push_back(OperationReconcileResponse {
+                invalidated_lease_ids: Some(vec![]),
+                lease_id: Some("server-owned-lease".to_string()),
+                lease_status: Some(LeaseStatus::Failed),
+                ..cleanup_reconciliation(OperationState::Cancelled)
+            });
         assert!(core.retry_pending_stop_cleanup().await.unwrap().is_none());
         assert_eq!(core.state().await.phase, Phase::Ready);
         assert!(store.load().unwrap().unwrap().pending_start.is_none());
@@ -19989,10 +20130,11 @@ async fn cancellation_polls_server_owned_unknown_start_until_authoritative_termi
         assert_eq!(operation_ids.len(), 2);
         assert_ne!(operation_ids[0], operation_ids[1]);
         let reconciliations = api.reconcile_requests.lock().unwrap();
-        assert_eq!(reconciliations.len(), 2);
+        assert_eq!(reconciliations.len(), 3);
         assert!(reconciliations.iter().all(|request| {
             request.operation_id == pending.operation_id
-                && request.contract_version == 1
+                && request.contract_version == 2
+                && request.kind == nelomai_contracts::OperationKind::RedundantStart
                 && request.request_fingerprint == pending.request_fingerprint.clone().unwrap()
                 && request.cancel_if_absent
         }));
@@ -20054,7 +20196,11 @@ async fn cancellation_not_found_tombstone_clears_pending_without_replaying_start
     let reconciliations = api.reconcile_requests.lock().unwrap();
     assert_eq!(reconciliations.len(), 1);
     assert_eq!(reconciliations[0].operation_id, pending.operation_id);
-    assert_eq!(reconciliations[0].contract_version, 1);
+    assert_eq!(reconciliations[0].contract_version, 2);
+    assert_eq!(
+        reconciliations[0].kind,
+        nelomai_contracts::OperationKind::RedundantStart
+    );
     assert_eq!(
         reconciliations[0].request_fingerprint,
         pending.request_fingerprint.unwrap()
@@ -20104,19 +20250,20 @@ async fn retry_reconcile_polls_nonterminal_server_owned_operations_without_repla
             .is_err());
         let durable = store.load().unwrap().unwrap().pending_start.unwrap();
 
-        let error = core
-            .reconcile_pending_operation_for_retry()
-            .await
-            .unwrap_err();
-
-        assert!(matches!(
-            error,
-            CoreError::Api(CoreApiError::Rejected {
-                ref code,
-                retry_after_seconds: Some(15),
-                ..
-            }) if code == "operation_in_progress"
-        ));
+        let result = core.reconcile_pending_operation_for_retry().await;
+        if state == OperationState::Pending {
+            // A V2 Pending operation needs a repeat POST, with its exact journal.
+            result.unwrap();
+        } else {
+            assert!(matches!(
+                result,
+                Err(CoreError::Api(CoreApiError::Rejected {
+                    ref code,
+                    retry_after_seconds: Some(15),
+                    ..
+                })) if code == "operation_in_progress"
+            ));
+        }
         assert_eq!(api.start_calls.load(Ordering::SeqCst), 1, "state={state:?}");
         assert_eq!(
             store.load().unwrap().unwrap().pending_start,
@@ -20126,7 +20273,11 @@ async fn retry_reconcile_polls_nonterminal_server_owned_operations_without_repla
         let reconciliations = api.reconcile_requests.lock().unwrap();
         assert_eq!(reconciliations.len(), 1, "state={state:?}");
         assert_eq!(reconciliations[0].operation_id, durable.operation_id);
-        assert_eq!(reconciliations[0].contract_version, 1);
+        assert_eq!(reconciliations[0].contract_version, 2);
+        assert_eq!(
+            reconciliations[0].kind,
+            nelomai_contracts::OperationKind::RedundantStart
+        );
         assert_eq!(
             reconciliations[0].request_fingerprint,
             durable.request_fingerprint.unwrap()
@@ -20160,7 +20311,7 @@ async fn retry_reconcile_exact_replays_not_found_and_applied_active_and_replaces
                 request_id: "reconcile-request".to_string(),
                 state,
                 cancel_requested: false,
-                invalidated_lease_ids: None,
+                invalidated_lease_ids: Some(vec![]),
                 previous_warm_releases_unknown: false,
                 lease_id: lease_status.map(|_| "reconciled-lease".to_string()),
                 lease_status,
@@ -21023,7 +21174,8 @@ async fn desktop_coordinator_does_not_double_compensate_an_internally_cancelled_
         Err(error) => panic!("unexpected start result: {error}"),
     }
 
-    assert_eq!(api.stop_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 1);
     assert_eq!(tunnel.stops.load(Ordering::SeqCst), 1);
 }
 
@@ -21280,11 +21432,18 @@ async fn connection_intent_cancel_during_api_local_start_and_handshake_compensat
         assert_eq!(core.state().await.phase, Phase::Ready);
         assert_eq!(
             core.state().await.connection.unwrap().status,
-            LeaseStatus::Warm
+            LeaseStatus::Released
         );
         assert_ne!(*tunnel.status.lock().unwrap(), TunnelStatus::Running);
-        assert_eq!(api.stop_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(api.stop_failure_codes.lock().unwrap().as_slice(), &[None]);
+        assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+        let stops = api.redundant_stop_requests.lock().unwrap();
+        assert_eq!(stops.len(), 1);
+        assert_eq!(stops[0].lease_id, late_attempt.connection.lease_id);
+        assert_eq!(
+            Some(&stops[0].session_id),
+            late_attempt.connection.session_id.as_ref()
+        );
+        assert!(!stops[0].retain_active_peer);
         assert!(store
             .load()
             .unwrap()
@@ -21877,7 +22036,11 @@ async fn first_stale_compensation_preserves_a_restarted_singleton_with_the_same_
         let tunnel = Arc::new(MemoryTunnel::default());
         let core = support::core(
             api.clone(),
-            Arc::new(MemoryStore::new(auth())),
+            Arc::new(MemoryStore::new(if offline {
+                auth_with_pending_desktop_v1()
+            } else {
+                auth()
+            })),
             tunnel.clone(),
             Arc::new(MemoryLogger::default()),
         );
@@ -21919,8 +22082,9 @@ async fn first_stale_compensation_preserves_a_restarted_singleton_with_the_same_
             .await
             .unwrap();
 
+        assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
-            api.stop_calls.load(Ordering::SeqCst),
+            api.redundant_stop_calls.load(Ordering::SeqCst),
             usize::from(!offline),
             "offline={offline}"
         );
@@ -21980,7 +22144,7 @@ async fn check_stale_compensation_after_bootstrap_failure(panel_failure: bool) {
         .unwrap();
 
     assert_eq!(
-        api.stop_calls.load(Ordering::SeqCst),
+        api.redundant_stop_calls.load(Ordering::SeqCst),
         1,
         "panel_failure={panel_failure}"
     );
@@ -22027,6 +22191,7 @@ async fn check_stale_compensation_after_one_side_stops(native_stopped: bool) {
         tunnel.stop().await.unwrap();
     } else {
         projected.status = LeaseStatus::Released;
+        projected.session_id = None;
     }
     *api.bootstrap_connection.lock().unwrap() = Some(projected);
     core.bootstrap_without_refresh(1_700_000_001).await.unwrap();
@@ -22036,7 +22201,7 @@ async fn check_stale_compensation_after_one_side_stops(native_stopped: bool) {
         .unwrap();
 
     assert_eq!(
-        api.stop_calls.load(Ordering::SeqCst),
+        api.redundant_stop_calls.load(Ordering::SeqCst),
         usize::from(native_stopped)
     );
     assert_eq!(tunnel.stops.load(Ordering::SeqCst), 1);
@@ -22182,9 +22347,10 @@ async fn stale_compensation_after_local_repair_uses_the_restarted_connection() {
     for (foreign_lease, foreign_session) in [(false, true), (true, false), (false, false)] {
         let api = Arc::new(MockApi::new(0));
         let tunnel = Arc::new(MemoryTunnel::default());
+        let store = Arc::new(MemoryStore::new(auth()));
         let core = support::core(
             api.clone(),
-            Arc::new(MemoryStore::new(auth())),
+            store.clone(),
             tunnel.clone(),
             Arc::new(MemoryLogger::default()),
         );
@@ -22204,10 +22370,34 @@ async fn stale_compensation_after_local_repair_uses_the_restarted_connection() {
         } else {
             attempt.connection
         };
-        projected.session_id = foreign_session.then(|| "another-session".into());
+        if foreign_session {
+            projected.session_id = Some("another-session".into());
+        } else if foreign_lease {
+            projected.session_id = None;
+        }
         projected.status = LeaseStatus::Connected;
         *api.bootstrap_connection.lock().unwrap() = Some(projected.clone());
         core.bootstrap_without_refresh(1_700_000_001).await.unwrap();
+        if foreign_session {
+            // A reissued lease must never receive the old session's configuration.
+            assert_eq!(
+                core.recover_stalled_data_plane(
+                    &projected.lease_id,
+                    StalledDataPlaneRecovery::RestartLocalTunnel
+                )
+                .await
+                .unwrap(),
+                StalledDataPlaneRecoveryOutcome::Skipped
+            );
+            assert_eq!(tunnel.starts.load(Ordering::SeqCst), 1);
+            assert_eq!(tunnel.stops.load(Ordering::SeqCst), 0);
+            let mut stored = store.load().unwrap().unwrap();
+            stored.saved_connection = Some(cached_stray_connection(
+                &projected.lease_id,
+                StoredConnectionKind::SessionOnly(projected.session_id.clone().unwrap()),
+            ));
+            store.save(&stored).unwrap();
+        }
         assert_eq!(
             core.recover_stalled_data_plane(
                 &projected.lease_id,
@@ -22384,7 +22574,7 @@ async fn stale_pair_stop_preserves_the_new_bootstrap_connection() {
 #[tokio::test]
 async fn stale_success_compensation_reuses_durable_stop_id_after_lost_response() {
     let api = Arc::new(MockApi::new(0));
-    let store = Arc::new(MemoryStore::new(auth()));
+    let store = Arc::new(MemoryStore::new(auth_with_pending_desktop_v1()));
     let core = support::core(
         api.clone(),
         store.clone(),
@@ -24742,12 +24932,32 @@ async fn unreachable_probes_retry_with_fresh_operation_and_keep_validation_termi
         .connection_intent_attempt(options(), 1_700_000_000)
         .await
         .is_err());
-    assert!(store.load().unwrap().unwrap().pending_start.is_none());
+    let pending = store.load().unwrap().unwrap().pending_start.unwrap();
+    assert_eq!(pending.recovery_contract_version, Some(2));
+    assert_eq!(pending.reserve_enabled, Some(false));
+    assert!(pending.refresh_probes_on_retry);
     assert_eq!(core.state().await.phase, Phase::ServerUnavailable);
-    core.connection_intent_attempt(options(), 1_700_000_005)
+    // Retire a V2 attempt only after the panel confirms the original operation.
+    api.reconcile_responses
+        .lock()
+        .unwrap()
+        .push_back(OperationReconcileResponse {
+            cancel_requested: false,
+            invalidated_lease_ids: Some(vec![]),
+            ..cleanup_reconciliation(OperationState::Terminal)
+        });
+    let measured = ConnectOptions {
+        probes: reserve_probe("reachable"),
+        ..options()
+    };
+    core.connection_intent_attempt(measured, 1_700_000_005)
         .await
         .unwrap();
     {
+        let reconciled = api.reconcile_requests.lock().unwrap();
+        assert_eq!(reconciled.len(), 1);
+        assert_eq!(reconciled[0].operation_id, pending.operation_id);
+        assert_eq!(reconciled[0].contract_version, 2);
         let ids = api.operation_ids.lock().unwrap();
         assert_eq!(ids.len(), 2);
         assert_ne!(ids[0], ids[1]);
@@ -25042,6 +25252,16 @@ async fn pair_attempt(
     probes: Vec<ProbeResult>,
     now: i64,
 ) -> Result<Connection, CoreError> {
+    session_attempt(core, probes, now, true).await
+}
+
+#[cfg(not(target_os = "android"))]
+async fn session_attempt(
+    core: &PairCore,
+    probes: Vec<ProbeResult>,
+    now: i64,
+    reserve: bool,
+) -> Result<Connection, CoreError> {
     let epoch = core.begin_start_attempt();
     let result = core
         .desktop_connection_intent_attempt_with_cancellation_epoch(
@@ -25050,7 +25270,7 @@ async fn pair_attempt(
                 ..options()
             },
             now,
-            true,
+            reserve,
             epoch,
         )
         .await;
@@ -25139,6 +25359,12 @@ async fn pending_pair_replays_after_killswitch_timeout_without_replacing_the_ope
 #[cfg(not(target_os = "android"))]
 #[tokio::test(start_paused = true)]
 async fn guarded_pair_rejection_fences_the_unseen_start_before_a_measured_retry() {
+    assert_rejected_panel_selection(true).await;
+    assert_rejected_panel_selection(false).await;
+}
+
+#[cfg(not(target_os = "android"))]
+async fn assert_rejected_panel_selection(reserve: bool) {
     let (core, api, store, _) = guarded_pair_fixture();
     for _ in 0..2 {
         api.start_errors
@@ -25165,13 +25391,14 @@ async fn guarded_pair_rejection_fences_the_unseen_start_before_a_measured_retry(
     blocked[0].latency_ms = None;
     blocked[0].failure_code = Some(nelomai_contracts::ProbeFailureCode::Timeout);
     assert!(matches!(
-        pair_attempt(&core, blocked, 1_700_000_000).await,
+        session_attempt(&core, blocked, 1_700_000_000, reserve).await,
         Err(CoreError::Api(CoreApiError::Retryable))
     ));
     let pending = store.value.lock().unwrap().pending_start.clone().unwrap();
+    assert_eq!(pending.reserve_enabled, Some(reserve));
     core.set_killswitch_preference(false);
     let Err(CoreError::Api(CoreApiError::Rejected { code, .. })) =
-        pair_attempt(&core, reserve_probe("available"), 1_700_000_003).await
+        session_attempt(&core, reserve_probe("available"), 1_700_000_003, reserve).await
     else {
         panic!("expect a scheduled retry after the confirmed cancellation");
     };
@@ -25192,12 +25419,27 @@ async fn guarded_pair_rejection_fences_the_unseen_start_before_a_measured_retry(
                 && checks[2].cancel_if_absent
         );
     }
-    pair_attempt(&core, reserve_probe("available"), 1_700_000_006)
-        .await
-        .unwrap();
+    if !reserve {
+        // This fixture only installs pairs. For a singleton inspect the
+        // replacement POST at the API boundary, before native dispatch.
+        api.start_errors
+            .lock()
+            .unwrap()
+            .push_back(CoreApiError::Retryable);
+    }
+    let result = session_attempt(&core, reserve_probe("available"), 1_700_000_006, reserve).await;
+    if reserve {
+        result.unwrap();
+    } else {
+        assert!(matches!(
+            result,
+            Err(CoreError::Api(CoreApiError::Retryable))
+        ));
+    }
     let starts = api.start_requests.lock().unwrap();
     assert_eq!(starts.len(), 3);
     assert_eq!(starts[0], starts[1]);
+    assert_eq!(starts[2].reserve_enabled, Some(reserve));
     assert_ne!(starts[2].operation_id, pending.operation_id);
     assert!(starts[2].require_measured_selection);
 }
@@ -25869,6 +26111,23 @@ async fn desktop_single_replaces_only_a_rejected_warm_operation_once() {
         ] {
             let old = "11111111-1111-4111-8111-111111111111";
             let mut state = auth();
+            state.pending_start = Some(StoredPendingStart {
+                operation_id: old.to_string(),
+                layer,
+                route_mode,
+                request_fingerprint: Some(
+                    match layer {
+                        Layer::Tic => {
+                            "17215489c16be7155a6729aa860c058e0e60b6465e64d3c76a543bf8375ca87e"
+                        }
+                        Layer::Stray => {
+                            "b359819586b12285e3c8636ac51d823ade7f87a084f4097bf3f3735bae8c3c39"
+                        }
+                    }
+                    .into(),
+                ),
+                ..pending_desktop_v1()
+            });
             state.saved_connection = Some(StoredConnection {
                 layer,
                 route_mode,
@@ -25960,5 +26219,1993 @@ async fn desktop_acquire_refreshes_once_and_keeps_the_pending_operation() {
         } else {
             assert!(result.unwrap().is_some());
         }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod desktop_single_v2 {
+    use super::*;
+    type Single = nelomai_client_core::ClientCore<MockApi, PairRuntime, MemoryTunnel, MemoryLogger>;
+
+    fn core<T: TunnelController + 'static>(
+        api: &Arc<MockApi>,
+        store: &Arc<PairRuntime>,
+        tunnel: &Arc<T>,
+    ) -> nelomai_client_core::ClientCore<MockApi, PairRuntime, T, MemoryLogger> {
+        let local = nelomai_client_core::CoreLocalStop::new(tunnel.clone());
+        let owner = Arc::new(support::TestOwner::new(
+            api.clone(),
+            Arc::new(MemoryStore::new(auth())),
+            local.clone(),
+        ));
+        nelomai_client_core::ClientCore::new(
+            api.clone(),
+            store.clone(),
+            owner,
+            local,
+            Arc::new(MemoryLogger::default()),
+        )
+        .with_retry_policy(RetryPolicy::new(Vec::new()))
+    }
+
+    async fn start(core: &Single, options: ConnectOptions) -> Connection {
+        let epoch = core.begin_start_attempt();
+        let result = core
+            .desktop_connection_intent_attempt_with_cancellation_epoch(
+                options,
+                1_700_000_000,
+                false,
+                epoch,
+            )
+            .await;
+        core.finish_start_attempt();
+        result.unwrap()
+    }
+
+    fn dynamic(probe: &str) -> ConnectOptions {
+        ConnectOptions {
+            probes: reserve_probe(probe),
+            allow_alternate: true,
+            ..options()
+        }
+    }
+
+    async fn interrupted_start(
+        reserve: bool,
+    ) -> (Arc<MockApi>, Arc<PairRuntime>, Arc<DesktopPairTunnel>) {
+        interrupted_start_with(reserve, dynamic("old")).await
+    }
+
+    async fn interrupted_start_with(
+        reserve: bool,
+        input: ConnectOptions,
+    ) -> (Arc<MockApi>, Arc<PairRuntime>, Arc<DesktopPairTunnel>) {
+        let (client, api, store, tunnel) = desktop_pair_fixture();
+        api.bootstrap_binding_without_connection
+            .store(true, Ordering::SeqCst);
+        api.hold_start.store(true, Ordering::SeqCst);
+        let epoch = client.begin_start_attempt();
+        tokio::select! {
+            _ = api.start_seen.notified() => {}
+            reply = client.desktop_connection_intent_attempt_with_cancellation_epoch(
+                input, 1_700_000_000, reserve, epoch,
+            ) => panic!("Start returned before interruption: {reply:?}")
+        }
+        drop(client);
+        api.hold_start.store(false, Ordering::SeqCst);
+        let pending = store.value.lock().unwrap().pending_start.clone().unwrap();
+        assert_eq!(pending.native_start_attempted, Some(false));
+        assert_eq!(pending.reserve_enabled, Some(reserve));
+        assert!(pending.cancel_operation_id.is_none());
+        assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+        (api, store, tunnel)
+    }
+
+    fn assert_mode_switch(api: &MockApi, reserve: bool) {
+        let starts = api.start_requests.lock().unwrap();
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[0].reserve_enabled, Some(!reserve));
+        assert_eq!(starts[1].reserve_enabled, Some(reserve));
+        assert_ne!(starts[0].operation_id, starts[1].operation_id);
+        assert_ne!(starts[0].request_fingerprint, starts[1].request_fingerprint);
+        assert_eq!(starts[1].probes, reserve_probe("new"));
+        let reconciled = api.reconcile_requests.lock().unwrap();
+        assert_eq!(reconciled.len(), 1);
+        assert_eq!(reconciled[0].operation_id, starts[0].operation_id);
+        assert_eq!(
+            Some(&reconciled[0].request_fingerprint),
+            starts[0].request_fingerprint.as_ref()
+        );
+        assert_eq!(
+            reconciled[0].kind,
+            nelomai_contracts::OperationKind::RedundantStart
+        );
+        assert_eq!(reconciled[0].contract_version, 2);
+        assert!(reconciled[0].cancel_if_absent);
+        assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_start_bootstrap_does_not_create_another_session_stop() {
+        for reserve in [false, true] {
+            assert_cancelled_start_bootstrap(reserve).await;
+        }
+    }
+
+    async fn assert_cancelled_start_bootstrap(reserve: bool) {
+        let (api, store, _) = interrupted_start(reserve).await;
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let interrupted = core(&api, &store, &tunnel);
+        assert!(matches!(
+            interrupted.stop_locally().await,
+            Err(CoreError::SavedConnectionUnavailable)
+        ));
+        let start = store.value.lock().unwrap().pending_start.clone().unwrap();
+        assert!(start.cancel_operation_id.is_some());
+        assert!(start.issued_lease_id.is_none());
+        drop(interrupted);
+
+        let issued = Connection {
+            session_id: Some(uuid::Uuid::new_v4().to_string()),
+            async_stop_v1: !reserve,
+            ..connection("issued-before-cancellation")
+        };
+        *api.bootstrap_connection.lock().unwrap() = Some(issued.clone());
+        let client = core(&api, &store, &tunnel);
+        client.bootstrap(1_700_000_001).await.unwrap();
+        assert_eq!(client.state().await.connection, Some(issued.clone()));
+        api.reconcile_responses
+            .lock()
+            .unwrap()
+            .push_back(cleanup_reconciliation(OperationState::Cancelled));
+        assert!(client.retry_pending_stop_cleanup().await.unwrap().is_none());
+        assert_eq!(client.state().await.phase, Phase::Ready);
+        assert!(!client.has_pending_start().unwrap());
+        let check = api.reconcile_requests.lock().unwrap()[0].clone();
+        assert_eq!(check.operation_id, start.operation_id);
+        assert!(check.cancel_if_absent);
+        api.redundant_stop_responses
+            .lock()
+            .unwrap()
+            .push_back(Ok(issued.clone()));
+        let result = client
+            .connection_intent_attempt(dynamic("new"), 1_700_000_002)
+            .await;
+        assert_eq!(
+            api.redundant_stop_calls.load(Ordering::SeqCst),
+            0,
+            "{result:?}"
+        );
+        assert_ne!(result.unwrap().session_id, issued.session_id);
+        assert!(!client.has_pending_stop_cleanup().unwrap());
+        assert_eq!(api.start_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(client.state().await.phase, Phase::Connected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_start_bootstrap_tic_allows_binding_and_reserve_change_but_keeps_new_session()
+    {
+        for (reserve, successor) in [(false, false), (true, false), (false, true), (true, true)] {
+            let input = ConnectOptions {
+                layer: Layer::Tic,
+                route_mode: RouteMode::ViaTak,
+                ..dynamic("old")
+            };
+            let (api, store, tunnel) = interrupted_start_with(reserve, input).await;
+            let issued = Connection {
+                session_id: Some(uuid::Uuid::new_v4().to_string()),
+                async_stop_v1: !reserve,
+                layer: Layer::Tic,
+                route_mode: RouteMode::ViaTak,
+                ..connection("tic-lease")
+            };
+            *api.bootstrap_connection.lock().unwrap() = Some(issued.clone());
+            let client = core(&api, &store, &tunnel);
+            client
+                .bootstrap_without_refresh(1_700_000_001)
+                .await
+                .unwrap();
+            client.stop_locally().await.unwrap();
+            assert!(client.has_pending_stop_cleanup().unwrap());
+            let mut newer = issued.clone();
+            newer.session_id = Some(uuid::Uuid::new_v4().to_string());
+            api.hold_reconcile.store(true, Ordering::SeqCst);
+            let (finished, ()) = tokio::join!(client.retry_pending_stop_cleanup(), async {
+                api.reconcile_seen.notified().await;
+                if successor {
+                    *api.bootstrap_connection.lock().unwrap() = Some(newer.clone());
+                    client.bootstrap(1_700_000_002).await.unwrap();
+                }
+                api.release_reconcile.notify_one();
+            });
+            assert!(finished.unwrap().is_none());
+            assert!(!client.has_pending_stop_cleanup().unwrap());
+            assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+            if successor {
+                assert_eq!(client.state().await.connection, Some(newer));
+                continue;
+            }
+            api.redundant_stop_responses
+                .lock()
+                .unwrap()
+                .push_back(Ok(issued.clone()));
+            client.prepare_binding_change().await.unwrap();
+            assert!(client.state().await.connection.is_none());
+            pair_attempt(&client, reserve_probe("new"), 1_700_000_003)
+                .await
+                .unwrap();
+            assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(client.state().await.phase, Phase::Connected);
+            assert!(store.value.lock().unwrap().desktop_redundancy.is_some());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn desktop_v2_reserve_change_from_single_to_pair_after_interruption() {
+        let (api, store, tunnel) = interrupted_start(false).await;
+        let restarted = core(&api, &store, &tunnel);
+        restarted.bootstrap(1_700_000_001).await.unwrap();
+        assert_eq!(restarted.state().await.phase, Phase::Ready);
+        let epoch = restarted.begin_start_attempt();
+        let started = restarted
+            .desktop_connection_intent_attempt_with_cancellation_epoch(
+                dynamic("new"),
+                1_700_000_002,
+                true,
+                epoch,
+            )
+            .await
+            .unwrap();
+        restarted.finish_start_attempt();
+        assert_mode_switch(&api, true);
+        assert_eq!(restarted.state().await.phase, Phase::Connected);
+        let journal = store.value.lock().unwrap();
+        assert!(journal.pending_start.is_none());
+        let pair = journal.desktop_redundancy.as_ref().unwrap();
+        assert_eq!(started.session_id.as_ref(), Some(&pair.session.session_id));
+        assert!(tunnel.pair.lock().unwrap().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn desktop_v2_reserve_change_from_pair_to_single_after_interruption() {
+        let (api, store, _) = interrupted_start(true).await;
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let restarted = core(&api, &store, &tunnel);
+        restarted.bootstrap(1_700_000_001).await.unwrap();
+        assert_eq!(restarted.state().await.phase, Phase::Ready);
+        let started = start(&restarted, dynamic("new")).await;
+        assert!(tunnel.redundant_session_id.lock().unwrap().is_none());
+        assert_mode_switch(&api, false);
+        assert_eq!(restarted.state().await.phase, Phase::Connected);
+        let journal = store.value.lock().unwrap();
+        assert!(journal.pending_start.is_none());
+        assert!(journal.desktop_redundancy.is_none());
+        assert_eq!(
+            journal.saved_connection.as_ref().unwrap().kind,
+            StoredConnectionKind::SessionOnly(started.session_id.unwrap())
+        );
+    }
+
+    async fn start_with_failed_admission_write(
+        client: &Single,
+        store: &PairRuntime,
+        tunnel: &MemoryTunnel,
+        input: ConnectOptions,
+    ) -> (Connection, StoredPendingStart) {
+        tunnel.block_start.store(true, Ordering::SeqCst);
+        let (active, ()) = tokio::join!(start(client, input), async {
+            while tunnel.starts.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            store.reject_next_save.store(true, Ordering::SeqCst);
+            tunnel.block_start.store(false, Ordering::SeqCst);
+            tunnel.start_release.notify_one();
+        });
+        assert_eq!(client.state().await.phase, Phase::Connected);
+        let pending = store.value.lock().unwrap().pending_start.clone().unwrap();
+        assert_eq!(pending.native_start_attempted, Some(true));
+        assert_eq!(pending.issued_lease_id.as_ref(), Some(&active.lease_id));
+        (active, pending)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accepted_stop_retires_only_the_admitted_start_after_a_failed_write() {
+        for scenario in ["same", "restart", "other-session", "other-lease"] {
+            let api = Arc::new(MockApi::new(0));
+            api.async_stop_start.store(true, Ordering::SeqCst);
+            api.accept_async_stop.store(true, Ordering::SeqCst);
+            let store = desktop_runtime_store();
+            let tunnel = Arc::new(MemoryTunnel::default());
+            let client = core(&api, &store, &tunnel);
+            let mut input = dynamic("tic");
+            input.layer = Layer::Tic;
+            input.route_mode = RouteMode::ViaTak;
+            let (active, _) =
+                start_with_failed_admission_write(&client, &store, &tunnel, input).await;
+            client.stop_locally().await.unwrap();
+            if scenario == "other-session" {
+                store
+                    .value
+                    .lock()
+                    .unwrap()
+                    .saved_connection
+                    .as_mut()
+                    .unwrap()
+                    .kind = StoredConnectionKind::SessionOnly(uuid::Uuid::new_v4().to_string());
+            } else if scenario == "other-lease" {
+                store
+                    .value
+                    .lock()
+                    .unwrap()
+                    .pending_start
+                    .as_mut()
+                    .unwrap()
+                    .issued_lease_id = Some(uuid::Uuid::new_v4().to_string());
+            }
+            let before = store.value.lock().unwrap().pending_start.clone().unwrap();
+            let resumed = if scenario == "restart" {
+                api.redundant_stop_responses
+                    .lock()
+                    .unwrap()
+                    .push_back(Err(CoreApiError::Retryable));
+                assert!(client.retry_pending_stop_cleanup().await.is_err());
+                core(&api, &store, &tunnel)
+            } else {
+                client
+            };
+            resumed.retry_pending_stop_cleanup().await.unwrap().unwrap();
+            if scenario.starts_with("other-") {
+                assert_eq!(
+                    store.value.lock().unwrap().pending_start.as_ref(),
+                    Some(&before)
+                );
+                continue;
+            }
+            assert!(!resumed.has_pending_start().unwrap());
+            *api.single_session_id.lock().unwrap() = uuid::Uuid::new_v4().to_string();
+            let next = start(&resumed, dynamic("stray")).await;
+            assert_ne!(next.session_id, active.session_id);
+            assert_eq!(next.layer, Layer::Stray);
+            assert_ne!(
+                api.start_requests.lock().unwrap()[1].operation_id,
+                before.operation_id
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn desktop_v2_reserve_change_after_admission_write_failed_and_native_stopped() {
+        let (_, api, store, pair) = desktop_pair_fixture();
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let client = core(&api, &store, &tunnel);
+        let (active, pending) =
+            start_with_failed_admission_write(&client, &store, &tunnel, dynamic("old")).await;
+        drop(client);
+
+        *api.bootstrap_connection.lock().unwrap() = Some(active.clone());
+        let restarted = core(&api, &store, &pair);
+        restarted.bootstrap(1_700_000_001).await.unwrap();
+        assert_eq!(restarted.state().await.phase, Phase::Ready);
+        api.reconcile_responses
+            .lock()
+            .unwrap()
+            .push_back(OperationReconcileResponse {
+                cancel_requested: false,
+                lease_id: Some(active.lease_id),
+                lease_status: Some(LeaseStatus::Issued),
+                ..cleanup_reconciliation(OperationState::Applied)
+            });
+        restarted
+            .reconcile_pending_operation_for_retry()
+            .await
+            .unwrap();
+        assert_eq!(
+            store.value.lock().unwrap().pending_start.as_ref(),
+            Some(&pending)
+        );
+        let epoch = restarted.begin_start_attempt();
+        let started = restarted
+            .desktop_connection_intent_attempt_with_cancellation_epoch(
+                dynamic("new"),
+                1_700_000_002,
+                true,
+                epoch,
+            )
+            .await
+            .unwrap();
+        restarted.finish_start_attempt();
+        let checks = api.reconcile_requests.lock().unwrap().clone();
+        assert_eq!(checks.len(), 2);
+        assert!(!checks[0].cancel_if_absent);
+        assert!(checks[1].cancel_if_absent);
+        assert_eq!(checks[1].operation_id, pending.operation_id);
+        assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 0);
+        assert_ne!(started.session_id, active.session_id);
+        assert_eq!(restarted.state().await.phase, Phase::Connected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn desktop_v2_reserve_change_retries_only_the_original_cancellation_until_confirmed() {
+        let (api, store, _) = interrupted_start(true).await;
+        let tunnel = Arc::new(MemoryTunnel::default());
+        api.reconcile_outcomes.lock().unwrap().extend([
+            Err(CoreApiError::Retryable),
+            Ok(cleanup_reconciliation(OperationState::Compensating)),
+            Ok(live_cleanup_reconciliation()),
+            Ok(cleanup_reconciliation(OperationState::Cancelled)),
+        ]);
+        let original = store.value.lock().unwrap().pending_start.clone().unwrap();
+        let mut cancellation = None;
+        for i in 0..3 {
+            let client = core(&api, &store, &tunnel);
+            client.bootstrap(1_700_000_001).await.unwrap();
+            let error = client
+                .connection_intent_attempt(dynamic("new"), 1_700_000_002)
+                .await
+                .unwrap_err();
+            if i == 0 {
+                assert!(matches!(error, CoreError::Api(CoreApiError::Retryable)));
+            } else {
+                assert!(
+                    matches!(error, CoreError::Api(CoreApiError::Rejected { code, .. }) if code == "operation_in_progress")
+                );
+            }
+            let mut retained = store.value.lock().unwrap().pending_start.clone().unwrap();
+            let cancel_id = retained.cancel_operation_id.take().unwrap();
+            assert_eq!(cancellation.get_or_insert(cancel_id.clone()), &cancel_id);
+            assert_eq!(retained, original);
+            assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(tunnel.starts.load(Ordering::SeqCst), 0);
+        }
+        let resumed = core(&api, &store, &tunnel);
+        start(&resumed, dynamic("new")).await;
+        let checks = api.reconcile_requests.lock().unwrap();
+        assert_eq!(checks.len(), 4);
+        assert!(checks[0].cancel_if_absent);
+        assert!(checks.iter().all(|request| request == &checks[0]));
+        assert_eq!(api.start_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(tunnel.starts.load(Ordering::SeqCst), 1);
+        assert!(store.value.lock().unwrap().pending_start.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn desktop_v2_reserve_change_respects_owner_wake_and_stop_during_reconciliation() {
+        for interrupted_by in ["owner", "wake", "stop"] {
+            let (api, store, _) = interrupted_start(true).await;
+            let tunnel = Arc::new(MemoryTunnel::default());
+            let client = core(&api, &store, &tunnel);
+            client.bootstrap(1_700_000_001).await.unwrap();
+            let original = store.value.lock().unwrap().pending_start.clone().unwrap();
+            let epoch = client.begin_start_attempt();
+            let allowed = AtomicBool::new(true);
+            let admission = || allowed.load(Ordering::SeqCst);
+            api.hold_reconcile.store(true, Ordering::SeqCst);
+            let (result, ()) = tokio::join!(
+                client.desktop_connection_intent_attempt_guarded(
+                    dynamic("new"),
+                    1_700_000_002,
+                    false,
+                    epoch,
+                    &admission
+                ),
+                async {
+                    api.reconcile_seen.notified().await;
+                    match interrupted_by {
+                        "owner" => tunnel.native_session_owned.store(true, Ordering::SeqCst),
+                        "wake" => allowed.store(false, Ordering::SeqCst),
+                        "stop" => assert!(client.signal_start_cancellation()),
+                        _ => unreachable!(),
+                    }
+                    api.release_reconcile.notify_one();
+                },
+            );
+            client.finish_start_attempt();
+            match interrupted_by {
+                "owner" => assert!(
+                    matches!(result, Err(CoreError::Api(CoreApiError::Rejected { code, .. })) if code == "operation_in_progress")
+                ),
+                "wake" => assert!(matches!(result, Err(CoreError::RecoveryDeferred))),
+                "stop" => assert!(matches!(result, Err(CoreError::StartCancelled))),
+                _ => unreachable!(),
+            }
+            let mut retained = store.value.lock().unwrap().pending_start.clone().unwrap();
+            assert!(retained.cancel_operation_id.take().is_some());
+            assert_eq!(retained, original);
+            assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(tunnel.starts.load(Ordering::SeqCst), 0);
+            assert_eq!(tunnel.stops.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dynamic_single_requires_the_exact_stop_receipt_before_restart() {
+        for layer in [Layer::Stray, Layer::Tic] {
+            let store = desktop_runtime_store();
+            let api = Arc::new(MockApi::new(0));
+            api.async_stop_start.store(true, Ordering::SeqCst);
+            let tunnel = Arc::new(MemoryTunnel::default());
+            let mut input = options();
+            input.layer = layer;
+            if layer == Layer::Tic {
+                input.route_mode = RouteMode::ViaTak;
+            }
+            let running = core(&api, &store, &tunnel);
+            let active = start(&running, input.clone()).await;
+            let issued = api.start_requests.lock().unwrap()[0].clone();
+            assert_eq!(issued.recovery_contract_version, Some(2));
+            assert_eq!(issued.redundancy_contract_version, Some(1));
+            assert_eq!(issued.reserve_enabled, Some(false));
+            assert!(issued.require_measured_selection);
+            assert_eq!(issued.layer, layer);
+            assert_eq!(issued.route_mode, input.route_mode);
+            let fingerprint = match layer {
+                Layer::Stray => "a476f93c67f4f7c4c0c8a5a6fa316b871ab11e653c5ec63d64d7d61543daf281",
+                Layer::Tic => "ff67b7964148753209faa5de5f0bf9850f2cd87707e436d1b04e34fe9cc739a8",
+            };
+            assert_eq!(issued.request_fingerprint.as_deref(), Some(fingerprint));
+            let session_id = api.single_session_id.lock().unwrap().clone();
+            assert_eq!(active.session_id.as_ref(), Some(&session_id));
+            assert!(active.async_stop_v1);
+            assert_eq!(running.state().await.connection.as_ref(), Some(&active));
+            assert_eq!(tunnel.starts.load(Ordering::SeqCst), 1);
+            assert!(tunnel.redundant_session_id.lock().unwrap().is_none());
+            assert!(tunnel.standby_configuration.lock().unwrap().is_none());
+            assert_eq!(
+                *tunnel.quick_reconnect.lock().unwrap(),
+                QuickReconnect::Disabled
+            );
+            {
+                let state = store.value.lock().unwrap();
+                assert!(state.desktop_redundancy.is_none());
+                let saved = state.saved_connection.as_ref().unwrap();
+                assert_eq!(
+                    saved.kind,
+                    StoredConnectionKind::SessionOnly(active.session_id.clone().unwrap())
+                );
+                assert_eq!(saved.lease_id, active.lease_id);
+                assert!(state.pending_start.is_none());
+            }
+            assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Running);
+
+            running.stop_locally().await.unwrap();
+            assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+            assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(running.state().await.phase, Phase::Stopping);
+            let pending = store
+                .value
+                .lock()
+                .unwrap()
+                .pending_compensation_stop
+                .clone()
+                .unwrap();
+            assert_eq!(pending.redundant_session_id.as_ref(), Some(&session_id));
+            assert_eq!(pending.lease_id, active.lease_id);
+            assert!(pending.background_cleanup);
+            assert_eq!(
+                running.desktop_base_stop_scope().unwrap(),
+                Some((session_id.clone(), active.lease_id.clone()))
+            );
+            api.redundant_stop_responses
+                .lock()
+                .unwrap()
+                .push_back(Err(CoreApiError::Retryable));
+            assert!(running.retry_pending_stop_cleanup().await.is_err());
+            assert!(running.has_pending_stop_cleanup().unwrap());
+            drop(running);
+
+            let restarted = core(&api, &store, &tunnel);
+            let reply = serde_json::json!({
+                "api_version":"1", "request_id":"single-stop", "connection": active,
+                "stop_acceptance": {
+                    "operation_id":pending.operation_id, "lease_id":active.lease_id,
+                    "session_id":session_id, "accepted":true, "cleanup_pending":true
+                }
+            });
+            for field in ["operation_id", "session_id", "lease_id"] {
+                let mut stale = reply.clone();
+                stale["stop_acceptance"][field] = uuid::Uuid::new_v4().to_string().into();
+                api.async_stop_responses.lock().unwrap().push_back(stale);
+                assert!(restarted.retry_pending_stop_cleanup().await.is_err());
+                assert_eq!(restarted.state().await.phase, Phase::Stopping);
+                assert_eq!(
+                    store
+                        .value
+                        .lock()
+                        .unwrap()
+                        .pending_compensation_stop
+                        .as_ref(),
+                    Some(&pending)
+                );
+            }
+            api.async_stop_responses.lock().unwrap().push_back(reply);
+            restarted
+                .retry_pending_stop_cleanup()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(restarted.state().await.phase, Phase::Ready);
+            assert!(restarted.state().await.connection.is_none());
+            assert!(!restarted.has_pending_stop_cleanup().unwrap());
+            let stops = api.redundant_stop_requests.lock().unwrap().clone();
+            assert_eq!(stops.len(), 5);
+            assert!(stops.iter().all(|stop| stop == &stops[0]));
+            assert!(stops[0].background_cleanup);
+            assert_eq!(stops[0].operation_id, pending.operation_id);
+            assert_eq!(stops[0].lease_id, active.lease_id);
+            assert_eq!(stops[0].session_id, session_id);
+            assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+            // The previous lease may already have been reissued to this device.
+            *api.start_lease_override.lock().unwrap() = Some(active.lease_id.clone());
+            *api.single_session_id.lock().unwrap() = uuid::Uuid::new_v4().to_string();
+            let successor = start(&restarted, input).await;
+            assert_ne!(
+                issued.operation_id,
+                api.start_requests.lock().unwrap()[1].operation_id
+            );
+            assert_eq!(successor.lease_id, active.lease_id);
+            assert_ne!(successor.session_id, active.session_id);
+            assert!(successor.async_stop_v1);
+            assert_eq!(tunnel.starts.load(Ordering::SeqCst), 2);
+            assert!(restarted
+                .retry_pending_stop_cleanup()
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Running);
+            assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 5);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pin_and_unpin_keep_the_active_scope_and_do_not_enable_offline_start() {
+        let api = Arc::new(MockApi::new(0));
+        api.async_stop_start.store(true, Ordering::SeqCst);
+        api.accept_async_stop.store(true, Ordering::SeqCst);
+        let store = desktop_runtime_store();
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let client = core(&api, &store, &tunnel);
+        let active = start(&client, options()).await;
+        for pinned in [true, false] {
+            let acknowledged = if pinned {
+                client.pin_stray().await.unwrap()
+            } else {
+                client
+                    .unpin_stray(&active.lease_id, 1_700_000_001)
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(acknowledged.pinned, pinned);
+            let request = api.pin_requests.lock().unwrap().last().unwrap().clone();
+            assert_eq!(request.lease_id, active.lease_id);
+            assert_eq!(request.session_id, active.session_id);
+            let current = client.state().await.connection.unwrap();
+            assert_eq!(current.pinned, pinned);
+            assert_eq!(current.session_id, active.session_id);
+            assert!(current.async_stop_v1);
+            let state = store.value.lock().unwrap().clone();
+            let (occupied, vacant) = if pinned {
+                (state.pinned_connection, state.saved_connection)
+            } else {
+                (state.saved_connection, state.pinned_connection)
+            };
+            assert!(vacant.is_none());
+            let saved = occupied.unwrap();
+            assert_eq!(saved.lease_id, active.lease_id);
+            assert_eq!(
+                saved.kind,
+                StoredConnectionKind::SessionOnly(active.session_id.clone().unwrap())
+            );
+            let other = Arc::new(MemoryTunnel::default());
+            let restarted = core(&api, &store, &other);
+            assert!(matches!(
+                restarted.start_saved_stray_offline(1_700_000_002).await,
+                Err(CoreError::SavedConnectionUnavailable)
+            ));
+            assert_eq!(other.starts.load(Ordering::SeqCst), 0);
+        }
+        client.stop_locally().await.unwrap();
+        client.retry_pending_stop_cleanup().await.unwrap().unwrap();
+        assert_eq!(client.state().await.phase, Phase::Ready);
+        let requests = api.redundant_stop_requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].background_cleanup);
+        assert_eq!(Some(&requests[0].session_id), active.session_id.as_ref());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saved_stray_repairs_the_active_pin_before_the_reverse_operation() {
+        async fn change(client: &Single, lease: &str, pin: bool) -> Result<Connection, CoreError> {
+            if pin {
+                client.pin_stray().await
+            } else {
+                client.unpin_stray(lease, 1_700_000_001).await
+            }
+        }
+
+        for pin in [true, false] {
+            for lost in ["write", "reply", "write-ack"] {
+                let api = Arc::new(MockApi::new(0));
+                api.async_stop_start.store(true, Ordering::SeqCst);
+                api.pinned_start.store(!pin, Ordering::SeqCst);
+                let store = desktop_runtime_store();
+                let tunnel = Arc::new(MemoryTunnel::default());
+                let client = core(&api, &store, &tunnel);
+                let active = start(&client, options()).await;
+                let before = store.value.lock().unwrap().clone();
+                let source = before
+                    .saved_connection
+                    .as_ref()
+                    .or(before.pinned_connection.as_ref())
+                    .unwrap();
+                assert_eq!(
+                    source.kind,
+                    StoredConnectionKind::SessionOnly(active.session_id.clone().unwrap())
+                );
+                let mut repaired = before.clone();
+                std::mem::swap(
+                    &mut repaired.saved_connection,
+                    &mut repaired.pinned_connection,
+                );
+                if lost == "reply" {
+                    api.hold_pin.store(true, Ordering::SeqCst);
+                    tokio::select! {
+                        _ = api.pin_entered.notified() => {}
+                        result = change(&client, &active.lease_id, pin) => panic!("unexpected reply: {result:?}"),
+                    }
+                    api.hold_pin.store(false, Ordering::SeqCst);
+                } else {
+                    store
+                        .reject_next_save
+                        .store(lost == "write", Ordering::SeqCst);
+                    store
+                        .lose_next_save_ack
+                        .store(lost == "write-ack", Ordering::SeqCst);
+                    assert!(matches!(
+                        change(&client, &active.lease_id, pin).await,
+                        Err(CoreError::Storage)
+                    ));
+                }
+                let persisted = if lost == "write-ack" {
+                    &repaired
+                } else {
+                    &before
+                };
+                assert_eq!(&*store.value.lock().unwrap(), persisted);
+                assert_eq!(client.state().await.connection.as_ref(), Some(&active));
+                let mut confirmed = active.clone();
+                confirmed.pinned = pin;
+                confirmed.status = LeaseStatus::Connected;
+                *api.bootstrap_connection.lock().unwrap() = Some(confirmed.clone());
+                assert_eq!(
+                    client.saved_stray("device-1").await.unwrap(),
+                    pin.then_some(confirmed)
+                );
+                let state = client.state().await;
+                assert_eq!(state.phase, Phase::Connected);
+                assert_eq!(
+                    state.connection,
+                    Some(Connection {
+                        pinned: pin,
+                        ..active.clone()
+                    })
+                );
+                assert_eq!(*store.value.lock().unwrap(), repaired);
+                assert_eq!(
+                    change(&client, &active.lease_id, !pin)
+                        .await
+                        .unwrap()
+                        .pinned,
+                    !pin
+                );
+                assert_eq!(*store.value.lock().unwrap(), before);
+                assert_eq!(client.state().await.connection.as_ref(), Some(&active));
+                assert_eq!(tunnel.starts.load(Ordering::SeqCst), 1);
+                assert_eq!(tunnel.stops.load(Ordering::SeqCst), 0);
+                let requests = api.pin_requests.lock().unwrap();
+                assert_eq!(requests.len(), 2);
+                assert!(requests
+                    .iter()
+                    .all(|r| r.session_id == active.session_id && r.lease_id == active.lease_id));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saved_stray_does_not_transfer_an_active_configuration_to_a_reissued_lease() {
+        let api = Arc::new(MockApi::new(0));
+        api.async_stop_start.store(true, Ordering::SeqCst);
+        let store = desktop_runtime_store();
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let client = core(&api, &store, &tunnel);
+        let active = start(&client, options()).await;
+        let before = store.value.lock().unwrap().clone();
+        *api.bootstrap_connection.lock().unwrap() = Some(Connection {
+            session_id: Some(uuid::Uuid::new_v4().to_string()),
+            pinned: true,
+            ..active.clone()
+        });
+        assert!(matches!(
+            client.saved_stray("device-1").await,
+            Err(CoreError::StartCancelled)
+        ));
+        assert_eq!(*store.value.lock().unwrap(), before);
+        assert_eq!(client.state().await.connection, Some(active));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saved_stray_discards_a_late_pin_after_stop_or_reissue() {
+        for restart in [false, true] {
+            let api = Arc::new(MockApi::new(0));
+            api.async_stop_start.store(true, Ordering::SeqCst);
+            api.accept_async_stop.store(true, Ordering::SeqCst);
+            let store = desktop_runtime_store();
+            let tunnel = Arc::new(MemoryTunnel::default());
+            let client = core(&api, &store, &tunnel);
+            let active = start(&client, options()).await;
+            *api.bootstrap_connection.lock().unwrap() = Some(Connection {
+                pinned: true,
+                ..active.clone()
+            });
+            api.hold_bootstrap.store(true, Ordering::SeqCst);
+            let (late, (state, stored)) = tokio::join!(client.saved_stray("device-1"), async {
+                api.bootstrap_entered.notified().await;
+                tokio::time::timeout(Duration::from_secs(1), client.stop_locally())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                client.retry_pending_stop_cleanup().await.unwrap().unwrap();
+                if restart {
+                    *api.start_lease_override.lock().unwrap() = Some(active.lease_id.clone());
+                    *api.single_session_id.lock().unwrap() = uuid::Uuid::new_v4().to_string();
+                    let next = start(&client, options()).await;
+                    assert_eq!(next.lease_id, active.lease_id);
+                    assert_ne!(next.session_id, active.session_id);
+                } else {
+                    assert_eq!(client.state().await.phase, Phase::Ready);
+                }
+                let expected = (client.state().await, store.value.lock().unwrap().clone());
+                api.release_bootstrap.notify_one();
+                expected
+            });
+            assert!(matches!(late, Err(CoreError::StartCancelled)));
+            assert_eq!(client.state().await, state);
+            assert_eq!(*store.value.lock().unwrap(), stored);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bootstrap_recovers_interrupted_active_pin_changes_for_the_same_session() {
+        for pinned in [true, false] {
+            for reissued in [false, true] {
+                let api = Arc::new(MockApi::new(0));
+                api.async_stop_start.store(true, Ordering::SeqCst);
+                api.pinned_start.store(!pinned, Ordering::SeqCst);
+                let store = desktop_runtime_store();
+                let tunnel = Arc::new(MemoryTunnel::default());
+                let mut active = start(&core(&api, &store, &tunnel), options()).await;
+                // The panel committed Pin or Unpin before the runtime exited.
+                // Its local record still represents the opposite state.
+                active.pinned = pinned;
+                active.status = LeaseStatus::Connected;
+                if reissued {
+                    active.session_id = Some(uuid::Uuid::new_v4().to_string());
+                }
+                *api.bootstrap_connection.lock().unwrap() = Some(active.clone());
+                let restarted = core(&api, &store, &tunnel);
+                let projected = restarted.bootstrap(1_700_000_001).await.unwrap();
+                assert_eq!(projected.pinned_stray.is_some(), pinned);
+                assert_eq!(restarted.state().await.phase, Phase::Connected);
+                let changed = if pinned {
+                    restarted.unpin_stray(&active.lease_id, 1_700_000_002).await
+                } else {
+                    restarted.pin_stray().await
+                };
+                if reissued {
+                    assert!(changed.is_err());
+                    assert!(api.pin_requests.lock().unwrap().is_empty());
+                    continue;
+                }
+                assert_eq!(changed.unwrap().pinned, !pinned);
+                let request = api.pin_requests.lock().unwrap().last().unwrap().clone();
+                assert_eq!(request.session_id, active.session_id);
+                assert_eq!(request.lease_id, active.lease_id);
+                let state = store.value.lock().unwrap();
+                assert_eq!(state.pinned_connection.is_some(), !pinned);
+                assert_eq!(state.saved_connection.is_some(), pinned);
+                let saved = state
+                    .pinned_connection
+                    .as_ref()
+                    .or(state.saved_connection.as_ref())
+                    .unwrap();
+                assert_eq!(
+                    saved.kind,
+                    StoredConnectionKind::SessionOnly(active.session_id.unwrap())
+                );
+                assert!(!saved.configuration.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unpin_recovers_a_stopped_pin_confirmed_only_by_the_cleanup_worker() {
+        let api = Arc::new(MockApi::new(0));
+        api.async_stop_start.store(true, Ordering::SeqCst);
+        api.accept_async_stop.store(true, Ordering::SeqCst);
+        let store = desktop_runtime_store();
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let client = core(&api, &store, &tunnel);
+        let active = start(&client, options()).await;
+        // The agent applied Pin but the panel was interrupted before commit.
+        // Stop still sees an ordinary member until the worker verifies it.
+        api.pin_fails.store(true, Ordering::SeqCst);
+        assert!(client.pin_stray().await.is_err());
+        client.stop_locally().await.unwrap();
+        client.retry_pending_stop_cleanup().await.unwrap().unwrap();
+        assert!(store.value.lock().unwrap().pinned_connection.is_none());
+        let restarted = core(&api, &store, &tunnel);
+        let mut boot = bootstrap();
+        let mut pin = active.clone();
+        pin.pinned = true;
+        pin.session_id = None;
+        pin.status = LeaseStatus::Warm;
+        pin.stopped_at = Some("2026-07-26T10:00:00Z".into());
+        boot.pinned_stray = Some(pin);
+        *api.bootstrap_reply.lock().unwrap() = Some(boot);
+        let boot = restarted.bootstrap(1_700_000_001).await.unwrap();
+        let lease = boot.pinned_stray.unwrap().lease_id;
+        assert!(restarted
+            .unpin_stray("different", 1_700_000_002)
+            .await
+            .is_err());
+        assert_eq!(api.unpin_calls.load(Ordering::SeqCst), 0);
+        restarted.unpin_stray(&lease, 1_700_000_003).await.unwrap();
+        assert_eq!(api.unpin_calls.load(Ordering::SeqCst), 1);
+        assert!(store.value.lock().unwrap().saved_connection.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accepted_stop_observes_pin_change_even_when_its_reply_is_late() {
+        for pinned in [true, false] {
+            let api = Arc::new(MockApi::new(0));
+            api.async_stop_start.store(true, Ordering::SeqCst);
+            api.accept_async_stop.store(true, Ordering::SeqCst);
+            api.pinned_start.store(!pinned, Ordering::SeqCst);
+            let store = desktop_runtime_store();
+            let tunnel = Arc::new(MemoryTunnel::default());
+            let client = core(&api, &store, &tunnel);
+            let active = start(&client, options()).await;
+            api.hold_pin.store(true, Ordering::SeqCst);
+            let (changed, ()) = tokio::join!(
+                async {
+                    if pinned {
+                        client.pin_stray().await
+                    } else {
+                        client.unpin_stray(&active.lease_id, 1_700_000_001).await
+                    }
+                },
+                async {
+                    api.pin_entered.notified().await;
+                    api.pinned_start.store(pinned, Ordering::SeqCst);
+                    client.stop_locally().await.unwrap();
+                    client.retry_pending_stop_cleanup().await.unwrap().unwrap();
+                    api.hold_pin.store(false, Ordering::SeqCst);
+                    api.pin_release.notify_one();
+                }
+            );
+            assert!(matches!(changed, Err(CoreError::StartCancelled)));
+            let pin = store.value.lock().unwrap().pinned_connection.clone();
+            assert_eq!(pin.is_some(), pinned);
+            if let Some(pin) = pin {
+                assert_eq!(pin.kind, StoredConnectionKind::PinReference);
+                assert!(pin.configuration.is_empty());
+                core(&api, &store, &tunnel)
+                    .unpin_stray(&active.lease_id, 1_700_000_002)
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interrupted_reissued_pin_keeps_only_the_reference_for_unpin() {
+        for cancel in [false, true] {
+            let api = Arc::new(MockApi::new(0));
+            api.async_stop_start.store(true, Ordering::SeqCst);
+            api.accept_async_stop.store(true, Ordering::SeqCst);
+            let store = desktop_runtime_store();
+            let tunnel = Arc::new(MemoryTunnel::default());
+            let client = core(&api, &store, &tunnel);
+            let active = start(&client, options()).await;
+            client.pin_stray().await.unwrap();
+            api.pinned_start.store(true, Ordering::SeqCst);
+            client.stop_locally().await.unwrap();
+            client.retry_pending_stop_cleanup().await.unwrap().unwrap();
+
+            *api.start_lease_override.lock().unwrap() = Some(active.lease_id.clone());
+            *api.single_session_id.lock().unwrap() = uuid::Uuid::new_v4().to_string();
+            tunnel.block_start.store(cancel, Ordering::SeqCst);
+            tunnel
+                .fail_next_starts
+                .store(usize::from(!cancel), Ordering::SeqCst);
+            let epoch = client.begin_start_attempt();
+            let (result, ()) = tokio::join!(
+                client.desktop_connection_intent_attempt_with_cancellation_epoch(
+                    options(),
+                    1_700_000_001,
+                    false,
+                    epoch,
+                ),
+                async {
+                    if cancel {
+                        tokio::time::timeout(Duration::from_secs(1), async {
+                            while tunnel.starts.load(Ordering::SeqCst) < 2 {
+                                tokio::time::sleep(Duration::from_millis(1)).await;
+                            }
+                        })
+                        .await
+                        .unwrap();
+                        assert!(client.signal_start_cancellation());
+                        tunnel.block_start.store(false, Ordering::SeqCst);
+                        tunnel.start_release.notify_one();
+                    }
+                }
+            );
+            client.finish_start_attempt();
+            assert!(result.is_err());
+            assert_eq!(matches!(result, Err(CoreError::StartCancelled)), cancel);
+            assert_eq!(tunnel.starts.load(Ordering::SeqCst), 2);
+            assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 2);
+            let restarted = core(&api, &store, &tunnel);
+            let pin = store
+                .value
+                .lock()
+                .unwrap()
+                .pinned_connection
+                .clone()
+                .unwrap();
+            assert_eq!(pin.kind, StoredConnectionKind::PinReference);
+            assert!(pin.configuration.is_empty());
+            assert!(restarted
+                .start_saved_stray_offline(1_700_000_002)
+                .await
+                .is_err());
+            restarted
+                .unpin_stray(&active.lease_id, 1_700_000_003)
+                .await
+                .unwrap();
+            assert!(api
+                .pin_requests
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .session_id
+                .is_none());
+            assert!(store.value.lock().unwrap().pinned_connection.is_none());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn adopted_inferred_single_stop_replays_the_same_body_after_restart() {
+        let api = Arc::new(MockApi::new(0));
+        api.async_stop_start.store(true, Ordering::SeqCst);
+        api.accept_async_stop.store(true, Ordering::SeqCst);
+        let store = desktop_runtime_store();
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let client = core(&api, &store, &tunnel);
+        start(&client, options()).await;
+        *tunnel.status.lock().unwrap() = TunnelStatus::Stopped;
+        let state = client
+            .state_for_pending_stop(client.start_cancellation_epoch())
+            .await;
+        assert_eq!(state.phase, Phase::Stopping);
+        api.redundant_stop_responses
+            .lock()
+            .unwrap()
+            .push_back(Err(CoreApiError::Retryable));
+        assert!(client
+            .retry_pending_stop_cleanup_guarded(None, || true)
+            .await
+            .is_err());
+        assert!(
+            store
+                .value
+                .lock()
+                .unwrap()
+                .pending_compensation_stop
+                .as_ref()
+                .unwrap()
+                .inferred_release
+        );
+        client.stop_locally().await.unwrap();
+        let restarted = core(&api, &store, &tunnel);
+        restarted
+            .retry_pending_stop_cleanup_guarded(None, || false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restarted.state().await.phase, Phase::Ready);
+        let requests = api.redundant_stop_requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].retain_active_peer);
+        assert_eq!(requests[0], requests[1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_pinned_handshake_replays_the_hint_across_cold_cleanup() {
+        for pinned in [true, false] {
+            let api = Arc::new(MockApi::new(0));
+            api.async_stop_start.store(true, Ordering::SeqCst);
+            api.accept_async_stop.store(true, Ordering::SeqCst);
+            api.awg3_start.store(true, Ordering::SeqCst);
+            api.pinned_start.store(pinned, Ordering::SeqCst);
+            api.redundant_stop_responses
+                .lock()
+                .unwrap()
+                .push_back(Err(CoreApiError::Retryable));
+            let store = desktop_runtime_store();
+            let tunnel = Arc::new(MemoryTunnel::default());
+            tunnel.metrics_supported.store(true, Ordering::SeqCst);
+            tunnel.rebind_supported.store(true, Ordering::SeqCst);
+            let client = core(&api, &store, &tunnel);
+            let epoch = client.begin_start_attempt();
+            let result = client
+                .desktop_connection_intent_attempt_with_cancellation_epoch(
+                    options(),
+                    1_700_000_000,
+                    false,
+                    epoch,
+                )
+                .await;
+            client.finish_start_attempt();
+            assert!(result.is_err());
+            let pending = store
+                .value
+                .lock()
+                .unwrap()
+                .pending_compensation_stop
+                .clone()
+                .unwrap();
+            assert_eq!(
+                pending.failure_code.as_deref(),
+                Some("tunnel_handshake_timeout")
+            );
+            let restarted = core(&api, &store, &tunnel);
+            restarted
+                .retry_pending_stop_cleanup()
+                .await
+                .unwrap()
+                .unwrap();
+            let requests = api.redundant_stop_requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0], requests[1]);
+            assert!(!requests[0].retain_active_peer);
+            assert_eq!(
+                *api.session_stop_hints.lock().unwrap(),
+                [pinned.then_some(SessionStopHint::HandshakeTimeout); 2]
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopped_saved_stray_can_be_unpinned_without_reviving_the_session() {
+        let api = Arc::new(MockApi::new(0));
+        api.async_stop_start.store(true, Ordering::SeqCst);
+        api.accept_async_stop.store(true, Ordering::SeqCst);
+        let store = desktop_runtime_store();
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let client = core(&api, &store, &tunnel);
+        let active = start(&client, options()).await;
+        client.pin_stray().await.unwrap();
+        api.pinned_start.store(true, Ordering::SeqCst);
+        client.stop_locally().await.unwrap();
+        client.retry_pending_stop_cleanup().await.unwrap().unwrap();
+        assert_eq!(*api.session_stop_hints.lock().unwrap(), [None]);
+        {
+            let stored = store.value.lock().unwrap();
+            let pin = stored.pinned_connection.as_ref().unwrap();
+            assert_eq!(pin.kind, StoredConnectionKind::PinReference);
+            assert!(pin.configuration.is_empty());
+        }
+        let restarted = core(&api, &store, &tunnel);
+        assert!(restarted
+            .start_saved_stray_offline(1_700_000_001)
+            .await
+            .is_err());
+        restarted
+            .unpin_stray(&active.lease_id, 1_700_000_002)
+            .await
+            .unwrap();
+        let request = api.pin_requests.lock().unwrap().last().unwrap().clone();
+        assert_eq!(request.lease_id, active.lease_id);
+        assert!(request.session_id.is_none());
+        assert!(restarted
+            .start_saved_stray_offline(1_700_000_003)
+            .await
+            .is_err());
+        let stored = store.value.lock().unwrap();
+        assert!(stored.pinned_connection.is_none());
+        assert!(stored.saved_connection.is_none());
+        assert_eq!(tunnel.starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_without_async_support_keeps_stopping_until_panel_release() {
+        let api = Arc::new(MockApi::new(0));
+        let store = desktop_runtime_store();
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let client = core(&api, &store, &tunnel);
+        let active = start(&client, options()).await;
+        assert!(active.session_id.is_some());
+        assert!(!active.async_stop_v1);
+        client.stop_locally().await.unwrap();
+        api.redundant_stop_responses
+            .lock()
+            .unwrap()
+            .push_back(Ok(active.clone()));
+        assert!(client.retry_pending_stop_cleanup().await.is_err());
+        assert_eq!(client.state().await.phase, Phase::Stopping);
+        let mut released = active.clone();
+        released.status = LeaseStatus::Released;
+        released.session_id = None;
+        released.stopped_at = Some("2026-09-01T10:00:00Z".into());
+        api.redundant_stop_responses
+            .lock()
+            .unwrap()
+            .push_back(Ok(released));
+        client.retry_pending_stop_cleanup().await.unwrap().unwrap();
+        assert_eq!(client.state().await.phase, Phase::Ready);
+        let requests = api.redundant_stop_requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
+        assert!(!requests[0].background_cleanup);
+        assert_eq!(Some(&requests[0].session_id), active.session_id.as_ref());
+        assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_v1_and_personal_tic_keep_the_ordinary_stop_contract() {
+        for personal in [false, true] {
+            let api = Arc::new(MockApi::new(0));
+            let store = desktop_runtime_store();
+            let tunnel = Arc::new(MemoryTunnel::default());
+            let mut input = options();
+            if personal {
+                input.layer = Layer::Tic;
+                input.route_mode = RouteMode::ViaTak;
+                input.tic_connection_mode = TicConnectionMode::Personal;
+            } else {
+                store.value.lock().unwrap().pending_start = Some(StoredPendingStart {
+                    recovery_contract_version: Some(1),
+                    request_fingerprint: Some(
+                        "b359819586b12285e3c8636ac51d823ade7f87a084f4097bf3f3735bae8c3c39".into(),
+                    ),
+                    ..pending_explicit_start()
+                });
+            }
+            let client = core(&api, &store, &tunnel);
+            let active = start(&client, input).await;
+            let issued = api.start_requests.lock().unwrap()[0].clone();
+            assert_eq!(issued.recovery_contract_version, Some(1));
+            assert_eq!(issued.redundancy_contract_version, None);
+            assert_eq!(issued.reserve_enabled, None);
+            if personal {
+                assert_eq!(issued.tic_connection_mode, TicConnectionMode::Personal);
+            } else {
+                assert_eq!(issued.operation_id, "old-stray-start");
+                assert_eq!(
+                    issued.request_fingerprint.as_deref(),
+                    Some("b359819586b12285e3c8636ac51d823ade7f87a084f4097bf3f3735bae8c3c39")
+                );
+            }
+            assert!(active.session_id.is_none());
+            assert!(!active.async_stop_v1);
+            client.stop_locally().await.unwrap();
+            client.retry_pending_stop_cleanup().await.unwrap().unwrap();
+            assert_eq!(client.state().await.phase, Phase::Ready);
+            assert_eq!(api.stop_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn stalled_session_keeps_running_if_wake_expires_before_native_close() {
+        for queued in [false, true] {
+            let api = Arc::new(MockApi::new(0));
+            api.awg3_start.store(true, Ordering::SeqCst);
+            api.async_stop_start.store(true, Ordering::SeqCst);
+            api.accept_async_stop.store(true, Ordering::SeqCst);
+            let store = desktop_runtime_store();
+            let tunnel = Arc::new(MemoryTunnel::default());
+            let client = core(&api, &store, &tunnel);
+            let active = start(&client, options()).await;
+            let allowed = Arc::new(AtomicBool::new(true));
+            let gate = allowed.clone();
+            let wake = nelomai_client_core::MacosStartWake::new(Some(10), move || {
+                gate.load(Ordering::SeqCst)
+            });
+            tunnel.hold_next_status.store(!queued, Ordering::SeqCst);
+            tunnel.hold_guarded_stop.store(queued, Ordering::SeqCst);
+            let epoch = client.begin_start_attempt();
+            let (deferred, ()) = tokio::join!(
+                client.replace_stalled_connection_guarded(options(), 1_700_000_100, epoch, &wake),
+                async {
+                    if queued {
+                        tunnel.guarded_stop_entered.notified().await;
+                        *tunnel.stall_start_wake_stamp.lock().unwrap() = Some(11);
+                        tunnel.release_guarded_stop.notify_one();
+                    } else {
+                        tunnel.status_entered.notified().await;
+                        allowed.store(false, Ordering::SeqCst);
+                        tunnel.status_release.notify_one();
+                    }
+                }
+            );
+            client.finish_start_attempt();
+            assert!(matches!(deferred, Err(CoreError::RecoveryDeferred)));
+            assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Running);
+            let retry = client
+                .retry_pending_stop_cleanup_guarded(None, || false)
+                .await;
+            assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Running);
+            assert_eq!(tunnel.stops.load(Ordering::SeqCst), 0);
+            assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+            assert!(retry.unwrap().is_none());
+            assert!(!client.has_pending_stop_cleanup().unwrap());
+            assert_eq!(client.state().await.phase, Phase::Connected);
+            assert_eq!(start(&client, options()).await, active);
+            assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
+
+            let fresh = nelomai_client_core::MacosStartWake::new(Some(11), || true);
+            *api.single_session_id.lock().unwrap() = uuid::Uuid::new_v4().to_string();
+            let epoch = client.begin_start_attempt();
+            let replacement = client
+                .replace_stalled_connection_guarded(options(), 1_700_000_101, epoch, &fresh)
+                .await
+                .unwrap();
+            client.finish_start_attempt();
+            assert_ne!(replacement.session_id, active.session_id);
+            assert_eq!(tunnel.guarded_stops_dispatched.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                tunnel.guarded_stop_stamps.lock().unwrap().last(),
+                Some(&Some(11))
+            );
+            assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn stalled_session_waits_for_wake_after_local_close_unless_user_stops() {
+        for (manual, restart) in [(false, false), (false, true), (true, true)] {
+            let api = Arc::new(MockApi::new(0));
+            api.awg3_start.store(true, Ordering::SeqCst);
+            api.async_stop_start.store(true, Ordering::SeqCst);
+            api.accept_async_stop.store(true, Ordering::SeqCst);
+            let store = desktop_runtime_store();
+            let tunnel = Arc::new(MemoryTunnel::default());
+            let client = core(&api, &store, &tunnel);
+            let active = start(&client, options()).await;
+            let allowed = Arc::new(AtomicBool::new(true));
+            let gate = allowed.clone();
+            let wake = nelomai_client_core::MacosStartWake::new(Some(10), move || {
+                gate.load(Ordering::SeqCst)
+            });
+            tunnel.hold_next_stop.store(true, Ordering::SeqCst);
+            let epoch = client.begin_start_attempt();
+            let (deferred, ()) = tokio::join!(
+                client.replace_stalled_connection_guarded(options(), 1_700_000_100, epoch, &wake),
+                async {
+                    tunnel.stop_entered.notified().await;
+                    allowed.store(false, Ordering::SeqCst);
+                    tunnel.stop_release.notify_one();
+                }
+            );
+            client.finish_start_attempt();
+            assert!(matches!(deferred, Err(CoreError::RecoveryDeferred)));
+            assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+            let pending = store
+                .value
+                .lock()
+                .unwrap()
+                .pending_compensation_stop
+                .clone()
+                .unwrap();
+            assert_eq!(pending.redundant_session_id, active.session_id);
+            assert_eq!(pending.lease_id, active.lease_id);
+            let retry = client
+                .retry_pending_stop_cleanup_guarded(None, || false)
+                .await;
+            assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+            assert!(matches!(retry, Err(CoreError::RecoveryDeferred)));
+            assert!(pending.inferred_release);
+            assert_eq!(
+                pending.failure_code.as_deref(),
+                Some("tunnel_data_plane_stalled")
+            );
+            if manual {
+                client.stop_locally().await.unwrap();
+            } else if !restart {
+                // A new native owner is outside the already closed session.
+                *tunnel.status.lock().unwrap() = TunnelStatus::Running;
+                let fresh = nelomai_client_core::MacosStartWake::new(Some(11), || true);
+                let epoch = client.begin_start_attempt();
+                let retry = client
+                    .replace_stalled_connection_guarded(options(), 1_700_000_101, epoch, &fresh)
+                    .await;
+                client.finish_start_attempt();
+                assert!(matches!(retry, Err(CoreError::RecoveryDeferred)));
+                assert!(matches!(
+                    client
+                        .retry_pending_stop_cleanup_guarded(Some(11), || true)
+                        .await,
+                    Err(CoreError::RecoveryDeferred)
+                ));
+                assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Running);
+                assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 0);
+                *tunnel.status.lock().unwrap() = TunnelStatus::Stopped;
+            }
+            api.redundant_stop_responses
+                .lock()
+                .unwrap()
+                .push_back(Err(CoreApiError::Retryable));
+            assert!(client
+                .retry_pending_stop_cleanup_guarded(Some(11), move || !manual)
+                .await
+                .is_err());
+            assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 1);
+            let resumed = if restart {
+                drop(client);
+                core(&api, &store, &tunnel)
+            } else {
+                client
+            };
+            if !manual {
+                assert!(matches!(
+                    resumed
+                        .retry_pending_stop_cleanup_guarded(None, || false)
+                        .await,
+                    Err(CoreError::RecoveryDeferred)
+                ));
+                assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 1);
+            }
+            resumed
+                .retry_pending_stop_cleanup_guarded(Some(12), move || !manual)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!resumed.has_pending_stop_cleanup().unwrap());
+            assert_eq!(tunnel.stops.load(Ordering::SeqCst), 1);
+            assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+            if !manual {
+                // The worker consumed the receipt before the intent resumed.
+                *api.single_session_id.lock().unwrap() = uuid::Uuid::new_v4().to_string();
+                let next = start(&resumed, options()).await;
+                assert_ne!(next.session_id, active.session_id);
+                assert_eq!(api.start_calls.load(Ordering::SeqCst), 2);
+                assert_eq!(resumed.state().await.phase, Phase::Connected);
+            }
+            let requests = api.redundant_stop_requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].operation_id, pending.operation_id);
+            assert_eq!(requests[0], requests[1]);
+            assert_eq!(
+                *api.session_stop_hints.lock().unwrap(),
+                [Some(SessionStopHint::DataPlaneStalled); 2]
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_session_journals_the_reason_before_dispatch_and_replays_after_restart() {
+        for (layer, background) in [
+            (Layer::Stray, true),
+            (Layer::Tic, true),
+            (Layer::Stray, false),
+        ] {
+            let api = Arc::new(MockApi::new(0));
+            api.awg3_start.store(true, Ordering::SeqCst);
+            api.async_stop_start.store(background, Ordering::SeqCst);
+            api.accept_async_stop.store(background, Ordering::SeqCst);
+            let store = desktop_runtime_store();
+            let tunnel = Arc::new(MemoryTunnel::default());
+            let client = core(&api, &store, &tunnel);
+            let mut input = options();
+            if layer == Layer::Tic {
+                input.layer = layer;
+                input.route_mode = RouteMode::ViaTak;
+            }
+            let active = start(&client, input.clone()).await;
+            api.hold_stop.store(true, Ordering::SeqCst);
+            api.redundant_stop_responses
+                .lock()
+                .unwrap()
+                .push_back(Err(CoreApiError::Retryable));
+            let (lost, pending) = tokio::join!(
+                client.replace_stalled_connection(input, 1_700_000_100),
+                async {
+                    api.stop_seen.notified().await;
+                    let pending = store
+                        .value
+                        .lock()
+                        .unwrap()
+                        .pending_compensation_stop
+                        .clone()
+                        .unwrap();
+                    assert_eq!(
+                        pending.failure_code.as_deref(),
+                        Some("tunnel_data_plane_stalled")
+                    );
+                    assert_eq!(pending.redundant_session_id, active.session_id);
+                    assert_eq!(pending.lease_id, active.lease_id);
+                    assert!(!pending.accept_warm);
+                    api.hold_stop.store(false, Ordering::SeqCst);
+                    api.release_stop.notify_one();
+                    pending
+                }
+            );
+            assert!(matches!(lost, Err(CoreError::Api(CoreApiError::Retryable))));
+            assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
+            drop(client);
+            let restarted = core(&api, &store, &tunnel);
+            restarted
+                .retry_pending_stop_cleanup()
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!restarted.has_pending_stop_cleanup().unwrap());
+            assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+            let requests = api.redundant_stop_requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].operation_id, pending.operation_id);
+            assert_eq!(requests[0], requests[1]);
+            assert_eq!(
+                *api.session_stop_hints.lock().unwrap(),
+                [Some(SessionStopHint::DataPlaneStalled); 2]
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_session_retry_after_is_shared_by_the_worker_and_replacement() {
+        for (code, seconds, manual) in [
+            ("connection_stall_recycle_rate_limited", 900, false),
+            ("connection_stall_recycle_rate_limited", 15, true),
+            ("connection_stall_verification_unavailable", 2, false),
+        ] {
+            let api = Arc::new(MockApi::new(0));
+            api.awg3_start.store(true, Ordering::SeqCst);
+            api.async_stop_start.store(true, Ordering::SeqCst);
+            api.accept_async_stop.store(true, Ordering::SeqCst);
+            let store = desktop_runtime_store();
+            let tunnel = Arc::new(MemoryTunnel::default());
+            let client = core(&api, &store, &tunnel);
+            start(&client, options()).await;
+            api.redundant_stop_responses
+                .lock()
+                .unwrap()
+                .push_back(Err(CoreApiError::Rejected {
+                    code: code.into(),
+                    message: "retry later".into(),
+                    retry_after_seconds: Some(seconds),
+                }));
+            let replace = || client.replace_stalled_connection(options(), 1_700_000_100);
+            let denied = replace().await.unwrap_err();
+            assert_eq!(client.state().await.phase, Phase::Stopping);
+            assert!(matches!(denied, CoreError::Api(CoreApiError::Rejected {
+                code: ref actual, retry_after_seconds: Some(delay), ..
+            }) if actual == code && delay == seconds));
+            if manual {
+                client.stop_locally().await.unwrap();
+            }
+            assert!(client.retry_pending_stop_cleanup().await.is_err());
+            tokio::time::advance(Duration::from_millis(seconds * 1000 - 1)).await;
+            let early = if manual {
+                client
+                    .connection_intent_attempt(options(), 1_700_000_101)
+                    .await
+            } else {
+                replace().await
+            };
+            assert!(
+                matches!(early, Err(CoreError::Api(CoreApiError::Rejected {
+                code: ref actual, retry_after_seconds: Some(1), ..
+            })) if actual == code),
+                "{early:?}"
+            );
+            assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 1);
+            assert!(client.has_pending_stop_cleanup().unwrap());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            if manual {
+                client.retry_pending_stop_cleanup().await.unwrap().unwrap();
+                assert_eq!(client.state().await.phase, Phase::Ready);
+                assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
+            } else {
+                replace().await.unwrap();
+                assert_eq!(client.state().await.phase, Phase::Connected);
+                assert_eq!(api.start_calls.load(Ordering::SeqCst), 2);
+            }
+            assert!(!client.has_pending_stop_cleanup().unwrap());
+            let stops = api.redundant_stop_requests.lock().unwrap();
+            assert_eq!(stops.len(), 2);
+            assert_eq!(stops[0], stops[1]);
+            assert_eq!(
+                *api.session_stop_hints.lock().unwrap(),
+                [Some(SessionStopHint::DataPlaneStalled); 2]
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_session_definitive_recycle_refusal_retries_the_same_stop_without_hint() {
+        for manual in [true, false] {
+            let api = Arc::new(MockApi::new(0));
+            api.awg3_start.store(true, Ordering::SeqCst);
+            api.async_stop_start.store(true, Ordering::SeqCst);
+            api.accept_async_stop.store(true, Ordering::SeqCst);
+            let store = desktop_runtime_store();
+            let tunnel = Arc::new(MemoryTunnel::default());
+            let client = core(&api, &store, &tunnel);
+            start(&client, options()).await;
+            api.redundant_stop_responses
+                .lock()
+                .unwrap()
+                .push_back(Err(CoreApiError::Rejected {
+                    code: "connection_stall_not_recyclable".into(),
+                    message: "not recyclable".into(),
+                    retry_after_seconds: None,
+                }));
+            let refused = client
+                .replace_stalled_connection(options(), 1_700_000_100)
+                .await;
+            assert!(
+                matches!(refused, Err(CoreError::Api(CoreApiError::Rejected { code, .. })) if code == "connection_release_pending")
+            );
+            let pending = store
+                .value
+                .lock()
+                .unwrap()
+                .pending_compensation_stop
+                .clone()
+                .unwrap();
+            assert!(pending.failure_code.is_none() && !pending.accept_warm);
+            assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
+            if manual {
+                client.stop_locally().await.unwrap();
+                let restarted = core(&api, &store, &tunnel);
+                restarted
+                    .retry_pending_stop_cleanup_guarded(None, || false)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(api.start_calls.load(Ordering::SeqCst), 1);
+            } else {
+                client
+                    .replace_stalled_connection(options(), 1_700_000_101)
+                    .await
+                    .unwrap();
+                assert_eq!(api.start_calls.load(Ordering::SeqCst), 2);
+            }
+            assert!(!client.has_pending_stop_cleanup().unwrap());
+            let stops = api.redundant_stop_requests.lock().unwrap();
+            assert_eq!(stops.len(), 2);
+            assert_eq!(stops[0].operation_id, pending.operation_id);
+            assert_eq!(stops[0], stops[1]);
+            assert_eq!(
+                *api.session_stop_hints.lock().unwrap(),
+                [Some(SessionStopHint::DataPlaneStalled), None]
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(start_paused = true)]
+    async fn stalled_session_preserves_only_the_confirmed_peer_after_guarded_close() {
+        for (ready, pinned, manual) in [
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+        ] {
+            let api = Arc::new(MockApi::new(0));
+            api.awg3_start.store(pinned, Ordering::SeqCst);
+            api.pinned_start.store(pinned, Ordering::SeqCst);
+            api.async_stop_start.store(true, Ordering::SeqCst);
+            api.accept_async_stop.store(true, Ordering::SeqCst);
+            let store = desktop_runtime_store();
+            let tunnel = Arc::new(MemoryTunnel::default());
+            let client = core(&api, &store, &tunnel);
+            let active = start(&client, options()).await;
+            if ready {
+                tunnel.metrics_supported.store(true, Ordering::SeqCst);
+                tunnel.handshake_before_rebind.store(true, Ordering::SeqCst);
+                api.desktop_role_responses
+                    .lock()
+                    .unwrap()
+                    .push_back(primary_ready(&active));
+                client.desktop_redundancy_tick(Vec::new()).await.unwrap();
+            }
+            api.redundant_stop_responses
+                .lock()
+                .unwrap()
+                .push_back(Err(CoreApiError::Retryable));
+            let epoch = client.begin_start_attempt();
+            let wake = nelomai_client_core::MacosStartWake::new(Some(10), || true);
+            let lost = client
+                .replace_stalled_connection_guarded(options(), 1_700_000_100, epoch, &wake)
+                .await;
+            client.finish_start_attempt();
+            assert!(matches!(lost, Err(CoreError::Api(CoreApiError::Retryable))));
+            assert_eq!(
+                api.redundant_stop_requests.lock().unwrap()[0].retain_active_peer,
+                ready
+            );
+            assert!(matches!(
+                client
+                    .retry_pending_stop_cleanup_guarded(None, || false)
+                    .await,
+                Err(CoreError::RecoveryDeferred)
+            ));
+            if manual {
+                client.stop_locally().await.unwrap();
+            }
+            let restarted = core(&api, &store, &tunnel);
+            if ready {
+                let mut warm = active;
+                warm.session_id = None;
+                warm.status = LeaseStatus::Warm;
+                api.redundant_stop_responses
+                    .lock()
+                    .unwrap()
+                    .push_back(Ok(warm));
+            }
+            restarted
+                .retry_pending_stop_cleanup_guarded(Some(11), move || !manual)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!restarted.has_pending_stop_cleanup().unwrap());
+            let stops = api.redundant_stop_requests.lock().unwrap();
+            assert_eq!(stops.len(), 2);
+            assert_eq!(stops[0], stops[1]);
+            assert_eq!(*api.session_stop_hints.lock().unwrap(), [None, None]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_dynamic_channel_releases_the_old_session_before_issuing_another() {
+        let api = Arc::new(MockApi::new(0));
+        api.awg3_start.store(true, Ordering::SeqCst);
+        api.async_stop_start.store(true, Ordering::SeqCst);
+        api.accept_async_stop.store(true, Ordering::SeqCst);
+        let store = desktop_runtime_store();
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let client = core(&api, &store, &tunnel);
+        let active = start(&client, options()).await;
+        *api.single_session_id.lock().unwrap() = uuid::Uuid::new_v4().to_string();
+        let replaced = client
+            .replace_stalled_connection(options(), 1_700_000_100)
+            .await
+            .unwrap();
+        assert_ne!(replaced.lease_id, active.lease_id);
+        assert_ne!(replaced.session_id, active.session_id);
+        assert!(replaced.async_stop_v1);
+        assert_eq!(api.stop_calls.load(Ordering::SeqCst), 0);
+        let stops = api.redundant_stop_requests.lock().unwrap().clone();
+        assert_eq!(stops.len(), 1);
+        assert_eq!(Some(&stops[0].session_id), active.session_id.as_ref());
+        assert_eq!(stops[0].lease_id, active.lease_id);
+        assert!(!stops[0].retain_active_peer);
+        let starts = api.start_requests.lock().unwrap().clone();
+        assert_eq!(starts.len(), 2);
+        assert!(starts[1].allow_alternate);
+        assert_eq!(starts[1].recovery_contract_version, Some(2));
+        assert_eq!(starts[1].reserve_enabled, Some(false));
+        assert_eq!(tunnel.starts.load(Ordering::SeqCst), 2);
+        assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Running);
+        let state = store.value.lock().unwrap();
+        assert!(state.pending_stalled_stop.is_none());
+        assert!(state.pending_compensation_stop.is_none());
+        assert!(state.desktop_redundancy.is_none());
+    }
+
+    fn primary_ready(active: &Connection) -> nelomai_contracts::RedundantRoleResponse {
+        nelomai_contracts::RedundantRoleResponse {
+            api_version: ApiVersion::V1,
+            request_id: "base-ready".into(),
+            action: nelomai_contracts::RedundantRoleAction::Acknowledged,
+            local_active_lease_id: active.lease_id.clone(),
+            session: nelomai_contracts::RedundantSessionView {
+                session_id: active.session_id.clone().unwrap(),
+                state: nelomai_contracts::RedundantSessionState::Connected,
+                active_lease_id: Some(active.lease_id.clone()),
+                slot_a_lease_id: Some(active.lease_id.clone()),
+                slot_b_lease_id: None,
+                standby_desired: false,
+                role_generation: 0,
+                membership_generation: 0,
+                reason: None,
+            },
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn warm_stop_replays_after_bootstrap_projects_an_older_tic_lease() {
+        assert_warm_stop_replay(false).await;
+        assert_warm_stop_replay(true).await;
+    }
+
+    async fn assert_warm_stop_replay(interrupted_write: bool) {
+        let api = Arc::new(MockApi::new(0));
+        api.async_stop_start.store(true, Ordering::SeqCst);
+        api.accept_async_stop.store(true, Ordering::SeqCst);
+        let store = desktop_runtime_store();
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let client = core(&api, &store, &tunnel);
+        let mut input = dynamic("tic");
+        input.layer = Layer::Tic;
+        input.route_mode = RouteMode::ViaTak;
+        let active = if interrupted_write {
+            start_with_failed_admission_write(&client, &store, &tunnel, input)
+                .await
+                .0
+        } else {
+            start(&client, input).await
+        };
+        tunnel.metrics_supported.store(true, Ordering::SeqCst);
+        tunnel.handshake_before_rebind.store(true, Ordering::SeqCst);
+        api.desktop_role_responses
+            .lock()
+            .unwrap()
+            .push_back(primary_ready(&active));
+        client.desktop_redundancy_tick(Vec::new()).await.unwrap();
+        client.stop_locally().await.unwrap();
+        api.redundant_stop_responses
+            .lock()
+            .unwrap()
+            .push_back(Err(CoreApiError::Retryable));
+        assert!(client.retry_pending_stop_cleanup().await.is_err());
+        let first = api.redundant_stop_requests.lock().unwrap()[0].clone();
+        assert_eq!(first.retain_active_peer, !interrupted_write);
+        let mut older = active.clone();
+        older.lease_id = uuid::Uuid::new_v4().to_string();
+        older.status = LeaseStatus::Warm;
+        older.stopped_at = Some("2026-07-26T10:00:00Z".into());
+        older.session_id = None;
+        older.async_stop_v1 = false;
+        *api.bootstrap_connection.lock().unwrap() = Some(older);
+        let restarted = core(&api, &store, &tunnel);
+        restarted.bootstrap(1_700_000_001).await.unwrap();
+        assert_eq!(
+            store.value.lock().unwrap().saved_connection.is_some(),
+            interrupted_write
+        );
+        restarted
+            .retry_pending_stop_cleanup()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            *api.redundant_stop_requests.lock().unwrap(),
+            [first.clone(), first]
+        );
+        assert!(!restarted.has_pending_stop_cleanup().unwrap());
+        assert!(!restarted.has_pending_start().unwrap());
+        assert!(store.value.lock().unwrap().saved_connection.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn warm_stop_requires_handshake_and_the_exact_primary_acknowledgement() {
+        for mismatch in [
+            "none",
+            "reserve_disabled",
+            "standby_unavailable",
+            "session",
+            "active",
+            "generation",
+            "slot_a",
+            "slot_b",
+        ] {
+            let api = Arc::new(MockApi::new(0));
+            api.async_stop_start.store(true, Ordering::SeqCst);
+            api.accept_async_stop.store(true, Ordering::SeqCst);
+            let store = desktop_runtime_store();
+            let tunnel = Arc::new(MemoryTunnel::default());
+            let client = core(&api, &store, &tunnel);
+            let active = start(&client, options()).await;
+            tunnel.metrics_supported.store(true, Ordering::SeqCst);
+            tunnel
+                .zero_handshake_before_rebind
+                .store(true, Ordering::SeqCst);
+            client.desktop_redundancy_tick(Vec::new()).await.unwrap();
+            assert_eq!(api.desktop_role_calls.load(Ordering::SeqCst), 0);
+            let mut response = primary_ready(&active);
+            let foreign = uuid::Uuid::new_v4().to_string();
+            match mismatch {
+                "none" => (),
+                "reserve_disabled" | "standby_unavailable" => {
+                    response.session.state = nelomai_contracts::RedundantSessionState::Degraded;
+                    response.session.reason = Some(mismatch.into());
+                }
+                "session" => response.session.session_id = foreign,
+                "active" => response.session.active_lease_id = Some(foreign),
+                "generation" => response.session.membership_generation += 1,
+                "slot_a" => response.session.slot_a_lease_id = Some(foreign),
+                "slot_b" => response.session.slot_b_lease_id = Some(foreign),
+                _ => unreachable!(),
+            }
+            api.desktop_role_responses
+                .lock()
+                .unwrap()
+                .push_back(response);
+            tunnel.handshake_before_rebind.store(true, Ordering::SeqCst);
+            let result = client.desktop_redundancy_tick(Vec::new()).await;
+            if matches!(mismatch, "none" | "reserve_disabled") {
+                assert!(result.unwrap().is_none());
+                client.desktop_redundancy_tick(Vec::new()).await.unwrap();
+            }
+            let requests = api.desktop_role_requests.lock().unwrap().clone();
+            assert_eq!(requests.len(), 1);
+            let report = &requests[0];
+            assert_eq!(Some(&report.session_id), active.session_id.as_ref());
+            assert_eq!(report.active_lease_id, active.lease_id);
+            assert_eq!(report.reason.as_deref(), Some("primary_ready"));
+            assert!(api.desktop_acquire_requests.lock().unwrap().is_empty());
+
+            client.stop_locally().await.unwrap();
+            client.retry_pending_stop_cleanup().await.unwrap().unwrap();
+            let stops = api.redundant_stop_requests.lock().unwrap();
+            assert_eq!(stops.len(), 1);
+            assert!(stops[0].background_cleanup);
+            assert_eq!(
+                stops[0].retain_active_peer,
+                matches!(mismatch, "none" | "reserve_disabled"),
+                "{mismatch}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn local_stop_cannot_wait_for_the_single_primary_role_rpc() {
+        let api = Arc::new(MockApi::new(0));
+        api.async_stop_start.store(true, Ordering::SeqCst);
+        api.accept_async_stop.store(true, Ordering::SeqCst);
+        api.desktop_role_block.store(true, Ordering::SeqCst);
+        let store = desktop_runtime_store();
+        let tunnel = Arc::new(MemoryTunnel::default());
+        let client = core(&api, &store, &tunnel);
+        let active = start(&client, options()).await;
+        tunnel.metrics_supported.store(true, Ordering::SeqCst);
+        tunnel.handshake_before_rebind.store(true, Ordering::SeqCst);
+        {
+            let tick = client.desktop_redundancy_tick(Vec::new());
+            tokio::pin!(tick);
+            tokio::select! {
+                result = &mut tick => panic!("role RPC did not remain pending: {result:?}"),
+                _ = api.desktop_role_seen.notified() => {}
+            }
+            tokio::time::timeout(Duration::from_secs(1), client.stop_locally())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(tunnel.status().await.unwrap(), TunnelStatus::Stopped);
+            assert_eq!(api.redundant_stop_calls.load(Ordering::SeqCst), 0);
+        }
+        client.retry_pending_stop_cleanup().await.unwrap().unwrap();
+        let stops = api.redundant_stop_requests.lock().unwrap();
+        assert_eq!(stops.len(), 1);
+        assert!(stops[0].background_cleanup);
+        assert!(!stops[0].retain_active_peer);
+        assert_eq!(Some(&stops[0].session_id), active.session_id.as_ref());
     }
 }

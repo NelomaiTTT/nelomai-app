@@ -39,7 +39,7 @@ struct Record {
     slot: TunnelSlot,
     phase: Phase,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Phase {
     Starting(LaunchReceipt),
@@ -310,6 +310,38 @@ impl MemberOwner {
             .map(|actual| self.owned(&actual))
             .transpose()
     }
+    // The pair is durably Stopping. A managed owner reopened without its
+    // custody is cleanup-only even if its own stopping bit is still false.
+    // Leave the original proof intact until finish_stop persists Closed.
+    #[cfg(target_os = "macos")]
+    pub(super) fn begin_prepared_stop(
+        &mut self,
+        scope: &SessionScope,
+        slot: TunnelSlot,
+        live: &UserspaceIdentity,
+        child: u32,
+    ) -> io::Result<()> {
+        if scope != &self.scope || slot != self.slot {
+            return Err(invalid());
+        }
+        let saved = self.store.load()?.ok_or_else(invalid)?;
+        if saved.slot != slot || self.state.as_ref() != Some(&saved.phase) {
+            return Err(invalid());
+        }
+        match &mut self.state {
+            Some(Phase::Owned {
+                identity,
+                managed: Some(process),
+                stopping,
+                ..
+            }) if !*stopping && identity == live && process.matches_child(child) => {
+                *stopping = true;
+                Ok(())
+            }
+            _ => Err(invalid()),
+        }
+    }
+
     pub(super) fn begin_stop(&mut self) -> io::Result<()> {
         match &self.state {
             Some(Phase::Owned {

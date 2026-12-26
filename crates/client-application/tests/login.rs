@@ -510,6 +510,39 @@ async fn failed_owner_logout_keeps_retry_material_but_blocks_runtime_access() {
 }
 
 #[tokio::test]
+async fn saved_stray_reads_the_confirmed_pin_without_applying_bootstrap() {
+    let api = Arc::new(FakeApi::new(bootstrap()));
+    let store = Arc::new(MemoryStore::default());
+    *store.value.lock().unwrap() = Some(previous_account());
+    let application = support::application(
+        api.clone(),
+        store,
+        Arc::new(StoppedTunnel),
+        Arc::new(NoopLogger),
+    );
+    application.bootstrap(1_800_000_000).await.unwrap();
+    let before = application.state().await;
+    assert!(application.saved_stray("device-1").await.unwrap().is_none());
+    let fixture: Bootstrap = serde_json::from_str(include_str!(
+        "../../../contracts/fixtures/valid/bootstrap.json"
+    ))
+    .unwrap();
+    let mut pin = fixture.connection.unwrap();
+    pin.pinned = true;
+    {
+        let mut reply = api.bootstrap.lock().unwrap();
+        reply.pinned_stray = Some(pin.clone());
+        reply.update.required = true;
+    }
+    assert_eq!(
+        application.saved_stray("device-1").await.unwrap(),
+        Some(pin)
+    );
+    assert!(application.saved_stray("another-device").await.is_err());
+    assert_eq!(application.state().await, before);
+}
+
+#[tokio::test]
 async fn refresh_update_state_returns_required_offer_without_changing_core_phase() {
     let api = Arc::new(FakeApi::new(bootstrap()));
     let store = Arc::new(MemoryStore::default());

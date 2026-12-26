@@ -10,6 +10,8 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 const STATE_FILE: &str = "state.json";
+#[cfg(target_os = "macos")]
+const STOP_CAPTURE: &str = "stop.capture";
 const PENDING_DIRECTORY: &str = "pending";
 const SENT_DIRECTORY: &str = "sent";
 const REPORT_SUFFIX: &str = ".json";
@@ -60,6 +62,20 @@ pub(crate) struct PendingSeal {
     pub connection_id: Option<String>,
 }
 
+// One private, bounded snapshot for the FIFO head. The upload directory is
+// reserved for complete reports, including while another process handles Logout.
+#[cfg_attr(target_os = "macos", derive(Deserialize, Serialize))]
+pub(crate) struct StopCapture {
+    pub seal: PendingSeal,
+    pub identity: DiagnosticRuntimeIdentity,
+    pub app_version: String,
+    pub architecture: String,
+    pub application_log: String,
+    pub helper_log: Option<String>,
+    pub network_incidents: Option<String>,
+    pub resource_usage: Option<nelomai_client_api::DiagnosticResourceUsage>,
+}
+
 pub(crate) struct UploadCandidate {
     registration: u64,
     pub name: String,
@@ -88,7 +104,7 @@ struct AutomaticSession {
     interval_started_at: i64,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct AutomaticState {
     // In-flight callbacks cannot outlive this process.
@@ -197,6 +213,12 @@ impl DesktopAutomaticDiagnostics {
         fs::create_dir_all(directory.join(SENT_DIRECTORY))?;
         restrict_directory_permissions(&directory)?;
         let state = load_state_resilient(&directory, &directory.join(STATE_FILE))?;
+        // At most one durable capture, owned by the head. Finish cleanup
+        // after a crash between committing state and unlinking the capture.
+        #[cfg(target_os = "macos")]
+        if state.pending_seal.is_none() {
+            let _ = fs::remove_file(directory.join(STOP_CAPTURE));
+        }
         let mut diagnostics = Self {
             directory,
             state: Mutex::new(state),
@@ -359,6 +381,55 @@ impl DesktopAutomaticDiagnostics {
             .collect())
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn read_stop_capture(&self, seal: &PendingSeal) -> io::Result<Option<StopCapture>> {
+        use std::io::Read;
+        let file = match crate::support_diagnostics::checked_open(
+            &self.directory,
+            Path::new(STOP_CAPTURE),
+            false,
+        ) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_REPORT_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_REPORT_BYTES {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let frozen: StopCapture = serde_json::from_slice(&bytes)?;
+        if frozen.seal.report_id != seal.report_id {
+            // A stale caller may be looking at its successor's capture.
+            return Ok(None);
+        }
+        let mut expected = seal.clone();
+        expected.capture_runtime_identity = false; // in-memory capability only
+        if frozen.seal != expected {
+            return Err(io::Error::other("automatic Stop capture mismatch"));
+        }
+        Ok(Some(frozen))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn stage_stop_capture(&self, data: &StopCapture) -> io::Result<bool> {
+        let state = self.lock_state()?;
+        if state.pending_seal.as_ref() != Some(&data.seal)
+            || !data.seal.capture_runtime_identity
+            || data.seal.tunnel_running
+            || state.current_device_id.as_ref() != Some(&data.seal.device_id)
+        {
+            return Ok(false);
+        }
+        // AppDiagnostics serializes all capture/materialization writers. A
+        // repeated Stop must not replace the first observation of this seal.
+        if self.read_stop_capture(&data.seal)?.is_none() {
+            write_json_atomically(&self.directory.join(STOP_CAPTURE), data, MAX_REPORT_BYTES)?;
+        }
+        Ok(true)
+    }
+
     pub(crate) fn freeze_identity(
         &self,
         seal: &PendingSeal,
@@ -404,6 +475,9 @@ impl DesktopAutomaticDiagnostics {
             write_json_atomically(&destination, report, MAX_REPORT_BYTES)?;
         }
 
+        // Keep the frozen input retryable if the final state write fails.
+        #[cfg(target_os = "macos")]
+        let previous = state.clone();
         // A successor may already own the current interval. Old state files
         // also retain the stopped session until its report is written.
         if let Some(session) = state
@@ -420,7 +494,18 @@ impl DesktopAutomaticDiagnostics {
         }
         state.interval_ends.remove(&seal.report_id);
         state.pending_seal = state.waiting_stops.pop_front();
-        self.save_state(&state)?;
+        if let Err(error) = self.save_state(&state) {
+            #[cfg(target_os = "macos")]
+            {
+                *state = previous;
+            }
+            return Err(error);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // The final report and queue advance have both been committed.
+            let _ = fs::remove_file(self.directory.join(STOP_CAPTURE));
+        }
         Ok(true)
     }
 
@@ -505,6 +590,19 @@ impl DesktopAutomaticDiagnostics {
             return Ok(None);
         };
         let reports = self.pending_reports_for(device_id)?;
+        // A crash or failed state commit can leave a provisional pending
+        // file. Let the writer finish before the uploader can archive it.
+        #[cfg(target_os = "macos")]
+        let reports = {
+            let mut reports = reports;
+            if let Some(head) = &state.pending_seal {
+                let provisional = report_name(head)?;
+                if reports.contains(&provisional) && self.read_stop_capture(head)?.is_some() {
+                    reports.retain(|name| name != &provisional);
+                }
+            }
+            reports
+        };
         let name = if latest {
             reports.last().cloned()
         } else {

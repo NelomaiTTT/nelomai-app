@@ -151,7 +151,18 @@ impl CoreApi for ProbeApi {
             configuration: "PrivateKey = test".to_string(),
             health_probe: None,
             reused: false,
-            redundancy: None,
+            redundancy: (request.reserve_enabled == Some(false)).then(|| {
+                let sample: ConnectionStartResponse = serde_json::from_str(include_str!(
+                    "../../../contracts/fixtures/valid/connection-start-redundant-response.json"
+                ))
+                .unwrap();
+                let mut session = sample.redundancy.unwrap();
+                session.state = nelomai_contracts::RedundancyState::Disabled;
+                session.standby = None;
+                session.standby_desired = false;
+                session.async_stop_v1 = true;
+                session
+            }),
         })
     }
 
@@ -404,7 +415,7 @@ async fn desktop_reserve_never_falls_back_to_single_on_an_old_helper() {
 
 #[cfg(not(target_os = "android"))]
 #[tokio::test]
-async fn desktop_reserve_guard_cancels_before_any_start_and_old_caller_keeps_single_contract() {
+async fn desktop_reserve_guard_cancels_before_start_and_dynamic_single_uses_base_session() {
     let (app, api) = application();
     let options = ConnectOptions::unix_desktop_default();
     assert!(matches!(
@@ -415,16 +426,19 @@ async fn desktop_reserve_guard_cancels_before_any_start_and_old_caller_keeps_sin
         Err(ApplicationError::RecoveryDeferred)
     ));
     assert!(api.start_request.lock().unwrap().is_none());
-    let _ = app
+    let started = app
         .connection_intent_attempt_guarded(options, 1_800_000_001, || true)
-        .await;
+        .await
+        .unwrap();
     let request = api
         .start_request
         .lock()
         .unwrap()
         .clone()
-        .expect("legacy panel request");
-    assert_ne!(request.reserve_enabled, Some(true));
+        .expect("dynamic single request");
+    assert_eq!(request.recovery_contract_version, Some(2));
+    assert_eq!(request.reserve_enabled, Some(false));
+    assert!(started.session_id.is_some() && started.async_stop_v1);
 }
 
 #[cfg(not(target_os = "android"))]
@@ -655,15 +669,21 @@ mod desktop_reserve_probes {
     }
 
     #[tokio::test]
-    async fn retained_guard_recovers_a_pair_when_no_direct_probe_can_leave() {
+    async fn retained_guard_recovers_a_session_when_no_direct_probe_can_leave() {
         use nelomai_contracts::ProbeFailureCode::*;
-        for (error, guarded, measured) in [
-            (Some(Timeout), true, false),
-            (Some(NetworkError), true, false),
-            (Some(Timeout), false, true),
-            (Some(HttpError), true, true),
-            (Some(InvalidUrl), true, true),
-            (None, true, true),
+        for (error, guarded, measured, reserve) in [
+            (Some(Timeout), true, false, true),
+            (Some(NetworkError), true, false, true),
+            (Some(Timeout), false, true, true),
+            (Some(HttpError), true, true, true),
+            (Some(InvalidUrl), true, true, true),
+            (None, true, true, true),
+            (Some(Timeout), true, false, false),
+            (Some(NetworkError), true, false, false),
+            (Some(Timeout), false, true, false),
+            (Some(HttpError), true, true, false),
+            (Some(InvalidUrl), true, true, false),
+            (None, true, true, false),
         ] {
             let (app, api, store, _) = pair_application();
             store.state.lock().unwrap().desktop_redundancy = None;
@@ -671,7 +691,9 @@ mod desktop_reserve_probes {
             app.set_killswitch_preference(guarded);
             *api.forced_failure.lock().unwrap() = error;
             let attempt = |now| {
-                app.desktop_connection_intent_attempt_guarded(options.clone(), now, true, || true)
+                app.desktop_connection_intent_attempt_guarded(options.clone(), now, reserve, || {
+                    true
+                })
             };
             *api.next_start_error.lock().unwrap() = Some(CoreApiError::Retryable);
             assert!(attempt(1_800_000_000).await.is_err());
@@ -679,7 +701,7 @@ mod desktop_reserve_probes {
             assert_eq!(first.require_measured_selection, measured);
             assert_eq!(first.probes.is_empty(), !measured);
             assert_eq!(first.recovery_contract_version, Some(2));
-            assert_eq!(first.reserve_enabled, Some(true));
+            assert_eq!(first.reserve_enabled, Some(reserve));
 
             // A lost response must replay exactly, even if conditions changed.
             app.set_killswitch_preference(false);
@@ -750,13 +772,20 @@ mod desktop_reserve_probes {
 
     #[tokio::test]
     async fn redundant_start_with_rejected_probes_waits_for_new_measurements() {
-        for code in ["stale_probe_result", "probe_targets_unreachable"] {
+        for (code, reserve) in [
+            ("stale_probe_result", true),
+            ("probe_targets_unreachable", true),
+            // The pinned server may return between discovery and the POST.
+            ("saved_stray_unavailable", false),
+        ] {
             let (app, api, store, tunnel) = pair_application();
             tunnel.0.lock().unwrap().primary_ready = false;
             store.state.lock().unwrap().desktop_redundancy = None;
             let options = ConnectOptions::unix_desktop_default();
             let attempt = |now| {
-                app.desktop_connection_intent_attempt_guarded(options.clone(), now, true, || true)
+                app.desktop_connection_intent_attempt_guarded(options.clone(), now, reserve, || {
+                    true
+                })
             };
             api.all_probes_fail
                 .store(code == "probe_targets_unreachable", Ordering::SeqCst);
@@ -1352,7 +1381,8 @@ async fn desktop_personal_tic_remains_single_even_when_preference_is_on() {
         .unwrap()
         .clone()
         .expect("personal single request");
-    assert_ne!(request.reserve_enabled, Some(true));
+    assert_eq!(request.recovery_contract_version, Some(1));
+    assert_eq!(request.reserve_enabled, None);
     assert_eq!(api.probe_calls.load(Ordering::SeqCst), 0);
 }
 
@@ -2774,8 +2804,91 @@ async fn connection_uses_native_probe_cache_instead_of_webview_values() {
 
 #[cfg(not(target_os = "android"))]
 #[tokio::test]
-async fn cleanup_retry_bypasses_the_probe_cache_and_waits_for_new_probes() {
+async fn base_session_replays_the_exact_start_after_uncertain_issuance() {
     let (application, api) = application();
+    let options = ConnectOptions::unix_desktop_default();
+    *api.next_start_error.lock().unwrap() = Some(CoreApiError::Rejected {
+        code: "connection_retryable".into(),
+        message: "pending issuance".into(),
+        retry_after_seconds: Some(2),
+    });
+    assert!(application
+        .connection_intent_attempt(options.clone(), 1_800_000_000)
+        .await
+        .is_err());
+    let first = api.start_request.lock().unwrap().take().unwrap();
+    assert_eq!(first.reserve_enabled, Some(false));
+    api.candidate_failure.store(true, Ordering::SeqCst);
+    application
+        .connection_intent_attempt(options, 1_800_000_002)
+        .await
+        .unwrap();
+    assert_eq!(api.start_request.lock().unwrap().take(), Some(first));
+}
+
+#[cfg(not(target_os = "android"))]
+fn rejected_measurements(
+    legacy: bool,
+) -> (
+    ClientApplication<ProbeApi, support::LegacyRuntime<MemoryStore>, StoppedTunnel, NoopLogger>,
+    Arc<ProbeApi>,
+) {
+    // Resume a V1 journal from before the update. A new V2 operation can
+    // remeasure only on explicit probe rejection, not uncertain issuance.
+    let pending = legacy.then(|| nelomai_client_storage::StoredPendingStart {
+        operation_id: "30000000-0000-4000-8000-000000000009".into(),
+        issued_lease_id: None,
+        native_start_attempted: Some(false),
+        layer: Layer::Stray,
+        tic_connection_mode: TicConnectionMode::Dynamic,
+        route_mode: RouteMode::Standalone,
+        egress_mode: EgressMode::Ipv4,
+        allow_alternate: true,
+        probes: vec![ProbeResult {
+            candidate_id: "candidate-fast".into(),
+            latency_ms: Some(24.5),
+            failure_code: None,
+            measured_at: "2027-01-15T08:00:00Z".into(),
+        }],
+        refresh_probes_on_retry: false,
+        recovery_contract_version: Some(1),
+        redundancy_contract_version: None,
+        reserve_enabled: None,
+        request_fingerprint: Some(
+            "b359819586b12285e3c8636ac51d823ade7f87a084f4097bf3f3735bae8c3c39".into(),
+        ),
+        cancel_operation_id: None,
+    });
+    let (application, api) =
+        application_with_pending(Arc::new(nelomai_client_core::AllowRuntimeStart), pending);
+    *api.next_start_error.lock().unwrap() = Some(CoreApiError::Rejected {
+        code: if legacy {
+            "connection_retryable"
+        } else {
+            "stale_probe_result"
+        }
+        .into(),
+        message: "recheck measurements".into(),
+        retry_after_seconds: Some(2),
+    });
+    (application, api)
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn cleanup_retry_bypasses_the_probe_cache_and_waits_for_new_probes() {
+    assert_refreshes_rejected_measurements(true).await;
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn base_session_retry_bypasses_cache_after_definitive_probe_rejection() {
+    assert_refreshes_rejected_measurements(false).await;
+}
+
+#[cfg(not(target_os = "android"))]
+async fn assert_refreshes_rejected_measurements(legacy: bool) {
+    let (application, api) = rejected_measurements(legacy);
     let options = ConnectOptions {
         layer: Layer::Stray,
         tic_connection_mode: TicConnectionMode::Dynamic,
@@ -2785,16 +2898,15 @@ async fn cleanup_retry_bypasses_the_probe_cache_and_waits_for_new_probes() {
         allow_alternate: true,
     };
     api.down_listed.store(false, Ordering::SeqCst);
-    *api.next_start_error.lock().unwrap() = Some(CoreApiError::Rejected {
-        code: "connection_retryable".into(),
-        message: "pending cleanup".into(),
-        retry_after_seconds: Some(2),
-    });
     assert!(application
         .connection_intent_attempt(options.clone(), 1_800_000_000)
         .await
         .is_err());
     let first = api.start_request.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        first.recovery_contract_version,
+        Some(if legacy { 1 } else { 2 })
+    );
     assert_eq!(first.probes.len(), 1);
 
     api.down_listed.store(true, Ordering::SeqCst);
@@ -2844,7 +2956,14 @@ enum ProbeRefreshPause {
 
 #[cfg(not(target_os = "android"))]
 async fn assert_stop_cancels_probe_refresh(pause: ProbeRefreshPause) {
-    let (application, api) = application();
+    for legacy in [true, false] {
+        assert_cancelled_probe_retry(pause, legacy).await;
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+async fn assert_cancelled_probe_retry(pause: ProbeRefreshPause, legacy: bool) {
+    let (application, api) = rejected_measurements(legacy);
     let options = ConnectOptions {
         layer: Layer::Stray,
         tic_connection_mode: TicConnectionMode::Dynamic,
@@ -2853,11 +2972,6 @@ async fn assert_stop_cancels_probe_refresh(pause: ProbeRefreshPause) {
         probes: Vec::new(),
         allow_alternate: true,
     };
-    *api.next_start_error.lock().unwrap() = Some(CoreApiError::Rejected {
-        code: "connection_retryable".into(),
-        message: "pending cleanup".into(),
-        retry_after_seconds: Some(2),
-    });
     assert!(application
         .connection_intent_attempt(options.clone(), 1_800_000_000)
         .await
@@ -3006,6 +3120,16 @@ fn application_with_preflight(
     ClientApplication<ProbeApi, support::LegacyRuntime<MemoryStore>, StoppedTunnel, NoopLogger>,
     Arc<ProbeApi>,
 ) {
+    application_with_pending(preflight, None)
+}
+
+fn application_with_pending(
+    preflight: Arc<dyn RuntimeStartPreflight>,
+    pending: Option<nelomai_client_storage::StoredPendingStart>,
+) -> (
+    ClientApplication<ProbeApi, support::LegacyRuntime<MemoryStore>, StoppedTunnel, NoopLogger>,
+    Arc<ProbeApi>,
+) {
     let store = Arc::new(MemoryStore::default());
     let api = Arc::new(ProbeApi {
         owner_reads: store.1.clone(),
@@ -3045,6 +3169,7 @@ fn application_with_preflight(
         measurement_release: tokio::sync::Notify::new(),
     });
     let mut auth = StoredAuth::new_install();
+    auth.pending_start = pending;
     auth.access_token = Some("access-token".to_string());
     auth.refresh_token = Some("refresh-token".to_string());
     auth.compatibility = Some(StoredCompatibility {

@@ -1264,6 +1264,11 @@ where
         let Ok(mut state) = self.split_tunnel_store.load() else {
             return;
         };
+        // On macOS this save rewrites the protected runtime record. Recheck
+        // the stored value on every replay so a failed local clear is retried.
+        if cfg!(target_os = "macos") && state.applied_physical_network_fingerprint.is_none() {
+            return;
+        }
         state.applied_physical_network_fingerprint = None;
         let _ = self.split_tunnel_store.save(&state);
     }
@@ -1450,7 +1455,7 @@ where
             .as_ref()
             .into_iter()
             .chain(stored.pinned_connection.as_ref())
-            .find(|saved| saved.lease_id == connection.lease_id)
+            .find(|saved| crate::saved_matches_connection(saved, &connection))
             .map(|saved| saved.configuration.clone());
         let Some(configuration) = configuration else {
             self.set_split_tunnel_warning(
@@ -1975,7 +1980,7 @@ where
             .as_ref()
             .into_iter()
             .chain(stored.pinned_connection.as_ref())
-            .find(|saved| saved.lease_id == lease_id)
+            .find(|saved| crate::saved_matches_connection(saved, &connection))
             .map(|saved| saved.configuration.clone());
         let Some(configuration) = configuration else {
             return Ok(crate::StalledDataPlaneRecoveryOutcome::Skipped);
@@ -4475,13 +4480,19 @@ where
         let Some(connection) = current else {
             return Ok(ConnectedPolicyApplyOutcome::Deferred);
         };
-        let configuration = stored
+        let saved = stored
             .saved_connection
             .as_ref()
             .into_iter()
             .chain(stored.pinned_connection.as_ref())
-            .find(|saved| saved.lease_id == connection.lease_id)
-            .map(|saved| saved.configuration.clone());
+            .find(|saved| crate::saved_matches_connection(saved, &connection));
+        let base_session = saved.is_some_and(|s| {
+            matches!(
+                s.kind,
+                nelomai_client_storage::StoredConnectionKind::SessionOnly(_)
+            )
+        });
+        let configuration = saved.map(|saved| saved.configuration.clone());
         // Plan construction prunes domain addresses. Keep independent input
         // snapshots so the proposed policy cannot consume rollback data; only
         // publish the cache belonging to the plan that is actually applied.
@@ -4513,7 +4524,7 @@ where
             }
             Err(error) => return Err(error),
         };
-        let native_owned = connection.session_id.is_some()
+        let native_owned = (connection.session_id.is_some() && !base_session)
             || self
                 .await_while_current(self.tunnel.owns_redundant_session(), check)
                 .await??;

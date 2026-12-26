@@ -361,6 +361,7 @@ pub(crate) fn run_product(
             commands::app_start_saved_stray,
             commands::app_stop,
             commands::app_wake_connection_intent,
+            commands::app_saved_stray,
             commands::app_pin_stray,
             commands::app_unpin_stray,
             commands::app_send_diagnostics,
@@ -544,6 +545,8 @@ fn start_automatic_diagnostics_scheduler(
                 _ = tokio::time::sleep(delay.unwrap_or_default()), if delay.is_some() => true,
             };
             if upload_only {
+                #[cfg(target_os = "macos")]
+                diagnostics.flush_deferred_stop().await;
                 upload_automatic_diagnostics_once(&application, &diagnostics, &tunnel).await;
                 continue;
             }
@@ -658,9 +661,12 @@ pub(crate) async fn upload_automatic_diagnostics_once(
 #[cfg(desktop)]
 pub(crate) async fn flush_shutdown_diagnostics(
     application: &NativeApplication,
-    diagnostics: &diagnostics::AppDiagnostics,
+    diagnostics: &Arc<diagnostics::AppDiagnostics>,
     tunnel: &platform::PlatformTunnelController,
 ) {
+    // Quit immediately after an explicit Stop can bypass stop_for_shutdown.
+    #[cfg(target_os = "macos")]
+    diagnostics.flush_deferred_stop().await;
     // The existing shutdown timeout includes any HTTP request already running.
     // Only skip spacing after success, never the persistent failure backoff.
     let _gate = diagnostics.upload_gate.lock().await;

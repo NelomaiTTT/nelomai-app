@@ -278,7 +278,7 @@ fn routes_only_forwards_batch_and_rejects_dns_before_any_native_read() {
 
 #[test]
 fn installs_only_tunnel_routes_and_leaves_existing_uplink_unchanged() {
-    let (_dir, commands, mut owner) = setup();
+    let (dir, commands, mut owner) = setup();
     commands.0.borrow_mut().rows.insert(
         "203.0.113.1".into(),
         "203.0.113.1 192.168.1.2 UGHS en0".into(),
@@ -292,7 +292,10 @@ fn installs_only_tunnel_routes_and_leaves_existing_uplink_unchanged() {
     assert!(!k.rows.contains_key("198.51.100.1"));
     drop(k);
     close_owned_link(&commands);
+    owner.confirm_link_closed().unwrap();
+    let closed = std::fs::File::open(dir.path().join(JOURNAL)).unwrap();
     owner.cleanup().unwrap();
+    assert_eq!(closed.metadata().unwrap().nlink(), 1, "journal rewritten");
     assert!(!owner.has_resources());
     assert_eq!(commands.0.borrow().rows.len(), 1);
 }

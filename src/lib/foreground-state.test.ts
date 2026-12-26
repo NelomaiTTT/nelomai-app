@@ -125,7 +125,7 @@ function fixture() {
     startupRetry: { cancel: () => {}, checkpoint: () => () => true },
     splitTunnelOpen: false, splitTunnelState: null,
     splitTunnelBusy: false, splitTunnelLoaded: false, splitTunnelApplications: [], splitTunnelRequestId: 0,
-    pinnedStray: null, loadPeers: async () => {},
+    pinnedStray: null, savedStrayCheck: null, loadPeers: async () => {},
     connectionActionState: initialConnectionActionState(),
     localStopPendingCleanup: false, connectionMetrics: null, reserveState: null,
     desktopActiveSlot: null, connectionIntentStatus: "none", nextRetryAtUnix: null,
@@ -779,6 +779,20 @@ describe("split-tunnel address rule changes", () => {
   });
 });
 
+// Execute the registered listener itself, including its authoritative poll.
+let listener: ts.Node | undefined;
+function visit(node: ts.Node) {
+  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)
+    && node.expression.text === "listen" && ts.isStringLiteral(node.arguments[0])
+    && node.arguments[0].text === "native-connection-changed") listener = node.arguments[1];
+  ts.forEachChild(node, visit);
+}
+visit(ast);
+const notify = new Function("context", "event", `with (context) {
+  ${ts.transpile(sharedFunctions + "\nconst handler = " + listener!.getText(ast), { target: ts.ScriptTarget.ES2022 })};
+  return handler(event);
+}`);
+
 describe("retired Start cancellation", () => {
   function startFixture() {
     const { context, state } = fixture();
@@ -800,20 +814,6 @@ describe("retired Start cancellation", () => {
     });
     return { context, current };
   }
-
-  // Execute the registered listener itself, including its authoritative poll.
-  let listener: ts.Node | undefined;
-  function visit(node: ts.Node) {
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)
-      && node.expression.text === "listen" && ts.isStringLiteral(node.arguments[0])
-      && node.arguments[0].text === "native-connection-changed") listener = node.arguments[1];
-    ts.forEachChild(node, visit);
-  }
-  visit(ast);
-  const notify = new Function("context", "event", `with (context) {
-    ${ts.transpile(sharedFunctions + "\nconst handler = " + listener!.getText(ast), { target: ts.ScriptTarget.ES2022 })};
-    return handler(event);
-  }`);
 
   it.each(["off", "blocked", "unknown", "start", "newer", "late"])(
     "clears a tray Stop warning only on a fresh Off after a successful Stop (%s)", async outcome => {
@@ -1171,6 +1171,235 @@ describe("async Stop presentation", () => {
     }) });
     return result;
   }
+
+  function strayButtonEnabled(context: unknown, handler: string) {
+    const button = page.match(new RegExp(
+      `\\{#if ([^}]+)\\}\\s*<button[^>]+onclick=\\{${handler}\\}\\s*disabled=\\{([^}]+)\\}`,
+    ));
+    return !!button && new Function("context",
+      `with(context) { return !!(${button[1]}) && !(${button[2]}); }`)(context);
+  }
+
+  const saved = { layer: "stray", lease_id: "old", pinned: true, status: "warm" };
+  const strayAction = new Function("context", `with(context) { return ${
+    page.match(/onclick=\{toggleSavedStray\}[^>]*>\s*\{([^}]+)\}/)![1]}; }`);
+  async function failedSave(pinned: boolean, platform = "macos", code = "temporarily_unavailable") {
+    const { context, state } = stopFixture();
+    Object.assign(context, {
+      bootstrap: { device: { id: "own-device", platform }, binding: {} },
+      selectedLayer: "stray", selectedEgressMode: "ipv4", runtimeStartBlocked: () => false,
+      prepareConnectionStartForPlatform, pendingBindingPreferenceRequest: () => null,
+      synchronizeRuntimeState: (foreground: boolean) => synchronize(context, foreground),
+      connection: { ...saved, status: "connected", pinned }, pinnedStray: pinned ? saved : null,
+    });
+    const read = vi.fn();
+    Object.assign(context.nativeClient, {
+      [pinned ? "unpinStray" : "pinStray"]: async () => { throw { code }; },
+      stop: async () => null, state: async () => ({ ...state, phase: "ready" }), savedStray: read,
+    });
+    expect(strayButtonEnabled(context, "checkSavedStray")).toBe(false);
+    await executePageFunction("toggleSavedStray", context);
+    expect(read).not.toHaveBeenCalled();
+    return { context, state, read };
+  }
+
+  it.each([false, true])("uses the live Stray action after checking a lost reply ahead of an old poll (pinned=%s)", async pinned => {
+    const { context, state, read } = await failedSave(pinned);
+    const old = context.connection;
+    const current = { ...saved, status: "connected", pinned: !pinned };
+    let finish!: (value: unknown) => void;
+    const poll = vi.fn().mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValue({ ...state, connection: current });
+    Object.assign(context.nativeClient, { state: poll });
+    const pending = synchronize(context, false);
+    read.mockResolvedValue(pinned ? null : current);
+    await executePageFunction("checkSavedStray", context);
+    finish({ ...state, connection: old });
+    await pending;
+    expect(strayAction(context)).toBe(pinned ? "Сохранить подключение" : "Отменить сохранение Stray");
+    expect(context).toMatchObject({ connection: current, phase: "connected", busy: false });
+    const change = vi.fn(async () => old);
+    Object.assign(context.nativeClient, { [pinned ? "pinStray" : "unpinStray"]: change });
+    await executePageFunction("toggleSavedStray", context);
+    expect(change).toHaveBeenCalledOnce();
+  });
+
+  it("discards the active Stray readback when a newer Unpin has already succeeded", async () => {
+    const { context, state, read } = await failedSave(false);
+    const current = { ...saved, status: "connected" };
+    const unpinned = { ...current, pinned: false };
+    let finish!: (value: unknown) => void;
+    const poll = vi.fn(() => new Promise(resolve => { finish = resolve; }));
+    Object.assign(context.nativeClient, { state: poll, unpinStray: async () => unpinned });
+    read.mockResolvedValue(current);
+    const pending = executePageFunction("checkSavedStray", context);
+    await Promise.resolve();
+    expect(poll).toHaveBeenCalledOnce();
+    await executePageFunction("toggleSavedStray", context);
+    finish({ ...state, connection: current });
+    await pending;
+    expect(context).toMatchObject({ connection: unpinned, pinnedStray: null, phase: "connected" });
+    expect(strayAction(context)).toBe("Сохранить подключение");
+  });
+
+  it.each([false, true])("rechecks a lost Stray reply after Stop until worker confirmation (pinned=%s)", async pinned => {
+    const { context, read } = await failedSave(pinned);
+    await toggle(context);
+    expect(context.phase).toBe("ready");
+    read.mockRejectedValueOnce({ code: "temporarily_unavailable" })
+      .mockResolvedValueOnce(pinned ? saved : null).mockResolvedValueOnce(pinned ? null : saved);
+    for (const available of [pinned, pinned, !pinned]) {
+      expect(strayButtonEnabled(context, "checkSavedStray")).toBe(true);
+      await executePageFunction("checkSavedStray", context);
+      expect(read).toHaveBeenLastCalledWith("own-device");
+      expect(strayButtonEnabled(context, "toggleSavedStray")).toBe(available);
+      expect(context).toMatchObject({ connection: null, phase: "ready", busy: false });
+    }
+    if (!pinned) {
+      const unpinStray = vi.fn(async () => ({ ...saved, pinned: false }));
+      Object.assign(context.nativeClient, { unpinStray });
+      await executePageFunction("toggleSavedStray", context);
+      expect(unpinStray).toHaveBeenCalledWith(saved.lease_id);
+      expect(strayButtonEnabled(context, "checkSavedStray")).toBe(false);
+    }
+  });
+
+  it("allows Stop and an alternate Stray Start while checking a refused Pin", async () => {
+    const { context, state, read } = await failedSave(false, "linux", "connection_not_pinnable");
+    let finish!: (value: unknown) => void;
+    read.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; })).mockResolvedValue(saved);
+    const pending = executePageFunction("checkSavedStray", context);
+    expect(strayButtonEnabled(context, "checkSavedStray")).toBe(false);
+    await toggle(context);
+    expect(context.phase).toBe("ready");
+    const alternate = { layer: "stray", lease_id: "alternate", pinned: false };
+    Object.assign(context.nativeClient, {
+      start: async () => ({ status: "connected", connection: alternate }),
+      state: async () => ({ ...state, connection: alternate }),
+    });
+    await toggle(context);
+    finish(null);
+    await pending;
+    expect(strayButtonEnabled(context, "checkSavedStray")).toBe(true);
+    await executePageFunction("checkSavedStray", context);
+    expect(context).toMatchObject({ phase: "connected", connection: alternate, pinnedStray: saved, busy: false });
+  });
+
+  it.each(["account", "pin"])("discards a Stray check superseded by a new %s", async change => {
+    const { context, read } = await failedSave(false, "windows");
+    let finish!: (value: unknown) => void;
+    read.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const pending = executePageFunction("checkSavedStray", context);
+    if (change === "account") context.bootstrap = { binding: {} };
+    else {
+      Object.assign(context.nativeClient, { pinStray: async () => saved });
+      await executePageFunction("toggleSavedStray", context);
+    }
+    finish(change === "account" ? saved : null);
+    await pending;
+    expect(context.pinnedStray).toEqual(change === "account" ? null : saved);
+  });
+
+  it("keeps the existing Android pin error without desktop checks", async () => {
+    const { context } = await failedSave(false, "android");
+    expect(strayButtonEnabled(context, "checkSavedStray")).toBe(false);
+    expect(context.peerActionError).toBeTruthy();
+  });
+
+  it("uses a fresh macOS Stop read after cleanup races the in-flight window observation", async () => {
+    const { context, state, reply } = stopFixture();
+    const reads: Promise<void>[] = [];
+    Object.assign(context, {
+      bootstrap: { device: { id: "own-device", platform: "macos" }, binding: {} },
+      runtimeStartBlocked: () => false, splitTunnelLoaded: true,
+      synchronizeRuntimeState: () => reads.push(synchronize(context)),
+    });
+    const disabled = connectButton.attributes.find((a: any) => a.name === "disabled").value.expression;
+    const isDisabled = new Function("context", `with(context) { return ${page.slice(disabled.start, disabled.end)}; }`);
+    const first = context.nativeClient.state;
+    let started!: () => void;
+    const reading = new Promise<void>(resolve => { started = resolve; });
+    const read = vi.fn(first).mockImplementationOnce(() => { started(); return first(); })
+      .mockResolvedValue({ ...state, phase: "ready", localStopPendingCleanup: false });
+    Object.assign(context.nativeClient, { stop: async () => null, state: read });
+    const stop = toggle(context);
+    await reading;
+    notify(context, { payload: { action: "stop_cleanup", error: null } });
+    expect(context.connectionActionState.cancelBusy).toBe(true);
+    expect(buttonLabel(context)).toBe("Выключаем");
+    expect(isDisabled(context)).toBe(true);
+    reply({ ...state, phase: "stopping", localStopPendingCleanup: true });
+    await stop;
+    await Promise.all(reads);
+    expect(buttonLabel(context)).toBe("Старт");
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(context.busy).toBe(false);
+    expect(isDisabled(context)).toBe(false);
+  });
+
+  it("keeps the macOS Stop barrier until a current native read confirms cleanup", async () => {
+    const { context, state, reply } = stopFixture();
+    const reads: Promise<void>[] = [];
+    Object.assign(context, {
+      phase: "stopping", localStopPendingCleanup: true,
+      bootstrap: { device: { id: "own-device", platform: "macos" }, binding: {} },
+      synchronizeRuntimeState: () => reads.push(synchronize(context)),
+    });
+    notify(context, { payload: { action: "stop_cleanup", error: null } });
+    expect(buttonLabel(context)).toBe("Выключен");
+    reply({ ...state, phase: "stopping", localStopPendingCleanup: true });
+    await Promise.all(reads);
+    expect(context.localStopPendingCleanup).toBe(true);
+    expect(buttonLabel(context)).toBe("Выключен");
+  });
+
+  it.each([false, true])("refreshes a macOS tray Stop despite an old poll (Kill Switch failure: %s)", async failed => {
+    const { context, state, reply } = stopFixture();
+    const reads: Promise<void>[] = [];
+    const warning = { code: "desktop_killswitch_stop_unconfirmed",
+      message: "Не удалось подтвердить отключение VPN и блокировки" };
+    const refreshKillSwitch = vi.fn();
+    Object.assign(context, {
+      bootstrap: { device: { id: "own-device", platform: "macos" }, binding: {} },
+      synchronizeRuntimeState: () => reads.push(synchronize(context)),
+      supportAvailable: true, preferencesLoaded: true, refreshKillSwitch,
+      killSwitchRevision: 4,
+    });
+    notify(context, { payload: { action: "stop", error: failed ? warning : null } });
+    expect(reads).toHaveLength(1);
+    expect(context.runtimeStateSync.pending).toBe(true);
+    context.nativeClient.state = async () => ({ ...state, phase: "ready", localStopPendingCleanup: false });
+    notify(context, { payload: { action: "stop_cleanup", error: null } });
+    expect(reads).toHaveLength(2);
+    await reads[1];
+    expect(buttonLabel(context)).toBe("Старт");
+    reply({ ...state, phase: "stopping", localStopPendingCleanup: true });
+    await reads[0];
+    expect(context.localStopPendingCleanup).toBe(false);
+    expect(context.snapshotStale).toBe(false);
+    if (failed) {
+      expect(context.unconfirmedStop).toEqual({ message: warning.message, retryRevision: null });
+      expect(context.error).toBe(warning.message);
+    }
+    expect(refreshKillSwitch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["start", "switch", "logout", "channel"])(
+    "ignores late macOS Stop cleanup during %s", async changed => {
+      const { context } = stopFixture();
+      const observe = vi.fn();
+      Object.assign(context, {
+        bootstrap: { device: { id: "own-device", platform: "macos" }, binding: {} },
+        synchronizeRuntimeState: observe, phase: "stopping", localStopPendingCleanup: true,
+        runtimeChannelClosed: changed === "channel", loggingOut: changed === "logout",
+        runtimeSelectionBusy: changed === "switch",
+      });
+      if (changed === "start") context.connectionActionState = beginConnectionStart(context.connectionActionState).state;
+      notify(context, { payload: { action: "stop_cleanup", error: null } });
+      expect(observe).not.toHaveBeenCalled();
+      expect(context.snapshotStale).toBe(false);
+      expect(context.localStopPendingCleanup).toBe(true);
+    });
 
   it.each(["off", "blocked", "unknown", "failed", "newer", "other"])(
     "clears only the original Stop failure after confirmed priority release (%s)", async (outcome) => {

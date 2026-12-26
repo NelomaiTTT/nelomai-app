@@ -1,7 +1,7 @@
 use nelomai_client_api::{
     AccessSnapshot, AuthDevice, ClientApi, LoginRequest, RuntimeLogoutRequest,
     RuntimeResumeRequest, RuntimeSupersedeRequest, RuntimeSwitchReconcileRequest,
-    RuntimeSwitchState, RuntimeTarget,
+    RuntimeSwitchState, RuntimeTarget, SessionStopHint,
 };
 use nelomai_contracts::{Platform, RuntimeIdentity, RuntimeSlot};
 use serde_json::{json, Value};
@@ -122,6 +122,52 @@ async fn background_reconcile_does_not_advertise_foreground_cache_guarantees() {
         serde_json::to_value(operation).unwrap()
     );
     handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn v2_stop_hints_are_mutually_exclusive_and_leave_the_body_unchanged() {
+    let mut request: nelomai_contracts::RedundantStopRequest = serde_json::from_str(include_str!(
+        "../../../contracts/fixtures/valid/connection-redundant-stop-async.json"
+    ))
+    .unwrap();
+    request.retain_active_peer = false;
+    for hint in [
+        None,
+        Some(SessionStopHint::HandshakeTimeout),
+        Some(SessionStopHint::DataPlaneStalled),
+    ] {
+        let (url, requests, handle) = server(
+            serde_json::from_str(include_str!(
+                "../../../contracts/fixtures/valid/connection-operation-accepted.json"
+            ))
+            .unwrap(),
+        );
+        let reply = ClientApi::new(&url)
+            .unwrap()
+            .stop_redundant_connection("test-access", &request, hint)
+            .await
+            .unwrap();
+        assert!(reply.stop_acceptance.unwrap().matches_request(&request));
+        let raw = requests.recv().unwrap();
+        let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            headers
+                .to_ascii_lowercase()
+                .contains("x-nelomai-handshake-timeout: 1"),
+            hint == Some(SessionStopHint::HandshakeTimeout)
+        );
+        assert_eq!(
+            headers
+                .to_ascii_lowercase()
+                .contains("x-nelomai-data-plane-stalled: 1"),
+            hint == Some(SessionStopHint::DataPlaneStalled)
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            serde_json::to_value(&request).unwrap()
+        );
+        handle.join().unwrap();
+    }
 }
 
 #[tokio::test]

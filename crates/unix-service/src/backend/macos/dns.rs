@@ -38,21 +38,26 @@ extern "C" {
     fn SCNetworkServiceGetName(service: CFTypeRef) -> CFStringRef;
     fn SCNetworkServiceGetServiceID(service: CFTypeRef) -> CFStringRef;
     fn SCNetworkServiceCopyProtocol(service: CFTypeRef, protocol_type: CFStringRef) -> CFTypeRef;
+    fn SCNetworkProtocolGetEnabled(protocol: CFTypeRef) -> Boolean;
     fn SCNetworkProtocolGetConfiguration(protocol: CFTypeRef) -> CFDictionaryRef;
     fn SCNetworkProtocolSetConfiguration(protocol: CFTypeRef, config: CFDictionaryRef) -> Boolean;
 }
 
 struct LockedPreferences(CFType);
 
+fn system_preferences() -> io::Result<CFType> {
+    let name = CFString::new("Nelomai DNS recovery");
+    let raw = unsafe { SCPreferencesCreate(ptr::null(), name.as_concrete_TypeRef(), ptr::null()) };
+    if raw.is_null() {
+        return Err(io::Error::other("dns_preferences_unavailable"));
+    }
+    Ok(unsafe { CFType::wrap_under_create_rule(raw) })
+}
+
 impl LockedPreferences {
     fn open() -> io::Result<Self> {
-        let name = CFString::new("Nelomai DNS recovery");
-        let raw =
-            unsafe { SCPreferencesCreate(ptr::null(), name.as_concrete_TypeRef(), ptr::null()) };
-        if raw.is_null() {
-            return Err(io::Error::other("dns_preferences_unavailable"));
-        }
-        let prefs = unsafe { CFType::wrap_under_create_rule(raw) };
+        let prefs = system_preferences()?;
+        let raw = prefs.as_CFTypeRef();
         let deadline = Instant::now() + super::START_TIMEOUT;
         while unsafe { SCPreferencesLock(raw, 0) } == 0 {
             if unsafe { SCError() } != PREFS_BUSY || Instant::now() >= deadline {
@@ -279,7 +284,11 @@ fn stage_updates(
 }
 
 fn network_services(prefs: &LockedPreferences, current_only: bool) -> io::Result<CFArray<CFType>> {
-    let raw = prefs.0.as_CFTypeRef();
+    services_in_preferences(&prefs.0, current_only)
+}
+
+fn services_in_preferences(prefs: &CFType, current_only: bool) -> io::Result<CFArray<CFType>> {
+    let raw = prefs.as_CFTypeRef();
     let services = if current_only {
         let current = unsafe { SCNetworkSetCopyCurrent(raw) };
         if current.is_null() {
@@ -294,6 +303,51 @@ fn network_services(prefs: &LockedPreferences, current_only: bool) -> io::Result
         return Err(io::Error::other("dns_network_services_unavailable"));
     }
     Ok(unsafe { CFArray::wrap_under_create_rule(services) })
+}
+
+/// A fresh read-only preferences session on every observation. Use only
+/// configured servers, never effective DHCP or VPN resolver state. No system
+/// preferences lock spans journal I/O or a networksetup subprocess.
+pub(crate) fn read_explicit_dns(name: &str) -> io::Result<Option<(String, Vec<IpAddr>)>> {
+    let Ok(services) = system_preferences().and_then(|prefs| services_in_preferences(&prefs, true))
+    else {
+        return Ok(None);
+    };
+    let mut matched = None;
+    for service in services.iter() {
+        let raw = service.as_CFTypeRef();
+        let Some(candidate) = cf_string(unsafe { SCNetworkServiceGetName(raw) }) else {
+            return Ok(None);
+        };
+        if candidate == name && matched.replace(raw).is_some() {
+            return Err(io::Error::other("dns_service_ambiguous"));
+        }
+    }
+    let Some(service) = matched else {
+        return Ok(None);
+    };
+    let (Some(id), Some(protocol)) = (service_id(service), dns_protocol(service)) else {
+        return Ok(None);
+    };
+    if id.is_empty()
+        || unsafe { SCNetworkServiceGetEnabled(service) } == 0
+        || unsafe { SCNetworkProtocolGetEnabled(protocol.as_CFTypeRef()) } == 0
+    {
+        return Ok(None);
+    }
+    let (servers, config) = read_protocol(&protocol, &server_addresses_key());
+    // NULL can indicate an API error. An absent key in a valid dictionary,
+    // by contrast, means the service has no manually configured servers.
+    if config.is_null() {
+        return Ok(None);
+    }
+    let parsed = servers.and_then(|values| {
+        values
+            .iter()
+            .map(|s| s.parse::<IpAddr>().ok())
+            .collect::<Option<Vec<_>>>()
+    });
+    Ok(parsed.map(|servers| (id, servers)))
 }
 
 fn service_id(service: CFTypeRef) -> Option<String> {

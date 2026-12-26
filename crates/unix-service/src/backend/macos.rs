@@ -15,6 +15,7 @@ use crate::routes::{
 };
 use crate::{ParsedConfiguration, ServiceError, ServiceTunnelBackend, ServiceTunnelState};
 use defguard_wireguard_rs::{Userspace, WGApi, WireguardInterfaceApi};
+use nelomai_client_tunnel::redundancy::SessionScope;
 use nelomai_client_tunnel::{
     DesktopTunnelOptions, KillSwitchAction, KillSwitchState, TunnelMetrics, TunnelTransport,
 };
@@ -47,6 +48,7 @@ use crate::member_network::{
     diagnostic::{KillSwitchStatusFailure, KillSwitchTrace, PairFailure, Stage},
     macos::{MacNetworkCommands, NativeMacCommands},
 };
+pub(crate) use dns::read_explicit_dns;
 use launch_listener::ListenerOwner;
 use ordinary_routes::OrdinaryRoutes;
 
@@ -321,7 +323,7 @@ impl MacosBackend {
                 .as_ref()
                 .is_some_and(OrdinaryRoutes::has_resources)
         {
-            self.stop_inner()?;
+            self.stop_inner(None)?;
         }
         let executable = match configuration.transport {
             TunnelTransport::WireGuard => self.wireguard_go.clone(),
@@ -584,7 +586,29 @@ impl MacosBackend {
         }
     }
 
-    fn stop_inner(&mut self) -> Result<(), ServiceError> {
+    fn stop_with_scope(
+        &mut self,
+        prepared: Option<&SessionScope>,
+    ) -> Result<ServiceTunnelState, ServiceError> {
+        self.state = ServiceTunnelState::Stopping;
+        let snapshot = self.diagnostic_snapshot().replace('\n', " ");
+        self.diagnostics.record("stop_begin", &snapshot);
+        match self.stop_inner(prepared) {
+            Ok(()) => {
+                self.state = ServiceTunnelState::Stopped;
+                self.diagnostics.record("stop_ok", "");
+                Ok(self.state)
+            }
+            Err(error) => {
+                self.state = ServiceTunnelState::Failed;
+                self.diagnostics
+                    .record("stop_error", &format!("code={}", error.code()));
+                Err(error)
+            }
+        }
+    }
+
+    fn stop_inner(&mut self, prepared: Option<&SessionScope>) -> Result<(), ServiceError> {
         // Keep custody of the utun unit until its owned PF permit is retired.
         // The same guard journal and native link remain available for retry.
         let restricted = if self.mode.owns_network() {
@@ -604,7 +628,7 @@ impl MacosBackend {
             self.diagnostics.record("killswitch_update", "unconfirmed");
             return Err(error);
         }
-        let native = self.stop_native_inner();
+        let native = self.stop_native_inner(prepared);
         if native.is_ok() {
             self.nat_interface = None;
             self.killswitch_policy = None;
@@ -613,11 +637,11 @@ impl MacosBackend {
         nat.and(native)
     }
 
-    fn stop_native_inner(&mut self) -> Result<(), ServiceError> {
+    fn stop_native_inner(&mut self, prepared: Option<&SessionScope>) -> Result<(), ServiceError> {
         let transport = (|| {
             let boot = boot_identity()?;
             if self.transport_owner.manages_utun() {
-                return self.stop_managed_transport(&boot);
+                return self.stop_managed_transport(&boot, prepared);
             }
             prepare_legacy_owner(
                 &mut self.transport_owner,
@@ -650,15 +674,32 @@ impl MacosBackend {
         transport.and(network)
     }
 
-    fn stop_managed_transport(&mut self, boot: &str) -> Result<(), ServiceError> {
+    fn stop_managed_transport(
+        &mut self,
+        boot: &str,
+        prepared: Option<&SessionScope>,
+    ) -> Result<(), ServiceError> {
         // The local control descriptor still excludes any competing owner of
         // the name during unlink. Across a service crash, only bind-only
         // reservation in the orphan cleanup below grants authority to unlink.
-        let stopping = self
-            .transport_owner
-            .identity()
-            .is_some()
-            .then(|| self.transport_owner.begin_stop());
+        let stopping = self.transport_owner.identity().is_some().then(|| {
+            if let (Some(scope), ResourceMode::Member(slot), Some(custody)) =
+                (prepared, self.mode, &mut self.custody)
+            {
+                if let Some(pid) = custody.engine.live_pid() {
+                    let live = UserspaceIdentity {
+                        boot: boot.to_owned(),
+                        interface: custody.utun.name().to_owned(),
+                        index: custody.utun.ifindex(),
+                        socket: custody.socket,
+                    };
+                    return self
+                        .transport_owner
+                        .begin_prepared_stop(scope, slot, &live, pid);
+                }
+            }
+            self.transport_owner.begin_stop()
+        });
         if let Some(custody) = &mut self.custody {
             let path = userspace_socket_path(custody.utun.name());
             launch_listener::unlink_if_owned(&path, custody.socket).map_err(backend_error)?;
@@ -1124,7 +1165,7 @@ impl ServiceTunnelBackend for MacosBackend {
                 Ok(self.state)
             }
             Err(error) => {
-                let _ = self.stop_inner();
+                let _ = self.stop_inner(None);
                 if let Some(failure) = trace.start_failure() {
                     failure.log_to_system();
                 }
@@ -1137,22 +1178,16 @@ impl ServiceTunnelBackend for MacosBackend {
     }
 
     fn stop(&mut self) -> Result<ServiceTunnelState, ServiceError> {
-        self.state = ServiceTunnelState::Stopping;
-        let snapshot = self.diagnostic_snapshot().replace('\n', " ");
-        self.diagnostics.record("stop_begin", &snapshot);
-        match self.stop_inner() {
-            Ok(()) => {
-                self.state = ServiceTunnelState::Stopped;
-                self.diagnostics.record("stop_ok", "");
-                Ok(self.state)
-            }
-            Err(error) => {
-                self.state = ServiceTunnelState::Failed;
-                self.diagnostics
-                    .record("stop_error", &format!("code={}", error.code()));
-                Err(error)
-            }
-        }
+        self.stop_with_scope(None)
+    }
+
+    fn stop_prepared_member(
+        &mut self,
+        scope: &SessionScope,
+    ) -> Result<ServiceTunnelState, ServiceError> {
+        let eligible =
+            self.state == ServiceTunnelState::Running && !self.transport_owner.stopping();
+        self.stop_with_scope(eligible.then_some(scope))
     }
 
     fn status(&self) -> Result<ServiceTunnelState, ServiceError> {

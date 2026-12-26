@@ -203,6 +203,8 @@ export function createNativeClient(
     stopProtection: () => invoke("app_stop_protection") as Promise<void>,
     retryProtectedConnection: () => invoke("app_retry_protected_connection") as Promise<void>,
     wakeConnectionIntent: () => invoke("app_wake_connection_intent") as Promise<void>,
+    savedStray: (deviceId: string) =>
+      invoke("app_saved_stray", { deviceId }) as Promise<Connection | null>,
     pinStray: () => invoke("app_pin_stray") as Promise<Connection>,
     unpinStray: (leaseId: string) =>
       invoke("app_unpin_stray", {
@@ -303,10 +305,9 @@ export interface UserErrorOptions {
   personalPeer?: boolean;
 }
 
-export interface NativeConnectionChangedEvent {
-  error: NativeCommandError | null;
-  action: "start" | "stop";
-}
+export type NativeConnectionChangedEvent =
+  | { error: NativeCommandError | null; action: "start" | "stop" }
+  | { error: null; action: "stop_cleanup" };
 
 export function commandCode(error: unknown): string | null {
   if (

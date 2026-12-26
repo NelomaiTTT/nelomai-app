@@ -331,6 +331,13 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> NativePa
             .select_active(scope, slot)
             .map_err(|e| self.network.operation_error(Stage::Network, e))
     }
+    #[cfg(target_os = "macos")]
+    fn close_prepared(&mut self, snapshot: &SessionSnapshot) -> io::Result<()> {
+        self.check_scope(&snapshot.scope)?;
+        self.network
+            .close_prepared(snapshot)
+            .map_err(|e| self.network.operation_error(Stage::Stop, e))
+    }
     fn close(&mut self, scope: &SessionScope) -> io::Result<()> {
         self.check_scope(scope)?;
         self.network
@@ -396,6 +403,19 @@ impl SessionStore for ScopedJournal<SessionSnapshot> {
         self.save_state(snapshot)
             .map_err(|e| context(Stage::SessionJournal, e))
     }
+
+    #[cfg(target_os = "macos")]
+    fn confirm_prepared_stop(&mut self, snapshot: &SessionSnapshot) -> io::Result<()> {
+        use nelomai_client_tunnel::redundancy::session::SessionPhase;
+        let previous = self.load().map_err(|e| context(Stage::SessionJournal, e))?;
+        if snapshot.phase != SessionPhase::Stopping
+            || !snapshot.scope.validate()
+            || previous.as_ref() != Some(snapshot)
+        {
+            return Err(journal_failed());
+        }
+        Ok(())
+    }
 }
 
 fn journal_failed() -> io::Error {
@@ -424,6 +444,12 @@ mod tests {
     #[derive(Default)]
     struct State {
         failure: Option<&'static str>,
+        #[cfg(target_os = "macos")]
+        before_close: Option<Box<dyn FnOnce()>>,
+        #[cfg(target_os = "macos")]
+        member_scope: Option<SessionScope>,
+        #[cfg(target_os = "macos")]
+        prepared_slots: Vec<TunnelSlot>,
         stop_incomplete_a: bool,
         calls: Vec<&'static str>,
         bad_identity: bool,
@@ -451,7 +477,35 @@ mod tests {
     }
     impl ServiceTunnelBackend for Backend {
         fn member_slot(&self) -> Option<TunnelSlot> {
+            #[cfg(target_os = "macos")]
+            if self.slot == TunnelSlot::B && self.state.borrow().failure == Some("wrong_slot") {
+                return Some(TunnelSlot::A);
+            }
             Some(self.slot)
+        }
+        #[cfg(target_os = "macos")]
+        fn member_recovery_scope(&self) -> Option<SessionScope> {
+            let state = self.state.borrow();
+            let mut scope = state.member_scope.clone()?;
+            if self.slot == TunnelSlot::B && state.failure == Some("wrong_scope") {
+                scope.runtime_generation += 1;
+            }
+            Some(scope)
+        }
+        #[cfg(target_os = "macos")]
+        fn holds_utun_custody(&self) -> bool {
+            self.state.borrow().member_scope.is_some()
+                && !(self.slot == TunnelSlot::B
+                    && self.state.borrow().failure == Some("no_custody"))
+        }
+        #[cfg(target_os = "macos")]
+        fn stop_prepared_member(
+            &mut self,
+            current: &SessionScope,
+        ) -> Result<ServiceTunnelState, ServiceError> {
+            assert_eq!(current, &scope());
+            self.state.borrow_mut().prepared_slots.push(self.slot);
+            self.stop()
         }
         fn member_interface_index(&self) -> Result<u32, ServiceError> {
             let mut s = self.state.borrow_mut();
@@ -527,6 +581,10 @@ mod tests {
         }
         fn stop(&mut self) -> Result<ServiceTunnelState, ServiceError> {
             let mut s = self.state.borrow_mut();
+            #[cfg(target_os = "macos")]
+            if let Some(check) = s.before_close.take() {
+                check();
+            }
             s.calls.push("stop");
             if s.stop_incomplete_a && self.slot == TunnelSlot::A {
                 return Ok(ServiceTunnelState::Stopping);
@@ -1422,6 +1480,158 @@ mod tests {
         assert!(pair.sample_at(Slot::B, NOW).is_none());
     }
 
+    #[cfg(target_os = "macos")]
+    fn mac_prepared_pair() -> (Pair, Rc<RefCell<State>>, SessionSnapshot) {
+        use nelomai_client_tunnel::redundancy::session::SessionPhase;
+        let (mut pair, state) = setup();
+        pair.network_mut(&scope())
+            .unwrap()
+            .add_standby(&scope(), Slot::B, &config(), probe(), policy())
+            .unwrap();
+        state.borrow_mut().member_scope = Some(scope());
+        state.borrow_mut().calls.clear();
+        let mut frozen = snapshot();
+        frozen.phase = SessionPhase::Stopping;
+        frozen.installed = [true; 2];
+        frozen.committed = [true; 2];
+        (pair, state, frozen)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_prepared_pair_closes_both_members_without_an_extra_live_probe() {
+        for active in [Slot::A, Slot::B] {
+            let (mut pair, state, mut frozen) = mac_prepared_pair();
+            if active == Slot::B {
+                pair.select_active(&scope(), active).unwrap();
+                frozen.active = active;
+                state.borrow_mut().calls.clear();
+            }
+            pair.close_prepared(&frozen).unwrap();
+            assert!(!pair.network.cleanup_pending());
+            assert!(state.borrow().values.is_empty());
+            let state = state.borrow();
+            assert_eq!(state.prepared_slots, [TunnelSlot::A, TunnelSlot::B]);
+            assert_eq!(state.stopped_slots, state.prepared_slots);
+            assert!(!state.calls.contains(&"identity"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_prepared_pair_never_partially_admits_an_uncertain_owner() {
+        use nelomai_client_tunnel::redundancy::session::SessionPhase;
+        for fault in [
+            "ordinary",
+            "running",
+            "missing",
+            "candidate",
+            "unconfirmed",
+            "active",
+            "retiring",
+            "wrong_slot",
+            "wrong_scope",
+            "no_custody",
+        ] {
+            let (mut pair, state, mut frozen) = mac_prepared_pair();
+            match fault {
+                "running" => frozen.phase = SessionPhase::Running,
+                "missing" => frozen.installed[1] = false,
+                "candidate" => frozen.committed[1] = false,
+                "unconfirmed" => frozen.role_confirmed = false,
+                "active" => frozen.active = Slot::B,
+                "retiring" => {
+                    state.borrow_mut().failure = Some("standby_stop_pending");
+                    assert!(PairControl::remove_standby(&mut pair, &scope(), Slot::B).is_err());
+                    state.borrow_mut().failure = None;
+                }
+                _ => state.borrow_mut().failure = Some(fault),
+            }
+            if fault == "ordinary" {
+                pair.close(&scope()).unwrap();
+            } else {
+                pair.close_prepared(&frozen).unwrap();
+            }
+            assert!(state.borrow().prepared_slots.is_empty(), "{fault}");
+            assert_eq!(
+                state.borrow().stopped_slots,
+                [TunnelSlot::A, TunnelSlot::B],
+                "{fault}"
+            );
+        }
+        let (mut pair, state, mut foreign) = mac_prepared_pair();
+        foreign.scope.connection_generation += 1;
+        assert!(pair.close_prepared(&foreign).is_err());
+        assert!(state.borrow().stopped_slots.is_empty());
+        assert!(state.borrow().prepared_slots.is_empty());
+        assert_eq!(pair.network.active(), Some(Slot::A));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_prepared_pair_requires_pf_retirement_before_either_close() {
+        for refuse in [false, true] {
+            let (mut pair, state, frozen) = mac_prepared_pair();
+            let result = pair.network.close_with_test_pf(&frozen, || {
+                assert!(state.borrow().stopped_slots.is_empty());
+                state.borrow_mut().calls.push("retire PF");
+                if refuse {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(state.borrow().calls.first(), Some(&"retire PF"));
+            assert_eq!(result.is_err(), refuse);
+            assert_eq!(pair.network.pf_retirement_pending, refuse);
+            if refuse {
+                assert!(state.borrow().prepared_slots.is_empty());
+                assert!(state.borrow().stopped_slots.is_empty());
+                assert!(pair.network.cleanup_pending());
+                // Retrying cannot resurrect authority from a failed close.
+                pair.close_prepared(&frozen).unwrap();
+                assert!(state.borrow().prepared_slots.is_empty());
+            } else {
+                assert_eq!(
+                    state.borrow().prepared_slots,
+                    [TunnelSlot::A, TunnelSlot::B]
+                );
+            }
+            assert_eq!(state.borrow().stopped_slots, [TunnelSlot::A, TunnelSlot::B]);
+            assert!(!pair.network.cleanup_pending());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_prepared_pair_partial_close_retries_only_the_unfinished_member_normally() {
+        for pending in [TunnelSlot::A, TunnelSlot::B] {
+            let (mut pair, state, frozen) = mac_prepared_pair();
+            if pending == TunnelSlot::A {
+                state.borrow_mut().stop_incomplete_a = true;
+            } else {
+                state.borrow_mut().failure = Some("standby_stop_pending");
+            }
+            assert!(pair.close_prepared(&frozen).is_err());
+            assert!(pair.network.cleanup_pending());
+            assert_eq!(
+                state.borrow().prepared_slots,
+                [TunnelSlot::A, TunnelSlot::B]
+            );
+            assert_eq!(state.borrow().stopped_slots.len(), 1);
+            state.borrow_mut().stop_incomplete_a = false;
+            state.borrow_mut().failure = None;
+            pair.close_prepared(&frozen).unwrap();
+            assert!(!pair.network.cleanup_pending());
+            pair.close(&scope()).unwrap();
+            let state = state.borrow();
+            assert_eq!(state.prepared_slots.len(), 2);
+            assert_eq!(state.stopped_slots.len(), 2);
+            assert_eq!(state.stopped_slots[1], pending);
+            assert!(state.values.is_empty());
+        }
+    }
+
     #[test]
     #[cfg(target_os = "macos")]
     fn pending_standby_stop_fences_promotion_and_keeps_active_a() {
@@ -1611,6 +1821,92 @@ mod tests {
         assert_eq!(reopened.load().unwrap(), Some(stopped));
         assert!(SessionDirectory::open(dir.path(), scope(), "boot-two", uid).is_err());
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_prepared_stop_keeps_the_confirmed_file_until_native_close() {
+        use nelomai_client_tunnel::redundancy::{control::SessionControl, protocol::Command};
+        use std::{fs, os::unix::fs::MetadataExt};
+
+        let dir = directory();
+        let uid = unsafe { libc::geteuid() };
+        let store = open_session_store_for_owner(dir.path(), scope(), &snapshot(), uid).unwrap();
+        let (pair, native) = unstarted();
+        let options = DesktopTunnelOptions::default();
+        let start = Command::Start {
+            scope: scope(),
+            primary: command_member(Slot::A),
+            options: options.clone(),
+            role_generation: 1,
+            membership_generation: 1,
+            warm_stop_v1: true,
+        };
+        let mut owner =
+            SessionControl::prepare(RuntimeSlot::Latest, &start, pair, store, 0).unwrap();
+        let running = owner
+            .start_primary(&command_member(Slot::A), &options)
+            .unwrap()
+            .session;
+        owner
+            .execute(
+                Command::Attach {
+                    scope: scope(),
+                    member: command_member(Slot::B),
+                    expected_revision: running.local_revision,
+                    expected_network_epoch: running.network_epoch,
+                    expected_membership_generation: running.membership_generation,
+                    membership_generation: running.membership_generation + 1,
+                },
+                10,
+            )
+            .unwrap();
+        native.borrow_mut().member_scope = Some(scope());
+        owner
+            .execute(Command::PrepareStop { scope: scope() }, 100)
+            .unwrap();
+        let path = dir.path().join(SESSION_FILE);
+        let frozen = fs::File::open(&path).unwrap();
+        let inode = frozen.metadata().unwrap().ino();
+        native.borrow_mut().before_close = Some(Box::new(move || {
+            assert_eq!(fs::metadata(path).unwrap().ino(), inode);
+        }));
+        let stopped = owner
+            .execute(Command::Stop { scope: scope() }, 101)
+            .unwrap();
+        assert!(native.borrow().before_close.is_none());
+        assert_eq!(
+            native.borrow().prepared_slots,
+            [TunnelSlot::A, TunnelSlot::B]
+        );
+        let reopened = open_session_store_for_owner(dir.path(), scope(), &snapshot(), uid).unwrap();
+        assert_eq!(reopened.load().unwrap(), Some(stopped.session));
+        assert_eq!(frozen.metadata().unwrap().nlink(), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn mac_prepared_stop_requires_an_exact_durable_stopping_snapshot() {
+        use nelomai_client_tunnel::redundancy::session::SessionPhase;
+        let dir = directory();
+        let uid = unsafe { libc::geteuid() };
+        let mut store =
+            open_session_store_for_owner(dir.path(), scope(), &snapshot(), uid).unwrap();
+        let mut frozen = snapshot();
+        assert!(store.confirm_prepared_stop(&frozen).is_err());
+        frozen.phase = SessionPhase::Stopping;
+        store.save_state(&frozen).unwrap();
+        store.confirm_prepared_stop(&frozen).unwrap();
+        let mut changed = frozen.clone();
+        changed.local_revision += 1;
+        assert!(store.confirm_prepared_stop(&changed).is_err());
+        let mut foreign = frozen.clone();
+        foreign.scope.runtime_generation += 1;
+        assert!(store.confirm_prepared_stop(&foreign).is_err());
+        assert_eq!(store.load().unwrap().as_ref(), Some(&frozen));
+        std::fs::remove_file(dir.path().join(SESSION_FILE)).unwrap();
+        assert!(store.confirm_prepared_stop(&frozen).is_err());
+        assert!(!dir.path().join(SESSION_FILE).exists());
+    }
+
     #[test]
     fn session_journal_preserves_existing_snapshot_and_validates_root_and_inner_scope() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};

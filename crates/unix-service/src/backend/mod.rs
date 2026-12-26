@@ -59,6 +59,8 @@ pub(crate) use macos::boot_identity as macos_boot_identity;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::boot_identity as platform_boot_identity;
 #[cfg(target_os = "macos")]
+pub(crate) use macos::read_explicit_dns;
+#[cfg(target_os = "macos")]
 pub use macos::MacosBackend as PlatformBackend;
 #[cfg(target_os = "macos")]
 pub(crate) use macos_killswitch as platform_killswitch;

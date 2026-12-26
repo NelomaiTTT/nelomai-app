@@ -26,7 +26,15 @@ impl RuntimeControls {
     pub async fn status(&self) -> Result<RuntimeSwitchStatusV1, ()> {
         self.request_owner(HostRequestV1::RuntimeStatus).await
     }
-    pub async fn request(&self, slot: RuntimeSlot) -> Result<(), ()> {
+    pub async fn request(
+        &self,
+        slot: RuntimeSlot,
+        _diagnostics: &Arc<crate::diagnostics::AppDiagnostics>,
+    ) -> Result<(), ()> {
+        // Once Common receives the selection, tray Quit can bypass the
+        // runtime's Restart and shutdown paths. Leave it a complete file.
+        #[cfg(target_os = "macos")]
+        _diagnostics.flush_deferred_stop().await;
         self.request_owner(HostRequestV1::RuntimeSelect { slot })
             .await
             .map(|_| ())
@@ -97,6 +105,52 @@ pub(crate) mod tests {
             runtime_contract_version: 2,
         }
     }
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn tray_quit_after_slot_selection_can_upload_the_last_stop() {
+        use crate::{diagnostics::AppDiagnostics, resource_usage::ResourceSnapshot};
+        use tokio::io::AsyncReadExt;
+        let directory = tempfile::tempdir().unwrap();
+        let diagnostics = Arc::new(
+            AppDiagnostics::new(
+                directory.path().into(),
+                ResourceSnapshot::capture_for_test(),
+            )
+            .unwrap(),
+        );
+        diagnostics.set_automatic_device("device");
+        let _busy = diagnostics.upload_gate.lock().await;
+        diagnostics.begin_desktop_session("lease", 10, ResourceSnapshot::capture_for_test);
+        diagnostics
+            .observe_automatic_tunnel(None, false, 20)
+            .unwrap();
+        let seal = diagnostics.pending_automatic_seal().unwrap().unwrap();
+        assert!(diagnostics
+            .defer_macos_stop(&seal, None, Default::default())
+            .unwrap());
+
+        let (owner, mut peer) = private_peer();
+        let mut latest = target();
+        latest.runtime_slot = RuntimeSlot::Latest;
+        let controls = RuntimeControls::new(owner, &latest);
+        // Common can own Quit as soon as it handles selection. Inspect the
+        // queue at the first byte of that request, without invoking Restart.
+        let read = async {
+            peer.read_u8().await.unwrap();
+            let queued = diagnostics.automatic_upload_candidate(21).unwrap().unwrap();
+            assert_eq!(
+                queued.report.report_id.as_deref(),
+                Some(seal.report_id.as_str())
+            );
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::select! {
+                _ = read => (),
+                _ = controls.request(RuntimeSlot::Stable, &diagnostics) => panic!("unexpected reply"),
+            }
+        }).await.unwrap();
+    }
+
     #[tokio::test]
     async fn diagnostic_snapshot_never_queries_an_unresponsive_owner() {
         use tokio::io::AsyncReadExt;

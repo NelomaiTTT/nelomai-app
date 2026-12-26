@@ -273,14 +273,21 @@ impl<B: ServiceTunnelBackend> SessionMembers<B> {
     }
 
     pub fn stop(&mut self, scope: &SessionScope, slot: Slot) -> Result<(), ServiceError> {
+        self.stop_with(scope, slot, B::stop)
+    }
+
+    fn stop_with(
+        &mut self,
+        scope: &SessionScope,
+        slot: Slot,
+        stop: impl FnOnce(&mut B) -> Result<ServiceTunnelState, ServiceError>,
+    ) -> Result<(), ServiceError> {
         self.check(scope)?;
         let i = index(slot);
         if !self.needs_cleanup[i] {
             return Ok(());
         }
-        if self.backends[i]
-            .stop()
-            .map_err(|e| self.failure.service(Stage::NativeStop, e))?
+        if stop(&mut self.backends[i]).map_err(|e| self.failure.service(Stage::NativeStop, e))?
             != ServiceTunnelState::Stopped
         {
             return Err(self.failure.service(
@@ -294,11 +301,46 @@ impl<B: ServiceTunnelBackend> SessionMembers<B> {
     }
 
     pub fn close(&mut self, scope: &SessionScope) -> Result<(), ServiceError> {
+        self.close_with(scope, B::stop)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn close_prepared(
+        &mut self,
+        snapshot: &nelomai_client_tunnel::redundancy::session::SessionSnapshot,
+    ) -> Result<(), ServiceError> {
+        use nelomai_contracts::dispatcher::TunnelSlot;
+        let scope = &snapshot.scope;
+        self.check(scope)?;
+        // Decide for both slots before releasing either. The backend checks
+        // live native custody itself; never block Stop on a listener probe.
+        let owned = [(Slot::A, TunnelSlot::A), (Slot::B, TunnelSlot::B)]
+            .into_iter()
+            .all(|(slot, expected)| {
+                let backend = &self.backends[index(slot)];
+                self.cleanup_needed(slot)
+                    && self.view(slot).is_some_and(|view| view.routes.slot == slot)
+                    && backend.member_slot() == Some(expected)
+                    && backend.member_recovery_scope().as_ref() == Some(scope)
+                    && backend.holds_utun_custody()
+                    && !backend.pf_retirement_pending()
+            });
+        if self.closing || !owned {
+            return self.close(scope);
+        }
+        self.close_with(scope, |backend| backend.stop_prepared_member(scope))
+    }
+
+    fn close_with(
+        &mut self,
+        scope: &SessionScope,
+        stop: impl Fn(&mut B) -> Result<ServiceTunnelState, ServiceError>,
+    ) -> Result<(), ServiceError> {
         self.check(scope)?;
         self.closing = true;
         let mut first = None;
         for slot in [Slot::A, Slot::B] {
-            if let Err(e) = self.stop(scope, slot) {
+            if let Err(e) = self.stop_with(scope, slot, &stop) {
                 first.get_or_insert(e);
             }
         }

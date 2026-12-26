@@ -257,6 +257,7 @@
       ? value.desktopTunnelBackend : null;
   }
   let pinnedStray = $state<Connection | null>(null);
+  let savedStrayCheck = $state<{ pending: boolean; message: string | null } | null>(null);
   let error = $state<string | null>(null);
   let logoutRecoveryRequired = $state(false);
   let diagnosticsBusy = $state(false);
@@ -455,6 +456,22 @@
       }, 0);
     });
     void listen<NativeConnectionChangedEvent>("native-connection-changed", (event) => {
+      if (event.payload.action === "stop_cleanup") {
+        // The worker can finish after the Stop response but before the
+        // window or tray's first state read returns. Invalidate that read
+        // without treating cleanup as a new Stop or a Kill Switch receipt.
+        if (runtimeChannelClosed || loggingOut || runtimeSelectionBusy ||
+          view !== "connection" || !bootstrap?.binding ||
+          (busy && !connectionActionState.cancelBusy)) return;
+        if (connectionActionState.cancelBusy) {
+          // readActionState rechecks the revision under the same action token.
+          retireConnectionObservation();
+        } else if (phase === "stopping" || localStopPendingCleanup || runtimeStateSync.pending) {
+          retireConnectionObservation();
+          void synchronizeRuntimeState();
+        }
+        return;
+      }
       if (event.payload.error) {
         const code = commandCode(event.payload.error);
         if (event.payload.action !== "start" || code !== "connection_intent_cancelled") {
@@ -1265,6 +1282,7 @@
     peerActionError = null;
     const observedBootstrap = bootstrap;
     pinnedStray = response.pinned_stray;
+    savedStrayCheck = null;
     selectedLayer = response.defaults.layer;
     ticConnectionMode = response.defaults.tic_connection_mode;
     routeMode = response.defaults.route_mode;
@@ -1674,8 +1692,39 @@
     peerActionError = commandMessage(reason, action);
   }
 
+  async function checkSavedStray() {
+    const owner = bootstrap;
+    const check = savedStrayCheck;
+    if (!owner || runtimeChannelClosed || busy || !check || check.pending) return;
+    check.pending = true;
+    check.message = null;
+    try {
+      const saved = await nativeClient.savedStray(owner.device.id);
+      if (runtimeChannelClosed || bootstrap !== owner || check !== savedStrayCheck) return;
+      // The panel may still be waiting for cleanup. Keep the check available
+      // across Stop and alternate Start, without changing the live connection.
+      pinnedStray = saved;
+      check.message = saved
+        ? "На панели есть сохранённое подключение Stray."
+        : "На панели нет сохранённого подключения Stray.";
+      if (!busy && !runtimeSelectionBusy && phase === "connected" && connection?.layer === "stray" &&
+        connection.pinned !== (saved?.lease_id === connection.lease_id)) {
+        // Only Core can confirm the live session. A poll already in flight
+        // may still carry the flag from before that confirmation.
+        if (runtimeStateSync.pending) retireConnectionObservation();
+        await synchronizeRuntimeState(false);
+      }
+    } catch {
+      check.message = "Не удалось проверить сохранение Stray. Попробуйте ещё раз.";
+    } finally {
+      check.pending = false;
+    }
+  }
+
   async function toggleSavedStray() {
     if (busy) return;
+    if (savedStrayCheck?.pending && runtimeStateSync.pending) retireConnectionObservation();
+    savedStrayCheck = null;
     const actionEpoch = connectionActionState.epoch;
     const owner = bootstrap;
     const leaseId =
@@ -1708,7 +1757,10 @@
         pinnedStray = pinned;
       }
     } catch (reason) {
-      if (!runtimeChannelClosed && bootstrap === owner) reportPeerRefusal(reason, "saved_stray");
+      if (!runtimeChannelClosed && bootstrap === owner) {
+        reportPeerRefusal(reason, "saved_stray");
+        if (!isAndroidRuntime()) savedStrayCheck = { pending: false, message: null };
+      }
     } finally {
       clearTimeout(expiry);
       savingPeer = false;
@@ -1740,6 +1792,7 @@
       desktopActiveSlot = null;
       desktopTunnelBackend = null;
       pinnedStray = null;
+      savedStrayCheck = null;
       bootstrap = bootstrap
         ? { ...bootstrap, binding: null, connection: null, pinned_stray: null }
         : null;
@@ -1818,6 +1871,7 @@
     resetProtection();
     connection = null;
     pinnedStray = null;
+    savedStrayCheck = null;
     peers = [];
     selectedPeerId = "";
     password = "";
@@ -2968,6 +3022,17 @@
                 ? "Отменить сохранение Stray"
                 : "Сохранить подключение"}
             </button>
+          {/if}
+          {#if savedStrayCheck}
+            <button
+              class="secondary-button"
+              type="button"
+              onclick={checkSavedStray}
+              disabled={busy || savedStrayCheck.pending}
+            >
+              {savedStrayCheck.pending ? "Проверяем…" : "Проверить сохранение Stray"}
+            </button>
+            {#if savedStrayCheck.message}<small aria-live="polite">{savedStrayCheck.message}</small>{/if}
           {/if}
           <button
             class="quiet-button binding-action"

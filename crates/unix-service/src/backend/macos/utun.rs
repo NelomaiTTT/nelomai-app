@@ -27,6 +27,15 @@ pub(super) struct GuardedEngine {
 }
 
 impl GuardedEngine {
+    pub(super) fn live_pid(&mut self) -> Option<u32> {
+        self.guardian.as_ref()?;
+        self.child
+            .try_wait()
+            .ok()?
+            .is_none()
+            .then(|| self.child.id())
+    }
+
     pub(super) fn has_exited(&mut self) -> io::Result<bool> {
         self.child.try_wait().map(|status| status.is_some())
     }

@@ -637,8 +637,20 @@ pub struct PendingStopCompletion {
     pub cleaned_pair: Option<nelomai_client_tunnel::redundancy::SessionScope>,
     #[cfg(not(target_os = "android"))]
     pub cleaned_singleton: bool,
+    #[cfg(not(target_os = "android"))]
+    pub cleaned_base: Option<CleanedBaseSession>,
     pub connection: Connection,
     pub cancel_epoch: StartCancellationEpoch,
+}
+
+/// A V2 panel session with one native tunnel. An accepted Stop may project a
+/// different session on the same lease. Never derive ownership from that view.
+#[cfg(not(target_os = "android"))]
+#[derive(Debug)]
+pub struct CleanedBaseSession {
+    pub session_id: String,
+    pub lease_id: String,
+    pub can_recover: bool,
 }
 
 pub struct ClientApplication<A, S, T, L> {
@@ -3095,6 +3107,12 @@ where
             return Ok(None);
         }
         let pair = self.core.desktop_cleanup_scope();
+        #[cfg(not(target_os = "android"))]
+        let base = if pending_cleanup && matches!(pair, Ok(None)) {
+            self.core.desktop_base_stop_scope()
+        } else {
+            Ok(None)
+        };
         let Some(connection) = self
             .core
             .retry_pending_stop_cleanup_at_epoch(cancel_epoch, wake_stamp, inferred_stop_allowed)
@@ -3109,22 +3127,76 @@ where
             && self.core.check_start_cancellation(cancel_epoch).is_ok()
             && matches!(self.core.desktop_cleanup_scope(), Ok(None))
             && matches!(self.core.has_pending_stop_cleanup(), Ok(false));
-        // Single tunnels receive no pair receipt. Require the exact lease and
-        // the completed cleanup phase before resuming that desktop intent.
+        // A legacy singleton is identified by its lease. V2 additionally
+        // requires the session the worker retired, even if the ACK now
+        // projects the same lease in a successor or no longer has a session.
         #[cfg(not(target_os = "android"))]
-        let cleaned_singleton = cleanup_confirmed
-            && matches!(&pair, Ok(None))
-            && connection.session_id.is_none()
-            && previous
-                .and_then(|state| state.connection)
-                .is_some_and(|active| {
-                    active.session_id.is_none() && active.lease_id == connection.lease_id
-                })
-            && self.core.state_for_pending_stop(cancel_epoch).await.phase == Phase::Ready;
+        let (cleaned_singleton, cleaned_base) = if cleanup_confirmed && matches!(&pair, Ok(None)) {
+            let previous = previous.and_then(|state| state.connection);
+            let current = self.core.state_for_pending_stop(cancel_epoch).await;
+            let ready = current.phase == Phase::Ready
+                && self.core.check_start_cancellation(cancel_epoch).is_ok();
+            let source = if pending_cleanup {
+                base
+            } else {
+                // Inferred engine loss creates the journal inside Core. Only
+                // the observed connection can identify that new operation.
+                Ok(previous
+                    .as_ref()
+                    .and_then(|active| Some((active.session_id.clone()?, active.lease_id.clone()))))
+            };
+            match source {
+                Ok(Some((session_id, lease_id)))
+                    if ready
+                        && connection.lease_id == lease_id
+                        && connection
+                            .session_id
+                            .as_ref()
+                            .is_none_or(|id| id == &session_id)
+                        && matches!(self.core.has_pending_start(), Ok(false)) =>
+                {
+                    // A replay after restart can refresh the UI without owning
+                    // a running intent. Only the exact previously observed
+                    // session may recover, and never over a newer projection.
+                    let can_recover = previous.is_some_and(|active| {
+                        active.session_id.as_ref() == Some(&session_id)
+                            && active.lease_id == lease_id
+                    }) && current.connection.is_none_or(|stopped| {
+                        stopped.session_id.is_none()
+                            && stopped.lease_id == lease_id
+                            && matches!(
+                                stopped.status,
+                                nelomai_contracts::LeaseStatus::Released
+                                    | nelomai_contracts::LeaseStatus::Failed
+                                    | nelomai_contracts::LeaseStatus::Warm
+                            )
+                    });
+                    (
+                        false,
+                        Some(CleanedBaseSession {
+                            session_id,
+                            lease_id,
+                            can_recover,
+                        }),
+                    )
+                }
+                Ok(None) if ready && connection.session_id.is_none() => (
+                    previous.is_some_and(|active| {
+                        active.session_id.is_none() && active.lease_id == connection.lease_id
+                    }),
+                    None,
+                ),
+                _ => (false, None),
+            }
+        } else {
+            (false, None)
+        };
         Ok(Some(PendingStopCompletion {
             cleaned_pair: pair.ok().flatten().filter(|_| cleanup_confirmed),
             #[cfg(not(target_os = "android"))]
             cleaned_singleton,
+            #[cfg(not(target_os = "android"))]
+            cleaned_base,
             connection,
             cancel_epoch,
         }))
@@ -3203,6 +3275,13 @@ where
 
     pub fn reset_transport(&self) -> Result<(), ApplicationError> {
         self.api.reset_transport().map_err(Into::into)
+    }
+
+    pub async fn saved_stray(
+        &self,
+        device_id: &str,
+    ) -> Result<Option<Connection>, ApplicationError> {
+        self.core.saved_stray(device_id).await.map_err(Into::into)
     }
 
     pub async fn pin_stray(&self) -> Result<Connection, ApplicationError> {

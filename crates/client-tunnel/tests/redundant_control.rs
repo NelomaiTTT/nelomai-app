@@ -86,6 +86,10 @@ struct World {
     fail_save_phase: Option<SessionPhase>,
     lose_save_ack_phase: Option<SessionPhase>,
     panic_save_phase: Option<SessionPhase>,
+    #[cfg(target_os = "macos")]
+    prepared_stop_checks: usize,
+    #[cfg(target_os = "macos")]
+    prepared_closes: Vec<SessionSnapshot>,
 }
 struct Socket {
     world: Rc<RefCell<World>>,
@@ -167,6 +171,12 @@ impl NativePair for Pair {
         }
         world.native = [false; 2];
         Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    fn close_prepared(&mut self, snapshot: &SessionSnapshot) -> io::Result<()> {
+        assert_eq!(self.0.borrow().saved.last(), Some(snapshot));
+        self.0.borrow_mut().prepared_closes.push(snapshot.clone());
+        self.close(&snapshot.scope)
     }
 }
 impl PairControl for Pair {
@@ -294,6 +304,15 @@ impl Drop for Store {
     }
 }
 impl SessionStore for Store {
+    #[cfg(target_os = "macos")]
+    fn confirm_prepared_stop(&mut self, state: &SessionSnapshot) -> io::Result<()> {
+        self.0.borrow_mut().prepared_stop_checks += 1;
+        if self.0.borrow().saved.last() != Some(state) {
+            return Err(io::Error::other("changed freeze"));
+        }
+        self.save(state)
+    }
+
     fn save(&mut self, state: &SessionSnapshot) -> io::Result<()> {
         let mut world = self.0.borrow_mut();
         world.events.push(format!("save {:?}", state.phase));
@@ -936,6 +955,8 @@ fn locally_retiring_inactive_preserves_server_membership_until_candidate_commit(
         owner.execute(Command::Stop { scope: scope() }, 3).unwrap();
         assert!(!owner.snapshot().retirement_pending);
         owner.execute(Command::Stop { scope: scope() }, 4).unwrap();
+        #[cfg(target_os = "macos")]
+        assert!(world.borrow().prepared_closes.is_empty());
     }
 }
 #[test]
@@ -1572,6 +1593,8 @@ fn prepare_stop_retry_keeps_revision_and_original_1000ms_deadline() {
     assert!(world.borrow().closed_scopes.is_empty());
     assert_eq!(world.borrow().native, [true, true]);
     owner.tick(1100).unwrap();
+    #[cfg(target_os = "macos")]
+    assert!(world.borrow().prepared_closes.is_empty());
     assert_eq!(world.borrow().closed_scopes, [scope()]);
     assert_eq!(world.borrow().native, [false, false]);
     let stopped = owner.snapshot();
@@ -1582,6 +1605,86 @@ fn prepare_stop_retry_keeps_revision_and_original_1000ms_deadline() {
     );
     owner.tick(1200).unwrap();
     assert_eq!(world.borrow().closed_scopes, [scope()]);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn only_first_explicit_stop_uses_confirmed_running_freeze() {
+    let (mut owner, world) = running();
+    attach(&mut owner, false, 0).unwrap();
+    let frozen = owner.execute(prepare_stop(scope()), 100).unwrap();
+    assert_eq!(owner.execute(prepare_stop(scope()), 101).unwrap(), frozen);
+    world.borrow_mut().fail_close = true;
+    assert!(owner
+        .execute(Command::Stop { scope: scope() }, 102)
+        .is_err());
+    assert_eq!(world.borrow().prepared_closes, [frozen.session]);
+    world.borrow_mut().fail_close = false;
+    owner
+        .execute(Command::Stop { scope: scope() }, 103)
+        .unwrap();
+    assert_eq!(world.borrow().prepared_closes.len(), 1);
+    assert_eq!(world.borrow().closed_scopes, [scope(), scope()]);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn explicit_stop_never_extends_or_reuses_a_prepared_deadline() {
+    for now in [99, 1099, 1100, 1101] {
+        let (mut owner, world) = running();
+        owner.execute(prepare_stop(scope()), 100).unwrap();
+        if now >= 1099 {
+            owner.execute(prepare_stop(scope()), 1099).unwrap();
+        }
+        let stopped = owner
+            .execute(Command::Stop { scope: scope() }, now)
+            .unwrap();
+        assert_eq!(stopped.session.phase, SessionPhase::Stopped);
+        assert_eq!(world.borrow().prepared_stop_checks, 1);
+        assert_eq!(
+            world.borrow().prepared_closes.len(),
+            usize::from(now == 1099)
+        );
+        assert_eq!(world.borrow().closed_scopes, [scope()]);
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn explicit_stop_does_not_upgrade_a_recovery_freeze_or_partial_start() {
+    let (mut recovering, data) = stalled_primary();
+    let before = recovering.snapshot();
+    recovering.execute(recovery_stop(&before), 100).unwrap();
+    for (mut owner, world) in [(recovering, data), stalled_primary(), prepared(true)] {
+        owner.execute(prepare_stop(scope()), 101).unwrap();
+        owner
+            .execute(Command::Stop { scope: scope() }, 102)
+            .unwrap();
+        assert_eq!(world.borrow().prepared_stop_checks, 1);
+        assert!(world.borrow().prepared_closes.is_empty());
+        assert_eq!(world.borrow().closed_scopes, [scope()]);
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn changed_prepared_record_still_closes_normally_and_surfaces_the_error() {
+    let (mut owner, world) = running();
+    owner.execute(prepare_stop(scope()), 100).unwrap();
+    world.borrow_mut().saved.last_mut().unwrap().local_revision += 1;
+    let error = owner
+        .execute(Command::Stop { scope: scope() }, 101)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "changed freeze");
+    assert!(world.borrow().prepared_closes.is_empty());
+    assert_eq!(world.borrow().closed_scopes, [scope()]);
+    assert_eq!(world.borrow().native, [false; 2]);
+    assert!(owner.snapshot().cleanup_pending);
+    owner
+        .execute(Command::Stop { scope: scope() }, 102)
+        .unwrap();
+    assert!(world.borrow().prepared_closes.is_empty());
+    assert!(!owner.snapshot().cleanup_pending);
 }
 
 #[test]
@@ -1608,6 +1711,10 @@ fn prepare_stop_failed_save_or_lost_ack_still_closes_exact_pair() {
         world.borrow_mut().fail_save = !lost_ack;
         world.borrow_mut().lose_save_ack = lost_ack;
         assert!(owner.execute(prepare_stop(scope()), 100).is_err());
+        #[cfg(target_os = "macos")]
+        assert_eq!(world.borrow().prepared_stop_checks, 0);
+        #[cfg(target_os = "macos")]
+        assert!(world.borrow().prepared_closes.is_empty());
         assert_eq!(world.borrow().closed_scopes, [scope()]);
         assert_eq!(world.borrow().native, [false, false]);
         assert_eq!(owner.snapshot().session.phase, SessionPhase::Stopped);
@@ -1699,6 +1806,10 @@ fn prepare_stop_deadline_cleanup_failure_retries_on_next_tick() {
         assert_eq!(world.borrow().closed_scopes, [scope(), scope(), scope()]);
         assert_eq!(world.borrow().native, [false, false]);
         let world = world.borrow();
+        #[cfg(target_os = "macos")]
+        assert_eq!(world.prepared_stop_checks, usize::from(deferred));
+        #[cfg(target_os = "macos")]
+        assert!(world.prepared_closes.is_empty());
         for (index, event) in world.events.iter().enumerate() {
             if event == "close" {
                 assert_eq!(world.events[index - 1], "save Stopping");
@@ -1785,6 +1896,8 @@ fn failed_start_owner_is_retained_for_cleanup_retry() {
         SessionPhase::Stopped
     );
     assert!(!owner.snapshot().cleanup_pending);
+    #[cfg(target_os = "macos")]
+    assert!(world.borrow().prepared_closes.is_empty());
 }
 
 #[test]

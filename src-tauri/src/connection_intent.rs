@@ -450,27 +450,40 @@ impl DesktopConnectionIntent {
         completion: nelomai_client_application::PendingStopCompletion,
         generation: IntentGeneration,
     ) {
-        let queued = {
+        let action = {
             let mut state = self.state.lock().await;
-            self.application
-                .check_start_cancellation(completion.cancel_epoch)
-                .is_ok()
-                && queue_engine_recovery(
-                    &mut state,
-                    generation,
-                    &completion,
-                    crate::current_unix_time(),
-                )
+            pending_stop_action(
+                &mut state,
+                generation,
+                &completion,
+                self.application
+                    .check_start_cancellation(completion.cancel_epoch)
+                    .is_ok(),
+                crate::current_unix_time(),
+            )
         };
-        if queued {
-            self.diagnostics.record_named(
-                "connection.intent.engine_cleanup_complete",
-                None,
-                None,
-                None,
-            );
-            self.emit_change(None);
-            self.wake.notify_one();
+        match action {
+            Some(StopCompletionAction::Recover) => {
+                self.diagnostics.record_named(
+                    "connection.intent.engine_cleanup_complete",
+                    None,
+                    None,
+                    None,
+                );
+                self.emit_change(None);
+                self.wake.notify_one();
+            }
+            #[cfg(target_os = "macos")]
+            Some(StopCompletionAction::Refresh) => {
+                let _ = self.app.emit(
+                    "native-connection-changed",
+                    NativeConnectionChangedEvent {
+                        error: None,
+                        action: "stop_cleanup",
+                    },
+                );
+            }
+            None => {}
         }
     }
 
@@ -1191,22 +1204,10 @@ impl DesktopConnectionIntent {
                 .finish_obsolete_stall_attempt(generation, cancel_epoch)
                 .await;
         }
-        if result.is_err() && attempt_kind == AttemptKind::StallReplacement {
-            let power_deferred = matches!(result, Err(ApplicationError::RecoveryDeferred));
-            let terminal_old_lease =
-                self.application
-                    .state()
-                    .await
-                    .connection
-                    .is_some_and(|connection| {
-                        matches!(
-                            connection.status,
-                            LeaseStatus::Released | LeaseStatus::Failed
-                        ) || (power_deferred && connection.status == LeaseStatus::Warm)
-                    });
-            if terminal_old_lease {
-                self.state.lock().await.attempt_kind = AttemptKind::Start;
-            }
+        if let (AttemptKind::StallReplacement, Err(error)) = (attempt_kind, &result) {
+            let current = self.application.state().await;
+            let mut state = self.state.lock().await;
+            advance_stall_retry(&mut state, generation, &current, error);
         }
         match result {
             Ok(attempt) => self.complete_success(generation, attempt).await,
@@ -1947,6 +1948,42 @@ async fn pending_stop_generation(state: &Mutex<RuntimeState>) -> Option<IntentGe
     (!state.coordinator.attempt_in_progress()).then(|| state.coordinator.generation())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StopCompletionAction {
+    Recover,
+    #[cfg(target_os = "macos")]
+    Refresh,
+}
+
+fn pending_stop_action(
+    state: &mut RuntimeState,
+    generation: IntentGeneration,
+    completion: &nelomai_client_application::PendingStopCompletion,
+    epoch_current: bool,
+    now: i64,
+) -> Option<StopCompletionAction> {
+    if !epoch_current || state.coordinator.generation() != generation {
+        return None;
+    }
+    // The worker sets these receipts only after retiring the exact journal
+    // entry. A cancelled intent may invalidate the UI's last observation,
+    // but must never wake recovery or declare that a new Start is allowed.
+    #[cfg(target_os = "macos")]
+    if !state.armed
+        && state.cancel_epoch.is_none()
+        && state.coordinator.status() == ConnectionIntentStatus::None
+        && !state.coordinator.attempt_in_progress()
+        && state.coordinator.completed_connection().is_none()
+        && (completion.cleaned_pair.is_some()
+            || completion.cleaned_singleton
+            || completion.cleaned_base.is_some())
+    {
+        return Some(StopCompletionAction::Refresh);
+    }
+    queue_engine_recovery(state, generation, completion, now)
+        .then_some(StopCompletionAction::Recover)
+}
+
 /// Only a completed cleanup of the connected intent can arm a new Start.
 /// An explicit Stop/Logout invalidates its saved epoch before waiting on gates.
 fn queue_engine_recovery(
@@ -1987,17 +2024,24 @@ fn queue_engine_recovery(
     };
     // Failover and member replacement can change the lease projected by the
     // UI. The worker receipt identifies the protected pair that Core retired.
-    let matches_connection = match completion.cleaned_pair.as_ref() {
-        Some(cleaned) => {
+    let matches_connection = match (&completion.cleaned_pair, &completion.cleaned_base) {
+        (Some(cleaned), None) => {
             !owned.pinned && owned.session_id.as_deref() == Some(cleaned.session_id.as_str())
         }
-        None => {
+        (None, Some(cleaned)) => {
+            cleaned.can_recover
+                && owned.session_id.as_ref() == Some(&cleaned.session_id)
+                && owned.lease_id == cleaned.lease_id
+                && completion.connection.lease_id == cleaned.lease_id
+        }
+        (None, None) => {
             completion.cleaned_singleton
                 && owned.session_id.is_none()
                 && owned.lease_id == completion.connection.lease_id
                 && (!completion.connection.pinned
                     || completion.connection.status == LeaseStatus::Warm)
         }
+        (Some(_), Some(_)) => false,
     };
     if !matches_connection {
         return false;
@@ -2005,13 +2049,18 @@ fn queue_engine_recovery(
     let Some(options) = state.options.clone() else {
         return false;
     };
+    let pinned = if completion.cleaned_base.is_some() {
+        owned.pinned
+    } else {
+        completion.connection.pinned
+    };
     if state
         .coordinator
         .handle_stall(
             generation,
             StallTrigger {
                 options,
-                pinned: completion.connection.pinned,
+                pinned,
                 transport: RecoveryTransport::Other,
             },
         )
@@ -2095,10 +2144,9 @@ fn consume_immediate_retry_slot(
 
 fn connection_matches_core_state(state: &CoreState, connection: &Connection) -> bool {
     state.phase == Phase::Connected
-        && state
-            .connection
-            .as_ref()
-            .is_some_and(|current| current.lease_id == connection.lease_id)
+        && state.connection.as_ref().is_some_and(|current| {
+            current.lease_id == connection.lease_id && current.session_id == connection.session_id
+        })
 }
 
 fn start_after_core_observation(
@@ -2165,6 +2213,27 @@ fn attempt_kind_for_stall_plan(plan: StallRecoveryPlan) -> AttemptKind {
         StallRecoveryPlan::ReplaceDynamic { .. } | StallRecoveryPlan::PreservePeer => {
             AttemptKind::StallReplacement
         }
+    }
+}
+
+fn advance_stall_retry(
+    state: &mut RuntimeState,
+    generation: IntentGeneration,
+    current: &CoreState,
+    error: &ApplicationError,
+) {
+    // An accepted V2 Stop removes the old connection. A failed replacement
+    // Start can then leave only its journal, which ordinary Start replays.
+    if state.coordinator.generation() == generation
+        && current.connection.as_ref().is_none_or(|connection| {
+            matches!(
+                connection.status,
+                LeaseStatus::Released | LeaseStatus::Failed
+            ) || (matches!(error, ApplicationError::RecoveryDeferred)
+                && connection.status == LeaseStatus::Warm)
+        })
+    {
+        state.attempt_kind = AttemptKind::Start;
     }
 }
 
@@ -2970,6 +3039,17 @@ mod tests {
                 connection: Some(connection("lease-new")),
             },
             &cached,
+        ));
+        let mut old = cached.clone();
+        old.session_id = Some("old-session".into());
+        let mut successor = cached;
+        successor.session_id = Some("new-session".into());
+        assert!(!connection_matches_core_state(
+            &CoreState {
+                phase: Phase::Connected,
+                connection: Some(successor),
+            },
+            &old,
         ));
     }
 

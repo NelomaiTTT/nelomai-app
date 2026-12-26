@@ -689,6 +689,7 @@ pub struct NetworkOwner<B, S> {
     store: S,
     journal: NetworkJournal,
     deferred_rollback: Option<DeferredRollback>,
+    recovered: bool,
 }
 
 struct DeferredRollback {
@@ -705,6 +706,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             store,
             journal: NetworkJournal::default(),
             deferred_rollback: None,
+            recovered: false,
         }
     }
 
@@ -717,6 +719,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             store,
             journal,
             deferred_rollback: None,
+            recovered: true,
         };
         // Loading state is not permission to resume traffic or recreate old
         // interfaces. The enclosing lifecycle chooses reconciliation or Stop.
@@ -1421,6 +1424,10 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             self.journal = self.journal.clone().unix_recovery()?;
         }
         self.store.save(&self.journal)?;
+        self.finish_cleanup(deadline)
+    }
+
+    fn finish_cleanup(&mut self, deadline: Option<Instant>) -> io::Result<()> {
         check_deadline(deadline)?;
         self.prepare_pending_cleanup(deadline)?;
         self.transition(
@@ -1438,10 +1445,82 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
     /// belongs to the replacement link. Keep persistent DNS for cleanup.
     pub fn confirm_links_closed(&mut self) -> io::Result<()> {
         if self.system.observe_routes_on_close() && self.has_resources() {
-            let next = self.journal.persistent_dns_cleanup()?;
-            self.store.save(&next)?;
-            self.journal = next;
-            self.deferred_rollback = None;
+            self.save_closed_links(false)?;
+        }
+        Ok(())
+    }
+
+    fn save_closed_links(&mut self, restoring: bool) -> io::Result<Option<Change>> {
+        let mut next = self.journal.persistent_dns_cleanup()?;
+        // The kernel has retired all owned routes. If the projection has
+        // neither committed nor pending DNS, no persistent setup remains.
+        next.clear_empty_stop_checkpoint();
+        // Only a live, committed owner can combine the link retirement and
+        // restore intent. Recovered or uncertain plans need full reconciliation.
+        let restore = if cfg!(target_os = "macos")
+            && restoring
+            && !self.recovered
+            && self.active().is_some()
+            && self.deferred_rollback.is_none()
+            && self.system.journal_each_write()
+            && next.owned.len() == 1
+            && next.owned[0].original.is_some()
+        {
+            changes(&next.owned, &[]).pop()
+        } else {
+            None
+        };
+        if restore.is_some() {
+            // Same intent as transition(None, []): retain the exact before
+            // value and baseline in owned until verified restoration.
+            next.pending
+                .as_mut()
+                .expect("DNS projection")
+                .target
+                .clear();
+        }
+        self.store.save(&next)?;
+        self.journal = next;
+        self.deferred_rollback = None;
+        Ok(restore)
+    }
+
+    fn restore_one_dns(&mut self, change: Change) -> io::Result<()> {
+        let current = self.system.read(&change.key)?;
+        if current != change.after {
+            if current != change.before {
+                return Err(conflict());
+            }
+            // The one-key preflight above cannot replace the adapter's live
+            // CAS check or the independent post-write readback.
+            let mut attempted = 0;
+            self.apply_journaled_resource(&change, None, &mut attempted)?;
+        }
+        let stopped = NetworkJournal {
+            stopping: true,
+            ..NetworkJournal::default()
+        };
+        self.store.save(&stopped)?;
+        self.journal = stopped;
+        Ok(())
+    }
+
+    /// Like confirm_links_closed followed by cleanup, only after ALL native
+    /// members closed. Reuse the acknowledged, DNS-only stopping checkpoint
+    /// in this call only. A retry or restart must establish its own checkpoint.
+    pub fn cleanup_after_links_closed(&mut self) -> io::Result<()> {
+        if !self.system.observe_routes_on_close() || !self.has_resources() {
+            return self.cleanup();
+        }
+        match self.save_closed_links(true) {
+            Ok(Some(change)) => return self.restore_one_dns(change),
+            Ok(None) => (),
+            // Still attempt cleanup from the last known journal. Never turn
+            // a lost retirement acknowledgement into a successful close.
+            Err(error) => return self.cleanup().and(Err(error)),
+        }
+        if self.has_resources() {
+            self.finish_cleanup(None)?;
         }
         Ok(())
     }

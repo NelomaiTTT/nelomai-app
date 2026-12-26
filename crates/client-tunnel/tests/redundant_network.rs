@@ -15,6 +15,8 @@ struct System {
     halt_at_next_read: Option<ResourceKey>,
     covered_address: Option<std::net::IpAddr>,
     stage_global_routes: bool,
+    journal_each_write: bool,
+    replace_on_read: Option<(usize, NetworkValue)>,
     fail_delete_readback: bool,
     reject_next_read: bool,
     unreadable: Option<ResourceKey>,
@@ -24,6 +26,10 @@ struct System {
     first_snapshot_finishes_at: Option<std::time::Instant>,
 }
 impl NetworkSystem for System {
+    fn journal_each_write(&self) -> bool {
+        self.journal_each_write
+    }
+
     fn observe_routes_on_close(&self) -> bool {
         self.stage_global_routes
     }
@@ -34,6 +40,15 @@ impl NetworkSystem for System {
             panic!("injected interruption before the next route preflight");
         }
         self.reads.push(key.clone());
+        if self
+            .replace_on_read
+            .as_ref()
+            .is_some_and(|(n, _)| *n == self.reads.len())
+        {
+            let (_, replacement) = self.replace_on_read.take().unwrap();
+            self.values
+                .insert(format!("{:?}", replacement.key()), replacement);
+        }
         if let Some((marked_key, signal)) = &self.mark_read {
             if marked_key == key {
                 signal.set(true);
@@ -197,6 +212,334 @@ fn windows_route(destination: &str) -> RouteValue {
         interface: 10,
         gateway: None,
         metric: 1,
+    }
+}
+
+fn mac_network_owner() -> NetworkOwner<System, Journal> {
+    NetworkOwner::fresh(
+        System {
+            stage_global_routes: true,
+            ..Default::default()
+        },
+        Journal::default(),
+    )
+}
+
+#[test]
+fn mac_route_only_close_commits_empty_journal_once_and_cannot_delete_a_reused_route() {
+    let value = route("203.0.113.0/24", 10);
+    let mut owner = mac_network_owner();
+    owner.select(Slot::A, vec![value.clone()]).unwrap();
+    // The OS detached the old utun. An identical route now belongs to another link.
+    let (system, store) = owner.into_parts();
+    let saves = store.saves;
+    let journal = store.saved.clone().unwrap();
+    let mut owner = NetworkOwner::recover(system, store, journal).unwrap();
+    owner.confirm_links_closed().unwrap();
+    assert!(!owner.has_resources());
+    assert!(!owner.cleanup_pending());
+    owner.confirm_links_closed().unwrap();
+    let (system, store) = owner.into_parts();
+    assert_eq!(store.saves, saves + 1);
+    let journal = store.saved.clone().unwrap();
+    let mut reopened = NetworkOwner::recover(system, store, journal).unwrap();
+    assert!(!reopened.has_resources());
+    assert!(reopened.select(Slot::A, vec![value.clone()]).is_err());
+    assert_eq!(
+        reopened.system_mut().read(&value.key()).unwrap(),
+        Some(value)
+    );
+}
+
+#[test]
+fn mac_route_only_close_requires_ack_before_retiring_the_in_memory_owner() {
+    for lost_ack in [false, true] {
+        let value = route("203.0.113.0/24", 10);
+        let mut owner = mac_network_owner();
+        owner.select(Slot::A, vec![value.clone()]).unwrap();
+        let (system, mut store) = owner.into_parts();
+        let journal = store.saved.clone().unwrap();
+        store.lose_ack_at = lost_ack.then_some(store.saves + 1);
+        store.reject_at = (!lost_ack).then_some(store.saves + 1);
+        let mut owner = NetworkOwner::recover(system, store, journal).unwrap();
+        assert!(owner.confirm_links_closed().is_err());
+        assert!(owner.has_resources());
+        assert_eq!(owner.active(), Some(Slot::A));
+        owner.confirm_links_closed().unwrap();
+        assert!(!owner.has_resources());
+        assert_eq!(owner.system_mut().read(&value.key()).unwrap(), Some(value));
+    }
+}
+
+#[test]
+fn mac_dns_handoff_lost_ack_still_attempts_cleanup_and_reports_failure() {
+    let dns = NetworkValue::Dns(DnsValue {
+        service: "Ethernet".into(),
+        servers: vec!["192.0.2.53".parse().unwrap()],
+    });
+    let mut owner = mac_network_owner();
+    owner.select(Slot::A, vec![dns.clone()]).unwrap();
+    let (system, mut store) = owner.into_parts();
+    let journal = store.saved.clone().unwrap();
+    store.lose_ack_at = Some(store.saves + 1);
+    let mut owner = NetworkOwner::recover(system, store, journal).unwrap();
+    let error = owner.cleanup_after_links_closed().unwrap_err();
+    assert_eq!(error.to_string(), "lost disk ACK");
+    assert_eq!(owner.system_mut().read(&dns.key()).unwrap(), None);
+    assert!(!owner.has_resources());
+    owner.cleanup_after_links_closed().unwrap();
+}
+
+#[test]
+fn mac_close_keeps_pending_only_dns_after_interrupted_install_and_foreign_change() {
+    let dns = |last| {
+        NetworkValue::Dns(DnsValue {
+            service: "Ethernet".into(),
+            servers: vec![[192, 0, 2, last].into()],
+        })
+    };
+    let key = dns(53).key();
+    let mut owner = mac_network_owner();
+    owner.system_mut().halt_after_write = Some((1, dns(54)));
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = owner.select(Slot::A, vec![dns(53)]);
+    }));
+    assert!(interrupted.is_err());
+    let (system, store) = owner.into_parts();
+    let journal = store.saved.clone().unwrap();
+    let mut owner = NetworkOwner::recover(system, store, journal).unwrap();
+    assert!(owner.cleanup_after_links_closed().is_err());
+    assert_eq!(owner.system_mut().read(&key).unwrap(), Some(dns(54)));
+    let (mut system, store) = owner.into_parts();
+    let journal = store.saved.clone().unwrap();
+    system.values.insert(format!("{key:?}"), dns(53));
+    let mut owner = NetworkOwner::recover(system, store, journal).unwrap();
+    owner.cleanup_after_links_closed().unwrap();
+    assert_eq!(owner.system_mut().read(&key).unwrap(), None);
+    assert!(!owner.has_resources());
+}
+
+#[cfg(target_os = "macos")]
+mod mac_dns_stop {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default, Clone)]
+    struct Store(Rc<RefCell<Journal>>);
+    impl NetworkJournalStore for Store {
+        fn save(&mut self, value: &NetworkJournal) -> io::Result<()> {
+            self.0.borrow_mut().save(value)
+        }
+    }
+
+    fn dns(last: u8) -> NetworkValue {
+        NetworkValue::Dns(DnsValue {
+            service: "Ethernet".into(),
+            servers: vec![[192, 0, 2, last].into()],
+        })
+    }
+
+    fn running() -> (NetworkOwner<System, Store>, Store) {
+        let store = Store::default();
+        let mut system = System {
+            stage_global_routes: true,
+            journal_each_write: true,
+            ..Default::default()
+        };
+        system.values.insert(format!("{:?}", dns(1).key()), dns(1));
+        let mut owner = NetworkOwner::fresh(system, store.clone());
+        owner
+            .select(Slot::A, vec![dns(53), route("203.0.113.0/24", 10)])
+            .unwrap();
+        owner.system_mut().reads.clear();
+        owner.system_mut().writes = 0;
+        store.0.borrow_mut().saves = 0;
+        (owner, store)
+    }
+
+    #[test]
+    fn clean_close_only_saves_restore_intent_and_verified_completion() {
+        let (mut owner, store) = running();
+        owner.cleanup_after_links_closed().unwrap();
+        assert_eq!(store.0.borrow().saves, 2);
+        assert_eq!(owner.system_mut().reads, vec![dns(53).key(); 3]);
+        assert_eq!(owner.system_mut().writes, 1);
+        assert_eq!(
+            owner.system_mut().read(&dns(53).key()).unwrap(),
+            Some(dns(1))
+        );
+        assert!(store
+            .0
+            .borrow()
+            .saved
+            .as_ref()
+            .unwrap()
+            .read_view()
+            .unwrap()
+            .is_empty());
+        assert!(!owner.has_resources());
+    }
+
+    #[test]
+    fn failed_first_read_reopens_with_exact_restore_intent() {
+        let (mut owner, store) = running();
+        owner.system_mut().unreadable = Some(dns(53).key());
+        assert!(owner.cleanup_after_links_closed().is_err());
+        assert_eq!(owner.system_mut().writes, 0);
+        owner.system_mut().unreadable = None;
+        let journal = store.0.borrow().saved.clone().unwrap();
+        let view = journal.read_view().unwrap();
+        assert!(view.stopping());
+        assert_eq!(view.current().cloned().collect::<Vec<_>>(), [dns(53)]);
+        assert_eq!(view.pending().unwrap().count(), 0);
+        let (system, store) = owner.into_parts();
+        let mut owner = NetworkOwner::recover(system, store, journal).unwrap();
+        owner.cleanup_after_links_closed().unwrap();
+        assert_eq!(
+            owner.system_mut().read(&dns(53).key()).unwrap(),
+            Some(dns(1))
+        );
+        assert!(!owner.has_resources());
+    }
+
+    #[test]
+    fn lost_ack_or_rejected_commit_cannot_acknowledge_stop_or_write_twice() {
+        for at in [1, 2] {
+            for lost in [false, true] {
+                let (mut owner, store) = running();
+                // The old route is gone, including if Stop must use fallback cleanup.
+                owner
+                    .system_mut()
+                    .values
+                    .remove(&format!("{:?}", route("203.0.113.0/24", 10).key()));
+                store.0.borrow_mut().lose_ack_at = lost.then_some(at);
+                store.0.borrow_mut().reject_at = (!lost).then_some(at);
+                let error = owner.cleanup_after_links_closed().unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    if lost { "lost disk ACK" } else { "disk" }
+                );
+                assert_eq!(owner.system_mut().writes, 1);
+                assert_eq!(owner.cleanup_pending(), at == 2);
+                owner.cleanup_after_links_closed().unwrap();
+                assert_eq!(owner.system_mut().writes, 1);
+                assert!(!owner.has_resources());
+            }
+        }
+    }
+
+    #[test]
+    fn no_dns_write_without_a_durable_intent_and_no_rewrite_of_restored_baseline() {
+        let (mut owner, store) = running();
+        store.0.borrow_mut().fail = true;
+        assert!(owner.cleanup_after_links_closed().is_err());
+        assert_eq!(owner.system_mut().writes, 0);
+        assert!(owner.cleanup_pending());
+        store.0.borrow_mut().fail = false;
+        owner.cleanup_after_links_closed().unwrap();
+        assert_eq!(owner.system_mut().writes, 1);
+
+        let (mut owner, _) = running();
+        owner
+            .system_mut()
+            .values
+            .insert(format!("{:?}", dns(1).key()), dns(1));
+        owner.cleanup_after_links_closed().unwrap();
+        assert_eq!(owner.system_mut().writes, 0);
+        assert!(!owner.has_resources());
+    }
+
+    #[test]
+    fn interrupted_after_dns_write_reopens_without_a_second_native_write() {
+        for lost in [false, true] {
+            let (mut owner, store) = running();
+            store.0.borrow_mut().reject_at = (!lost).then_some(2);
+            store.0.borrow_mut().lose_ack_at = lost.then_some(2);
+            assert!(owner.cleanup_after_links_closed().is_err());
+            let journal = store.0.borrow().saved.clone().unwrap();
+            assert_eq!(journal.read_view().unwrap().is_empty(), lost);
+            let (system, _) = owner.into_parts();
+            let mut owner = NetworkOwner::recover(system, store, journal).unwrap();
+            owner.cleanup_after_links_closed().unwrap();
+            assert_eq!(owner.system_mut().writes, 1);
+            assert!(!owner.has_resources());
+        }
+    }
+
+    #[test]
+    fn foreign_before_preflight_or_cas_and_ignored_restore_cannot_commit() {
+        for replacement in [Some(1), Some(2), None] {
+            let (mut owner, store) = running();
+            if let Some(at) = replacement {
+                owner.system_mut().replace_on_read = Some((at, dns(54)));
+            } else {
+                owner.system_mut().ignore_at.push(1);
+            }
+            assert!(owner.cleanup_after_links_closed().is_err());
+            assert!(owner.cleanup_pending());
+            assert_eq!(
+                owner.system_mut().writes,
+                usize::from(replacement.is_none())
+            );
+            let (system, _) = owner.into_parts();
+            let journal = store.0.borrow().saved.clone().unwrap();
+            let mut owner = NetworkOwner::recover(system, store, journal).unwrap();
+            assert_eq!(
+                owner.cleanup_after_links_closed().is_err(),
+                replacement.is_some()
+            );
+            let expected = if replacement.is_some() {
+                dns(54)
+            } else {
+                dns(1)
+            };
+            assert_eq!(
+                owner.system_mut().read(&expected.key()).unwrap(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_of_a_running_journal_still_uses_full_reconciliation() {
+        let (owner, store) = running();
+        let journal = store.0.borrow().saved.clone().unwrap();
+        let (system, _) = owner.into_parts();
+        let mut owner = NetworkOwner::recover(system, store.clone(), journal).unwrap();
+        owner.cleanup_after_links_closed().unwrap();
+        assert_eq!(store.0.borrow().saves, 4);
+        assert_eq!(owner.system_mut().reads, vec![dns(53).key(); 5]);
+    }
+
+    #[test]
+    fn multiple_dns_services_keep_all_key_preflight_before_any_restore() {
+        let (mut owner, _) = running();
+        let second = |last| {
+            NetworkValue::Dns(DnsValue {
+                service: "Wi-Fi".into(),
+                servers: vec![[192, 0, 2, last].into()],
+            })
+        };
+        let key = format!("{:?}", second(1).key());
+        owner.system_mut().values.insert(key.clone(), second(1));
+        owner
+            .select(
+                Slot::A,
+                vec![dns(53), second(53), route("203.0.113.0/24", 10)],
+            )
+            .unwrap();
+        owner.system_mut().writes = 0;
+        owner.system_mut().values.insert(key, second(54));
+        assert!(owner.cleanup_after_links_closed().is_err());
+        assert_eq!(owner.system_mut().writes, 0);
+        assert_eq!(
+            owner.system_mut().read(&dns(53).key()).unwrap(),
+            Some(dns(53))
+        );
+        assert_eq!(
+            owner.system_mut().read(&second(53).key()).unwrap(),
+            Some(second(54))
+        );
     }
 }
 

@@ -199,6 +199,7 @@ impl CoreApi for Api {
         &self,
         _: &AccessSnapshot,
         request: &RedundantStopRequest,
+        _: Option<nelomai_client_api::SessionStopHint>,
     ) -> Result<ConnectionOperationResponse, CoreApiError> {
         self.entered.notify_one();
         if self.hold.load(Ordering::SeqCst) {
@@ -617,6 +618,29 @@ fn accepted_stop(pending: StoredPendingCompensationStop) -> ConnectionOperationR
 
 #[cfg(not(target_os = "android"))]
 #[tokio::test]
+async fn base_stop_replay_after_restart_only_identifies_the_journaled_owner() {
+    let (app, store, api, tunnel) = fixture();
+    let pending = pending_stop();
+    {
+        let mut state = store.value.lock().unwrap();
+        state.pending_start = None;
+        state.pending_compensation_stop = Some(pending.clone());
+    }
+    let mut response = accepted_stop(pending.clone());
+    response.connection.session_id = None;
+    *api.redundant_stop_reply.lock().unwrap() = Some(response);
+    let completion = app.retry_pending_stop().await.unwrap().unwrap();
+    let base = completion.cleaned_base.unwrap();
+    assert_eq!(base.session_id, pending.redundant_session_id.unwrap());
+    assert_eq!(base.lease_id, pending.lease_id);
+    assert!(!base.can_recover);
+    assert!(!completion.cleaned_singleton && completion.cleaned_pair.is_none());
+    assert_eq!(tunnel.commands.load(Ordering::SeqCst), 0);
+    assert!(app.retry_pending_stop().await.unwrap().is_none());
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
 async fn restarted_unbound_cleanup_never_projects_a_recovering_tunnel() {
     use futures_util::FutureExt;
     use nelomai_client_core::Phase;
@@ -653,7 +677,8 @@ async fn restarted_unbound_cleanup_never_projects_a_recovering_tunnel() {
         Some(pending)
     );
     api.hold.store(false, Ordering::SeqCst);
-    assert!(app.retry_pending_stop().await.unwrap().is_some());
+    let completion = app.retry_pending_stop().await.unwrap().unwrap();
+    assert!(completion.cleaned_base.is_none() && !completion.cleaned_singleton);
     assert!(!app.has_pending_stop_cleanup().unwrap());
     let state = app.state().await;
     assert_eq!(state.phase, Phase::NeedsPeerBinding);
@@ -1017,6 +1042,20 @@ async fn project_successor_with_pending_receipt(app: &App, store: &Store, api: &
     app.bootstrap_without_refresh(1_700_000_000).await.unwrap();
     assert_eq!(app.state().await.connection, Some(successor.clone()));
     successor
+}
+
+#[cfg(not(target_os = "android"))]
+#[tokio::test]
+async fn base_stop_cannot_authorize_engine_recovery_over_a_reissued_lease() {
+    let (app, store, api, tunnel) = fixture();
+    let successor = project_successor_with_pending_receipt(&app, &store, &api).await;
+    let completion = app.retry_pending_stop().await.unwrap().unwrap();
+    let base = completion.cleaned_base.unwrap();
+    assert_eq!(base.session_id, pair().session.session_id);
+    assert_eq!(base.lease_id, successor.lease_id);
+    assert!(!base.can_recover && !completion.cleaned_singleton);
+    assert_eq!(app.state().await.connection, Some(successor));
+    assert_eq!(tunnel.stops.load(Ordering::SeqCst), 0);
 }
 
 #[cfg(not(target_os = "android"))]

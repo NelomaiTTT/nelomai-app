@@ -7,6 +7,8 @@ use super::diagnostic::{
 use super::members::SessionMembers;
 use super::policy::{LanBypass, PhysicalPolicyProvider};
 use crate::{ParsedConfiguration, ServiceError, ServiceTunnelBackend};
+#[cfg(target_os = "macos")]
+use nelomai_client_tunnel::redundancy::session::{SessionPhase, SessionSnapshot};
 use nelomai_client_tunnel::redundancy::{
     driver::RouteRefreshError,
     network::*,
@@ -781,19 +783,65 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
     }
 
     pub fn close(&mut self, scope: &SessionScope) -> Result<(), ServiceError> {
+        self.close_inner(
+            scope,
+            #[cfg(target_os = "macos")]
+            None,
+            #[cfg(target_os = "macos")]
+            Self::retire_pf,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn close_prepared(
+        &mut self,
+        snapshot: &SessionSnapshot,
+    ) -> Result<(), ServiceError> {
+        self.close_inner(&snapshot.scope, Some(snapshot), Self::retire_pf)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn retire_pf(&mut self) -> std::io::Result<()> {
+        self.guard
+            .as_mut()
+            .map_or(Ok(()), |guard| guard.retain_blocked())
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn close_with_test_pf(
+        &mut self,
+        snapshot: &SessionSnapshot,
+        retire: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<(), ServiceError> {
+        self.close_inner(&snapshot.scope, Some(snapshot), |_| retire())
+    }
+
+    fn close_inner(
+        &mut self,
+        scope: &SessionScope,
+        #[cfg(target_os = "macos")] prepared: Option<&SessionSnapshot>,
+        #[cfg(target_os = "macos")] retire: impl FnOnce(&mut Self) -> std::io::Result<()>,
+    ) -> Result<(), ServiceError> {
         if &self.scope != scope {
             return Err(ServiceError::UnauthorizedClient);
         }
+        #[cfg(target_os = "macos")]
+        let prepared = prepared.filter(|snapshot| {
+            snapshot.phase == SessionPhase::Stopping
+                && snapshot.installed == [true; 2]
+                && snapshot.committed == [true; 2]
+                && snapshot.role_confirmed
+                && self.active() == Some(snapshot.active)
+                && !self.cleanup_pending()
+                && !self.pf_retirement_pending
+        });
         self.closing = true;
         self.closing_incomplete = true;
         #[cfg(target_os = "macos")]
         {
             // PF permits identify utuns by name. Retire the owned link rules
             // before closing a member whose name can be reused immediately.
-            let retired = self
-                .guard
-                .as_mut()
-                .map_or(Ok(()), |guard| guard.retain_blocked());
+            let retired = retire(self);
             self.pf_retirement_pending = retired.is_err() && self.members.holds_utun_custody();
             retired.map_err(|error| {
                 PairFailure::from_io(Stage::KillSwitchRetain, &error).log_to_system();
@@ -802,17 +850,19 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         }
         // Cut native traffic before potentially slow DNS/route cleanup. Still
         // attempt both paths on failure and retain their independent journals.
-        let members = self.members.close(scope);
-        let retired_routes = if members.is_ok() {
-            self.network.confirm_links_closed()
-        } else {
-            Ok(())
+        #[cfg(target_os = "macos")]
+        let members = match prepared {
+            Some(snapshot) => self.members.close_prepared(snapshot),
+            None => self.members.close(scope),
         };
-        let network = self
-            .network
-            .cleanup()
-            .and(retired_routes)
-            .map_err(|e| self.failure.network(Stage::Network, e));
+        #[cfg(not(target_os = "macos"))]
+        let members = self.members.close(scope);
+        let network = if members.is_ok() {
+            self.network.cleanup_after_links_closed()
+        } else {
+            self.network.cleanup()
+        }
+        .map_err(|e| self.failure.network(Stage::Network, e));
         members.and(network)?;
         self.network
             .system_mut()

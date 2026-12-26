@@ -39,6 +39,13 @@ mod control_transport;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub use control_transport::UpdateTransport;
 
+/// Advisory headers on an otherwise unchanged V2 session Stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStopHint {
+    HandshakeTimeout,
+    DataPlaneStalled,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseHistoryEntry {
     pub version: String,
@@ -2222,10 +2229,23 @@ impl ClientApi {
         &self,
         access_token: &str,
         request: &RedundantStopRequest,
+        hint: Option<SessionStopHint>,
     ) -> Result<ConnectionOperationResponse, ClientApiError> {
-        let response: ConnectionOperationResponse = self
-            .redundant_operation(access_token, "connections/stop", request)
-            .await?;
+        let stop = self
+            .http
+            .post(self.endpoint("connections/stop")?)
+            .bearer_auth(access_token)
+            .json(request);
+        let stop = match hint {
+            Some(SessionStopHint::HandshakeTimeout) => {
+                stop.header("X-Nelomai-Handshake-Timeout", "1")
+            }
+            Some(SessionStopHint::DataPlaneStalled) => {
+                stop.header("X-Nelomai-Data-Plane-Stalled", "1")
+            }
+            None => stop,
+        };
+        let response: ConnectionOperationResponse = self.send_json(stop).await?;
         if response
             .stop_acceptance
             .as_ref()
@@ -2916,6 +2936,7 @@ mod tests {
         assert_eq!(recovery_v2_value["request_fingerprint"], "b".repeat(64));
 
         let operation = ConnectionOperationRequest {
+            session_id: None,
             operation_id: "11111111-1111-4111-8111-111111111111".to_string(),
             lease_id: "22222222-2222-4222-8222-222222222222".to_string(),
             failure_code: None,
@@ -2929,6 +2950,7 @@ mod tests {
         );
 
         let failed_operation = ConnectionOperationRequest {
+            session_id: None,
             operation_id: "33333333-3333-4333-8333-333333333333".to_string(),
             lease_id: "22222222-2222-4222-8222-222222222222".to_string(),
             failure_code: Some("tunnel_handshake_timeout".to_string()),
@@ -2943,6 +2965,7 @@ mod tests {
         );
 
         let stalled_operation = ConnectionOperationRequest {
+            session_id: None,
             operation_id: "44444444-4444-4444-8444-444444444444".to_string(),
             lease_id: "22222222-2222-4222-8222-222222222222".to_string(),
             failure_code: Some("tunnel_data_plane_stalled".to_string()),

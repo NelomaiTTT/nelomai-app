@@ -14,9 +14,28 @@ use std::{ffi::CStr, net::Ipv6Addr, num::NonZeroU32};
 #[cfg(target_os = "macos")]
 #[path = "macos_dns.rs"]
 mod dns;
+#[cfg(target_os = "macos")]
+#[path = "macos_network.rs"]
+mod network;
 
 #[cfg(target_os = "macos")]
 pub(super) fn snapshot() -> io::Result<Snapshot> {
+    with_fallback(network::snapshot(), legacy_snapshot)
+}
+
+fn with_fallback(
+    current: io::Result<Snapshot>,
+    legacy: impl FnOnce() -> io::Result<Snapshot>,
+) -> io::Result<Snapshot> {
+    // Never retry ambiguous, incomplete, or changing network data with a
+    // second selector. Only unimplemented OS facilities use the old path.
+    match current {
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => legacy(),
+        result => result,
+    }
+}
+#[cfg(target_os = "macos")]
+fn legacy_snapshot() -> io::Result<Snapshot> {
     let hardware = parse_hardware(&command::run(
         "/usr/sbin/networksetup",
         &["-listallhardwareports"],
@@ -32,14 +51,14 @@ pub(super) fn snapshot() -> io::Result<Snapshot> {
         &links,
         true,
     )?;
-    let interfaces = [ipv4.clone(), ipv6.clone()]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    if interfaces.is_empty() {
+    checked_snapshot(ipv4, ipv6)
+}
+
+fn checked_snapshot(ipv4: Option<Interface>, ipv6: Option<Interface>) -> io::Result<Snapshot> {
+    if ipv4.is_none() && ipv6.is_none() {
         return Err(unavailable());
     }
-    for interface in &interfaces {
+    for interface in ipv4.iter().chain(ipv6.iter()) {
         verify_index(interface)?;
     }
     Ok(Snapshot { ipv4, ipv6 })
@@ -102,28 +121,28 @@ fn parse_hardware(text: &str) -> io::Result<BTreeMap<String, String>> {
         if let Some(value) = line.strip_prefix("Hardware Port: ") {
             port = Some(value.to_owned());
         } else if let Some(name) = line.strip_prefix("Device: ") {
-            if name.is_empty()
-                || name.len() >= libc::IFNAMSIZ
-                || !name.bytes().all(|b| b.is_ascii_alphanumeric())
-            {
-                return Err(invalid());
-            }
             let port = port.take().ok_or_else(invalid)?;
-            // Hardware enumeration includes the virtual Thunderbolt bridge.
-            if [
-                "lo", "utun", "tun", "tap", "bridge", "awdl", "llw", "gif", "stf",
-            ]
-            .iter()
-            .any(|p| name.starts_with(p))
-            {
-                continue;
-            }
-            if hardware.insert(name.into(), port).is_some() {
+            if physical_name(name)? && hardware.insert(name.into(), port).is_some() {
                 return Err(invalid());
             }
         }
     }
     Ok(hardware)
+}
+
+fn physical_name(name: &str) -> io::Result<bool> {
+    if name.is_empty()
+        || name.len() >= libc::IFNAMSIZ
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(invalid());
+    }
+    // Hardware enumeration includes the virtual Thunderbolt bridge.
+    Ok(![
+        "lo", "utun", "tun", "tap", "bridge", "awdl", "llw", "gif", "stf",
+    ]
+    .iter()
+    .any(|p| name.starts_with(p)))
 }
 #[cfg(target_os = "macos")]
 fn native_links(hardware: &BTreeMap<String, String>) -> io::Result<BTreeMap<String, Interface>> {
@@ -252,11 +271,7 @@ fn select_route(
         if !fields[2].contains('U') || fields[2].contains('R') || fields[2].contains('B') {
             return Err(invalid());
         }
-        if !interface
-            .addresses
-            .iter()
-            .any(|a| a.is_ipv6() == ipv6 && !matches!(a,IpAddr::V6(v) if v.is_unicast_link_local()))
-        {
+        if !has_source(interface, ipv6) {
             continue;
         }
         let mut interface = interface.clone();
@@ -274,6 +289,17 @@ fn select_route(
         };
         defaults.push((fields[2].contains('I'), interface));
     }
+    choose_default(defaults)
+}
+
+fn has_source(interface: &Interface, ipv6: bool) -> bool {
+    interface
+        .addresses
+        .iter()
+        .any(|a| a.is_ipv6() == ipv6 && !matches!(a,IpAddr::V6(v) if v.is_unicast_link_local()))
+}
+
+fn choose_default(mut defaults: Vec<(bool, Interface)>) -> io::Result<Option<Interface>> {
     if defaults.iter().any(|r| !r.0) {
         defaults.retain(|r| !r.0);
     }
@@ -320,7 +346,7 @@ fn unavailable() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn links() -> BTreeMap<String, Interface> {
+    pub(super) fn links() -> BTreeMap<String, Interface> {
         BTreeMap::from([
             (
                 "en0".into(),
@@ -381,6 +407,47 @@ mod tests {
 #[cfg(all(test, target_os = "macos"))]
 mod native_tests {
     use super::*;
+    #[test]
+    fn unsupported_discovery_only_falls_back_on_unsupported_systems() {
+        let empty = || {
+            Ok(Snapshot {
+                ipv4: None,
+                ipv6: None,
+            })
+        };
+        assert!(with_fallback(Err(io::ErrorKind::Unsupported.into()), empty).is_ok());
+        for error in [
+            invalid(),
+            unavailable(),
+            io::Error::other("physical_egress_ambiguous"),
+        ] {
+            assert!(with_fallback(Err(error), || panic!("unsafe fallback")).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "read-only comparison on a Mac with a stable physical default route"]
+    fn native_matches_live_legacy_snapshot() {
+        let mut elapsed = [Vec::new(), Vec::new()];
+        for _ in 0..7 {
+            let now = std::time::Instant::now();
+            let old = legacy_snapshot().expect("legacy physical route");
+            elapsed[0].push(now.elapsed().as_micros());
+            let now = std::time::Instant::now();
+            let new = network::snapshot().expect("native physical route");
+            elapsed[1].push(now.elapsed().as_micros());
+            // Interface metadata must never enter logs, even on failure.
+            assert!(old == new, "different physical route or identity");
+        }
+        for label in &mut elapsed {
+            label.sort_unstable();
+        }
+        eprintln!(
+            "median micros legacy {} native {}",
+            elapsed[0][3], elapsed[1][3]
+        );
+    }
+
     #[test]
     fn native_socket_binding_is_read_back_for_both_families() {
         let name = CString::new("lo0").unwrap();

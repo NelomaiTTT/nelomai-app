@@ -37,12 +37,18 @@ pub use split_tunnel::{
 
 const SERVICE_NAME: &str = "ru.nelomai.app";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StoredConnectionKind {
     Fixed,
     DynamicWarm,
     Pinned,
+    /// Active single-channel session. Its configuration is for live recovery
+    /// and pin changes only, never for a lease-only offline Start.
+    SessionOnly(String),
+    /// The panel still owns this saved Stray peer after Stop. No tunnel
+    /// configuration is retained. Only an explicit Unpin may use this ID.
+    PinReference,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

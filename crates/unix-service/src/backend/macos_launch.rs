@@ -98,6 +98,11 @@ pub(super) struct ProcessStamp {
     started_usec: u64,
 }
 impl ProcessStamp {
+    #[cfg(target_os = "macos")]
+    pub(super) fn matches_child(self, child: u32) -> bool {
+        self.valid() && self.pid as u32 == child
+    }
+
     pub(super) fn valid(self) -> bool {
         self.pid > 1 && self.started_sec != 0 && self.started_usec < 1_000_000
     }
@@ -1024,6 +1029,11 @@ pub(super) mod tests {
             assert!(attest(&r, Path::new(STATE), &mut fake).is_err());
             assert_eq!(fake.events, ["resource"]);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn verified_managed(receipt: &LaunchReceipt) -> VerifiedLaunch {
+        attest(receipt, Path::new(STATE), &mut Fake::new()).unwrap()
     }
 
     pub(crate) fn verified() -> VerifiedLaunch {

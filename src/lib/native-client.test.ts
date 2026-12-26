@@ -368,6 +368,16 @@ describe("native client", () => {
     expect(invoke).toHaveBeenNthCalledWith(3, "app_unbind_peer");
   });
 
+  it("reads a saved Stray for the current device without changing the connection", async () => {
+    const saved = { lease_id: "old", pinned: true };
+    const invoke = vi.fn().mockResolvedValueOnce(saved).mockResolvedValueOnce(null);
+    const client = createNativeClient(invoke);
+    await expect(client.savedStray("device-1")).resolves.toEqual(saved);
+    await expect(client.savedStray("device-1")).resolves.toBeNull();
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenCalledWith("app_saved_stray", { deviceId: "device-1" });
+  });
+
   it("requests diagnostic upload without exposing report contents to the UI", async () => {
     const invoke = vi.fn().mockResolvedValue({
       request_id: "request-1",

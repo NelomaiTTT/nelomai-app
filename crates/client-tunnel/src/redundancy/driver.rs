@@ -18,6 +18,11 @@ pub trait NativePair {
     fn open_probe(&mut self, slot: Slot) -> io::Result<(Self::Socket, String)>;
     fn select_active(&mut self, scope: &SessionScope, slot: Slot) -> io::Result<()>;
     fn close(&mut self, scope: &SessionScope) -> io::Result<()>;
+    /// Only for an explicit Stop after confirming this actor's durable freeze.
+    #[cfg(target_os = "macos")]
+    fn close_prepared(&mut self, snapshot: &SessionSnapshot) -> io::Result<()> {
+        self.close(&snapshot.scope)
+    }
     /// By default keep a pending close on the original owner for the next
     /// tick. A backend with an explicit safe deferral receipt can require it.
     fn retry_close_on_tick(&self, _error: &io::Error) -> bool {
@@ -26,6 +31,12 @@ pub trait NativePair {
 }
 pub trait SessionStore {
     fn save(&mut self, snapshot: &SessionSnapshot) -> io::Result<()>;
+    /// Only for the first Stop after this actor's acknowledged PrepareStop.
+    /// A store may verify the exact durable snapshot instead of rewriting it.
+    #[cfg(target_os = "macos")]
+    fn confirm_prepared_stop(&mut self, snapshot: &SessionSnapshot) -> io::Result<()> {
+        self.save(snapshot)
+    }
 }
 
 #[derive(Debug)]
@@ -648,12 +659,45 @@ impl<N: NativePair, S: SessionStore> SessionDriver<N, S> {
         Ok(())
     }
     pub fn stop(&mut self, scope: &SessionScope) -> io::Result<()> {
+        self.stop_inner(
+            scope,
+            #[cfg(target_os = "macos")]
+            None,
+        )
+    }
+
+    pub(super) fn stop_inner(
+        &mut self,
+        scope: &SessionScope,
+        #[cfg(target_os = "macos")] manual_at: Option<u64>,
+    ) -> io::Result<()> {
         self.state.begin_stop(scope).map_err(|_| fenced())?;
         self.cleanup_acknowledged = false;
         self.cancel_all();
         self.schedule.stop();
-        let saved = self.store.save(&self.state.snapshot());
+        let stopping = self.state.snapshot();
+        #[cfg(target_os = "macos")]
+        let prepared = std::mem::take(&mut self.stop_prepared);
+        #[cfg(target_os = "macos")]
+        let saved = if prepared {
+            self.store.confirm_prepared_stop(&stopping)
+        } else {
+            self.store.save(&stopping)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let saved = self.store.save(&stopping);
         // Disk/panel errors cannot hold native traffic open.
+        #[cfg(target_os = "macos")]
+        let native = if prepared
+            && saved.is_ok()
+            && manual_at.is_some_and(|now| {
+                now >= self.last_tick && self.stop_deadline.is_some_and(|deadline| now < deadline)
+            }) {
+            self.native.close_prepared(&stopping)
+        } else {
+            self.native.close(scope)
+        };
+        #[cfg(not(target_os = "macos"))]
         let native = self.native.close(scope);
         if native.is_ok() {
             self.state.stopped(scope).map_err(|_| fenced())?;

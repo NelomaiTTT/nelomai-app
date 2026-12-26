@@ -884,6 +884,51 @@ fn stale_scope_and_wrong_endpoint_bypass_cannot_mutate_network_or_start_backend(
 }
 
 #[test]
+fn mac_pair_close_saves_dns_handoff_once_and_restores_the_original_value() {
+    #[derive(Clone, Default)]
+    struct RecordingStore(Arc<Mutex<Vec<serde_json::Value>>>);
+    impl NetworkJournalStore for RecordingStore {
+        fn save(&mut self, value: &NetworkJournal) -> io::Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(serde_json::to_value(value).unwrap());
+            Ok(())
+        }
+    }
+
+    let (_, events, network) = network_setup();
+    let baseline = network.lock().unwrap().values.clone();
+    network.lock().unwrap().observe_closed_links = true;
+    let backends = [("A", 10), ("B", 20)].map(|(label, index)| Backend {
+        label,
+        index,
+        events: events.clone(),
+    });
+    let store = RecordingStore::default();
+    let mut session =
+        SessionNetwork::new(scope(), backends, Network(network.clone()), store.clone()).unwrap();
+    session
+        .start_primary(&scope(), Slot::A, &dns_config(), probe(), policy())
+        .unwrap();
+    session
+        .add_standby(&scope(), Slot::B, &dns_config(), probe(), policy())
+        .unwrap();
+    store.0.lock().unwrap().clear();
+    session.close(&scope()).unwrap();
+    let saves = store.0.lock().unwrap();
+    assert_eq!(saves[0]["stopping"], true);
+    assert!(saves[0]["pending"].is_object());
+    assert_eq!(saves[0]["owned"].as_array().unwrap().len(), 1);
+    assert_ne!(saves[0], saves[1], "repeated DNS handoff");
+    assert!(saves.last().unwrap()["pending"].is_null());
+    assert!(!session.cleanup_pending());
+    for (key, value) in baseline {
+        assert_eq!(network.lock().unwrap().values.get(&key), Some(&value));
+    }
+}
+
+#[test]
 fn local_stop_precedes_potentially_slow_route_and_dns_cleanup() {
     let (mut session, events, network) = network_setup();
     session

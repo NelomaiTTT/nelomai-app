@@ -225,11 +225,16 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
             || fresh.auth_epoch() != stale.auth_epoch()
             || fresh.family() != stale.family()
             || fresh.identity() != stale.identity()
-            || self
-                .load_runtime()?
-                .desktop_redundancy
-                .as_ref()
-                .is_none_or(|pair| pair.session.session_id != session_id)
+            || match self.load_runtime()?.desktop_redundancy {
+                Some(pair) => pair.session.session_id != session_id,
+                None => self
+                    .connection_owner
+                    .lock()
+                    .await
+                    .base_ready_report
+                    .as_ref()
+                    .is_none_or(|request| request.session_id != session_id),
+            }
         {
             return Ok(None);
         }
@@ -242,6 +247,82 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
             &mut None,
         )
         .await
+    }
+
+    // The base peer has no native pair actor. Confirm it on the existing
+    // coordinator tick, never on the user's Start or Stop path.
+    async fn report_base_ready(
+        &self,
+        stored: &nelomai_client_storage::RuntimeStateV1,
+        allowed: &impl Fn() -> bool,
+        dispatched: &mut Option<(AccessSnapshot, String)>,
+    ) -> Result<(), CoreError> {
+        let (revision, request) = {
+            let owner = self.connection_owner.lock().await;
+            let Some(request) = owner.base_ready_report.clone() else {
+                return Ok(());
+            };
+            (owner.revision, request)
+        };
+        let matches = |state: &CoreState| {
+            state.phase == Phase::Connected
+                && state.connection.as_ref().is_some_and(|c| {
+                    c.session_id.as_ref() == Some(&request.session_id)
+                        && c.lease_id == request.active_lease_id
+                })
+        };
+        if !allowed()
+            || !matches(&*self.state.lock().await)
+            || !matches!(self.tunnel.metrics(false).await?, Some(m) if m.latest_handshake_epoch_millis.is_some_and(|value| value > 0))
+        {
+            return Ok(());
+        }
+        let access = self.auth.access(None).await?;
+        if !allowed()
+            || self.connection_owner.lock().await.revision != revision
+            || !matches(&*self.state.lock().await)
+            || stored.auth_scope.as_ref()
+                != Some(&RuntimeAuthScope {
+                    auth_epoch: access.auth_epoch(),
+                    family: access.family().into(),
+                    identity: access.identity().clone(),
+                })
+        {
+            return Ok(());
+        }
+        *dispatched = Some((access.clone(), request.session_id.clone()));
+        let response = self.api.report_redundant_role(&access, &request).await?;
+        let view = &response.session;
+        if response.action != nelomai_contracts::RedundantRoleAction::Acknowledged
+            || response.local_active_lease_id != request.active_lease_id
+            || view.session_id != request.session_id
+            || view.active_lease_id.as_ref() != Some(&request.active_lease_id)
+            || view.slot_a_lease_id.as_ref() != Some(&request.active_lease_id)
+            || view.slot_b_lease_id.is_some()
+            || view.standby_desired
+            || view.role_generation != request.expected_role_generation
+            || view.membership_generation != request.expected_membership_generation
+            // A deliberately disabled reserve remains DEGRADED on the
+            // panel even after A is connected. Other degraded states do
+            // not prove readiness of a single-channel session.
+            || !(view.state == nelomai_contracts::RedundantSessionState::Connected
+                || (view.state == nelomai_contracts::RedundantSessionState::Degraded
+                    && view.reason.as_deref() == Some("reserve_disabled")))
+        {
+            return Err(invalid_operation_reconcile_response());
+        }
+        let _writer = self.connection_gate.lock().await;
+        if allowed()
+            && matches(&*self.state.lock().await)
+            && self.load_runtime()?.auth_scope == stored.auth_scope
+        {
+            let mut owner = self.connection_owner.lock().await;
+            if owner.revision == revision && owner.base_ready_report.as_ref() == Some(&request) {
+                owner.base_ready_confirmed = true;
+                owner.base_ready_report = None;
+            }
+        }
+        Ok(())
     }
 
     async fn desktop_tick_once(
@@ -263,6 +344,11 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
             let _writer = self.connection_gate.lock().await;
             let stored = self.load_runtime()?;
             let Some(pair) = stored.desktop_redundancy else {
+                drop(_writer);
+                if stored.pending_compensation_stop.is_none() && stored.pending_start.is_none() {
+                    self.report_base_ready(&stored, &allowed, dispatched)
+                        .await?;
+                }
                 return Ok(None);
             };
             if !allowed() || pair.stop.is_some() || stored.pending_compensation_stop.is_some() {
@@ -1351,7 +1437,10 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
     ) -> Result<bool, CoreError> {
         let stored = self.load_runtime()?;
         let Some(pair) = stored.desktop_redundancy else {
-            return Ok(false);
+            return Ok(pending.background_cleanup
+                && pending.accept_warm
+                && pending.start_operation_id.is_none()
+                && pending.failure_code.is_none());
         };
         if pending.redundant_session_id.as_deref() != Some(pair.session.session_id.as_str()) {
             return Err(CoreError::Storage);

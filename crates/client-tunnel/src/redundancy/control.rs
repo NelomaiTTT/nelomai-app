@@ -100,6 +100,8 @@ pub struct SessionControl<N: PairControl, S> {
     standby_ready: bool,
     standby_failed: bool,
     stalled: bool,
+    #[cfg(target_os = "macos")]
+    manual_stop_prepared: bool,
     retirement: Option<(Slot, String, SessionSnapshot)>,
 }
 
@@ -160,6 +162,8 @@ impl<N: PairControl, S: SessionStore> SessionControl<N, S> {
             standby_ready: false,
             standby_failed: false,
             stalled: false,
+            #[cfg(target_os = "macos")]
+            manual_stop_prepared: false,
             retirement: None,
         });
         destination
@@ -239,6 +243,8 @@ impl<N: PairControl, S: SessionStore> SessionControl<N, S> {
             standby_ready: false,
             standby_failed: false,
             stalled: false,
+            #[cfg(target_os = "macos")]
+            manual_stop_prepared: false,
             retirement: None,
         })
     }
@@ -349,6 +355,15 @@ impl<N: PairControl, S: SessionStore> SessionControl<N, S> {
             Command::PrepareStop { scope } => {
                 self.clear_readiness();
                 self.driver.prepare_stop(&scope, now)?;
+                // Only a fresh manual freeze can qualify. A retry in Stopping
+                // must never upgrade an existing recovery or failed close.
+                #[cfg(target_os = "macos")]
+                if state.phase == SessionPhase::Running
+                    && !self.stalled
+                    && self.retirement.is_none()
+                {
+                    self.manual_stop_prepared = true;
+                }
             }
             Command::PrepareRecoveryStop {
                 scope,
@@ -378,6 +393,12 @@ impl<N: PairControl, S: SessionStore> SessionControl<N, S> {
             }
             Command::Stop { scope } => {
                 self.clear_readiness();
+                #[cfg(target_os = "macos")]
+                self.driver.stop_inner(
+                    &scope,
+                    std::mem::take(&mut self.manual_stop_prepared).then_some(now),
+                )?;
+                #[cfg(not(target_os = "macos"))]
                 self.driver.stop(&scope)?;
                 self.retirement = None;
             }

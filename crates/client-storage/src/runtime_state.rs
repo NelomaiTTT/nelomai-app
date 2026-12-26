@@ -194,6 +194,26 @@ impl fmt::Debug for RuntimeStateV1 {
     }
 }
 impl RuntimeStateV1 {
+    /// Move only the configuration already owned by this exact session.
+    pub fn reconcile_session_pin(&mut self, connection: &Connection) -> bool {
+        let (saved, other) = if connection.pinned {
+            (&mut self.pinned_connection, &mut self.saved_connection)
+        } else {
+            (&mut self.saved_connection, &mut self.pinned_connection)
+        };
+        // An active Pin or Unpin may have committed just before the
+        // runtime exited. A reissued lease must never inherit its config.
+        if other.as_ref().is_some_and(|entry| {
+            entry.lease_id == connection.lease_id
+                && matches!(&entry.kind, crate::StoredConnectionKind::SessionOnly(id)
+                        if connection.session_id.as_ref() == Some(id))
+        }) {
+            *saved = other.take();
+            return true;
+        }
+        false
+    }
+
     pub fn cleanup_snapshot(&self) -> RuntimeCleanupSnapshotV1 {
         cleanup_snapshot(self)
     }
@@ -438,15 +458,29 @@ pub trait RuntimeStateStore: Send + Sync {
         current.normalize_pinned_connection();
         current.compatibility = Some(compatibility);
         if let Some(connection) = connection {
+            current.reconcile_session_pin(connection);
             let saved = if connection.pinned {
                 &mut current.pinned_connection
             } else {
                 &mut current.saved_connection
             };
-            if saved
-                .as_ref()
-                .is_some_and(|saved| saved.lease_id != connection.lease_id)
-            {
+            if saved.as_ref().is_some_and(|saved| {
+                // A failed admission write leaves both the Start and the
+                // session-scoped Stop journaled. Keep their exact link until
+                // the receipt retires them, even if an older warm lease appears.
+                let admission_pending = current.pending_start.as_ref().is_some_and(|start| {
+                    start.issued_lease_id.as_ref() == Some(&saved.lease_id)
+                        && start.native_start_attempted == Some(true)
+                }) && current
+                    .pending_compensation_stop
+                    .as_ref()
+                    .is_some_and(|stop| {
+                        stop.lease_id == saved.lease_id
+                            && matches!(&saved.kind, crate::StoredConnectionKind::SessionOnly(id)
+                            if stop.redundant_session_id.as_ref() == Some(id))
+                    });
+                saved.lease_id != connection.lease_id && !admission_pending
+            }) {
                 *saved = None;
             }
         }

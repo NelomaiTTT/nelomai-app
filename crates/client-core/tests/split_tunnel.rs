@@ -3408,6 +3408,51 @@ async fn logout_fences_failed_policy_stop_without_restoring_connection() {
     assert_eq!(fixture.secret_store.load().unwrap().unwrap(), cleanup);
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_stop_writes_only_a_present_fingerprint_and_retries_failed_clear() {
+    for (present, fail_first, expected_writes) in
+        [(false, false, 0), (true, false, 1), (true, true, 2)]
+    {
+        let fixture = coordinator_fixture(capabilities(TunnelPlatform::Macos, None, true, false));
+        fixture.api.stop_succeeds.store(true, Ordering::SeqCst);
+        let split = Arc::new(FailingSplitTunnelStore::default());
+        let core = support::core_with_split(
+            fixture.api.clone(),
+            fixture.secret_store,
+            split.clone(),
+            fixture.tunnel,
+            fixture.logger,
+        );
+        core.start(ConnectOptions::unix_desktop_default(), 1_000)
+            .await
+            .unwrap();
+        let mut original = split.load().unwrap();
+        original.applied_physical_network_fingerprint = present.then(|| "network-a".into());
+        *split.state.lock().unwrap() = original.clone();
+        split.saves.store(0, Ordering::SeqCst);
+        split.fail_saves.store(fail_first, Ordering::SeqCst);
+
+        core.stop_locally().await.unwrap();
+        assert_eq!(split.saves.load(Ordering::SeqCst), usize::from(present));
+        assert_eq!(
+            split
+                .load()
+                .unwrap()
+                .applied_physical_network_fingerprint
+                .is_some(),
+            fail_first
+        );
+        split.fail_saves.store(false, Ordering::SeqCst);
+        core.retry_pending_stop_cleanup().await.unwrap().unwrap();
+        assert_eq!(split.saves.load(Ordering::SeqCst), expected_writes);
+        original.applied_physical_network_fingerprint = None;
+        assert_eq!(split.load().unwrap(), original);
+        assert_eq!(core.state().await.phase, Phase::Ready);
+        assert_eq!(fixture.api.stop_calls.load(Ordering::SeqCst), 1);
+    }
+}
+
 #[tokio::test]
 async fn started_tunnel_remains_connected_when_split_state_persistence_fails() {
     let api = Arc::new(CoordinatorApi::new());
@@ -7611,6 +7656,7 @@ impl SecretStore for TestSecretStore {
 struct FailingSplitTunnelStore {
     state: Mutex<StoredSplitTunnelState>,
     fail_saves: AtomicBool,
+    saves: AtomicUsize,
 }
 
 impl SplitTunnelStore for FailingSplitTunnelStore {
@@ -7622,6 +7668,7 @@ impl SplitTunnelStore for FailingSplitTunnelStore {
     }
 
     fn save(&self, state: &StoredSplitTunnelState) -> Result<(), StorageError> {
+        self.saves.fetch_add(1, Ordering::SeqCst);
         if self.fail_saves.load(Ordering::SeqCst) {
             return Err(StorageError::SplitTunnelStateLock);
         }

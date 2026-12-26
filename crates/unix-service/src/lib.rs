@@ -1007,6 +1007,14 @@ pub trait ServiceTunnelBackend {
         options: &DesktopTunnelOptions,
     ) -> Result<ServiceTunnelState, ServiceError>;
     fn stop(&mut self) -> Result<ServiceTunnelState, ServiceError>;
+    /// Only for a live member after the pair's durable Stop was confirmed.
+    #[cfg(target_os = "macos")]
+    fn stop_prepared_member(
+        &mut self,
+        _scope: &nelomai_client_tunnel::redundancy::SessionScope,
+    ) -> Result<ServiceTunnelState, ServiceError> {
+        self.stop()
+    }
     fn status(&self) -> Result<ServiceTunnelState, ServiceError>;
     fn physical_network_fingerprint(&self) -> Result<String, ServiceError> {
         Err(ServiceError::Backend(

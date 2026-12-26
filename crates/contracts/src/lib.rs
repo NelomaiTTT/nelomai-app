@@ -864,6 +864,9 @@ impl RedundantStopRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ConnectionOperationRequest {
+    /// Pin changes of a V2 base peer must not outlive their owning session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub operation_id: String,
     pub lease_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

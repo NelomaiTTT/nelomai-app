@@ -64,6 +64,7 @@ const COMMAND_SIZES: &[(&str, usize, bool)] = &[
     command!(app_start_saved_stray, return_size_3, true),
     command!(app_stop, return_size_2, true),
     command!(app_wake_connection_intent, return_size_1, true),
+    command!(app_saved_stray, return_size_2, true),
     command!(app_pin_stray, return_size_1, true),
     command!(app_unpin_stray, return_size_2, true),
     command!(app_send_diagnostics, return_size_4, true),
@@ -79,7 +80,7 @@ const COMMAND_SIZES: &[(&str, usize, bool)] = &[
     command!(app_update_defer, return_size_2, true),
     command!(app_update_presented, return_size_2, true),
     command!(app_runtime_switch_status, return_size_1, true),
-    command!(app_runtime_switch_request, return_size_2, true),
+    command!(app_runtime_switch_request, return_size_3, true),
     command!(app_runtime_switch_cancel, return_size_1, true),
     command!(runtime_status, return_size_2, true),
     command!(runtime_select, return_size_3, true),
@@ -101,7 +102,7 @@ const COMMAND_SIZES: &[(&str, usize, bool)] = &[
     command!(app_logout, return_size_4, true),
 ];
 
-const _: () = assert!(COMMAND_SIZES.len() == 58);
+const _: () = assert!(COMMAND_SIZES.len() == 59);
 
 #[test]
 fn all_ipc_command_futures_fit_stack_budget() {

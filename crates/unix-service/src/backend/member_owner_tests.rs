@@ -33,6 +33,104 @@ fn directory() -> tempfile::TempDir {
     d
 }
 
+#[cfg(target_os = "macos")]
+fn live_managed(dir: &std::path::Path) -> MemberOwner {
+    use super::macos_launch::{tests::verified_managed, ManagedUtun};
+    let mut owner = store(dir);
+    let mut launch = receipt(MemberTransport::WireGuard);
+    let live = identity();
+    launch.managed = Some(ManagedUtun {
+        name: live.interface,
+        index: live.index,
+        socket: Some(live.socket),
+    });
+    owner.begin(launch.clone()).unwrap();
+    owner
+        .capture_proven(verified_managed(&launch), false)
+        .unwrap();
+    owner
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn prepared_member_keeps_durable_owner_until_closed_even_after_interruption() {
+    for restart in [false, true] {
+        let dir = directory();
+        let mut owner = live_managed(dir.path());
+        let file = dir.path().join("redundant-member.json");
+        let inode = std::fs::metadata(&file).unwrap().ino();
+        owner
+            .begin_prepared_stop(&scope(), TunnelSlot::A, &identity(), 123)
+            .unwrap();
+        assert!(owner.stopping());
+        assert_eq!(std::fs::metadata(&file).unwrap().ino(), inode);
+        let recovered = store(dir.path());
+        assert!(recovered.manages_utun());
+        assert_eq!(recovered.identity(), Some(&identity()));
+        assert!(recovered.ensure_fresh().is_err());
+        if restart {
+            owner = recovered;
+            owner.begin_stop().unwrap();
+            assert!(store(dir.path()).stopping());
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(owner.finish_stop().is_err());
+        assert!(owner.cleanup_pending());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(store(dir.path()).cleanup_pending());
+        owner.finish_stop().unwrap();
+        store(dir.path()).ensure_fresh().unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn prepared_member_rejects_replaced_durable_process_without_overwriting_it() {
+    let dir = directory();
+    let mut owner = live_managed(dir.path());
+    let file = dir.path().join("redundant-member.json");
+    let original = std::fs::read_to_string(&file).unwrap();
+    let replaced = original.replace("\"started_sec\":5", "\"started_sec\":6");
+    assert_ne!(original, replaced);
+    std::fs::write(&file, &replaced).unwrap();
+    assert!(owner
+        .begin_prepared_stop(&scope(), TunnelSlot::A, &identity(), 123)
+        .is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), replaced);
+    assert!(owner.ensure_fresh().is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn prepared_member_needs_matching_live_custody_and_scope() {
+    for changed in ["scope", "slot", "boot", "name", "index", "socket", "child"] {
+        let dir = directory();
+        let mut owner = live_managed(dir.path());
+        let mut live = identity();
+        let mut current = scope();
+        let mut slot = TunnelSlot::A;
+        let mut pid = 123;
+        match changed {
+            "scope" => current.connection_generation += 1,
+            "slot" => slot = TunnelSlot::B,
+            "boot" => live.boot = "different-boot".into(),
+            "name" => live.interface = "utun10".into(),
+            "index" => live.index += 1,
+            "socket" => live.socket.inode += 1,
+            "child" => pid += 1,
+            _ => unreachable!(),
+        }
+        assert!(
+            owner
+                .begin_prepared_stop(&current, slot, &live, pid)
+                .is_err(),
+            "{changed}"
+        );
+        assert!(owner.finish_stop().is_err());
+        assert!(!store(dir.path()).stopping());
+    }
+}
+
 #[test]
 fn interrupted_launch_has_no_adoption_authority_and_cannot_be_restarted() {
     let dir = directory();

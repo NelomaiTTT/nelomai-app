@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use nelomai_client_api::{
     AccessSnapshot, BackgroundTokenResponse, ClientApi, ClientApiError, RuntimeAuthState,
-    RuntimeLogin,
+    RuntimeLogin, SessionStopHint,
 };
 #[cfg(not(target_os = "android"))]
 use nelomai_client_storage::StoredPendingStalledStop;
@@ -38,6 +38,7 @@ use tokio::sync::{watch, Mutex, Notify};
 use uuid::Uuid;
 
 pub const DESKTOP_KILLSWITCH_RESTORE_UNCONFIRMED: &str = "desktop_killswitch_restore_unconfirmed";
+const DATA_PLANE_STALLED: &str = "tunnel_data_plane_stalled";
 
 fn killswitch_unavailable() -> CoreError {
     CoreError::Tunnel("desktop_killswitch_unavailable".into())
@@ -412,6 +413,15 @@ fn current_unix_timestamp() -> i64 {
         .min(i64::MAX as u64) as i64
 }
 
+fn saved_matches_connection(saved: &StoredConnection, active: &Connection) -> bool {
+    saved.lease_id == active.lease_id
+        && match &saved.kind {
+            StoredConnectionKind::SessionOnly(id) => active.session_id.as_ref() == Some(id),
+            StoredConnectionKind::PinReference => false,
+            _ => true,
+        }
+}
+
 fn pinned_connection_retry_allowed(connection: &StoredConnection, now_unix: i64) -> bool {
     connection
         .valid_until_unix
@@ -419,7 +429,10 @@ fn pinned_connection_retry_allowed(connection: &StoredConnection, now_unix: i64)
 }
 
 fn pinned_connection_offline_allowed(connection: &StoredConnection) -> bool {
-    connection.valid_until_unix.is_none()
+    !matches!(
+        connection.kind,
+        StoredConnectionKind::SessionOnly(_) | StoredConnectionKind::PinReference
+    ) && connection.valid_until_unix.is_none()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -611,6 +624,8 @@ pub struct StaleStartCompensation {
 struct DesktopConnectionOwner {
     revision: u64,
     connection: Option<Connection>,
+    base_ready_report: Option<RedundantRoleRequest>,
+    base_ready_confirmed: bool,
 }
 
 #[cfg(not(target_os = "android"))]
@@ -618,6 +633,8 @@ impl DesktopConnectionOwner {
     fn replace(&mut self, connection: Option<&Connection>) -> u64 {
         self.revision += 1;
         self.connection = connection.cloned();
+        self.base_ready_report = None;
+        self.base_ready_confirmed = false;
         self.revision
     }
 
@@ -649,6 +666,34 @@ struct ActiveRecoveryEpisode {
     #[cfg(not(target_os = "android"))]
     stop_operation_id: String,
     local_restart: Option<split_tunnel::StalledLocalRestart>,
+}
+
+// Shared by the recovery coordinator and the independent pending Stop worker.
+// The panel rechecks its budget on the first exact replay after process exit.
+struct StalledSessionRetry {
+    operation_id: String,
+    deadline: tokio::time::Instant,
+    error: CoreApiError,
+}
+
+impl StalledSessionRetry {
+    fn remaining(&self, operation_id: &str) -> Option<CoreApiError> {
+        let left = self
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        if self.operation_id != operation_id || left.is_zero() {
+            return None;
+        }
+        let mut error = self.error.clone();
+        if let CoreApiError::Rejected {
+            retry_after_seconds,
+            ..
+        } = &mut error
+        {
+            *retry_after_seconds = Some(left.as_secs() + u64::from(left.subsec_nanos() != 0));
+        }
+        Some(error)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1484,6 +1529,7 @@ pub trait CoreApi: Send + Sync {
         &self,
         _access_token: &AccessSnapshot,
         _request: &RedundantStopRequest,
+        _hint: Option<SessionStopHint>,
     ) -> Result<ConnectionOperationResponse, CoreApiError> {
         Err(CoreApiError::Retryable)
     }
@@ -1744,11 +1790,13 @@ impl CoreApi for ClientApi {
         &self,
         access_token: &AccessSnapshot,
         request: &RedundantStopRequest,
+        hint: Option<SessionStopHint>,
     ) -> Result<ConnectionOperationResponse, CoreApiError> {
         ClientApi::stop_redundant_connection(
             &self.clone().with_access_snapshot(access_token)?,
             access_token.access_token(),
             request,
+            hint,
         )
         .await
         .map_err(Into::into)
@@ -1969,6 +2017,13 @@ enum ReconcileScope<'a> {
     Unscoped,
     PendingStart(&'a StoredPendingStart, StartCancellationEpoch),
     Stop(StartCancellationEpoch),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopReplay {
+    StartReconciliation,
+    Explicit,
+    Worker,
 }
 
 #[derive(Clone, Copy)]
@@ -2331,6 +2386,7 @@ pub struct ClientCore<A, S, T, L> {
     android_start_network_available: Option<watch::Receiver<()>>,
     local_user_stop_pending: Arc<AtomicBool>,
     active_recovery_episode: Mutex<Option<ActiveRecoveryEpisode>>,
+    stalled_session_retry: Mutex<Option<StalledSessionRetry>>,
     #[cfg(target_os = "android")]
     android_probe_members: std::sync::Mutex<AndroidProbeMembers>,
     connection_gate: Arc<Mutex<()>>,
@@ -2421,6 +2477,7 @@ where
             android_start_network_available: None,
             local_user_stop_pending: local.user_stop_pending.clone(),
             active_recovery_episode: Mutex::new(None),
+            stalled_session_retry: Mutex::new(None),
             #[cfg(target_os = "android")]
             android_probe_members: std::sync::Mutex::default(),
             connection_gate: local.writers.connection.clone(),
@@ -4024,9 +4081,8 @@ where
         stored: &nelomai_client_storage::RuntimeStateV1,
         pending_stop: Option<StartCancellationEpoch>,
     ) {
-        if stored.desktop_redundancy.is_some() {
-            // The protected desktop pair already owns both configurations;
-            // bootstrap must not issue a legacy Start against either member.
+        if stored.desktop_redundancy.is_some() || connection.session_id.is_some() {
+            // A lease-only Start cannot recover a configuration owned by a V2 session.
             return;
         }
         let already_saved = stored
@@ -4130,11 +4186,14 @@ where
             route_mode: recovered.connection.route_mode,
             egress_mode: recovered.connection.egress_mode,
             probe_url: recovered.connection.probe_url.clone(),
-            kind,
+            kind: kind.clone(),
             configuration: recovered.configuration,
             valid_until_unix: match kind {
                 StoredConnectionKind::DynamicWarm => Some(now_unix.saturating_add(3_600)),
-                StoredConnectionKind::Fixed | StoredConnectionKind::Pinned => None,
+                StoredConnectionKind::Fixed
+                | StoredConnectionKind::Pinned
+                | StoredConnectionKind::SessionOnly(_)
+                | StoredConnectionKind::PinReference => None,
             },
         };
         let Ok(mut current_stored) = self.load_runtime() else {
@@ -4478,13 +4537,18 @@ where
             return Err(TunnelError::Backend("desktop_redundancy_unsupported".into()).into());
         }
         self.ensure_start_not_cancelled(cancel_epoch)?;
+        // A single dynamic channel also needs a server session for scoped Stop.
+        // Only a real pair requires the native redundancy helper.
+        let session = reserve_enabled
+            || options.layer == Layer::Stray
+            || options.tic_connection_mode == TicConnectionMode::Dynamic;
         // Keep the large Start future off the desktop scheduler's stack.
         Box::pin(self.start_internal(
             options,
             now_unix,
             StartRetries::Disabled,
             StartPolicy {
-                contract: if reserve_enabled {
+                contract: if session {
                     ConnectionStartContract::RecoveryV2
                 } else {
                     ConnectionStartContract::RecoveryV1
@@ -4522,8 +4586,13 @@ where
         }
         if let Some(pending) = self.load_runtime()?.pending_compensation_stop {
             self.set_phase(Phase::Stopping).await;
-            self.resume_pending_compensation_stop(pending, allowed, cancel_epoch, false)
-                .await?;
+            self.resume_pending_compensation_stop(
+                pending,
+                allowed,
+                cancel_epoch,
+                StopReplay::StartReconciliation,
+            )
+            .await?;
             self.ensure_start_not_cancelled(cancel_epoch)?;
         }
         let _split_guard = self.split_tunnel_gate.lock().await;
@@ -4561,6 +4630,46 @@ where
             self.set_phase(Phase::UpdateRequired).await;
             return Err(CoreError::UpdateRequired);
         }
+        // Bootstrap can project a lease from the unanswered POST. Neither an
+        // exact replay nor cancellation of that POST may stop its projection.
+        let skip_stale_release = if let Some(pending) =
+            stored.pending_start.as_mut().filter(|pending| {
+                cfg!(not(target_os = "android"))
+                    && matches!(retries, StartRetries::Disabled)
+                    && requested_contract == ConnectionStartContract::RecoveryV2
+                    && pending.recovery_contract_version == Some(2)
+                    && pending.reserve_enabled != Some(requested_reserve_enabled)
+                    && pending_start_matches_options(pending, &options)
+            }) {
+            // Reserve is part of the V2 fingerprint. Settle the old operation
+            // only after confirming that the native owner is absent, including
+            // when a previous successful Start failed to clear its journal.
+            pending_start_contract(pending)?;
+            let mut refreshed = false;
+            Box::pin(self.cancel_pending_start_guarded(
+                pending,
+                Some(cancel_epoch),
+                &mut refreshed,
+                None,
+                Some(admission),
+            ))
+            .await?;
+            self.ensure_start_not_cancelled(cancel_epoch)?;
+            if !allowed() {
+                return Err(CoreError::RecoveryDeferred);
+            }
+            stored = self.load_runtime()?;
+            if stored.pending_start.is_some() || stored.pending_compensation_stop.is_some() {
+                return Err(unresolved_start_operation_error());
+            }
+            true
+        } else {
+            cfg!(not(target_os = "android"))
+                && stored
+                    .pending_start
+                    .as_ref()
+                    .is_some_and(|pending| pending.native_start_attempted == Some(false))
+        };
         if let Some(pending) = stored.pending_start.as_ref() {
             if pending.cancel_operation_id.is_some() {
                 self.set_phase(Phase::Stopping).await;
@@ -4575,15 +4684,7 @@ where
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
         }
-        // Bootstrap may expose an issued lease before the Start reply
-        // arrives. Replay that unsubmitted native Start, but reconcile
-        // an attempted native Start first if its compensation was lost.
-        let replay_before_native = cfg!(not(target_os = "android"))
-            && stored
-                .pending_start
-                .as_ref()
-                .is_some_and(|pending| pending.native_start_attempted == Some(false));
-        if !replay_before_native {
+        if !skip_stale_release {
             self.release_stale_panel_connection_before_start(&stored, allowed)
                 .await?;
         }
@@ -4679,14 +4780,13 @@ where
             options
         };
         // A retained desktop guard permits the control plane but can block every
-        // node probe until a tunnel exists. Only a NEW pair may request panel
+        // node probe until a tunnel exists. Only a new V2 Start may request panel
         // selection. Replay the exact mode committed in the v2 fingerprint.
         #[cfg(target_os = "android")]
         let panel_selection = false;
         #[cfg(not(target_os = "android"))]
         let panel_selection = {
-            let blocked = start_policy.desktop_pair
-                && requested_reserve_enabled
+            let blocked = requested_contract == ConnectionStartContract::RecoveryV2
                 && initial_killswitch == Some(StartingKillSwitch::Retained)
                 && !options.probes.is_empty()
                 && options.probes.iter().all(|probe| {
@@ -4695,9 +4795,9 @@ where
                         && matches!(probe.failure_code, Some(NetworkError | Timeout))
                 });
             if let Some(pending) = &stored.pending_start {
-                let pair = pending.recovery_contract_version == Some(2)
-                    && pending.reserve_enabled == Some(true);
-                if pair && blocked && pending.refresh_probes_on_retry {
+                let session = pending.recovery_contract_version == Some(2)
+                    && pending.reserve_enabled.is_some();
+                if session && blocked && pending.refresh_probes_on_retry {
                     // The panel rejected the original samples. Fresh ones cannot
                     // get through the retained guard. Settle the measured Start
                     // before selecting a different mode under a new operation.
@@ -4708,12 +4808,15 @@ where
                     }
                     .into());
                 }
-                pair && pending.probes.is_empty()
-                    && pending.request_fingerprint.as_deref()
-                        == Some(
-                            connection_intent::request_fingerprint_v2(&options, false, true)
-                                .as_str(),
-                        )
+                session
+                    && pending.probes.is_empty()
+                    && pending.reserve_enabled.is_some_and(|reserve| {
+                        pending.request_fingerprint.as_deref()
+                            == Some(
+                                connection_intent::request_fingerprint_v2(&options, false, reserve)
+                                    .as_str(),
+                            )
+                    })
             } else {
                 blocked
             }
@@ -4901,6 +5004,9 @@ where
             reserve_enabled,
             request_fingerprint,
         };
+        let desktop_base = cfg!(not(target_os = "android"))
+            && matches!(retries, StartRetries::Disabled)
+            && request.reserve_enabled == Some(false);
         let panel_started = Instant::now();
         let start_result = self
             .retry_start(
@@ -4949,7 +5055,13 @@ where
                     if match contract {
                         ConnectionStartContract::RecoveryV1 => code == "connection_retryable",
                         ConnectionStartContract::RecoveryV2 => {
-                            redundant_start_probe_rejected(code)
+                            // A saved Stray server can reappear between discovery
+                            // and Start. The panel needs its new measurement
+                            // before it can allocate this pending operation.
+                            (redundant_start_probe_rejected(code)
+                                || (code == "saved_stray_unavailable"
+                                    && request.layer == Layer::Stray
+                                    && request.reserve_enabled == Some(false)))
                                 && !(android_probe_retry && android_start_requires_remeasurement(code))
                         }
                         ConnectionStartContract::Legacy => false,
@@ -5000,6 +5112,33 @@ where
                 return Err(error);
             }
         };
+        if desktop_base {
+            // Without a trustworthy session identity, reconcile the original
+            // operation. Never compensate a guessed lease or another session.
+            let Some(session) = response.redundancy.as_ref().filter(|session| {
+                !session.session_id.is_empty()
+                    && session.state == RedundancyState::Disabled
+                    && !session.standby_desired
+                    && session.standby.is_none()
+                    && response.health_probe.is_none()
+                    && !response.connection.lease_id.is_empty()
+                    && response
+                        .connection
+                        .session_id
+                        .as_ref()
+                        .is_none_or(|id| id == &session.session_id)
+            }) else {
+                let mut pending = self
+                    .load_runtime()?
+                    .pending_start
+                    .filter(|start| start.operation_id == operation_id)
+                    .ok_or_else(unresolved_start_operation_error)?;
+                self.pending_cancel_operation_id(&mut pending, None)?;
+                self.set_phase(Phase::Stopping).await;
+                return Err(invalid_operation_reconcile_response());
+            };
+            response.connection.async_stop_v1 = session.async_stop_v1;
+        }
         // Older panels deliver session scope only in the Start redundancy block.
         // Retain it in the in-memory connection for every subsequent Stop path.
         if response.connection.session_id.is_none() {
@@ -5115,11 +5254,22 @@ where
                 return Err(compensation_error.unwrap_or(error));
             }
         };
+        let scoped_session = redundant_start.is_some();
+        let redundant_start = redundant_start.filter(|_| !desktop_base);
         let is_redundant = redundant_start.is_some();
-        let kind = stored_connection_kind(&response.connection);
+        let kind = if desktop_base {
+            StoredConnectionKind::SessionOnly(
+                redundant_session_id.ok_or(CoreError::Storage)?.to_owned(),
+            )
+        } else {
+            stored_connection_kind(&response.connection)
+        };
         let valid_until_unix = match kind {
             StoredConnectionKind::DynamicWarm => Some(now_unix.saturating_add(3_600)),
-            StoredConnectionKind::Fixed | StoredConnectionKind::Pinned => None,
+            StoredConnectionKind::Fixed
+            | StoredConnectionKind::Pinned
+            | StoredConnectionKind::SessionOnly(_)
+            | StoredConnectionKind::PinReference => None,
         };
         let saved_connection = (!is_redundant).then(|| StoredConnection {
             lease_id: response.connection.lease_id.clone(),
@@ -5155,7 +5305,7 @@ where
             {
                 pending.issued_lease_id = Some(saved_connection.lease_id.clone());
             }
-            if kind == StoredConnectionKind::Pinned {
+            if response.connection.pinned {
                 current_stored.pinned_connection = Some(saved_connection);
                 current_stored.saved_connection = None;
             } else {
@@ -5185,7 +5335,7 @@ where
             protect_start: start_guard.is_some(),
             configuration,
             options: tunnel_options.clone(),
-            quick_reconnect: match (is_redundant, valid_until_unix) {
+            quick_reconnect: match (scoped_session, valid_until_unix) {
                 (true, _) => QuickReconnect::Disabled,
                 (false, Some(valid_until_unix)) => QuickReconnect::Until(valid_until_unix),
                 (false, None) => QuickReconnect::Persistent,
@@ -5218,11 +5368,22 @@ where
             }
             // Fence a previous Start before native ownership can change, even
             // when this attempt fails after partial native dispatch.
-            let owner_revision = self
-                .connection_owner
-                .lock()
-                .await
-                .replace(Some(&response.connection));
+            let mut owner = self.connection_owner.lock().await;
+            let owner_revision = owner.replace(Some(&response.connection));
+            if let Some(session) = response
+                .redundancy
+                .as_ref()
+                .filter(|s| desktop_base && s.async_stop_v1 && s.warm_stop_v1)
+            {
+                owner.base_ready_report = Some(RedundantRoleRequest {
+                    session_id: session.session_id.clone(),
+                    active_lease_id: response.connection.lease_id.clone(),
+                    expected_role_generation: session.role_generation,
+                    expected_membership_generation: session.membership_generation,
+                    reason: Some("primary_ready".into()),
+                    observed_at: None,
+                });
+            }
             (
                 state.connection.replace(response.connection.clone()),
                 owner_revision,
@@ -5513,8 +5674,13 @@ where
                 .pending_compensation_stop
                 .filter(|stop| stop.inferred_release)
             {
-                self.resume_pending_compensation_stop(pending, allowed, epoch, false)
-                    .await?;
+                self.resume_pending_compensation_stop(
+                    pending,
+                    allowed,
+                    epoch,
+                    StopReplay::StartReconciliation,
+                )
+                .await?;
             }
         }
         let _split = self.split_tunnel_gate.lock().await;
@@ -5694,11 +5860,13 @@ where
             return self.stop().await;
         };
         let retry_singleton_close = stored.as_ref().is_ok_and(|stored| {
-            current.session_id.is_none()
-                && stored
-                    .pending_compensation_stop
-                    .as_ref()
-                    .is_some_and(|pending| pending.lease_id == current.lease_id)
+            stored
+                .pending_compensation_stop
+                .as_ref()
+                .is_some_and(|pending| {
+                    pending.lease_id == current.lease_id
+                        && pending.redundant_session_id == current.session_id
+                })
         });
         let journal_result = match stored {
             Ok(mut stored) => {
@@ -5712,7 +5880,18 @@ where
                         && matches!(current_state.phase, Phase::Connected | Phase::Stopping))
                     || !compensation_stop_confirms_finished(None, true, current.status)
                 {
-                    self.pending_projected_stop_identity(&current, true, false)
+                    // Freeze retention before dispatch. A late role reply must
+                    // never change the request fingerprint during replay.
+                    let mut accept_warm = true;
+                    if current.async_stop_v1 && current.session_id.is_some() {
+                        let owner = self.connection_owner.lock().await;
+                        accept_warm = owner.base_ready_confirmed
+                            && owner.connection.as_ref().is_some_and(|active| {
+                                active.session_id == current.session_id
+                                    && active.lease_id == current.lease_id
+                            });
+                    }
+                    self.pending_projected_stop_identity(&current, accept_warm, false)
                         .map(|_| ())
                 } else {
                     Ok(())
@@ -5806,6 +5985,20 @@ where
                 && latest.pending_compensation_stop == Some(pending)
         }) && *self.state.lock().await == state
             && self.ensure_start_not_cancelled(epoch).is_ok()
+    }
+
+    /// Session and lease of a single-channel V2 Stop, including after a restart.
+    #[cfg(not(target_os = "android"))]
+    pub fn desktop_base_stop_scope(&self) -> Result<Option<(String, String)>, CoreError> {
+        let stored = self.load_runtime()?;
+        if stored.desktop_redundancy.is_some() {
+            return Ok(None);
+        }
+        let Some(pending) = stored.pending_compensation_stop else {
+            return Ok(None);
+        };
+        Ok(pending_compensation_redundant_session(&pending)?
+            .map(|session| (session.to_owned(), pending.lease_id.clone())))
     }
 
     /// Protected identity of the pair being cleaned, independent of the UI's
@@ -5916,11 +6109,20 @@ where
             return Err(CoreError::Storage);
         }
         // The user now owns this exact Stop even if its first authorized send fails.
-        stored
+        let pending = stored
             .pending_compensation_stop
             .as_mut()
-            .expect("checked inferred Stop")
-            .inferred_release = false;
+            .expect("checked inferred Stop");
+        // An inferred outage never retains a peer. A confirmed guarded stall
+        // already froze its retention decision before the first send.
+        if !matching_pair
+            && pending.background_cleanup
+            && pending.redundant_session_id.is_some()
+            && pending.failure_code.as_deref() != Some(DATA_PLANE_STALLED)
+        {
+            pending.accept_warm = false;
+        }
+        pending.inferred_release = false;
         self.store.save(stored).map_err(|_| CoreError::Storage)
     }
 
@@ -6200,7 +6402,11 @@ where
                     pending,
                     &inferred_release_allowed,
                     cancel_epoch,
-                    true,
+                    if inference.is_some() {
+                        StopReplay::Worker
+                    } else {
+                        StopReplay::Explicit
+                    },
                 )
                 .await;
         }
@@ -6278,7 +6484,7 @@ where
                         pending,
                         &inferred_release_allowed,
                         cancel_epoch,
-                        true,
+                        StopReplay::Explicit,
                     )
                     .await;
             }
@@ -6337,7 +6543,7 @@ where
                     pending,
                     allowed,
                     self.start_cancellation_epoch(),
-                    false,
+                    StopReplay::StartReconciliation,
                 )
                 .await
                 .map(|_| ());
@@ -6421,15 +6627,15 @@ where
             // still succeed if a member of that session remains active.
             return Ok(());
         }
-        let client_pair = contract_version == 2
-            && pending.reserve_enabled == Some(true)
+        let client_session = contract_version == 2
+            && pending.reserve_enabled.is_some()
             // Older journals lack this marker. Only a definitive rejection
             // before issuance permits their measured retry without a lease.
             && (pending.native_start_attempted == Some(false)
                 || (pending.native_start_attempted.is_none() && pending.refresh_probes_on_retry))
             && pending.issued_lease_id.is_none()
             && !reconciliation.cancel_requested;
-        if client_pair
+        if client_session
             && reconciliation.state == OperationState::Pending
             && !pending.refresh_probes_on_retry
             && reconciliation.lease_id.is_some() == reconciliation.lease_status.is_some()
@@ -6439,7 +6645,7 @@ where
             // intact, including when the panel has already allocated a member.
             return Ok(());
         }
-        if client_pair
+        if client_session
             && pending.refresh_probes_on_retry
             && matches!(
                 reconciliation.state,
@@ -6674,7 +6880,7 @@ where
         pending: StoredPendingCompensationStop,
         inferred_allowed: &(dyn Fn() -> bool + Sync),
         cancel_epoch: StartCancellationEpoch,
-        preserve_unbound: bool,
+        replay: StopReplay,
     ) -> Result<Connection, CoreError> {
         let inferred = pending.inferred_release;
         let allowed = || !inferred || inferred_allowed();
@@ -6739,7 +6945,7 @@ where
                     pending,
                     &allowed,
                     cancel_epoch,
-                    preserve_unbound,
+                    replay,
                 )
                 .await;
         }
@@ -6863,25 +7069,10 @@ where
             .as_ref()
             .filter(|_| !pending.inferred_release)
         {
-            use nelomai_client_tunnel::redundancy::{protocol::Command, session::SessionPhase};
-
             let scope = desktop_redundancy::scope(pair, stored.slot)?;
             // Bootstrap replaced only the panel projection. The old native
             // pair can still own traffic, including after an interrupted Stop.
-            let closed = self
-                .tunnel
-                .desktop_redundancy_command(Command::Status {
-                    scope: scope.clone(),
-                })
-                .await
-                .is_ok_and(|snapshot| {
-                    snapshot.session.scope == scope
-                        && snapshot.session.phase == SessionPhase::Stopped
-                        && !snapshot.cleanup_pending
-                });
-            if !closed {
-                self.close_desktop_pair(scope).await?;
-            }
+            self.close_desktop_pair_if_needed(scope).await?;
         }
         if self
             .await_with_start_cancellation(replay_epoch, self.tunnel.status())
@@ -6960,7 +7151,7 @@ where
             .await?;
         if response.stop_acceptance.is_none() && !reused_lease {
             require_compensation_stop_finished(
-                pending.failure_code.as_deref(),
+                session_stop_failure_code(pending),
                 pending.accept_warm,
                 response.connection.status,
             )?;
@@ -6985,6 +7176,32 @@ where
     /// Close only the protected original scope. A restarted cleanup-only helper
     /// may have forgotten it, but neither an unknown status nor a newer pair is
     /// authority to abandon cleanup or send an unscoped/fresh-scope Stop.
+    #[cfg(not(target_os = "android"))]
+    async fn close_desktop_pair_if_needed(
+        &self,
+        scope: nelomai_client_tunnel::redundancy::SessionScope,
+    ) -> Result<(), CoreError> {
+        use nelomai_client_tunnel::redundancy::{protocol::Command, session::SessionPhase};
+
+        // A journaled intent alone does not prove that native close finished.
+        // The helper also keeps cleanup pending after a lost terminal save.
+        if self
+            .tunnel
+            .desktop_redundancy_command(Command::Status {
+                scope: scope.clone(),
+            })
+            .await
+            .is_ok_and(|snapshot| {
+                snapshot.session.scope == scope
+                    && snapshot.session.phase == SessionPhase::Stopped
+                    && !snapshot.cleanup_pending
+            })
+        {
+            return Ok(());
+        }
+        self.close_desktop_pair(scope).await
+    }
+
     #[cfg(not(target_os = "android"))]
     async fn close_desktop_pair(
         &self,
@@ -7027,7 +7244,7 @@ where
         pending: StoredPendingCompensationStop,
         allowed: &(dyn Fn() -> bool + Sync),
         cancel_epoch: StartCancellationEpoch,
-        preserve_unbound: bool,
+        replay: StopReplay,
     ) -> Result<Connection, CoreError> {
         let _split_guard = self.split_tunnel_gate.lock().await;
         let _guard = self.connection_gate.lock().await;
@@ -7062,7 +7279,7 @@ where
         let unbound = {
             let mut state = self.stop_state(Some(cancel_epoch)).await?;
             let unbound = cfg!(not(target_os = "android"))
-                && preserve_unbound
+                && replay != StopReplay::StartReconciliation
                 && state.phase == Phase::NeedsPeerBinding
                 && state.connection.is_none();
             if !unbound {
@@ -7086,8 +7303,14 @@ where
             if pending.redundant_session_id.as_deref() != Some(pair.session.session_id.as_str()) {
                 return Err(CoreError::Storage);
             }
-            self.close_desktop_pair(desktop_redundancy::scope(pair, self.load_runtime()?.slot)?)
-                .await?;
+            let scope = desktop_redundancy::scope(pair, self.load_runtime()?.slot)?;
+            // The worker follows a local Stop. An explicit Stop or Start
+            // reconciliation must still obtain its own native close receipt.
+            if cfg!(target_os = "macos") && replay == StopReplay::Worker {
+                self.close_desktop_pair_if_needed(scope).await?;
+            } else {
+                self.close_desktop_pair(scope).await?;
+            }
         }
         let restore_off = pending.restore_killswitch_off && !pending.inferred_release;
         if restore_off
@@ -7207,7 +7430,7 @@ where
                 .ok_or(CoreError::Storage);
         }
         require_compensation_stop_finished(
-            pending.failure_code.as_deref(),
+            session_stop_failure_code(&pending),
             pending.accept_warm,
             response.connection.status,
         )?;
@@ -7392,6 +7615,7 @@ where
         auth_refresh_used: &mut bool,
     ) -> Result<LeaseStatus, CoreError> {
         let request = ConnectionOperationRequest {
+            session_id: None,
             operation_id: pending.operation_id.clone(),
             lease_id: pending.lease_id.clone(),
             failure_code: Some("tunnel_data_plane_stalled".into()),
@@ -7599,6 +7823,19 @@ where
         auth_refresh_used: &mut bool,
         lease_id: Option<&str>,
     ) -> Result<Option<Connection>, CoreError> {
+        self.cancel_pending_start_guarded(pending, cancel_epoch, auth_refresh_used, lease_id, None)
+            .await
+    }
+
+    async fn cancel_pending_start_guarded(
+        &self,
+        pending: &mut StoredPendingStart,
+        cancel_epoch: Option<StartCancellationEpoch>,
+        auth_refresh_used: &mut bool,
+        lease_id: Option<&str>,
+        reserve_change: Option<&dyn StartAdmission>,
+    ) -> Result<Option<Connection>, CoreError> {
+        let allowed = || reserve_change.is_none_or(|admission| admission.allows_start());
         let stored = self.load_runtime()?;
         if stored.pending_start.as_ref() != Some(pending) {
             return Err(unresolved_start_operation_error());
@@ -7612,6 +7849,9 @@ where
             self.ensure_pending_cleanup_scope(cancel_epoch.map(|epoch| (&*pending, epoch)))
                 .await?;
         }
+        if !allowed() {
+            return Err(CoreError::RecoveryDeferred);
+        }
         if pending.recovery_contract_version == Some(2) {
             // Persist cancellation and retire any known issued lease before
             // remote dispatch. Other entries stay behind the pending barrier.
@@ -7619,7 +7859,41 @@ where
         }
         let scope = cancel_epoch.map(|epoch| (&*pending, epoch));
         self.ensure_pending_cleanup_scope(scope).await?;
-        self.set_phase(Phase::Stopping).await;
+        let projected = {
+            let mut state = self.stop_state(cancel_epoch).await?;
+            state.phase = Phase::Stopping;
+            state
+                .connection
+                .as_ref()
+                .filter(|connection| {
+                    cfg!(not(target_os = "android"))
+                        && pending.recovery_contract_version == Some(2)
+                        && stored.desktop_redundancy.is_none()
+                        && pending.native_start_attempted == Some(false)
+                        && pending.issued_lease_id.is_none()
+                        && connection.status == LeaseStatus::Issued
+                        && connection.session_id.is_some()
+                        // Bootstrap advertises async Stop on the base member
+                        // only. A pair also supports detached Start cancellation.
+                        && matches!(
+                            (pending.reserve_enabled, connection.async_stop_v1),
+                            (Some(false), true) | (Some(true), false)
+                        )
+                        && connection.layer == pending.layer
+                        && connection.tic_connection_mode == pending.tic_connection_mode
+                        && connection.route_mode == pending.route_mode
+                        && connection.egress_mode == pending.egress_mode
+                        && !stored
+                            .saved_connection
+                            .iter()
+                            .chain(&stored.pinned_connection)
+                            .any(|saved| {
+                                matches!(saved.kind, StoredConnectionKind::SessionOnly(_))
+                                    && saved_matches_connection(saved, connection)
+                            })
+                })
+                .cloned()
+        };
         let (contract_version, request_fingerprint) = match (
             pending.recovery_contract_version,
             pending.request_fingerprint.clone(),
@@ -7653,11 +7927,21 @@ where
                     cancel_if_absent: true,
                 },
                 auth_refresh_used,
-                &|| true,
+                &allowed,
             )
             .await?;
+        if !allowed() {
+            return Err(CoreError::RecoveryDeferred);
+        }
         if self.load_runtime()?.pending_start.as_ref() != Some(pending) {
             return Err(unresolved_start_operation_error());
+        }
+        // Only the panel can cancel the exact V2 session. A projected member
+        // lease is not authority for a singleton Stop during a mode change.
+        if reserve_change.is_some() && reconciliation.state == OperationState::Applied {
+            return Err(unresolved_start_operation_retry_error(
+                reconciliation.retry_count,
+            ));
         }
         match reconciliation.state {
             OperationState::Pending | OperationState::Applying | OperationState::Compensating => {
@@ -7728,6 +8012,19 @@ where
                     && !reconciliation.cancel_requested;
                 if !settled || cancellation_unconfirmed {
                     return Err(invalid_operation_reconcile_response());
+                }
+                // A detached cancellation need not return a lease. Retire only
+                // the unchanged pre-dispatch Bootstrap view, otherwise a later
+                // Start or binding change would send another Stop for it.
+                if reconciliation.state == OperationState::Cancelled
+                    && reconciliation.cancel_requested
+                    && reconciliation.lease_id.is_none()
+                    && projected.is_some()
+                {
+                    let mut state = self.stop_state(cancel_epoch).await?;
+                    if state.phase == Phase::Stopping && state.connection == projected {
+                        state.connection = None;
+                    }
                 }
                 self.finish_cancelled_start(
                     pending,
@@ -7852,6 +8149,7 @@ where
             .retry_operation_scoped(
                 access_token,
                 &ConnectionOperationRequest {
+                    session_id: None,
                     operation_id: stop_operation_id,
                     lease_id: lease_id.to_string(),
                     failure_code: None,
@@ -8006,12 +8304,30 @@ where
                 accept_warm_as_finished,
                 current.status,
             );
-        self.stop_state(replay_epoch).await?.phase = Phase::Stopping;
+        // A wake-bound V2 replacement may be withdrawn before native dispatch.
+        // Keep the live session until close succeeds, so neither the worker nor
+        // an ordinary Start can mistake a deferred close for an engine outage.
+        #[cfg(target_os = "macos")]
+        let guarded_session = current.session_id.is_some()
+            && admission.macos_wake().is_some()
+            && !clear_recovery_episode;
+        #[cfg(not(target_os = "macos"))]
+        let guarded_session = false;
+        if !guarded_session {
+            self.stop_state(replay_epoch).await?.phase = Phase::Stopping;
+        }
         let tunnel_status = self
             .await_with_start_cancellation(replay_epoch, self.tunnel.status())
-            .await?
-            .unwrap_or(TunnelStatus::Running);
+            .await?;
+        #[cfg(target_os = "macos")]
+        let confirmed_running = matches!(tunnel_status, Ok(TunnelStatus::Running));
+        let tunnel_status = tunnel_status.unwrap_or(TunnelStatus::Running);
         if !allowed() {
+            return Err(CoreError::RecoveryDeferred);
+        }
+        // A durable inferred release follows a confirmed close. It cannot
+        // authorize another close if a different native owner has appeared.
+        if guarded_session && operation_id.is_some() && tunnel_status != TunnelStatus::Stopped {
             return Err(CoreError::RecoveryDeferred);
         }
         let restore_off = match operation_id {
@@ -8041,10 +8357,52 @@ where
             if let Err(error) = result {
                 // A foreground poll may have observed Running during Stop.
                 // Restore the retry only for this epoch, never after Logout.
-                let _ = self.set_start_phase(Phase::Stopping, scope.0).await;
+                if !guarded_session {
+                    let _ = self.set_start_phase(Phase::Stopping, scope.0).await;
+                }
                 return Err(error.into());
             }
         }
+        if guarded_session {
+            self.stop_state(replay_epoch).await?.phase = Phase::Stopping;
+        }
+        // V2 replacements are journaled before close, except when the macOS
+        // wake guard can withdraw the close. Seal that one on native success,
+        // even if the wake expired while the accepted Stop was running.
+        let replacement_stop = if current.session_id.is_some() && !clear_recovery_episode {
+            Some(if let Some(id) = operation_id {
+                self.load_runtime()?
+                    .pending_compensation_stop
+                    .filter(|pending| {
+                        pending.operation_id == id
+                            && pending.lease_id == current.lease_id
+                            && pending.redundant_session_id == current.session_id
+                    })
+                    .ok_or(CoreError::Storage)?
+            } else {
+                #[cfg(target_os = "macos")]
+                let retain =
+                    failure_code.is_none() && current.async_stop_v1 && confirmed_running && {
+                        let owner = self.connection_owner.lock().await;
+                        owner.base_ready_confirmed
+                            && owner.connection.as_ref().is_some_and(|active| {
+                                active.session_id == current.session_id
+                                    && active.lease_id == current.lease_id
+                            })
+                    };
+                #[cfg(not(target_os = "macos"))]
+                let retain = false;
+                self.ensure_start_not_cancelled(scope.0)?;
+                self.pending_projected_stop_identity_with_reason(
+                    &current,
+                    retain || (!current.async_stop_v1 && failure_code.is_none()),
+                    true,
+                    failure_code.or(retain.then_some(DATA_PLANE_STALLED)),
+                )?
+            })
+        } else {
+            None
+        };
         if restore_off {
             release_killswitch(self.tunnel.as_ref(), Some(self.logger.as_ref())).await?;
         }
@@ -8076,8 +8434,16 @@ where
             let inferred = admission.macos_wake().is_some();
             #[cfg(not(target_os = "macos"))]
             let inferred = false;
+            let pending = match replacement_stop {
+                Some(pending) => pending,
+                None => self.pending_projected_stop_identity(
+                    &current,
+                    failure_code.is_none() && stored_connection_accepts_warm(&current),
+                    inferred,
+                )?,
+            };
             return self
-                .release_restored_session(&current, allowed, inferred, replay_epoch)
+                .release_restored_session(pending, allowed, replay_epoch)
                 .await;
         }
         if panel_connection_finished {
@@ -8099,6 +8465,7 @@ where
             .then(|| self.pending_projected_stop_identity(&current, accept_warm_as_finished, false))
             .transpose()?;
         let request = ConnectionOperationRequest {
+            session_id: None,
             operation_id: operation_id
                 .map(str::to_string)
                 .or_else(|| passive_stop.as_ref().map(|stop| stop.operation_id.clone()))
@@ -8213,10 +8580,11 @@ where
                     .connection
                     .as_ref()
                     .or_else(|| pair.map(|pair| &pair.connection));
-                if scope.session_id.is_none()
+                if pair.is_none()
                     && (matches!(scope.stop, StaleStartStop::NativeOnly)
                         || current.is_none_or(|connection| {
-                            connection.lease_id != scope.lease_id || connection.session_id.is_some()
+                            connection.lease_id != scope.lease_id
+                                || connection.session_id != scope.session_id
                         }))
                 {
                     // Bootstrap can project another lease or session while this
@@ -8241,12 +8609,6 @@ where
                 };
                 // A protected pair with this exact Start and session still owns
                 // native cleanup even after Bootstrap projects another connection.
-                if !matches_pair
-                    && (scope.session_id != current.session_id
-                        || (scope.session_id.is_none() && current.lease_id != scope.lease_id))
-                {
-                    return Ok(());
-                }
                 if let Some(pending) = stored.pending_compensation_stop {
                     if pending.redundant_session_id != scope.session_id
                         || (!matches_pair && pending.lease_id != scope.lease_id)
@@ -8289,7 +8651,7 @@ where
             pending,
             &|| true,
             self.start_cancellation_epoch(),
-            false,
+            StopReplay::StartReconciliation,
         )
         .await
         .map(|_| ())
@@ -8413,7 +8775,7 @@ where
                 .as_ref()
                 .into_iter()
                 .chain(stored.pinned_connection.as_ref())
-                .find(|saved| saved.lease_id == current.lease_id)
+                .find(|saved| saved_matches_connection(saved, &current))
             {
                 Some(saved)
                     if TunnelConfiguration::new(saved.configuration.clone()).transport()
@@ -8434,32 +8796,68 @@ where
             };
             self.begin_recovery_episode(&current, options.clone()).await;
             let plan = stall_recovery_plan(&options, current.pinned, recovery_transport);
+            let failure_code = match plan {
+                StallRecoveryPlan::ReplaceDynamic { failure_code, .. } => Some(failure_code),
+                StallRecoveryPlan::PreservePeer => None,
+            };
             self.ensure_start_not_cancelled(cancel_epoch)?;
             if !allowed() {
                 return Err(CoreError::RecoveryDeferred);
             }
-            let stop_operation_id = match plan {
-                StallRecoveryPlan::ReplaceDynamic { .. } if !already_terminal => {
-                    self.pending_stalled_stop_identity(&current.lease_id)?
-                        .operation_id
+            #[cfg(target_os = "macos")]
+            let defer_journal = current.session_id.is_some()
+                && admission.macos_wake().is_some()
+                && stored.pending_compensation_stop.is_none();
+            #[cfg(not(target_os = "macos"))]
+            let defer_journal = false;
+            let stop_operation_id = if defer_journal {
+                None
+            } else if current.session_id.is_some() {
+                // Never recompute a previous Stop's reason or retention after
+                // Bootstrap, a dropped response, or a rejected recycle hint.
+                if let Some(pending) = stored.pending_compensation_stop.as_ref() {
+                    if pending.lease_id != current.lease_id
+                        || pending.redundant_session_id != current.session_id
+                        || pending.start_operation_id.is_some()
+                        || pending.recovery_contract_version != Some(2)
+                    {
+                        return Err(CoreError::Storage);
+                    }
+                    Some(pending.operation_id.clone())
+                } else {
+                    Some(
+                        self.pending_projected_stop_identity_with_reason(
+                            &current,
+                            matches!(plan, StallRecoveryPlan::PreservePeer),
+                            false,
+                            failure_code,
+                        )?
+                        .operation_id,
+                    )
                 }
-                StallRecoveryPlan::ReplaceDynamic { .. } | StallRecoveryPlan::PreservePeer => self
-                    .active_recovery_episode
-                    .lock()
-                    .await
-                    .as_ref()
-                    .map(|episode| episode.stop_operation_id.clone())
-                    .ok_or(CoreError::Storage)?,
-            };
-            let failure_code = match plan {
-                StallRecoveryPlan::ReplaceDynamic { failure_code, .. } => Some(failure_code),
-                StallRecoveryPlan::PreservePeer => None,
+            } else {
+                Some(match plan {
+                    StallRecoveryPlan::ReplaceDynamic { .. } if !already_terminal => {
+                        self.pending_stalled_stop_identity(&current.lease_id)?
+                            .operation_id
+                    }
+                    StallRecoveryPlan::ReplaceDynamic { .. } | StallRecoveryPlan::PreservePeer => {
+                        self.active_recovery_episode
+                            .lock()
+                            .await
+                            .as_ref()
+                            .map(|episode| episode.stop_operation_id.clone())
+                            .ok_or(CoreError::Storage)?
+                    }
+                })
             };
             let stopped = self
                 .stop_internal_with_writer(
                     failure_code,
                     false,
-                    StopIdentity::Journaled(&stop_operation_id),
+                    stop_operation_id
+                        .as_deref()
+                        .map_or(StopIdentity::Passive, StopIdentity::Journaled),
                     true,
                     &writer,
                     (cancel_epoch, admission),
@@ -8467,15 +8865,18 @@ where
                 .await?;
             (current, plan, stop_operation_id, stopped)
         };
-        let terminal = match plan {
-            StallRecoveryPlan::ReplaceDynamic { .. } => {
-                matches!(stopped.status, LeaseStatus::Released | LeaseStatus::Failed)
-            }
-            StallRecoveryPlan::PreservePeer => matches!(
-                stopped.status,
-                LeaseStatus::Warm | LeaseStatus::Released | LeaseStatus::Failed
-            ),
-        };
+        // release_restored_session only succeeds with a matching receipt
+        // or a terminal reply. A receipt can still project an issued lease.
+        let terminal = current.session_id.is_some()
+            || match plan {
+                StallRecoveryPlan::ReplaceDynamic { .. } => {
+                    matches!(stopped.status, LeaseStatus::Released | LeaseStatus::Failed)
+                }
+                StallRecoveryPlan::PreservePeer => matches!(
+                    stopped.status,
+                    LeaseStatus::Warm | LeaseStatus::Released | LeaseStatus::Failed
+                ),
+            };
         if !terminal {
             return Err(CoreError::Api(CoreApiError::Rejected {
                 code: "connection_release_failed".to_string(),
@@ -8483,8 +8884,10 @@ where
                 retry_after_seconds: None,
             }));
         }
-        if matches!(plan, StallRecoveryPlan::ReplaceDynamic { .. }) {
-            self.retire_dynamic_stalled_stop(&stop_operation_id, &current.lease_id)?;
+        if let (None, Some(id), StallRecoveryPlan::ReplaceDynamic { .. }) =
+            (&current.session_id, stop_operation_id, plan)
+        {
+            self.retire_dynamic_stalled_stop(&id, &current.lease_id)?;
         }
         if let Err(error) = self.ensure_start_not_cancelled(cancel_epoch) {
             *self.active_recovery_episode.lock().await = None;
@@ -8503,7 +8906,11 @@ where
                 now_unix,
                 StartRetries::Disabled,
                 StartPolicy {
-                    contract: ConnectionStartContract::RecoveryV1,
+                    contract: if current.session_id.is_some() {
+                        ConnectionStartContract::RecoveryV2
+                    } else {
+                        ConnectionStartContract::RecoveryV1
+                    },
                     reserve: false,
                     #[cfg(not(target_os = "android"))]
                     desktop_pair: false,
@@ -8518,6 +8925,68 @@ where
         let replacement = replacement?;
         *self.active_recovery_episode.lock().await = None;
         Ok(replacement)
+    }
+
+    pub async fn saved_stray(&self, device_id: &str) -> Result<Option<Connection>, CoreError> {
+        let runtime = self.runtime_stop_epoch.load(Ordering::SeqCst);
+        let _pin = self.stray_pin_gate.lock().await;
+        let scope = self.load_runtime()?.auth_scope;
+        let before = self.state.lock().await.clone();
+        let access = self.access_snapshot().await?;
+        let response = match self.api.bootstrap(&access).await {
+            Err(CoreApiError::Unauthorized) => {
+                let refreshed = self.refresh_access_token(&access).await?;
+                self.api.bootstrap(&refreshed).await?
+            }
+            other => other?,
+        };
+        if response.device.id != device_id || self.runtime_channel_closed() {
+            return Err(CoreError::SavedConnectionUnavailable);
+        }
+        // Never hold the writers during HTTP. Stop, Logout or a new Start
+        // can supersede this view even when a lease ID is reused.
+        let lifecycle = self.runtime_writers.lifecycle();
+        let _lifecycle = lifecycle.lock().await;
+        let _writer = self.connection_gate.lock().await;
+        let mut state = self.state.lock().await;
+        if self.runtime_stop_epoch.load(Ordering::SeqCst) != runtime || *state != before {
+            return Err(CoreError::StartCancelled);
+        }
+        let mut stored = self.load_runtime()?;
+        if stored.auth_scope != scope {
+            return Err(CoreError::StartCancelled);
+        }
+        if state.phase == Phase::Connected && stored.desktop_redundancy.is_none() {
+            if let Some(active) = state
+                .connection
+                .as_mut()
+                .filter(|c| c.layer == Layer::Stray && c.session_id.is_some())
+            {
+                let observed = response
+                    .connection
+                    .as_ref()
+                    .ok_or(CoreError::StartCancelled)?;
+                let mut expected = active.clone();
+                expected.pinned = observed.pinned;
+                let active_pin = response.pinned_stray.as_ref().is_some_and(|pin| {
+                    pin.pinned
+                        && pin.lease_id == active.lease_id
+                        && pin.session_id == active.session_id
+                });
+                if !split_tunnel::same_local_recovery_execution(observed, &expected)
+                    || observed.pinned != active_pin
+                {
+                    return Err(CoreError::StartCancelled);
+                }
+                // Only update the exact live session, just as on cold bootstrap.
+                // A stopped pin for a different Stray is returned separately.
+                if stored.reconcile_session_pin(observed) {
+                    self.store.save(&stored).map_err(|_| CoreError::Storage)?;
+                }
+                active.pinned = observed.pinned;
+            }
+        }
+        Ok(response.pinned_stray)
     }
 
     pub async fn pin_stray(&self) -> Result<Connection, CoreError> {
@@ -8539,7 +9008,7 @@ where
         let runtime = self.runtime_stop_epoch.load(Ordering::SeqCst);
         let _pin = self.stray_pin_gate.lock().await;
         let lifecycle = self.runtime_writers.lifecycle();
-        let (source, scope, operation) = {
+        let (source, scope, operation, session_id) = {
             let _lifecycle = lifecycle.lock().await;
             let _writer = self.connection_gate.lock().await;
             let stored = self.load_runtime()?;
@@ -8564,19 +9033,57 @@ where
                     ConnectionOperation::PinStray,
                 )
             };
-            (
-                saved.ok_or(CoreError::SavedConnectionUnavailable)?,
-                stored.auth_scope,
-                operation,
-            )
+            let session_id = if let Some(StoredConnection {
+                kind: StoredConnectionKind::SessionOnly(id),
+                lease_id,
+                ..
+            }) = &saved
+            {
+                let state = self.state.lock().await;
+                if state.phase != Phase::Connected
+                    || state.connection.as_ref().is_none_or(|current| {
+                        &current.lease_id != lease_id || current.session_id.as_ref() != Some(id)
+                    })
+                {
+                    return Err(CoreError::SavedConnectionUnavailable);
+                }
+                Some(id.clone())
+            } else {
+                None
+            };
+            (saved, stored.auth_scope, operation, session_id)
         };
+        if source.is_none() && (unpin.is_none() || cfg!(target_os = "android")) {
+            return Err(CoreError::SavedConnectionUnavailable);
+        }
         let access_token = self.access_snapshot().await?;
+        let lease_id = if let Some(saved) = &source {
+            saved.lease_id.clone()
+        } else {
+            // A worker can confirm an interrupted Pin only after Stop has
+            // retired the local session. Verify the stopped pin afresh and
+            // never turn this fallback into a sessionless active Unpin.
+            self.api
+                .bootstrap(&access_token)
+                .await?
+                .pinned_stray
+                .filter(|pin| {
+                    Some(pin.lease_id.as_str()) == unpin.map(|(id, _)| id)
+                        && pin.layer == Layer::Stray
+                        && pin.pinned
+                        && pin.status == LeaseStatus::Warm
+                        && pin.session_id.is_none()
+                })
+                .ok_or(CoreError::SavedConnectionUnavailable)?
+                .lease_id
+        };
         if self.runtime_stop_epoch.load(Ordering::SeqCst) != runtime {
             return Err(CoreError::StartCancelled);
         }
         let request = ConnectionOperationRequest {
+            session_id,
             operation_id: Uuid::new_v4().to_string(),
-            lease_id: source.lease_id.clone(),
+            lease_id,
             failure_code: None,
         };
         let response = self
@@ -8599,22 +9106,44 @@ where
         } else {
             &stored.saved_connection
         };
-        if stored.auth_scope != scope || current.as_ref() != Some(&source) {
+        if stored.auth_scope != scope
+            || current != &source
+            || request.session_id.is_some()
+                && state.connection.as_ref().is_none_or(|connection| {
+                    connection.lease_id != request.lease_id
+                        || connection.session_id != request.session_id
+                })
+        {
             return Err(CoreError::StartCancelled);
         }
+        let Some(source) = source else {
+            // There is no local configuration to move or restore.
+            return Ok(response.connection);
+        };
+        let session_only = request.session_id.is_some();
         if let Some((_, now_unix)) = unpin {
             stored.pinned_connection = None;
-            if stored.saved_connection.is_none() {
+            if stored.saved_connection.is_none()
+                && source.kind != StoredConnectionKind::PinReference
+            {
                 stored.saved_connection = Some(StoredConnection {
-                    kind: StoredConnectionKind::DynamicWarm,
-                    valid_until_unix: Some(now_unix.saturating_add(3_600)),
+                    kind: if session_only {
+                        source.kind
+                    } else {
+                        StoredConnectionKind::DynamicWarm
+                    },
+                    valid_until_unix: (!session_only).then(|| now_unix.saturating_add(3_600)),
                     ..source
                 });
             }
         } else {
             stored.saved_connection = None;
             stored.pinned_connection = Some(StoredConnection {
-                kind: StoredConnectionKind::Pinned,
+                kind: if session_only {
+                    source.kind
+                } else {
+                    StoredConnectionKind::Pinned
+                },
                 valid_until_unix: None,
                 ..source
             });
@@ -8707,7 +9236,9 @@ where
                         StoredConnectionKind::DynamicWarm => connection
                             .valid_until_unix
                             .is_some_and(|expiry| expiry > now_unix),
-                        StoredConnectionKind::Fixed => false,
+                        StoredConnectionKind::Fixed
+                        | StoredConnectionKind::SessionOnly(_)
+                        | StoredConnectionKind::PinReference => false,
                     }
             })
             .or_else(|| {
@@ -8780,7 +9311,7 @@ where
                     protect_start,
                     configuration,
                     options: tunnel_options.clone(),
-                    quick_reconnect: match (saved.kind, saved.valid_until_unix) {
+                    quick_reconnect: match (&saved.kind, saved.valid_until_unix) {
                         (StoredConnectionKind::DynamicWarm, Some(valid_until_unix)) => {
                             QuickReconnect::Until(valid_until_unix)
                         }
@@ -9204,7 +9735,12 @@ where
             return Err(CoreError::RecoveryDeferred);
         }
         if connection.session_id.is_some() {
-            self.release_restored_session(&connection, allowed, cfg!(target_os = "macos"), None)
+            let pending = self.pending_projected_stop_identity(
+                &connection,
+                stored_connection_accepts_warm(&connection),
+                cfg!(target_os = "macos"),
+            )?;
+            self.release_restored_session(pending, allowed, None)
                 .await?;
             return Ok(());
         }
@@ -9228,6 +9764,7 @@ where
             .transpose()?;
         let access_token = self.access_snapshot().await?;
         let request = ConnectionOperationRequest {
+            session_id: None,
             operation_id: pending_compensation
                 .as_ref()
                 .map(|pending| pending.operation_id.clone())
@@ -9278,16 +9815,10 @@ where
     // a lost response or restart never falls back to releasing one member.
     async fn release_restored_session(
         &self,
-        connection: &Connection,
+        pending: StoredPendingCompensationStop,
         allowed: &(dyn Fn() -> bool + Sync),
-        inferred_release: bool,
         replay_epoch: Option<StartCancellationEpoch>,
     ) -> Result<Connection, CoreError> {
-        let pending = self.pending_projected_stop_identity(
-            connection,
-            stored_connection_accepts_warm(connection),
-            inferred_release,
-        )?;
         self.stop_state(replay_epoch).await?.phase = Phase::Stopping;
         if !allowed() {
             return Err(CoreError::RecoveryDeferred);
@@ -9428,7 +9959,10 @@ where
             };
             // Retire unaccepted configuration in the same write as its Start
             // journal so offline Start cannot mistake it for an admitted lease.
-            for cached in [&mut stored.saved_connection, &mut stored.pinned_connection] {
+            for (cached, pinned) in [
+                (&mut stored.saved_connection, false),
+                (&mut stored.pinned_connection, true),
+            ] {
                 if cached.as_ref().is_some_and(|cached| {
                     let lease = Some(cached.lease_id.as_str());
                     lease == unadmitted_lease
@@ -9437,7 +9971,7 @@ where
                         || (legacy_warm_cleanup && cached.kind == StoredConnectionKind::DynamicWarm)
                         || (unknown_cancelled_lease && cached.layer == pending.layer)
                 }) {
-                    *cached = None;
+                    Self::discard_start_configuration(cached, pinned, invalidated_lease_ids);
                 }
             }
         }
@@ -9476,7 +10010,10 @@ where
             || (cfg!(not(target_os = "android")) && lease_id.is_some())
         {
             let issued_lease_id = updated.issued_lease_id.as_deref();
-            for cache in [&mut stored.saved_connection, &mut stored.pinned_connection] {
+            for (cache, pinned) in [
+                (&mut stored.saved_connection, false),
+                (&mut stored.pinned_connection, true),
+            ] {
                 if cache.as_ref().is_some_and(|cached| {
                     let cached_lease_id = Some(cached.lease_id.as_str());
                     if lease_id.is_some() || issued_lease_id.is_some() {
@@ -9486,7 +10023,7 @@ where
                     // identifies which cached peers must be retired.
                     cfg!(target_os = "android") && cached.layer == updated.layer
                 }) {
-                    *cache = None;
+                    Self::discard_start_configuration(cache, pinned, &[]);
                     changed = true;
                 }
             }
@@ -9551,10 +10088,25 @@ where
         accept_warm: bool,
         inferred_release: bool,
     ) -> Result<StoredPendingCompensationStop, CoreError> {
+        self.pending_projected_stop_identity_with_reason(
+            connection,
+            accept_warm,
+            inferred_release,
+            None,
+        )
+    }
+
+    fn pending_projected_stop_identity_with_reason(
+        &self,
+        connection: &Connection,
+        accept_warm: bool,
+        inferred_release: bool,
+        failure_code: Option<&str>,
+    ) -> Result<StoredPendingCompensationStop, CoreError> {
         self.pending_panel_stop_identity(
             &connection.lease_id,
             accept_warm,
-            None,
+            failure_code,
             connection.session_id.as_deref(),
             StopJournalOptions {
                 inferred_release,
@@ -9601,17 +10153,34 @@ where
                 && redundant_session_id.is_some()
                 && options.invalidated_lease_ids.is_none();
             let invalidated_lease_ids = options.invalidated_lease_ids.unwrap_or_default();
-            for cached in [&mut stored.saved_connection, &mut stored.pinned_connection] {
+            for (cached, pinned) in [
+                (&mut stored.saved_connection, false),
+                (&mut stored.pinned_connection, true),
+            ] {
                 if cached.as_ref().is_some_and(|cached| {
                     cached.lease_id == lease_id
                         || start.issued_lease_id.as_deref() == Some(cached.lease_id.as_str())
                         || invalidated_lease_ids.contains(&cached.lease_id)
                         || (legacy_warm_cleanup && cached.kind == StoredConnectionKind::DynamicWarm)
                 }) {
-                    *cached = None;
+                    Self::discard_start_configuration(cached, pinned, invalidated_lease_ids);
                 }
             }
         }
+        // Freeze the singleton's retention decision before the first send.
+        // Bootstrap can replace the cached lease while its Stop is in flight.
+        let accept_warm = if options.background_cleanup
+            && stored.desktop_redundancy.is_none()
+            && options.start_operation_id.is_none()
+            && !options.inferred_release
+        {
+            accept_warm && stored.saved_connection.iter().chain(&stored.pinned_connection).any(|saved| {
+                saved.lease_id == lease_id && matches!(&saved.kind,
+                    StoredConnectionKind::SessionOnly(id) if redundant_session_id == Some(id.as_str()))
+            })
+        } else {
+            accept_warm
+        };
         let pending = StoredPendingCompensationStop {
             restore_killswitch_off: options.restore_killswitch_off,
             background_cleanup: options.background_cleanup,
@@ -9687,6 +10256,55 @@ where
         Ok(pending)
     }
 
+    // Cancelling a reissued Stray session discards the tunnel configuration.
+    // An existing pin survives unless the panel explicitly invalidated it.
+    fn discard_start_configuration(
+        cached: &mut Option<StoredConnection>,
+        pinned: bool,
+        invalidated: &[String],
+    ) {
+        if let Some(pin) = cached.as_mut().filter(|pin| {
+            pinned
+                && matches!(
+                    pin.kind,
+                    StoredConnectionKind::SessionOnly(_) | StoredConnectionKind::PinReference
+                )
+                && !invalidated.contains(&pin.lease_id)
+        }) {
+            pin.kind = StoredConnectionKind::PinReference;
+            pin.configuration.clear();
+        } else {
+            *cached = None;
+        }
+    }
+
+    fn retire_base_configuration(
+        stored: &mut nelomai_client_storage::RuntimeStateV1,
+        session_id: &str,
+        lease_id: &str,
+        confirmed_pin: Option<bool>,
+    ) {
+        let retired = |saved: &StoredConnection| {
+            saved.lease_id == lease_id
+                && matches!(&saved.kind, StoredConnectionKind::SessionOnly(id) if id == session_id)
+        };
+        if stored.saved_connection.as_ref().is_some_and(retired) {
+            let saved = stored.saved_connection.take();
+            // Pin may have committed before Stop while its reply is still
+            // in flight. Only the exact stopped session can supply the ID.
+            if confirmed_pin == Some(true) && stored.pinned_connection.is_none() {
+                stored.pinned_connection = saved;
+            }
+        }
+        if stored.pinned_connection.as_ref().is_some_and(retired) {
+            Self::discard_start_configuration(
+                &mut stored.pinned_connection,
+                confirmed_pin != Some(false),
+                &[],
+            );
+        }
+    }
+
     fn clear_pending_compensation_stop(
         &self,
         operation_id: &str,
@@ -9711,6 +10329,8 @@ where
                     .is_some_and(|pair| Some(pair.session.session_id.as_str()) == session_id)
             {
                 stored.desktop_redundancy = None;
+            } else if let Some(id) = session_id.map(str::to_owned) {
+                Self::retire_base_configuration(&mut stored, &id, lease_id, None);
             }
             stored.pending_compensation_stop = None;
             self.store.save(&stored).map_err(|_| CoreError::Storage)?;
@@ -9738,10 +10358,26 @@ where
         let start_operation_id = pair
             .map(|pair| pair.start_operation_id.as_str())
             .or(pending.start_operation_id.as_deref());
-        let retire_start = current
-            .pending_start
-            .as_ref()
-            .is_some_and(|start| start_operation_id == Some(start.operation_id.as_str()));
+        let retire_start = current.pending_start.as_ref().is_some_and(|start| {
+            if let Some(id) = start_operation_id {
+                return id == start.operation_id;
+            }
+            // The final admission write may have failed after native Start.
+            // A lease can be reissued, so require its saved session as well.
+            start.recovery_contract_version == Some(2)
+                && start.reserve_enabled == Some(false)
+                && start.native_start_attempted == Some(true)
+                && start.issued_lease_id.as_ref() == Some(&pending.lease_id)
+                && current
+                    .saved_connection
+                    .iter()
+                    .chain(&current.pinned_connection)
+                    .any(|saved| {
+                        saved.lease_id == pending.lease_id
+                            && matches!(&saved.kind, StoredConnectionKind::SessionOnly(id)
+                            if pending.redundant_session_id.as_ref() == Some(id))
+                    })
+        });
         let retired_lease = |lease_id: &str| {
             lease_id == pending.lease_id
                 || pair.is_some_and(|pair| {
@@ -9770,14 +10406,28 @@ where
                         .and_then(|start| start.issued_lease_id.as_deref())
                         == Some(lease_id)
         };
+        if let Some(id) = pending
+            .redundant_session_id
+            .as_deref()
+            .filter(|_| pair.is_none())
+        {
+            Self::retire_base_configuration(
+                &mut current,
+                id,
+                &pending.lease_id,
+                Some(response.connection.pinned),
+            );
+        }
         for cached in [
             &mut current.saved_connection,
             &mut current.pinned_connection,
         ] {
-            if cached
-                .as_ref()
-                .is_some_and(|saved| retired_lease(&saved.lease_id))
-            {
+            if cached.as_ref().is_some_and(|saved| {
+                !matches!(
+                    saved.kind,
+                    StoredConnectionKind::SessionOnly(_) | StoredConnectionKind::PinReference
+                ) && retired_lease(&saved.lease_id)
+            }) {
                 *cached = None;
             }
         }
@@ -11748,7 +12398,7 @@ where
                         && !replaced_finished_operation
                         && code == "connection_no_longer_active";
                     let rejected_panel_selection = code == "request_fingerprint_mismatch"
-                        && request.reserve_enabled == Some(true)
+                        && request.reserve_enabled.is_some()
                         && !request.require_measured_selection
                         && request.probes.is_empty();
                     let reconcile = desktop_redundant
@@ -11961,6 +12611,7 @@ where
                 .retry_operation_scoped(
                     access_token,
                     &ConnectionOperationRequest {
+                        session_id: None,
                         operation_id: pending.operation_id.clone(),
                         lease_id: pending.lease_id.clone(),
                         failure_code: pending.failure_code.clone(),
@@ -11973,7 +12624,9 @@ where
                 .await;
         };
         #[cfg(not(target_os = "android"))]
-        let retain_active_peer = if pending.inferred_release {
+        let retain_active_peer = if session_stop_preserves_peer(pending) {
+            true
+        } else if pending.inferred_release {
             false
         } else {
             self.desktop_stop_retention(access_token, pending, replay_epoch)
@@ -12016,6 +12669,35 @@ where
             },
             None => pending.background_cleanup,
         };
+        let hint = match session_stop_failure_code(pending) {
+            Some("tunnel_handshake_timeout")
+                if pending.start_operation_id.is_some()
+                    && stored.desktop_redundancy.is_none()
+                    && stored.pinned_connection.as_ref().is_some_and(|pin| {
+                        pin.layer == Layer::Stray && pin.lease_id == pending.lease_id
+                    }) =>
+            {
+                Some(SessionStopHint::HandshakeTimeout)
+            }
+            Some(DATA_PLANE_STALLED)
+                if cfg!(not(target_os = "android"))
+                    && pending.start_operation_id.is_none()
+                    && stored.desktop_redundancy.is_none()
+                    && !pending.accept_warm =>
+            {
+                if let Some(error) = self
+                    .stalled_session_retry
+                    .lock()
+                    .await
+                    .as_ref()
+                    .and_then(|retry| retry.remaining(&pending.operation_id))
+                {
+                    return Err(error.into());
+                }
+                Some(SessionStopHint::DataPlaneStalled)
+            }
+            _ => None,
+        };
         let request = RedundantStopRequest {
             background_cleanup,
             retain_active_peer,
@@ -12034,7 +12716,9 @@ where
             }
             // Only the HTTP exchange is disposable. The durable identity
             // survives cancellation; owner IPC and native Stop still finish.
-            let send = self.api.stop_redundant_connection(&access_token, &request);
+            let send = self
+                .api
+                .stop_redundant_connection(&access_token, &request, hint);
             let result = if let Some(epoch) = replay_epoch.filter(|_| reconcile_reused_lease) {
                 // Shutdown may queue just as the old session's receipt arrives.
                 // Prefer that ready receipt over another Stop of a reused lease.
@@ -12140,6 +12824,10 @@ where
                     }
                 }
                 Err(error) => {
+                    if hint == Some(SessionStopHint::DataPlaneStalled) {
+                        self.record_stalled_session_rejection(pending, &error)
+                            .await?;
+                    }
                     // Failed-Start compensation owns presentation only through
                     // its captured epoch. Normal Stop retains its old behavior.
                     if present_error {
@@ -12149,6 +12837,51 @@ where
                 }
             }
         }
+    }
+
+    async fn record_stalled_session_rejection(
+        &self,
+        pending: &StoredPendingCompensationStop,
+        error: &CoreApiError,
+    ) -> Result<(), CoreError> {
+        let CoreApiError::Rejected {
+            code,
+            retry_after_seconds,
+            ..
+        } = error
+        else {
+            return Ok(());
+        };
+        let default_delay = match code.as_str() {
+            "connection_stall_not_recyclable" => {
+                // Only this definitive rejection permits the same Stop to
+                // continue without recycling. Keep the ID and cold request.
+                let mut stored = self.load_runtime()?;
+                let stop = stored
+                    .pending_compensation_stop
+                    .as_mut()
+                    .filter(|stop| *stop == pending)
+                    .ok_or(CoreError::Storage)?;
+                stop.failure_code = None;
+                if self.store.save(&stored).is_err()
+                    && self.store.load().ok().flatten().as_ref() != Some(&stored)
+                {
+                    return Err(CoreError::Storage);
+                }
+                return Err(compensation_stop_not_terminal_error());
+            }
+            "connection_stall_recycle_rate_limited" => 300,
+            "connection_stall_verification_unavailable" => 2,
+            _ => return Ok(()),
+        };
+        let delay = retry_after_seconds.unwrap_or(default_delay).clamp(1, 900);
+        *self.stalled_session_retry.lock().await = Some(StalledSessionRetry {
+            operation_id: pending.operation_id.clone(),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(delay),
+            error: error.clone(),
+        });
+        // Keep the locally closed session in Stopping for the pending worker.
+        Err(error.clone().into())
     }
 }
 
@@ -12169,7 +12902,9 @@ fn reusable_operation_id(
                     StoredConnectionKind::Pinned => {
                         pinned_connection_retry_allowed(saved, now_unix)
                     }
-                    StoredConnectionKind::Fixed => false,
+                    StoredConnectionKind::Fixed
+                    | StoredConnectionKind::SessionOnly(_)
+                    | StoredConnectionKind::PinReference => false,
                     StoredConnectionKind::DynamicWarm => saved
                         .valid_until_unix
                         .is_some_and(|expiry| expiry > now_unix),
@@ -12177,7 +12912,10 @@ fn reusable_operation_id(
         })
         .or_else(|| {
             stored.pinned_connection.as_ref().filter(|saved| {
-                saved.layer == options.layer
+                !matches!(
+                    saved.kind,
+                    StoredConnectionKind::SessionOnly(_) | StoredConnectionKind::PinReference
+                ) && saved.layer == options.layer
                     && saved.tic_connection_mode == options.tic_connection_mode
                     && saved.route_mode == options.route_mode
                     && saved.egress_mode == options.egress_mode
@@ -12185,6 +12923,24 @@ fn reusable_operation_id(
             })
         })
         .map(|saved| saved.lease_id.clone())
+}
+
+// For a guarded PreservePeer replacement the reason records why native close
+// was authorized, while the frozen warm decision forbids a recycle request.
+// Older inferred journals have no such proof and always replay a cold Stop.
+fn session_stop_preserves_peer(pending: &StoredPendingCompensationStop) -> bool {
+    pending.failure_code.as_deref() == Some(DATA_PLANE_STALLED)
+        && pending.accept_warm
+        && pending.background_cleanup
+        && pending.redundant_session_id.is_some()
+        && pending.start_operation_id.is_none()
+}
+
+fn session_stop_failure_code(pending: &StoredPendingCompensationStop) -> Option<&str> {
+    pending
+        .failure_code
+        .as_deref()
+        .filter(|_| !session_stop_preserves_peer(pending))
 }
 
 fn pending_compensation_redundant_session(

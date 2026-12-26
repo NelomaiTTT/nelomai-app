@@ -250,6 +250,7 @@ async fn exercise_logout(fail_stop: bool, new_login: bool) {
         api.as_ref(),
         &access,
         &ConnectionOperationRequest {
+            session_id: None,
             operation_id: "synthetic-op".into(),
             lease_id: "synthetic-lease".into(),
             failure_code: None

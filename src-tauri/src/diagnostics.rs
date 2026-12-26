@@ -1,6 +1,6 @@
 #[cfg(desktop)]
 use crate::automatic_diagnostics::{
-    AutomaticObservation, DesktopAutomaticDiagnostics, PendingSeal, UploadCandidate,
+    AutomaticObservation, DesktopAutomaticDiagnostics, PendingSeal, StopCapture, UploadCandidate,
 };
 #[cfg(desktop)]
 use crate::network_incidents::{NetworkIncidentObservation, NetworkIncidentRecorder};
@@ -1164,6 +1164,91 @@ impl AppDiagnostics {
         }
     }
 
+    // Capture only the current head; checkpoints and a pre-existing backlog
+    // are handled synchronously to preserve the resource baseline ordering.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn defer_macos_stop(
+        &self,
+        seal: &PendingSeal,
+        helper: Option<String>,
+        identity: DiagnosticRuntimeIdentity,
+    ) -> io::Result<bool> {
+        if seal.tunnel_running {
+            return Ok(false);
+        }
+        let _writer = self
+            .automatic_writer
+            .lock()
+            .map_err(|_| io::Error::other("automatic report writer poisoned"))?;
+        let Some(end) = self.automatic.interval_end(&seal.report_id)? else {
+            return Ok(false);
+        };
+        let (data, _) = self.capture_report_inputs(seal, &end, helper, identity)?;
+        if !self.automatic.stage_stop_capture(&data)? {
+            return Ok(false);
+        }
+        self.stop_report_ready.notify_one();
+        Ok(true)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn flush_deferred_stop(self: &std::sync::Arc<Self>) {
+        let writer = self.clone();
+        if !matches!(
+            tokio::task::spawn_blocking(move || writer.materialize_deferred_stop()).await,
+            Ok(Ok(_))
+        ) {
+            self.record_named("diagnostics.stop_capture_retry", None, None, None);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn materialize_deferred_stop(&self) -> io::Result<bool> {
+        let _writer = self
+            .automatic_writer
+            .lock()
+            .map_err(|_| io::Error::other("automatic report writer poisoned"))?;
+        let Some(seal) = self.pending_automatic_seal()? else {
+            return Ok(false);
+        };
+        let Some(capture) = self.automatic.read_stop_capture(&seal)? else {
+            return Ok(false);
+        };
+        let result = self.finish_deferred_stop(&seal, capture);
+        match &result {
+            Ok(true) => self.record_automatic_queue_result(&seal, None),
+            Err(error) => self.record_automatic_queue_result(&seal, Some(error)),
+            Ok(false) => {}
+        }
+        result
+    }
+
+    #[cfg(target_os = "macos")]
+    fn finish_deferred_stop(&self, seal: &PendingSeal, mut data: StopCapture) -> io::Result<bool> {
+        // A reboot clears the in-memory identity capability and resource
+        // samples. Never replace frozen logs or identity with the new session.
+        data.seal = seal.clone();
+        let end = self
+            .automatic
+            .interval_end(&seal.report_id)?
+            .unwrap_or_else(ResourceSnapshot::capture_process_snapshot);
+        // Prune only an unchanged source. A later incident on a warm lease
+        // belongs to the new interval and must not enter this report.
+        let incidents = data.network_incidents.as_ref().and_then(|payload| {
+            self.network_incidents
+                .snapshot(
+                    seal.connection_id.as_deref(),
+                    None,
+                    Some(seal.started_at),
+                    Some(seal.ended_at),
+                )
+                .ok()
+                .flatten()
+                .filter(|current| &current.payload == payload)
+        });
+        self.commit_automatic_report(data, end, incidents)
+    }
+
     #[cfg(desktop)]
     pub(crate) fn materialize_stop_reports(
         &self,
@@ -1274,18 +1359,40 @@ impl AppDiagnostics {
             .automatic_writer
             .lock()
             .map_err(|_| io::Error::other("automatic report writer poisoned"))?;
+        #[cfg(target_os = "macos")]
+        if let Some(data) = self.automatic.read_stop_capture(seal)? {
+            return self.finish_deferred_stop(seal, data);
+        }
         let Some(frozen_seal) = self.automatic.freeze_identity(seal, identity)? else {
             return Ok(false);
         };
-        let seal = &frozen_seal;
-        let identity = seal.runtime_identity.clone();
-        let application_log =
-            include_refresh_log(&self.directory, self.application_log_snapshot()?);
-        let application_log = self.include_update_log(application_log);
-        let resource_snapshot = self
+        let end = self
             .automatic
             .interval_end(&seal.report_id)?
             .unwrap_or(resource_snapshot);
+        let (data, incidents) = self.capture_report_inputs(
+            &frozen_seal,
+            &end,
+            helper_override,
+            frozen_seal.runtime_identity.clone(),
+        )?;
+        self.commit_automatic_report(data, end, incidents)
+    }
+
+    #[cfg(desktop)]
+    fn capture_report_inputs(
+        &self,
+        seal: &PendingSeal,
+        resource_snapshot: &ResourceSnapshot,
+        helper_override: Option<String>,
+        identity: DiagnosticRuntimeIdentity,
+    ) -> io::Result<(
+        StopCapture,
+        Option<crate::network_incidents::NetworkIncidentSnapshot>,
+    )> {
+        let application_log =
+            include_refresh_log(&self.directory, self.application_log_snapshot()?);
+        let application_log = self.include_update_log(application_log);
         let resource_usage = self
             .automatic_resource_baseline
             .lock()
@@ -1302,8 +1409,34 @@ impl AppDiagnostics {
             Some(seal.started_at),
             Some(seal.ended_at),
         )?;
+        let data = StopCapture {
+            seal: seal.clone(),
+            app_version: identity
+                .container_version
+                .clone()
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
+            architecture: std::env::consts::ARCH.to_string(),
+            identity,
+            application_log,
+            helper_log: bounded_helper_log(helper_override.or_else(|| helper_log(&self.directory))),
+            network_incidents: network_incident_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.payload.clone()),
+            resource_usage,
+        };
+        Ok((data, network_incident_snapshot))
+    }
+
+    #[cfg(desktop)]
+    fn commit_automatic_report(
+        &self,
+        data: StopCapture,
+        resource_snapshot: ResourceSnapshot,
+        network_incident_snapshot: Option<crate::network_incidents::NetworkIncidentSnapshot>,
+    ) -> io::Result<bool> {
+        let seal = &data.seal;
         let report = DiagnosticUploadRequest {
-            runtime_identity: identity.clone(),
+            runtime_identity: data.identity,
             report_id: Some(seal.report_id.clone()),
             trigger: seal.trigger.clone(),
             tunnel_session_id: Some(seal.session_id.clone()),
@@ -1313,19 +1446,14 @@ impl AppDiagnostics {
             tunnel_running: Some(seal.tunnel_running),
             connection_lease_id: seal.connection_id.clone(),
             generated_at_unix: seal.ended_at,
-            app_version: identity
-                .container_version
-                .clone()
-                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
+            app_version: data.app_version,
             platform_version: platform_version(),
-            architecture: std::env::consts::ARCH.to_string(),
-            application_log,
-            helper_log: bounded_helper_log(helper_override.or_else(|| helper_log(&self.directory))),
-            network_incidents: network_incident_snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.payload.clone()),
+            architecture: data.architecture,
+            application_log: data.application_log,
+            helper_log: data.helper_log,
+            network_incidents: data.network_incidents,
             logcat_log: None,
-            resource_usage,
+            resource_usage: data.resource_usage,
         };
         if !self.automatic.materialize(seal, &report)? {
             return Ok(false);
@@ -2195,6 +2323,257 @@ mod tests {
         assert_eq!(rows[1]["kind"], "diagnostics.journal_write_failed");
         assert_eq!(rows[1]["since_unix"], since);
         assert_eq!(rows[2]["kind"], "application.started");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_deferred_stop_retains_only_the_ended_interval_after_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || {
+            AppDiagnostics::new(
+                directory.path().into(),
+                ResourceSnapshot::capture_for_test(),
+            )
+            .unwrap()
+        };
+        let d = open();
+        d.set_automatic_device("device");
+        d.accept_desktop_session("lease", 10);
+        d.record_named("old.session", None, None, None);
+        d.observe_automatic_tunnel(None, false, 20).unwrap();
+        let seal = d.pending_automatic_seal().unwrap().unwrap();
+        let identity =
+            coherent_diagnostic_identity(Some(&admitted_identity()), Some(&admitted_identity()));
+        assert!(d
+            .defer_macos_stop(&seal, Some("helper-old".into()), identity.clone())
+            .unwrap());
+        assert!(d.automatic_upload_candidate(20).unwrap().is_none());
+        d.begin_desktop_session("lease", 21, ResourceSnapshot::capture_for_test);
+        d.record_named("new.session", None, None, None);
+        drop(d);
+        let d = open();
+        d.set_automatic_device("device");
+        d.materialize_stop_reports(
+            d.pending_stop_reports(true).unwrap(),
+            ResourceSnapshot::capture_for_test(),
+            Some("helper-new".into()),
+            Default::default(),
+        );
+        let candidate = d.automatic_upload_candidate(22).unwrap().unwrap();
+        let r = &candidate.report;
+        assert_eq!(r.report_id.as_deref(), Some(seal.report_id.as_str()));
+        assert_eq!(
+            r.tunnel_session_id.as_deref(),
+            Some(seal.session_id.as_str())
+        );
+        assert_eq!(
+            (r.interval_started_at_unix, r.interval_ended_at_unix),
+            (Some(10), Some(20))
+        );
+        assert_eq!(r.runtime_identity, identity);
+        assert!(r.application_log.contains("old.session"));
+        assert!(!r.application_log.contains("new.session"));
+        assert_eq!(r.helper_log.as_deref(), Some("helper-old"));
+        assert!(r.resource_usage.is_some());
+        assert!(!d
+            .materialize_automatic_report(&seal, ResourceSnapshot::capture_for_test(), None)
+            .unwrap());
+        d.observe_automatic_tunnel(None, false, 23).unwrap();
+        let next = d.pending_automatic_seal().unwrap().unwrap();
+        assert_ne!(next.session_id, seal.session_id);
+        assert_eq!(next.started_at, 21);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_runtime_handoff_queues_stop_while_the_uploader_is_busy() {
+        let directory = tempfile::tempdir().unwrap();
+        let d = std::sync::Arc::new(
+            AppDiagnostics::new(
+                directory.path().into(),
+                ResourceSnapshot::capture_for_test(),
+            )
+            .unwrap(),
+        );
+        d.set_automatic_device("device");
+        let _upload = d.upload_gate.lock().await;
+        d.begin_desktop_session("lease", 10, ResourceSnapshot::capture_for_test);
+        d.observe_automatic_tunnel(None, false, 20).unwrap();
+        let seal = d.pending_automatic_seal().unwrap().unwrap();
+        assert!(d
+            .defer_macos_stop(&seal, Some("helper".into()), Default::default())
+            .unwrap());
+        assert!(d.automatic_upload_candidate(21).unwrap().is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(3), d.flush_deferred_stop())
+            .await
+            .unwrap();
+        let pending = d.automatic_upload_candidate(21).unwrap().unwrap();
+        assert_eq!(
+            pending.report.report_id.as_deref(),
+            Some(seal.report_id.as_str())
+        );
+        assert_eq!(pending.report.helper_log.as_deref(), Some("helper"));
+        assert!(!directory.path().join("automatic/stop.capture").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_deferred_stop_wakes_worker_and_is_idempotent_at_logout() {
+        let directory = tempfile::tempdir().unwrap();
+        let d = AppDiagnostics::new(
+            directory.path().into(),
+            ResourceSnapshot::capture_for_test(),
+        )
+        .unwrap();
+        let d = std::sync::Arc::new(d);
+        d.set_automatic_device("device");
+        d.begin_desktop_session("lease", 10, ResourceSnapshot::capture_for_test);
+        d.observe_automatic_tunnel(None, false, 20).unwrap();
+        let seal = d.pending_automatic_seal().unwrap().unwrap();
+        assert!(d
+            .defer_macos_stop(&seal, Some("old".into()), Default::default())
+            .unwrap());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            d.stop_report_ready.notified(),
+        )
+        .await
+        .unwrap();
+        assert!(d
+            .defer_macos_stop(&seal, Some("new".into()), Default::default())
+            .unwrap());
+        let logout = d.pending_stop_reports(true).unwrap();
+        // Scheduler and immediate shutdown both use the same writer.
+        tokio::join!(d.flush_deferred_stop(), d.flush_deferred_stop());
+        assert!(!d.materialize_deferred_stop().unwrap());
+        d.materialize_stop_reports(
+            logout,
+            ResourceSnapshot::capture_for_test(),
+            None,
+            Default::default(),
+        );
+        d.clear_automatic_device();
+        assert!(d.automatic_upload_candidate(21).unwrap().is_none());
+        d.set_automatic_device("other");
+        assert!(d.automatic_upload_candidate(21).unwrap().is_none());
+        d.set_automatic_device("device");
+        let candidate = d.automatic_upload_candidate(21).unwrap().unwrap();
+        assert_eq!(candidate.report.helper_log.as_deref(), Some("old"));
+        assert_eq!(
+            candidate.report.report_id.as_deref(),
+            Some(seal.report_id.as_str())
+        );
+        assert_eq!(
+            fs::read_dir(directory.path().join("automatic/pending"))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_deferred_stop_failed_write_retries_the_same_inputs() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let d = AppDiagnostics::new(
+            directory.path().into(),
+            ResourceSnapshot::capture_for_test(),
+        )
+        .unwrap();
+        d.set_automatic_device("device");
+        d.begin_desktop_session("first", 10, ResourceSnapshot::capture_for_test);
+        d.observe_automatic_tunnel(None, false, 20).unwrap();
+        let seal = d.pending_automatic_seal().unwrap().unwrap();
+        assert!(d
+            .defer_macos_stop(&seal, Some("helper-old".into()), Default::default())
+            .unwrap());
+        let root = directory.path().join("automatic");
+        let captured = root.join("stop.capture");
+        assert_eq!(
+            fs::metadata(&captured).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let pending = root.join("pending");
+        fs::remove_dir(&pending).unwrap();
+        fs::write(&pending, []).unwrap();
+        assert!(d.materialize_deferred_stop().is_err());
+        assert_eq!(d.pending_automatic_seal().unwrap().as_ref(), Some(&seal));
+        assert!(captured.is_file());
+        fs::remove_file(&pending).unwrap();
+        fs::create_dir(&pending).unwrap();
+        d.accept_desktop_session("second", 21);
+        d.observe_automatic_tunnel(None, false, 22).unwrap();
+        let seals = d.pending_stop_reports(true).unwrap();
+        assert_eq!(seals.len(), 2);
+        // Logout must finish the old capture first, even after an interrupted write.
+        d.materialize_stop_reports(
+            seals,
+            ResourceSnapshot::capture_for_test(),
+            Some("helper-new".into()),
+            Default::default(),
+        );
+        assert!(!captured.exists());
+        let first = d.automatic_upload_candidate(24).unwrap().unwrap();
+        assert_eq!(first.report.helper_log.as_deref(), Some("helper-old"));
+        assert_eq!(
+            first.report.report_id.as_deref(),
+            Some(seal.report_id.as_str())
+        );
+        drop(first);
+        let second = d.automatic_latest_upload_candidate(25).unwrap().unwrap();
+        assert_eq!(second.report.connection_lease_id.as_deref(), Some("second"));
+        assert_eq!(second.report.helper_log.as_deref(), Some("helper-new"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_deferred_stop_retries_queue_commit_and_prunes_orphan_after_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let d = AppDiagnostics::new(
+            directory.path().into(),
+            ResourceSnapshot::capture_for_test(),
+        )
+        .unwrap();
+        d.set_automatic_device("device");
+        d.begin_desktop_session("lease", 10, ResourceSnapshot::capture_for_test);
+        d.observe_automatic_tunnel(None, false, 20).unwrap();
+        let seal = d.pending_automatic_seal().unwrap().unwrap();
+        assert!(d
+            .defer_macos_stop(&seal, Some("helper-old".into()), Default::default())
+            .unwrap());
+        let root = directory.path().join("automatic");
+        let captured = root.join("stop.capture");
+        let frozen = fs::read(&captured).unwrap();
+        // Fail after creating the report but before persisting the FIFO advance.
+        let state = root.join("state.json");
+        fs::remove_file(&state).unwrap();
+        fs::create_dir(&state).unwrap();
+        assert!(d.materialize_deferred_stop().is_err());
+        assert_eq!(d.pending_automatic_seal().unwrap().as_ref(), Some(&seal));
+        fs::remove_dir(&state).unwrap();
+        assert!(d.automatic_upload_candidate(21).unwrap().is_none());
+        assert!(d.materialize_deferred_stop().unwrap());
+        drop(d);
+        // Simulate process exit between advancing the FIFO and removing the slot.
+        fs::write(&captured, frozen).unwrap();
+        let d = AppDiagnostics::new(
+            directory.path().into(),
+            ResourceSnapshot::capture_for_test(),
+        )
+        .unwrap();
+        assert!(!captured.exists());
+        d.set_automatic_device("device");
+        assert!(!d.materialize_deferred_stop().unwrap());
+        assert_eq!(
+            d.automatic_upload_candidate(22)
+                .unwrap()
+                .unwrap()
+                .report
+                .helper_log
+                .as_deref(),
+            Some("helper-old")
+        );
     }
 
     #[cfg(desktop)]

@@ -10,6 +10,9 @@ use std::{
 #[cfg(target_os = "macos")]
 mod routing;
 
+#[cfg(test)]
+mod dns_tests;
+
 #[derive(Clone, Copy)]
 pub enum RouteAction {
     Add,
@@ -23,6 +26,11 @@ type RouteReceipt = Result<Option<RouteValue>, NetworkPreconditionChanged>;
 
 pub trait MacNetworkCommands {
     fn run(&mut self, program: &str, args: &[String]) -> io::Result<String>;
+    /// Current service ID and explicit DNS servers. None selects the legacy
+    /// query. An ambiguous service is a hard error, never a write target.
+    fn explicit_dns(&mut self, _service: &str) -> io::Result<Option<(String, Vec<IpAddr>)>> {
+        Ok(None)
+    }
     fn interface_name(&self, index: u32) -> io::Result<String>;
     fn interface_index(&self, name: &str) -> io::Result<u32>;
     #[cfg(target_os = "macos")]
@@ -151,24 +159,7 @@ impl<C: MacNetworkCommands> NetworkSystem for MacNetwork<C> {
             ResourceKey::BoundRule { .. }
             | ResourceKey::LinkDns(_)
             | ResourceKey::LinkDnsRoute(_) => Err(invalid()),
-            ResourceKey::Dns(service) => {
-                valid_service(service)?;
-                let text = self.commands.run(
-                    "/usr/sbin/networksetup",
-                    &["-getdnsservers".into(), service.clone()],
-                )?;
-                let mut servers = Vec::new();
-                for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                    if line.starts_with("There aren't any DNS Servers set") {
-                        continue;
-                    }
-                    servers.push(line.trim().parse::<IpAddr>().map_err(|_| invalid())?);
-                }
-                Ok(Some(NetworkValue::Dns(DnsValue {
-                    service: service.clone(),
-                    servers,
-                })))
-            }
+            ResourceKey::Dns(service) => Ok(Some(self.read_dns(service)?.0)),
             ResourceKey::Route(destination, scope) => {
                 let result = self
                     .commands
@@ -328,7 +319,28 @@ impl<C: MacNetworkCommands> NetworkSystem for MacNetwork<C> {
                 } else {
                     args.extend(dns.servers.iter().map(ToString::to_string));
                 }
-                self.prepare_exchange(key, before, prepare)?;
+                // Keep the journal boundary between two live reads. The
+                // owner independently verifies the result of the single write.
+                let check = |system: &mut Self| {
+                    let (current, id) = system.read_dns(service)?;
+                    if Some(&current) != before {
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            NetworkPreconditionChanged,
+                        ));
+                    }
+                    Ok(id)
+                };
+                let expected_id = check(self).map_err(unchanged)?;
+                if let Some(prepare) = prepare {
+                    prepare().map_err(unchanged)?;
+                    if check(self).map_err(unchanged)? != expected_id {
+                        return Err(unchanged(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            NetworkPreconditionChanged,
+                        )));
+                    }
+                }
                 self.commands.run("/usr/sbin/networksetup", &args)?;
             }
             ResourceKey::Route(..) => {
@@ -367,6 +379,34 @@ impl<C: MacNetworkCommands> NetworkSystem for MacNetwork<C> {
 }
 
 impl<C: MacNetworkCommands> MacNetwork<C> {
+    fn read_dns(&mut self, service: &str) -> io::Result<(NetworkValue, Option<String>)> {
+        valid_service(service)?;
+        let (id, servers) = match self.commands.explicit_dns(service)? {
+            Some((id, servers)) => (Some(id), servers),
+            None => {
+                let text = self.commands.run(
+                    "/usr/sbin/networksetup",
+                    &["-getdnsservers".into(), service.to_owned()],
+                )?;
+                let mut servers = Vec::new();
+                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                    if line.starts_with("There aren't any DNS Servers set") {
+                        continue;
+                    }
+                    servers.push(line.trim().parse::<IpAddr>().map_err(|_| invalid())?);
+                }
+                (None, servers)
+            }
+        };
+        Ok((
+            NetworkValue::Dns(DnsValue {
+                service: service.to_owned(),
+                servers,
+            }),
+            id,
+        ))
+    }
+
     /// Read-only physical policy discovery. `owned` comes from the session's
     /// durable route journal, never from the application request.
     pub fn resolve_policy(
@@ -1078,6 +1118,10 @@ fn invalid() -> io::Error {
 pub struct NativeMacCommands;
 #[cfg(target_os = "macos")]
 impl MacNetworkCommands for NativeMacCommands {
+    fn explicit_dns(&mut self, service: &str) -> io::Result<Option<(String, Vec<IpAddr>)>> {
+        crate::backend::read_explicit_dns(service)
+    }
+
     fn run(&mut self, program: &str, args: &[String]) -> io::Result<String> {
         if !(matches!(
             program,

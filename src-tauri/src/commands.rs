@@ -1689,7 +1689,7 @@ async fn stop_connection(
         };
         #[cfg(desktop)]
         if result.is_ok() {
-            queue_desktop_tunnel_stopped(app, false).await;
+            queue_desktop_tunnel_stopped(app, StopReportMode::User).await;
         }
         result
     }
@@ -1795,7 +1795,7 @@ pub(crate) async fn stop_for_shutdown(
     };
     #[cfg(desktop)]
     if result.is_ok() {
-        queue_desktop_tunnel_stopped(app, false).await;
+        queue_desktop_tunnel_stopped(app, StopReportMode::Shutdown).await;
     }
     result
 }
@@ -1845,7 +1845,15 @@ pub(crate) fn begin_desktop_tunnel_diagnostics(app: &AppHandle, session_id: &str
 }
 
 #[cfg(desktop)]
-async fn queue_desktop_tunnel_stopped(app: &AppHandle, logout: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopReportMode {
+    User,
+    Shutdown,
+    Logout,
+}
+
+#[cfg(desktop)]
+async fn queue_desktop_tunnel_stopped(app: &AppHandle, mode: StopReportMode) {
     use tauri::Manager;
 
     let diagnostics = app.state::<Arc<AppDiagnostics>>().inner().clone();
@@ -1854,7 +1862,8 @@ async fn queue_desktop_tunnel_stopped(app: &AppHandle, logout: bool) {
         .inner()
         .clone();
     let now = now_unix();
-    if let Err(error) = diagnostics.observe_automatic_tunnel(None, false, now) {
+    let observation = diagnostics.observe_automatic_tunnel(None, false, now);
+    if let Err(error) = &observation {
         diagnostics.record_named(
             "diagnostics.automatic_observation_failed",
             None,
@@ -1863,7 +1872,9 @@ async fn queue_desktop_tunnel_stopped(app: &AppHandle, logout: bool) {
         );
         // A full backlog must not prevent materializing its existing head.
     }
-    let Ok(seals) = diagnostics.pending_stop_reports(logout) else {
+    let Ok(seals) = diagnostics
+        .pending_stop_reports(mode == StopReportMode::Logout || cfg!(target_os = "macos"))
+    else {
         return;
     };
     if seals.is_empty() {
@@ -1877,6 +1888,21 @@ async fn queue_desktop_tunnel_stopped(app: &AppHandle, logout: bool) {
         identity_before.as_ref(),
         identity_after.as_ref(),
     );
+    #[cfg(target_os = "macos")]
+    if let (StopReportMode::User, Ok(_), [seal]) = (mode, &observation, seals.as_slice()) {
+        match diagnostics.defer_macos_stop(seal, helper_log.clone(), identity.clone()) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(error) => diagnostics.record_named(
+                "diagnostics.stop_capture_failed",
+                None,
+                None,
+                Some(&error.kind().to_string()),
+            ),
+        }
+    }
+    // A shutdown/logout handoff must see the final pending file. The same
+    // synchronous path handles checkpoints, a backlog, or a failed capture.
     diagnostics.materialize_stop_reports(seals, resource_snapshot, helper_log, identity);
 }
 
@@ -1920,7 +1946,7 @@ async fn prepare_desktop_logout(
                     Some(&error.to_string()),
                 );
             }
-            queue_desktop_tunnel_stopped(app, true).await;
+            queue_desktop_tunnel_stopped(app, StopReportMode::Logout).await;
         }
         Err(error) => diagnostics.record_named(
             "diagnostics.logout_tunnel_stop_failed",
@@ -5236,6 +5262,16 @@ pub async fn app_wake_connection_intent(app: AppHandle) -> Result<(), CommandErr
 }
 
 #[tauri::command]
+pub async fn app_saved_stray(
+    application: State<'_, Arc<NativeApplication>>,
+    device_id: String,
+) -> Result<Option<Connection>, CommandError> {
+    Box::pin(application.saved_stray(&device_id))
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
 pub async fn app_pin_stray(
     application: State<'_, Arc<NativeApplication>>,
 ) -> Result<Connection, CommandError> {
@@ -5556,7 +5592,7 @@ pub async fn runtime_select(
             .map_err(|_| runtime_switch_error())?;
     } else if desired != current.selected_slot || current.pending_slot.is_some() {
         coordinator
-            .request(desired)
+            .request(desired, &diagnostics)
             .await
             .map_err(|_| runtime_switch_error())?;
     }
@@ -5574,6 +5610,10 @@ pub async fn runtime_restart(
     coordinator: State<'_, Arc<RuntimeControls>>,
     diagnostics: State<'_, Arc<AppDiagnostics>>,
 ) -> Result<(), CommandError> {
+    // Common only uploads complete pending reports from an inactive slot.
+    // Finish the local capture without waiting for the current HTTP upload.
+    #[cfg(target_os = "macos")]
+    diagnostics.flush_deferred_stop().await;
     let status = coordinator
         .prepare_restart()
         .await
@@ -5608,10 +5648,11 @@ pub async fn app_runtime_switch_status(
 #[tauri::command]
 pub async fn app_runtime_switch_request(
     coordinator: State<'_, Arc<RuntimeControls>>,
+    diagnostics: State<'_, Arc<AppDiagnostics>>,
     slot: RuntimeSlot,
 ) -> Result<RuntimeSwitchStatusV1, CommandError> {
     coordinator
-        .request(slot)
+        .request(slot, &diagnostics)
         .await
         .map_err(|_| runtime_switch_error())?;
     coordinator
