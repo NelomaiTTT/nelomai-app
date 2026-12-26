@@ -590,3 +590,210 @@ async fn confirmed_logout_blocks_retained_work_and_preserves_idle_scopes() {
         assert_eq!(older_store.load().unwrap(), Some(older));
     }
 }
+
+// Simulate the two protected connection encodings written by Latest 0.5.3.
+// The frozen snapshot comes from the source, independently of Stable's reader.
+fn latest_single(kind: serde_json::Value, pinned: bool) -> Fixture {
+    use sha2::{Digest, Sha256};
+    let mut f = Fixture::new(false);
+    f.source_paths = RuntimePaths::new(f._root.path(), RuntimeSlot::Latest, "0.5.3").unwrap();
+    f.target_paths = RuntimePaths::new(f._root.path(), RuntimeSlot::Stable, "0.5.2").unwrap();
+    let mut source = RuntimeStateV1::empty(&f.source_paths, false);
+    let mut owner = f.frozen.auth_scope.take().unwrap();
+    owner.identity.runtime_version = "0.5.3".into();
+    owner.identity.container_version = "0.5.3".into();
+    source.auth_scope = Some(owner);
+    f.frozen = source.cleanup_snapshot();
+    f.frozen.lease_ids.push("lease-053".into());
+    f.source_store().save(&source).unwrap();
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&f.source.load_record().unwrap().unwrap()).unwrap();
+    let field = if pinned {
+        "pinned_connection"
+    } else {
+        "saved_connection"
+    };
+    envelope["payload"][field] = serde_json::json!({
+        "kind": kind, "lease_id": "lease-053", "layer": if pinned {"stray"} else {"tic"},
+        "tic_connection_mode":"dynamic", "route_mode":"via_tak", "egress_mode":"ipv4",
+        "configuration": if kind == "pin_reference" {""} else {"latest-only"},
+        "valid_until_unix":null, "pool_id":null, "probe_url":null
+    });
+    envelope["payload"].sort_all_objects();
+    let payload = serde_json::to_vec(&envelope["payload"]).unwrap();
+    envelope["checksum"] = format!("{:x}", Sha256::digest(payload)).into();
+    f.source
+        .save_record(&serde_json::to_vec(&envelope).unwrap())
+        .unwrap();
+    f.scope.identity.slot = RuntimeSlot::Stable;
+    f.scope.identity.runtime_version = "0.5.2".into();
+    f.scope.identity.container_version = "0.5.3".into();
+    f.target_store()
+        .save(&RuntimeStateV1::empty(&f.target_paths, true))
+        .unwrap();
+    f
+}
+
+#[tokio::test]
+async fn stable_cleans_latest_single_only_after_an_exact_match_and_replays() {
+    let single = serde_json::json!({"session_only":"11111111-1111-4111-8111-111111111111"});
+    for (kind, pinned) in [
+        (single.clone(), false),
+        (single, true),
+        ("pin_reference".into(), true),
+    ] {
+        let mut f = latest_single(kind, pinned);
+        assert!(
+            f.source_store().load().is_err(),
+            "never offer a Latest session for Start"
+        );
+        let source = RuntimeRecordOwner::new(f.source_store());
+        assert_eq!(source.cleanup_snapshot().unwrap(), f.frozen);
+        let expected = f.frozen.clone();
+        f.frozen.lease_ids.clear();
+        f.assert_rejected(f.child()).await;
+        f.frozen = expected.clone();
+        f.frozen.auth_scope.as_mut().unwrap().family = "other".into();
+        assert!(source.complete_cleanup(&f.frozen).is_err());
+        assert_eq!(source.cleanup_snapshot().unwrap(), expected);
+        f.assert_rejected(f.child()).await;
+        f.frozen = expected;
+        *f.source.fail_save.lock().unwrap() = true;
+        let child = f.child();
+        let lease = child
+            .prepare(1, "test-incarnation", Instant::now() + REQUEST_BUDGET)
+            .await
+            .unwrap();
+        assert!(child.complete_cleanup(&lease, &f.frozen, &f.scope).is_err());
+        assert!(child.check(&f.scope).is_err());
+        child.close();
+        assert_eq!(source.cleanup_snapshot().unwrap(), f.frozen);
+        assert_eq!(
+            f.target_store()
+                .load()
+                .unwrap()
+                .unwrap()
+                .auth_scope
+                .as_ref(),
+            Some(&f.scope)
+        );
+        f.commit_without_ack().await;
+        source.check_completed_cleanup(None).unwrap();
+        assert!(f
+            .target_store()
+            .load()
+            .unwrap()
+            .unwrap()
+            .operationally_empty());
+        f.assert_replay().await;
+    }
+}
+
+#[tokio::test]
+async fn stable_rejects_unknown_or_malformed_latest_connection_kinds() {
+    for kind in [
+        serde_json::json!("future_kind"),
+        serde_json::json!({"session_only": 42}),
+        serde_json::json!({"session_only": ""}),
+    ] {
+        let f = latest_single(kind, false);
+        f.assert_rejected(f.child()).await;
+    }
+}
+
+#[tokio::test]
+async fn stable_finishes_latest_logout_interrupted_before_switch_restart() {
+    for kind in [
+        serde_json::json!({"session_only":"11111111-1111-4111-8111-111111111111"}),
+        serde_json::json!("pin_reference"),
+    ] {
+        let f = latest_single(kind, true);
+        let source = RuntimeRecordOwner::new(f.source_store());
+        let inventory = || {
+            RuntimeRecordInventory::new(
+                RuntimeRecordOwner::new(f.target_store()),
+                vec![RuntimeRecordOwner::new(f.source_store())],
+            )
+        };
+        let writers = RuntimeWriterGates::default();
+        let held = writers.quiesce().await;
+        let receipt = logout_receipt(&f);
+        let mut foreign = receipt.clone();
+        foreign.source.family = "different".into();
+        assert!(inventory().complete_logout(&foreign, &held).is_err());
+        assert_eq!(source.cleanup_snapshot().unwrap(), f.frozen);
+        *f.target.fail_save.lock().unwrap() = true;
+        assert!(inventory().complete_logout(&receipt, &held).is_err());
+        source.check_completed_cleanup(None).unwrap();
+        assert!(f.target_store().load().unwrap().unwrap().cleanup_only);
+        for _ in 0..2 {
+            inventory().complete_logout(&receipt, &held).unwrap();
+        }
+        RuntimeRecordOwner::new(f.target_store())
+            .check_completed_cleanup(None)
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn stable_logout_after_target_bind_requires_the_exact_interrupted_cleanup() {
+    for kind in [
+        serde_json::json!({"session_only":"11111111-1111-4111-8111-111111111111"}),
+        serde_json::json!("pin_reference"),
+    ] {
+        let f = latest_single(kind, true);
+        let before = f.source.load_record().unwrap();
+        let mut receipt = logout_receipt(&f);
+        receipt.source.identity = Some(f.scope.identity.clone());
+        let inventory = || {
+            RuntimeRecordInventory::new(
+                RuntimeRecordOwner::new(f.target_store()),
+                vec![RuntimeRecordOwner::new(f.source_store())],
+            )
+        };
+        let writers = RuntimeWriterGates::default();
+        let held = writers.quiesce().await;
+        // The target cannot discharge a startup fence while another record has debt.
+        assert!(inventory().complete_logout(&receipt, &held).is_err());
+        assert!(f.target_store().load().unwrap().unwrap().cleanup_only);
+        // Resume advanced the identity. The target was bound but the old record
+        // could not be cleared. Logout now names Stable, not the retained source.
+        *f.source.fail_save.lock().unwrap() = true;
+        assert!(inventory()
+            .complete_cleanup(&f.frozen, &f.scope, &held)
+            .is_err());
+        let target = RuntimeRecordOwner::new(f.target_store());
+        target.check_scope(&f.scope).unwrap();
+        // A receipt for Stable alone cannot retire the switch journal.
+        assert!(inventory().complete_logout(&receipt, &held).is_err());
+        target.check_scope(&f.scope).unwrap();
+        assert_eq!(f.source.load_record().unwrap(), before);
+        let mut changed = f.frozen.clone();
+        changed.lease_ids.clear();
+        assert!(inventory()
+            .complete_cleanup(&changed, &f.scope, &held)
+            .is_err());
+        assert_eq!(f.source.load_record().unwrap(), before);
+        // Common replays the protected snapshot without granting access, then
+        // sends the exact Logout. Losing either ACK must not strand the profile.
+        let source = RuntimeRecordOwner::new(f.source_store());
+        for _ in 0..2 {
+            inventory()
+                .complete_cleanup(&f.frozen, &f.scope, &held)
+                .unwrap();
+            source.check_completed_cleanup(None).unwrap();
+            inventory().complete_logout(&receipt, &held).unwrap();
+            target.check_completed_cleanup(None).unwrap();
+        }
+        let mut next = f.scope.clone();
+        next.auth_epoch += 1;
+        next.family = "next-login".into();
+        target.bind_empty_scope(&next).unwrap();
+        assert!(inventory().complete_logout(&receipt, &held).is_err());
+        target.check_scope(&next).unwrap();
+        assert!(inventory()
+            .complete_cleanup(&f.frozen, &f.scope, &held)
+            .is_err());
+        source.check_completed_cleanup(None).unwrap();
+    }
+}

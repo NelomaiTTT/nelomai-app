@@ -71,11 +71,10 @@ impl<S: RuntimeStateStore> ScopeAdmission for RuntimeRecordInventory<S> {
         let mut selected_fenced = false;
         let mut unrelated_cleanup = false;
         for owner in self.retained.iter().chain([&self.target]) {
-            let state = owner
-                .operational()
-                .load()
-                .map_err(|_| PrivateError::RecoveryRequired)?
-                .ok_or(PrivateError::RecoveryRequired)?;
+            let inspection = owner
+                .inspect_cleanup()
+                .map_err(|_| PrivateError::RecoveryRequired)?;
+            let state = inspection.snapshot;
             let selected = Arc::ptr_eq(owner, &self.target);
             if selected {
                 selected_fenced = state.cleanup_only;
@@ -87,7 +86,16 @@ impl<S: RuntimeStateStore> ScopeAdmission for RuntimeRecordInventory<S> {
                 },
             ) {
                 matches.push(owner);
-            } else if !selected && !state.operationally_empty() {
+            } else if !selected && !inspection.operationally_empty {
+                // Resume may already have bound the selected target when
+                // clearing the old record failed. Its Logout receipt alone
+                // cannot retire that same login's unfinished transition.
+                if state.auth_scope.as_ref().is_some_and(|scope| {
+                    scope.family == receipt.source.family
+                        && scope.auth_epoch == receipt.source.auth_epoch
+                }) {
+                    return Err(PrivateError::RecoveryRequired);
+                }
                 unrelated_cleanup = true;
             }
         }

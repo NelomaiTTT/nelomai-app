@@ -1707,28 +1707,181 @@ async fn completed_private_requests_do_not_accumulate_or_expire_idle_channel() {
 }
 
 #[tokio::test]
-async fn pending_limit_is_diagnosed_and_still_closes_the_channel() {
+async fn saturated_owner_keeps_processing_acks_until_a_slot_is_released() {
+    let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), true);
+    let (stream, mut peer) = private_socketpair().unwrap();
+    let owner = RemoteOwner::new(
+        stream,
+        LaunchBinding::fixture(
+            RuntimeTarget {
+                container_version: "0.2.16".into(),
+                runtime_version: "0.2.16".into(),
+                runtime_contract_version: 1,
+                runtime_slot: RuntimeSlot::Stable,
+            },
+            "saturated-owner",
+        ),
+        RuntimeClientProfile {
+            platform: Platform::Macos,
+            platform_version: None,
+            architecture: "aarch64".into(),
+        },
+    )
+    .unwrap();
+    let _service = owner.serve(fixture.broker.clone()).unwrap();
+    let deadline = Instant::now() + REQUEST_BUDGET;
+    let state_request = |id| FrameV1::new(id, MessageV1::Request(AuthRequestV1::State));
+    let ack = |id| FrameV1::new(id, MessageV1::Ack(ControlAckV1::Done));
+    let mut checks = vec![];
+    for id in 1..=MAX_PENDING as u64 {
+        write_frame(&mut peer, state_request(id), deadline)
+            .await
+            .unwrap();
+        let check = read_frame(&mut peer, deadline).await.unwrap();
+        assert!(matches!(
+            check.message,
+            MessageV1::Control(ControlV1::CheckScope { .. })
+        ));
+        checks.push(check.id);
+    }
+    // Hold all owner tasks open. Queue the next request ahead of the ACKs
+    // so the read pump must drain them without admitting a ninth operation.
+    write_frame(&mut peer, state_request(MAX_PENDING as u64 + 1), deadline)
+        .await
+        .unwrap();
+    for id in checks {
+        write_frame(&mut peer, ack(id), deadline).await.unwrap();
+    }
+    let mut replies = Vec::new();
+    for _ in 0..MAX_PENDING + 2 {
+        let frame = read_frame(&mut peer, deadline).await.unwrap();
+        match frame.message {
+            MessageV1::Control(ControlV1::CheckScope { .. }) => {
+                write_frame(&mut peer, ack(frame.id), deadline)
+                    .await
+                    .unwrap();
+            }
+            MessageV1::Response(AuthResponseV1::State {
+                state: RuntimeAuthState::Active,
+                ..
+            }) => {
+                replies.push(frame.id);
+            }
+            _ => panic!("unexpected reply on saturated channel"),
+        }
+    }
+    replies.sort_unstable();
+    assert_eq!(replies, (1..=MAX_PENDING as u64 + 1).collect::<Vec<_>>());
+    assert!(owner.is_connected());
+}
+
+#[tokio::test(start_paused = true)]
+async fn saturated_client_keeps_the_runtime_switch_and_bounds_queued_requests() {
+    use crate::host::{HostRequestV1, HostResponseV1};
     let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), false);
-    let (mut peer, socket) = private_socketpair().unwrap();
+    let (mut peer, socket) = tokio::io::duplex(8192);
     let client =
         PrivateRuntimeAuthClient::new(socket, fixture.child.clone(), fixture.local.clone());
     let deadline = Instant::now() + REQUEST_BUDGET;
     let mut requests = Vec::new();
+    for index in 0..MAX_PENDING {
+        let command = if index == 0 {
+            HostRequestV1::RuntimeSelect {
+                slot: RuntimeSlot::Latest,
+            }
+        } else {
+            HostRequestV1::RuntimeStatus
+        };
+        let mut request = Box::pin(client.owner_request(command));
+        poll_pending(request.as_mut()).await;
+        let id = read_frame(&mut peer, deadline).await.unwrap().id;
+        requests.push((id, request));
+    }
+
+    // Neither abandoning a waiter nor exhausting its queue budget can
+    // cancel the switch already on the wire or consume a request id.
+    let started = Instant::now();
+    let short = started + Duration::from_millis(100);
+    let result = client.request(AuthRequestV1::State, short).await;
+    assert!(matches!(result, Err(PrivateError::Timeout)), "{result:?}");
+    assert!((25..=26).contains(&started.elapsed().as_millis()));
+    let mut abandoned = Box::pin(client.owner_request(HostRequestV1::RuntimeStatus));
+    poll_pending(abandoned.as_mut()).await;
+    drop(abandoned);
+    assert!(!client.is_channel_closed());
+
+    let status = crate::RuntimeSwitchStatusV1 {
+        container_version: "0.5.3".into(),
+        selected_slot: RuntimeSlot::Stable,
+        active_slot: RuntimeSlot::Stable,
+        pending_slot: Some(RuntimeSlot::Latest),
+        latest_version: "0.5.3".into(),
+        stable_version: Some("0.5.2".into()),
+        runtime_contract_version: 1,
+        manifest_verified: true,
+        stable_available: true,
+        switch_id: Some("switch".into()),
+        phase: Some(crate::SwitchPhase::LocalStopped),
+        engine_role: crate::CleanupEngineRoleV1::Primary,
+    };
+    let reply = |id| {
+        let response = HostResponseV1::RuntimeStatus {
+            status: status.clone(),
+        };
+        FrameV1::new(id, MessageV1::Response(AuthResponseV1::Owner { response }))
+    };
+    // Stall the first waiter until both its timer and a permit are ready.
+    let mut late = Box::pin(client.request(
+        AuthRequestV1::State,
+        Instant::now() + Duration::from_millis(100),
+    ));
+    poll_pending(late.as_mut()).await;
+    let mut queued = Box::pin(client.owner_request(HostRequestV1::RuntimeStatus));
+    poll_pending(queued.as_mut()).await;
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let (id, switch) = requests.remove(0);
+    write_frame(&mut peer, reply(id), deadline).await.unwrap();
+    assert!(matches!(
+        switch.await,
+        Ok(HostResponseV1::RuntimeStatus { status })
+            if status.local_stop_confirmed() && status.restart_required()
+    ));
+    assert!(matches!(late.await, Err(PrivateError::Timeout)));
+    assert!(!client.is_channel_closed());
+    poll_pending(queued.as_mut()).await;
+    let next = read_frame(&mut peer, deadline).await.unwrap();
+    assert_eq!(next.id, (MAX_PENDING + 1) as u64);
+    assert!(next.remaining_ms <= 9_950);
+    requests.push((next.id, queued));
+    for (id, request) in requests {
+        write_frame(&mut peer, reply(id), deadline).await.unwrap();
+        assert!(matches!(
+            request.await,
+            Ok(HostResponseV1::RuntimeStatus { .. })
+        ));
+    }
+    assert!(!client.is_channel_closed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn saturated_client_wakes_queued_requests_on_disconnect() {
+    let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), false);
+    let (mut peer, socket) = tokio::io::duplex(8192);
+    let client =
+        PrivateRuntimeAuthClient::new(socket, fixture.child.clone(), fixture.local.clone());
+    let deadline = Instant::now() + REQUEST_BUDGET;
+    let mut active = Vec::new();
     for _ in 0..MAX_PENDING {
         let mut request = Box::pin(client.request(AuthRequestV1::State, deadline));
         poll_pending(request.as_mut()).await;
         read_frame(&mut peer, deadline).await.unwrap();
-        requests.push(request);
+        active.push(request);
     }
-    assert!(matches!(
-        client.request(AuthRequestV1::State, deadline).await,
-        Err(PrivateError::Closed)
-    ));
-    drop(requests);
-    assert_eq!(
-        client.wait_for_channel_close().await,
-        "pending_limit_or_duplicate"
-    );
+    let mut queued = Box::pin(client.request(AuthRequestV1::State, deadline));
+    poll_pending(queued.as_mut()).await;
+    drop(peer);
+    assert!(matches!(queued.await, Err(PrivateError::Closed)));
+    assert_eq!(client.wait_for_channel_close().await, "peer_eof");
     assert!(client.check_start_barrier().is_err());
 }
 
@@ -5404,8 +5557,12 @@ async fn successor_can_logout_a_rejected_transition_source_over_ipc() {
     server.abort();
 }
 
-#[tokio::test]
-async fn same_client_logout_cancels_its_login_after_ticket_and_real_http_started() {
+async fn stalled_login_fixture() -> (
+    Fixture,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+    tokio::task::JoinHandle<()>,
+) {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let entered_server = entered.clone();
@@ -5426,6 +5583,54 @@ async fn same_client_logout_cancels_its_login_after_ticket_and_real_http_started
     });
     let fixture = Fixture::new(api, false);
     fixture.client.state().await.unwrap();
+    (fixture, entered, release, server)
+}
+
+#[tokio::test]
+async fn same_client_queued_logout_cancels_queued_login() {
+    let (fixture, entered, release, server) = stalled_login_fixture().await;
+    let mut held = Vec::new();
+    for _ in 0..MAX_PENDING {
+        let mut call = Box::pin(fixture.client.state());
+        poll_pending(call.as_mut()).await;
+        held.push(call);
+    }
+    let mut login = Box::pin(fixture.client.login(RuntimeLogin {
+        login: "synthetic".into(),
+        password: "synthetic".into(),
+        device_name: "fixture".into(),
+    }));
+    poll_pending(login.as_mut()).await;
+    let mut logout = Box::pin(fixture.client.logout());
+    poll_pending(logout.as_mut()).await;
+    held.pop().unwrap().await.unwrap();
+    poll_pending(login.as_mut()).await;
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .unwrap();
+    let issued = fixture.auth.load().unwrap().unwrap();
+    assert_eq!(issued.auth_epoch, 1);
+    held.pop().unwrap().await.unwrap();
+    assert!(logout.await.is_err());
+    assert_eq!(
+        fixture.auth.load().unwrap().unwrap().logout_state,
+        LogoutState::Pending
+    );
+    release.notify_one();
+    assert!(login.await.is_err());
+    assert_eq!(
+        fixture.auth.load().unwrap().unwrap().logout_state,
+        LogoutState::LoggedOut
+    );
+    for call in held {
+        let _ = call.await;
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn same_client_logout_cancels_its_login_after_ticket_and_real_http_started() {
+    let (fixture, entered, release, server) = stalled_login_fixture().await;
     let client = fixture.client.clone();
     let login = tokio::spawn(async move {
         client

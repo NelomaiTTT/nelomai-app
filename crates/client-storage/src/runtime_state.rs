@@ -101,7 +101,7 @@ impl RuntimeAuthScope {
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RuntimeStateV1 {
+pub struct RuntimeStateV1<K = crate::StoredConnectionKind> {
     pub schema_version: u32,
     pub slot: RuntimeSlot,
     pub runtime_version: String,
@@ -114,8 +114,8 @@ pub struct RuntimeStateV1 {
     /// template; after a process restart it also fences cleanup of both members.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_redundancy: Option<StoredDesktopRedundancy>,
-    pub saved_connection: Option<StoredConnection>,
-    pub pinned_connection: Option<StoredConnection>,
+    pub saved_connection: Option<StoredConnection<K>>,
+    pub pinned_connection: Option<StoredConnection<K>>,
     pub pending_start: Option<StoredPendingStart>,
     pub pending_stalled_stop: Option<StoredPendingStalledStop>,
     pub pending_compensation_stop: Option<StoredPendingCompensationStop>,
@@ -193,10 +193,35 @@ impl fmt::Debug for RuntimeStateV1 {
             .finish()
     }
 }
-impl RuntimeStateV1 {
+/// The switch snapshot omits split policy and other operational data.
+/// Logout must also know whether the full, validated record was empty.
+pub struct RuntimeCleanupInspection {
+    pub snapshot: RuntimeCleanupSnapshotV1,
+    pub operationally_empty: bool,
+}
+
+impl<K> RuntimeStateV1<K> {
+    pub fn operationally_empty(&self) -> bool {
+        self.desktop_redundancy.is_none()
+            && self.saved_connection.is_none()
+            && self.pinned_connection.is_none()
+            && self.pending_start.is_none()
+            && self.pending_stalled_stop.is_none()
+            && self.pending_compensation_stop.is_none()
+            && self.compatibility.is_none()
+            && self.applied_split_tunnel == StoredSplitTunnelState::default()
+    }
+    fn inspect_cleanup(&self) -> RuntimeCleanupInspection {
+        RuntimeCleanupInspection {
+            snapshot: self.cleanup_snapshot(),
+            operationally_empty: self.operationally_empty(),
+        }
+    }
     pub fn cleanup_snapshot(&self) -> RuntimeCleanupSnapshotV1 {
         cleanup_snapshot(self)
     }
+}
+impl RuntimeStateV1 {
     pub fn empty(paths: &RuntimePaths, cleanup_only: bool) -> Self {
         Self {
             schema_version: 1,
@@ -263,16 +288,6 @@ impl RuntimeStateV1 {
         }
         Ok(())
     }
-    pub fn operationally_empty(&self) -> bool {
-        self.desktop_redundancy.is_none()
-            && self.saved_connection.is_none()
-            && self.pinned_connection.is_none()
-            && self.pending_start.is_none()
-            && self.pending_stalled_stop.is_none()
-            && self.pending_compensation_stop.is_none()
-            && self.compatibility.is_none()
-            && self.applied_split_tunnel == StoredSplitTunnelState::default()
-    }
     /// Called by the broker only after server/local cleanup acknowledgement.
     pub fn complete_legacy_cleanup(&mut self) {
         self.desktop_redundancy = None;
@@ -309,7 +324,7 @@ impl RuntimeStateV1 {
     }
 }
 
-fn cleanup_snapshot(state: &RuntimeStateV1) -> RuntimeCleanupSnapshotV1 {
+fn cleanup_snapshot<K>(state: &RuntimeStateV1<K>) -> RuntimeCleanupSnapshotV1 {
     let mut lease_ids = Vec::new();
     let mut redundant_session_ids = Vec::new();
     if let Some(pair) = &state.desktop_redundancy {
@@ -420,6 +435,13 @@ pub trait RuntimeStateStore: Send + Sync {
     fn load(&self) -> Result<Option<RuntimeStateV1>, StorageError>;
     fn save(&self, value: &RuntimeStateV1) -> Result<(), StorageError>;
 
+    /// Only the cleanup path may inspect connection formats this runtime cannot start.
+    fn inspect_cleanup(&self) -> Result<RuntimeCleanupInspection, StorageError> {
+        self.load()?
+            .map(|state| state.inspect_cleanup())
+            .ok_or(StorageError::RecoveryRequired("missing runtime record"))
+    }
+
     /// Publish only bootstrap metadata against the latest record. Shared
     /// runtime records use the operational view, which serializes the update.
     fn save_bootstrap(
@@ -523,11 +545,14 @@ impl<S: RuntimeStateStore> RuntimeRecordOwner<S> {
         Ok(())
     }
     pub fn cleanup_snapshot(&self) -> Result<RuntimeCleanupSnapshotV1, StorageError> {
+        Ok(self.inspect_cleanup()?.snapshot)
+    }
+    pub fn inspect_cleanup(&self) -> Result<RuntimeCleanupInspection, StorageError> {
         let _guard = self
             .gate
             .lock()
             .map_err(|_| StorageError::RecoveryRequired("runtime owner lock poisoned"))?;
-        Ok(cleanup_snapshot(&self.load_required()?))
+        self.backend.inspect_cleanup()
     }
     /// Read-only completion check under the caller's runtime writer quiescence.
     /// A replay may acknowledge existing state, but must not clear new work or
@@ -562,14 +587,13 @@ impl<S: RuntimeStateStore> RuntimeRecordOwner<S> {
             .gate
             .lock()
             .map_err(|_| StorageError::RecoveryRequired("runtime owner lock poisoned"))?;
-        let mut current = self.load_required()?;
-        if cleanup_snapshot(&current) != *frozen {
+        if self.backend.inspect_cleanup()?.snapshot != *frozen {
             return Err(StorageError::RecoveryRequired(
                 "runtime cleanup snapshot changed",
             ));
         }
-        current.complete_legacy_cleanup();
-        self.backend.save(&current)
+        self.backend
+            .save(&RuntimeStateV1::empty(self.paths(), false))
     }
     /// Completed legacy logout may leave an orphan scope after an old storage
     /// lost update. Under writer quiescence, forget only a truly empty binding;
@@ -772,6 +796,18 @@ impl<S: RuntimeStateStore> crate::SplitTunnelStore for RuntimeSplitTunnelStore<S
     }
 }
 
+// These forms are input to cleanup only. In particular, SessionOnly must
+// never become a warm lease, and PinReference carries no usable configuration.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LatestConnectionKind {
+    Fixed,
+    DynamicWarm,
+    Pinned,
+    SessionOnly(String),
+    PinReference,
+}
+
 pub struct ProtectedRuntimeStore<R> {
     record: R,
     paths: RuntimePaths,
@@ -780,7 +816,19 @@ impl<R: ProtectedRecordStore> ProtectedRuntimeStore<R> {
     pub fn new(record: R, paths: RuntimePaths) -> Self {
         Self { record, paths }
     }
-    fn validate(&self, value: &RuntimeStateV1) -> Result<(), StorageError> {
+    fn load_with_kind<K: serde::de::DeserializeOwned>(
+        &self,
+    ) -> Result<Option<RuntimeStateV1<K>>, StorageError> {
+        self.record
+            .load_record()?
+            .map(|bytes| {
+                let value = decode_record(&bytes, self.paths.namespace())?;
+                self.validate(&value)?;
+                Ok(value)
+            })
+            .transpose()
+    }
+    fn validate<K>(&self, value: &RuntimeStateV1<K>) -> Result<(), StorageError> {
         if let Some(scope) = &value.auth_scope {
             scope.validate()?;
             if scope.identity.slot != value.slot
@@ -818,14 +866,28 @@ impl<R: ProtectedRecordStore> RuntimeStateStore for ProtectedRuntimeStore<R> {
         &self.paths
     }
     fn load(&self) -> Result<Option<RuntimeStateV1>, StorageError> {
-        self.record
-            .load_record()?
-            .map(|bytes| {
-                let value = decode_record(&bytes, self.paths.namespace())?;
-                self.validate(&value)?;
-                Ok(value)
-            })
-            .transpose()
+        self.load_with_kind()
+    }
+    fn inspect_cleanup(&self) -> Result<RuntimeCleanupInspection, StorageError> {
+        if self.paths.slot == RuntimeSlot::Latest && self.paths.version == "0.5.3" {
+            let state = self
+                .load_with_kind::<LatestConnectionKind>()?
+                .ok_or(StorageError::RecoveryRequired("missing runtime record"))?;
+            for connection in state
+                .saved_connection
+                .iter()
+                .chain(&state.pinned_connection)
+            {
+                if matches!(&connection.kind, LatestConnectionKind::SessionOnly(id) if id.is_empty())
+                {
+                    return Err(StorageError::RecoveryRequired("missing session identity"));
+                }
+            }
+            return Ok(state.inspect_cleanup());
+        }
+        self.load()?
+            .map(|state| state.inspect_cleanup())
+            .ok_or(StorageError::RecoveryRequired("missing runtime record"))
     }
     fn save(&self, value: &RuntimeStateV1) -> Result<(), StorageError> {
         self.validate(value)?;

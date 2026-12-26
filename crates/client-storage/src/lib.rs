@@ -46,7 +46,7 @@ pub enum StoredConnectionKind {
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredConnection {
+pub struct StoredConnection<K = StoredConnectionKind> {
     pub lease_id: String,
     #[serde(default)]
     pub pool_id: Option<String>,
@@ -57,7 +57,7 @@ pub struct StoredConnection {
     pub egress_mode: StoredEgressMode,
     #[serde(default)]
     pub probe_url: Option<String>,
-    pub kind: StoredConnectionKind,
+    pub kind: K,
     pub configuration: String,
     pub valid_until_unix: Option<i64>,
 }
