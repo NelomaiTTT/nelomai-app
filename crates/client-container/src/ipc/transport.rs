@@ -232,6 +232,7 @@ where
 
 struct PendingReply<T> {
     deadline: Instant,
+    drain_until: Option<Instant>,
     sender: oneshot::Sender<(T, Instant)>,
 }
 pub(super) struct Pending<T> {
@@ -249,13 +250,21 @@ impl<T> Pending<T> {
         &self,
         id: u64,
         deadline: Instant,
+        drain_until: Option<Instant>,
     ) -> Result<oneshot::Receiver<(T, Instant)>, PrivateError> {
         let mut entries = self.entries.lock().map_err(|_| PrivateError::Closed)?;
         if entries.len() >= MAX_PENDING || entries.contains_key(&id) {
             return Err(PrivateError::Closed);
         }
         let (sender, receiver) = oneshot::channel();
-        entries.insert(id, PendingReply { deadline, sender });
+        entries.insert(
+            id,
+            PendingReply {
+                deadline,
+                drain_until,
+                sender,
+            },
+        );
         Ok(receiver)
     }
     #[cfg(test)]
@@ -267,6 +276,14 @@ impl<T> Pending<T> {
             entries
                 .get(&id)
                 .is_some_and(|entry| Instant::now() < entry.deadline)
+        })
+    }
+    pub fn can_drain_reply(&self, id: u64) -> bool {
+        self.entries.lock().is_ok_and(|entries| {
+            entries
+                .get(&id)
+                .and_then(|entry| entry.drain_until)
+                .is_some_and(|until| Instant::now() < until)
         })
     }
     pub fn finish(&self, id: u64, value: T) -> Result<(), PrivateError> {

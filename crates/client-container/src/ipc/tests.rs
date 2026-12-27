@@ -1683,6 +1683,133 @@ async fn channel_diagnostics_distinguish_eof_cancel_and_timeout() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn android_queued_reply_respects_the_original_drain_window() {
+    use crate::host::{HostRequestV1, HostResponseV1, UpdateRequestV2};
+    use std::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
+
+    // The transport asks for the next byte only after queuing a decoded frame.
+    // Advance the clock there, before the dispatcher runs on this same thread.
+    struct AfterFrame<R> {
+        reader: R,
+        pause: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    }
+    impl<R: AsyncRead + Unpin> AsyncRead for AfterFrame<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if let Some(pause) = &mut self.pause {
+                std::task::ready!(pause.as_mut().poll(cx));
+                self.pause = None;
+            }
+            Pin::new(&mut self.reader).poll_read(cx, buf)
+        }
+    }
+
+    let status = || HostRequestV1::UpdateV2 {
+        request: UpdateRequestV2::Status {},
+    };
+    // Send at 9s. The frame expires at 10s and the drain ends at 14s.
+    for (label, request, pause_ms, must_close) in [
+        ("queued", status(), 2000, false),
+        ("provision", status(), 2000, false),
+        ("error", status(), 4999, false),
+        ("limit", status(), 5000, true),
+        ("unknown", status(), 2000, true),
+        ("mutation", HostRequestV1::RuntimeReady, 2000, true),
+        ("control", status(), 2000, true),
+    ] {
+        let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), true);
+        let (mut owner, socket) = tokio::io::duplex(8192);
+        let (reader, writer) = tokio::io::split(socket);
+        let (mut first, input) = tokio::io::duplex(8192);
+        let paused = input.chain(AfterFrame {
+            reader,
+            pause: Some(Box::pin(tokio::time::advance(Duration::from_millis(
+                pause_ms,
+            )))),
+        });
+        let client = PrivateRuntimeAuthClient::new(
+            tokio::io::join(paused, writer),
+            fixture.child.clone(),
+            fixture.local.clone(),
+        );
+        let access = fixture.broker.access_token(None).await.unwrap();
+        let stamp = ScopeStamp::from_access(&access);
+        let request = if label == "provision" {
+            AuthRequestV1::BackgroundCredential {
+                stamp: Some(stamp.clone()),
+                action: BackgroundAction::Provision,
+            }
+        } else {
+            AuthRequestV1::Owner { request }
+        };
+        let deadline = Instant::now() + REQUEST_BUDGET;
+        let read = client.request(request, deadline);
+        tokio::pin!(read);
+        poll_pending(read.as_mut()).await;
+        let id = read_frame(&mut owner, deadline).await.unwrap().id;
+        let reply = |id| {
+            FrameV1::new(
+                id,
+                MessageV1::Response(AuthResponseV1::Owner {
+                    response: HostResponseV1::Done,
+                }),
+            )
+        };
+        tokio::time::advance(Duration::from_secs(9)).await;
+        let late = match label {
+            "unknown" => reply(id + 1),
+            "provision" => FrameV1::new(
+                id,
+                MessageV1::Response(AuthResponseV1::Access { stamp, access }),
+            ),
+            "error" => FrameV1::new(
+                id,
+                MessageV1::Response(AuthResponseV1::Error {
+                    error: PrivateError::Service,
+                }),
+            ),
+            "control" => FrameV1::new(id, MessageV1::Control(ControlV1::Revoke)),
+            _ => reply(id),
+        };
+        write_frame(&mut first, late, deadline).await.unwrap();
+        drop(first);
+        if must_close {
+            // Leave the caller unpolled so its own timeout cannot hide a
+            // missed rejection in the dispatcher.
+            let reason = timeout_at(
+                deadline + Duration::from_secs(5),
+                client.wait_for_channel_close(),
+            )
+            .await
+            .expect(label);
+            assert_eq!(reason, "response_or_control_rejected", "{label}");
+            continue;
+        }
+        assert!(matches!(read.await, Err(PrivateError::Timeout)), "{label}");
+        assert!(!client.is_channel_closed());
+
+        let next = client.owner_request(status());
+        tokio::pin!(next);
+        poll_pending(next.as_mut()).await;
+        let deadline = Instant::now() + REQUEST_BUDGET;
+        let next_id = read_frame(&mut owner, deadline).await.unwrap().id;
+        assert_ne!(id, next_id);
+        write_frame(&mut owner, reply(next_id), deadline)
+            .await
+            .unwrap();
+        assert!(matches!(next.await, Ok(HostResponseV1::Done)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn android_tile_timeout_drains_parallel_reads_without_accepting_late_results() {
     use crate::host::{HostRequestV1, UpdateRequestV2};
     let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), true);

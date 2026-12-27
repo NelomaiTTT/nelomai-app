@@ -355,7 +355,7 @@ impl RemoteOwner {
             complete: false,
         };
         let id = self.outbox.id()?;
-        let receiver = self.acks.insert(id, deadline)?;
+        let receiver = self.acks.insert(id, deadline, None)?;
         let check_scope = self.android_auth_io_deadline(deadline).is_some()
             && matches!(control, ControlV1::CheckScope { .. });
         let ack_deadline = if check_scope {
@@ -1876,15 +1876,22 @@ impl PrivateRuntimeAuthClient {
                         }
                     },
                 };
-                if Instant::now() >= deadline {
+                // A decoded reply can expire in the queue behind CheckScope.
+                // Only a pending request with an existing drain window may retire.
+                let expired = Instant::now() >= deadline;
+                if expired
+                    && !(matches!(&frame.message, MessageV1::Response(_))
+                        && client_pending.can_drain_reply(frame.id))
+                {
                     break;
                 }
                 match frame.message {
                     MessageV1::Response(response) => {
                         // Retire late replies before they can influence admission
                         // or establish logout evidence for a subsequent EOF.
-                        if !matches!(response, AuthResponseV1::Error { .. })
-                            && !client_pending.live(frame.id)
+                        if expired
+                            || (!matches!(response, AuthResponseV1::Error { .. })
+                                && !client_pending.live(frame.id))
                         {
                             if client_pending
                                 .finish(
@@ -2238,9 +2245,14 @@ impl PrivateRuntimeAuthClient {
                 }
             }
             let id = self.outbox.id()?;
-            let receiver = self.pending.insert(id, deadline).inspect_err(|_| {
-                self.outbox.close_with_reason("pending_invariant_failed");
-            })?;
+            let drain_until = (cfg!(any(target_os = "android", test)) && reply_deadline > deadline)
+                .then_some(reply_deadline);
+            let receiver = self
+                .pending
+                .insert(id, deadline, drain_until)
+                .inspect_err(|_| {
+                    self.outbox.close_with_reason("pending_invariant_failed");
+                })?;
             let login_id = if matches!(request, AuthRequestV1::Login { .. }) {
                 let mut pending = self
                     .pending_login
