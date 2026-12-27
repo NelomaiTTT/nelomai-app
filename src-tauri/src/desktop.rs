@@ -113,7 +113,11 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
         .tooltip("Nelomai")
         .on_menu_event(|app, event| match event.id().as_ref() {
             SHOW_ID => show_window(app),
-            TOGGLE_ID => toggle_connection(app.clone()),
+            TOGGLE_ID => {
+                let tray = app.state::<Arc<TrayMenuState>>();
+                let disconnect = tray.toggle.text().ok().as_deref() == Some("Отключить VPN");
+                toggle_connection(app.clone(), disconnect);
+            }
             DIAGNOSTICS_ID => crate::container::show_support_diagnostics(app.clone()),
             QUIT_ID => quit_application(app.clone()),
             _ => {}
@@ -416,7 +420,7 @@ pub fn set_tray_visible<R: Runtime>(app: &AppHandle<R>, visible: bool) {
     }
 }
 
-pub(crate) fn toggle_connection(app: AppHandle) {
+pub(crate) fn toggle_connection(app: AppHandle, disconnect: bool) {
     if crate::container::queue_action(&app, crate::runtime::RuntimeAction::Toggle) {
         return;
     }
@@ -425,20 +429,8 @@ pub(crate) fn toggle_connection(app: AppHandle) {
     }
     tauri::async_runtime::spawn(async move {
         let application = app.state::<Arc<NativeApplication>>().inner().clone();
-        let intent = app
-            .state::<Arc<crate::connection_intent::DesktopConnectionIntent>>()
-            .snapshot()
-            .await;
-        let action = if matches!(
-            application.state().await.phase,
-            Phase::Connected | Phase::Stopping
-        ) || intent.status != nelomai_client_core::ConnectionIntentStatus::None
-        {
-            "stop"
-        } else {
-            "start"
-        };
-        let result = commands::quick_toggle(&app, application.as_ref(), false).await;
+        let action = if disconnect { "stop" } else { "start" };
+        let result = commands::quick_toggle(&app, application.as_ref(), false, disconnect).await;
         TOGGLE_RUNNING.store(false, Ordering::Release);
         if result.is_err() {
             show_window(&app);

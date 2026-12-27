@@ -2932,6 +2932,7 @@ pub(crate) async fn quick_toggle(
     app: &AppHandle,
     application: &NativeApplication,
     skip_probe_refresh: bool,
+    #[cfg(not(target_os = "android"))] requested_disconnect: bool,
 ) -> Result<AppStateResponse, CommandError> {
     #[cfg(target_os = "android")]
     {
@@ -2984,13 +2985,15 @@ pub(crate) async fn quick_toggle(
         let (intent_status, _, _) =
             current_connection_intent(app, nelomai_client_core::ConnectionIntentStatus::Recovering)
                 .await;
-        if intent_status != nelomai_client_core::ConnectionIntentStatus::None {
-            stop_connection(app, application).await?;
-        } else {
+        // A delayed tray action must never reverse the user's request.
+        let has_intent = intent_status != nelomai_client_core::ConnectionIntentStatus::None;
+        if requested_disconnect {
+            if has_intent || state.phase == Phase::Connected {
+                stop_connection(app, application).await?;
+            }
+        } else if !has_intent {
             match state.phase {
-                Phase::Connected => {
-                    stop_connection(app, application).await?;
-                }
+                Phase::Connected => {}
                 Phase::Ready | Phase::Error | Phase::ServerUnavailable => {
                     #[cfg(not(target_os = "android"))]
                     let connection = app
