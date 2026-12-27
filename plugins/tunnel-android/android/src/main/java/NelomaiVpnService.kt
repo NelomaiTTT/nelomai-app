@@ -3276,8 +3276,23 @@ class NelomaiVpnService(private val runtimeHost: ru.nelomai.runtime.v1.RuntimeVp
         )
     }
 
+    private fun clientStopReceiver(intent: Intent): ResultReceiver? {
+        val target = intent.resultReceiver() ?: return null
+        val seal = intent.resultReceiver(EXTRA_STOP_SEAL_REPLY) ?: return target
+        return object : ResultReceiver(null) {
+            override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+                target.send(resultCode, resultData)
+                if (resultCode == SERVICE_RESULT_OK && resultData?.getString(EXTRA_STATE) == SessionState.STOPPED.wireName) {
+                    AutomaticDiagnostics.sealBeforeRetirement(applicationContext) { saved ->
+                        seal.send(if (saved) SERVICE_RESULT_OK else SERVICE_RESULT_ERROR, null)
+                    }
+                }
+            }
+        }
+    }
+
     private fun handleClientStop(intent: Intent) {
-        val receiver = intent.resultReceiver()
+        val receiver = clientStopReceiver(intent)
         val apiVersion = intent.getIntExtra(EXTRA_API_VERSION, 0)
         if (apiVersion != TUNNEL_API_VERSION) {
             receiver.sendError("unsupported_api_version")

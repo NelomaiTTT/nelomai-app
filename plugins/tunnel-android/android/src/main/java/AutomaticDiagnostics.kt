@@ -690,6 +690,9 @@ internal object AutomaticDiagnostics {
     private val memoryCaptureGeneration = AutomaticDiagnosticsMemoryCaptureGeneration()
     private var lastNetworkMemorySampleAt = 0L
     private var sessionTransport: String? = null
+    // Guarded by gate. Native cleanup may already have cleared the Stop
+    // marker before Common asks this process to retire.
+    private var lastStoppedReport: File? = null
 
     fun hasActiveUpload(): Boolean =
         uploadQueued.get() || systemJobRunning.get() || immediateUploadPending.get()
@@ -854,6 +857,36 @@ internal object AutomaticDiagnostics {
             // Persist only the end marker here; report construction/upload can resume later.
             markStoppedSessionPending(context, "tunnel_stopped", nowUnix(), captureRuntimeIdentity = true)
         }
+    }
+
+    fun sealBeforeRetirement(context: Context, complete: (Boolean) -> Unit) {
+        // Keep disk access and the diagnostics lock off the service looper.
+        // On failure the original marker is retried by scheduled recovery.
+        runCatching {
+            startFailureExecutor.execute {
+                val saved = runCatching {
+                    val report = synchronized(gate) {
+                        if (!sealPendingStop(context)) return@runCatching false
+                        lastStoppedReport
+                    }
+                    report == null || !report.isFile ||
+                        !prepareLogcat(context, report, uploading = false).isNull("logcat_log")
+                }.getOrDefault(false)
+                runCatching { complete(saved) }
+            }
+        }.onFailure { runCatching { complete(false) } }
+    }
+
+    private fun sealPendingStop(context: Context): Boolean = synchronized(gate) {
+        val preferences = preferences(context)
+        if (!preferences.getBoolean(KEY_SESSION_RUNNING, false) ||
+            !preferences.getBoolean(KEY_STOPPED_SESSION_PENDING, false)
+        ) return@synchronized true
+        val stopped = stoppedSessionSeal(preferences)
+        sealCurrentInterval(
+            context, stopped.trigger, tunnelRunning = false,
+            endedAtUnix = stopped.endedAt, captureRuntimeIdentity = false,
+        )
     }
 
     fun onTunnelStopped(context: Context) {
@@ -1475,6 +1508,9 @@ internal object AutomaticDiagnostics {
                     seal.runtimeIdentity?.let(::JSONObject),
                 )
                 writePendingReport(finalFile, payload)
+            }
+            if (seal.trigger == "tunnel_stopped" && !seal.tunnelRunning) {
+                lastStoppedReport = finalFile
             }
             val editor = preferences.edit()
                 .putInt(KEY_SESSION_SEQUENCE, seal.sequence)
@@ -2124,15 +2160,7 @@ internal object AutomaticDiagnostics {
                         .remove(KEY_PENDING_SEAL)
                         .apply()
                 } else if (preferences.getBoolean(KEY_STOPPED_SESSION_PENDING, false)) {
-                    val stoppedSession = stoppedSessionSeal(preferences)
-                    if (!sealCurrentInterval(
-                            context,
-                            stoppedSession.trigger,
-                            tunnelRunning = false,
-                            endedAtUnix = stoppedSession.endedAt,
-                            captureRuntimeIdentity = false,
-                        )
-                    ) {
+                    if (!sealPendingStop(context)) {
                         scheduleRetry(context, "automatic_diagnostics_report_queue_failed")
                         return true
                     }
@@ -2170,6 +2198,45 @@ internal object AutomaticDiagnostics {
         return uploadNext(context)
     }
 
+    // Serialize the two workers only while freezing the first attachment.
+    // No HTTP or service lifecycle lock is held here.
+    @Synchronized
+    private fun prepareLogcat(context: Context, report: File, uploading: Boolean): JSONObject {
+        val payload = readPendingReport(report)
+        if (payload.has("logcat_log")) return payload
+        val root = context.noBackupFilesDir
+        val marker = if (payload.optString("trigger") == "tunnel_stopped") {
+            "diagnostics.report_queued report_id=" + payload.getString("report_id")
+        } else null
+        if (marker != null) {
+            // The common logcat reader can be behind logd. Wait briefly for
+            // this report's existing marker, reading only the journal tail.
+            val logs = File(root, "diagnostics/logcat")
+            val until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(STOP_SEAL_WAIT_MS)
+            while (System.nanoTime() < until) {
+                val tail = runCatching {
+                    ru.nelomai.runtime.v1.LogcatJournal.snapshot(logs, 16 * 1024)
+                }.getOrNull() ?: break
+                if (marker in tail) break
+                val left = until - System.nanoTime()
+                if (left > 0) TimeUnit.NANOSECONDS.sleep(minOf(left, TimeUnit.MILLISECONDS.toNanos(10)))
+            }
+        }
+        if (automaticDiagnosticsAttachLogcatOnce(payload) {
+                ru.nelomai.runtime.v1.PersistentLogcat.snapshot(root.absolutePath)
+            }
+        ) {
+            // A stale retirement snapshot gets another chance at first
+            // upload. Once attempted, even null must stay immutable.
+            if (uploading || (marker != null && marker in payload.optString("logcat_log"))) {
+                writePendingReport(report, payload)
+            } else {
+                payload.remove("logcat_log")
+            }
+        }
+        return payload
+    }
+
     private fun uploadNext(context: Context): Boolean {
         if (!uploadQueued.compareAndSet(false, true)) return false
         try {
@@ -2186,17 +2253,7 @@ internal object AutomaticDiagnostics {
             check(
                 preferences.edit().putString(KEY_LAST_ATTEMPTED_REPORT, report.name).commit(),
             ) { "automatic_diagnostics_attempt_write_failed" }
-            val payload = readPendingReport(report)
-            // Lifecycle reports seal their base at the event. Capture logcat on this
-            // upload worker just before the first attempt, so lifecycle/main-thread
-            // hooks never read/compress the 2 MiB attachment. Persist before HTTP;
-            // all retries (also after restart) reuse this exact snapshot or null.
-            if (automaticDiagnosticsAttachLogcatOnce(payload) {
-                    ru.nelomai.runtime.v1.PersistentLogcat.snapshot(context.noBackupFilesDir.absolutePath)
-                }
-            ) {
-                writePendingReport(report, payload)
-            }
+            val payload = prepareLogcat(context, report, uploading = true)
             val expectedReportId = payload.getString("report_id")
             val response = BackgroundConnectionClient.uploadDiagnostics(credential, payload)
             if (response.getString("report_id") != expectedReportId) {

@@ -9,6 +9,33 @@ import ru.nelomai.runtime.v1.RuntimeNativeBridgeV1
 import ru.nelomai.runtime.v1.RuntimeNativeResultV1
 import java.time.Instant
 
+internal const val STOP_SEAL_WAIT_MS = 300L
+
+// The common process receives the native Stop receipt independently of
+// diagnostic I/O in :vpn. A lost or late seal can never synthesize Stop.
+internal class StopSealReply(private val main: Handler) : android.os.ResultReceiver(main) {
+    private val ready = java.util.concurrent.CompletableFuture<Unit>()
+    // Common bounds the bridge at ten seconds. Leave a callback margin
+    // there while retaining the seal window after a normal Stop receipt.
+    private val sealDeadline = SystemClock.uptimeMillis() + 10_000L - STOP_SEAL_WAIT_MS
+
+    override fun onReceiveResult(resultCode: Int, resultData: android.os.Bundle?) {
+        ready.complete(Unit)
+    }
+
+    fun afterStopped(done: () -> Unit) {
+        val timeout = Runnable { ready.complete(Unit) }
+        val now = SystemClock.uptimeMillis()
+        if (now >= sealDeadline || !main.postAtTime(timeout, minOf(now + STOP_SEAL_WAIT_MS, sealDeadline))) {
+            ready.complete(Unit)
+        }
+        ready.thenRun {
+            main.removeCallbacks(timeout)
+            done()
+        }
+    }
+}
+
 /** Owner-only bridge to the existing protected background credential owner. */
 class LatestRuntimeNativeBridgeV1 : RuntimeNativeBridgeV1 {
     private val handler = Handler(Looper.getMainLooper())
@@ -18,8 +45,13 @@ class LatestRuntimeNativeBridgeV1 : RuntimeNativeBridgeV1 {
             { result.success(JSONObject().put("ownership", it.wireName).toString()) }, result::failure)
     }
     override fun stop(context: Context, result: RuntimeNativeResultV1) {
+        val seal = StopSealReply(handler)
         TunnelServiceClient.stop(context, TUNNEL_API_VERSION,
-            { state, _ -> if (state == SessionState.STOPPED) result.success("{}") else result.failure("native_stop_incomplete") }, result::failure)
+            { state, _ ->
+                if (state == SessionState.STOPPED) seal.afterStopped { result.success("{}") }
+                else result.failure("native_stop_incomplete")
+            },
+            result::failure, sealReply = seal)
     }
     override fun background(context: Context, action: String, request: String, result: RuntimeNativeResultV1) {
         require(request.toByteArray().size <= 65536)

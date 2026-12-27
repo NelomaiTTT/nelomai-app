@@ -399,6 +399,146 @@ class RedundantAutomaticDiagnosticsTest {
         assertFalse(f.running())
     }
 
+    @Test fun processRetirementWaitsOnlyForTheSealBudgetAndNeverConfusesItWithStop() {
+        val main = Looper.getMainLooper()
+        for (order in listOf("sealed", "stopped", "timeout")) {
+            val reply = StopSealReply(android.os.Handler(main))
+            var calls = 0
+            if (order == "sealed") reply.send(SERVICE_RESULT_OK, null)
+            shadowOf(main).idle()
+            assertEquals(0, calls)
+            reply.afterStopped { calls++ }
+            if (order == "stopped") reply.send(SERVICE_RESULT_OK, null)
+            shadowOf(main).idleFor(299, TimeUnit.MILLISECONDS)
+            assertEquals(order, if (order == "timeout") 0 else 1, calls)
+            shadowOf(main).idleFor(1, TimeUnit.MILLISECONDS)
+            assertEquals(order, 1, calls)
+            reply.send(SERVICE_RESULT_OK, null)
+            shadowOf(main).idle()
+            assertEquals(order, 1, calls)
+        }
+    }
+
+    @Test fun sealGetsItsOwnWaitAfterOrdinaryNativeDispatchLatency() {
+        val main = Looper.getMainLooper()
+        val reply = StopSealReply(android.os.Handler(main))
+        shadowOf(main).idleFor(400, TimeUnit.MILLISECONDS)
+        var calls = 0
+        reply.afterStopped { calls++ }
+        shadowOf(main).idleFor(100, TimeUnit.MILLISECONDS)
+        assertEquals(0, calls)
+        reply.send(SERVICE_RESULT_OK, null)
+        shadowOf(main).idle()
+        assertEquals(1, calls)
+    }
+
+    @Test fun delayedNativeStopDoesNotStartANewSealBudget() {
+        val main = Looper.getMainLooper()
+        val reply = StopSealReply(android.os.Handler(main))
+        shadowOf(main).idleFor(9850, TimeUnit.MILLISECONDS)
+        var calls = 0
+        reply.afterStopped { calls++ }
+        assertEquals(1, calls)
+        reply.send(SERVICE_RESULT_OK, null)
+        shadowOf(main).idle()
+        assertEquals(1, calls)
+    }
+
+    private fun appendQueuedMarker(f: Fixture, logcat: ru.nelomai.runtime.v1.LogcatJournal) {
+        val id = f.reports().single { it.getString("trigger") == "tunnel_stopped" }.getString("report_id")
+        logcat.append("10-08 12:00:00.020  1234  5678 I NelomaiTunnel: diagnostics.report_queued report_id=$id")
+    }
+
+    private fun awaitRetirement(context: Context, expected: Boolean = true) {
+        val done = java.util.concurrent.CompletableFuture<Boolean>()
+        AutomaticDiagnostics.sealBeforeRetirement(context) { done.complete(it) }
+        assertEquals(expected, done.get(5, TimeUnit.SECONDS))
+    }
+
+    @Test fun alreadySealedStopKeepsItsOwnLogcatThroughDelayedUpload() = fixture { f ->
+        val owner = f.owner()
+        assertTrue(owner.start(f.tx, configs())); f.idle()
+        val logcat = ru.nelomai.runtime.v1.LogcatJournal(
+            File(f.context.noBackupFilesDir, "diagnostics/logcat"), 192,
+        )
+        logcat.append("10-08 12:00:00.000  1234  5678 I Nelomai: before-cleanup")
+        AutomaticDiagnostics.onTunnelStopped(f.context)
+        assertFalse(f.running())
+        // logd can have accepted the Stop line while the collector has not
+        // appended it yet. Ordinary Stop must leave the first snapshot open.
+        ReflectionHelpers.getField<java.util.concurrent.ExecutorService>(
+            AutomaticDiagnostics, "startFailureExecutor").submit {}.get(5, TimeUnit.SECONDS)
+        assertFalse(f.reports().single().has("logcat_log"))
+        val writer = ScheduledThreadPoolExecutor(1)
+        try {
+            val written = writer.schedule({
+                logcat.append("10-08 12:00:00.010  1234  5678 I Nelomai: stop.completed")
+                appendQueuedMarker(f, logcat)
+            }, 125, TimeUnit.MILLISECONDS)
+            // Common asks once. A successful reply must cover the delayed marker.
+            awaitRetirement(f.context)
+            written.get(5, TimeUnit.SECONDS)
+        } finally {
+            writer.shutdownNow()
+        }
+        repeat(8) { logcat.append("10-08 12:30:00.000  1234  5678 I Nelomai: later-log-$it") }
+        val report = f.reports().single()
+        assertTrue(report.getString("logcat_log").contains("before-cleanup"))
+        assertTrue(report.getString("logcat_log").contains("stop.completed"))
+        assertFalse(automaticDiagnosticsAttachLogcatOnce(report) { "later-log" })
+    }
+
+    @Test fun runtimeRetirementRepliesBeforeSealingAndThenReportsReadiness() = fixture { f ->
+        val owner = f.owner()
+        assertTrue(owner.start(f.tx, configs())); f.idle()
+        val id = f.session()
+        assertTrue(f.store.cancelRedundantIntentAndDeferStop("stop", f.tx.startOperationId) is RecoveryStoreResult.Success)
+        assertTrue(owner.closeDataplaneForStop())
+        call(f.service, "completeRedundantStopWaiters", f.tx.startOperationId, RedundantRevokeResult(true, true))
+        val endedAt = f.prefs.getLong("stopped_session_ended_at", 0)
+        assertTrue(endedAt > 0)
+        val logcat = ru.nelomai.runtime.v1.LogcatJournal(
+            File(f.context.noBackupFilesDir, "diagnostics/logcat"), 192,
+        )
+        logcat.append("10-08 12:00:00.000  1234  5678 I Nelomai: original-stop")
+        logcat.append("10-08 12:00:00.100  1234  5678 D Nelomai: detail-only")
+        val counts = mutableListOf<Int>()
+        val target = object : android.os.ResultReceiver(null) {
+            override fun onReceiveResult(resultCode: Int, resultData: android.os.Bundle?) {
+                counts += f.reports().size
+            }
+        }
+        fun reply(retiring: Boolean, code: Int, expected: Int = SERVICE_RESULT_OK) {
+            val intent = android.content.Intent().putExtra(EXTRA_RESULT_RECEIVER, target)
+            val sealed = java.util.concurrent.CountDownLatch(1)
+            if (retiring) intent.putExtra(EXTRA_STOP_SEAL_REPLY, object : android.os.ResultReceiver(null) {
+                override fun onReceiveResult(resultCode: Int, resultData: android.os.Bundle?) {
+                    if (resultCode == expected) sealed.countDown()
+                }
+            })
+            val receiver = call(f.service, "clientStopReceiver", intent) as android.os.ResultReceiver
+            receiver.send(code, android.os.Bundle().apply { putString(EXTRA_STATE, SessionState.STOPPED.wireName) })
+            if (retiring && code == SERVICE_RESULT_OK) assertTrue(sealed.await(5, TimeUnit.SECONDS))
+        }
+        reply(false, SERVICE_RESULT_OK)
+        reply(true, SERVICE_RESULT_ERROR)
+        reply(true, SERVICE_RESULT_OK, SERVICE_RESULT_ERROR)
+        assertFalse("a stale nonempty tail must not be frozen", f.reports().single().has("logcat_log"))
+        appendQueuedMarker(f, logcat)
+        reply(true, SERVICE_RESULT_OK)
+        assertEquals(listOf(0, 0, 0, 1), counts)
+        repeat(8) { logcat.append("10-08 12:30:00.000  1234  5678 I Nelomai: later-log-$it") }
+        val report = f.reports().single()
+        val attachment = report.getString("logcat_log")
+        assertTrue(attachment.contains("original-stop"))
+        assertFalse(attachment.contains("detail-only"))
+        assertFalse(automaticDiagnosticsAttachLogcatOnce(report) { "later-log" })
+        assertEquals(attachment, report.getString("logcat_log"))
+        assertEquals("tunnel_stopped", report.getString("trigger"))
+        assertEquals(id, report.getString("tunnel_session_id"))
+        assertEquals(endedAt, report.getLong("interval_ended_at_unix"))
+    }
+
     @Test fun localStopAckPersistsNormalEndBeforeRemoteCleanupAndProcessExit() = fixture { f ->
         val owner = f.owner()
         assertTrue(owner.start(f.tx, configs())); f.idle()
@@ -638,10 +778,18 @@ class RedundantAutomaticDiagnosticsTest {
         f.withDiagnosticOwner("0.3.13") {
             call(f.service, "completeRedundantStopWaiters", f.tx.startOperationId, RedundantRevokeResult(true, true))
         }
+        ru.nelomai.runtime.v1.LogcatJournal(File(f.context.noBackupFilesDir, "diagnostics/logcat"))
+            .append("10-08 12:00:00.000  1234  5678 I Nelomai: checkpoint-stop")
         f.containerVersion("0.3.14")
+        awaitRetirement(f.context, expected = false)
+        appendQueuedMarker(f, ru.nelomai.runtime.v1.LogcatJournal(File(f.context.noBackupFilesDir, "diagnostics/logcat")))
+        awaitRetirement(f.context)
         AutomaticDiagnostics.initialize(f.context)
         AutomaticDiagnostics.initialize(f.context)
         assertEquals(2, f.reports().size)
+        val stopped = f.reports().single { it.getString("trigger") == "tunnel_stopped" }
+        assertTrue(stopped.getString("logcat_log").contains("checkpoint-stop"))
+        assertFalse(f.reports().single { it.getString("trigger") == "six_hour_checkpoint" }.has("logcat_log"))
         assertEquals(1, f.reports().count { it.getString("trigger") == "six_hour_checkpoint" })
         f.assertOriginalIdentity(f.reports().single { it.getString("trigger") == "tunnel_stopped" })
     }
@@ -761,7 +909,7 @@ class RedundantAutomaticDiagnosticsTest {
         fun diagnostics(name: String, vararg args: Any?): Any? = call(AutomaticDiagnostics, name, *args)
         fun reports(): List<JSONObject> {
             val dir = diagnostics("pendingDirectory", context) as File
-            return dir.listFiles().orEmpty().filter { it.isFile }.map {
+            return dir.listFiles().orEmpty().filter { it.isFile && !it.name.endsWith(".part") }.map {
                 diagnostics("readPendingReport", it) as JSONObject
             }
         }

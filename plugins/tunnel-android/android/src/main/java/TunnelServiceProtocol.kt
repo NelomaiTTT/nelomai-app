@@ -18,6 +18,7 @@ internal fun androidServiceDispatchErrorCode(): String =
     "android_service_dispatch_unavailable"
 
 internal const val EXTRA_RESULT_RECEIVER = "result_receiver"
+internal const val EXTRA_STOP_SEAL_REPLY = "stop_seal_reply"
 internal const val EXTRA_API_VERSION = "api_version"
 internal const val EXTRA_LEGACY_STOP_ONLY = "legacy_stop_only"
 internal const val EXTRA_START_SOURCE = "start_source"
@@ -315,12 +316,14 @@ internal object TunnelServiceClient {
         onSuccess: (SessionState, Long) -> Unit,
         onError: (String) -> Unit,
         legacyOnly: Boolean = false,
+        sealReply: ResultReceiver? = null,
     ) = requestBundle(
         context,
         ru.nelomai.runtime.v1.RuntimeServiceIntents.vpn(context)
             .setAction(NelomaiVpnService.ACTION_CLIENT_STOP)
             .putExtra(EXTRA_API_VERSION, apiVersion)
-            .putExtra(EXTRA_LEGACY_STOP_ONLY, legacyOnly),
+            .putExtra(EXTRA_LEGACY_STOP_ONLY, legacyOnly)
+            .apply { if (sealReply != null) putExtra(EXTRA_STOP_SEAL_REPLY, sealReply) },
         { result ->
             val state = SessionState.values().firstOrNull {
                 it.wireName == result.getString(EXTRA_STATE)
@@ -695,12 +698,12 @@ internal object TunnelServiceClient {
     }
 }
 
-internal fun Intent.resultReceiver(): ResultReceiver? =
+internal fun Intent.resultReceiver(key: String = EXTRA_RESULT_RECEIVER): ResultReceiver? =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        getParcelableExtra(EXTRA_RESULT_RECEIVER, ResultReceiver::class.java)
+        getParcelableExtra(key, ResultReceiver::class.java)
     } else {
         @Suppress("DEPRECATION")
-        getParcelableExtra(EXTRA_RESULT_RECEIVER)
+        getParcelableExtra(key)
     }
 
 internal fun ConnectionIntentServiceStatus.toBundle(): Bundle = Bundle().apply {
