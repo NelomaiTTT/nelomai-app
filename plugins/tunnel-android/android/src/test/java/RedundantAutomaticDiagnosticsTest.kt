@@ -455,6 +455,188 @@ class RedundantAutomaticDiagnosticsTest {
         assertEquals(expected, done.get(5, TimeUnit.SECONDS))
     }
 
+    @Test fun expiredStopWorkInTheQueueLeavesTheAttachmentForRetry() = fixture { f ->
+        val owner = f.owner()
+        assertTrue(owner.start(f.tx, configs())); f.idle()
+        val logcat = ru.nelomai.runtime.v1.LogcatJournal(File(f.context.noBackupFilesDir, "diagnostics/logcat"))
+        val worker = ReflectionHelpers.getField<java.util.concurrent.ExecutorService>(
+            AutomaticDiagnostics, "startFailureExecutor")
+        val resume = java.util.concurrent.CountDownLatch(1)
+        val blocked = worker.submit { resume.await(5, TimeUnit.SECONDS) }
+        val done = java.util.concurrent.CompletableFuture<Boolean>()
+        try {
+            AutomaticDiagnostics.onTunnelStopped(f.context)
+            appendQueuedMarker(f, logcat)
+            AutomaticDiagnostics.sealBeforeRetirement(f.context) { done.complete(it) }
+            Thread.sleep(STOP_SEAL_WAIT_MS + 20)
+        } finally {
+            resume.countDown()
+            blocked.get(5, TimeUnit.SECONDS)
+        }
+        assertFalse(done.get(5, TimeUnit.SECONDS))
+        assertFalse(f.reports().single().has("logcat_log"))
+        awaitRetirement(f.context)
+        assertTrue(f.reports().single().getString("logcat_log").contains("report_queued"))
+    }
+
+    @Test fun ordinaryStopKeepsADelayedMarkerBeforeRotation() = fixture { f ->
+        val owner = f.owner()
+        assertTrue(owner.start(f.tx, configs())); f.idle()
+        val logcat = ru.nelomai.runtime.v1.LogcatJournal(
+            File(f.context.noBackupFilesDir, "diagnostics/logcat"), 192,
+        )
+        logcat.append("10-08 12:00:00.010  1234  5678 I Nelomai: first-stop")
+        AutomaticDiagnostics.onTunnelStopped(f.context)
+        val writer = ScheduledThreadPoolExecutor(1)
+        try {
+            writer.schedule({ appendQueuedMarker(f, logcat) }, 75, TimeUnit.MILLISECONDS)
+                .get(5, TimeUnit.SECONDS)
+            ReflectionHelpers.getField<java.util.concurrent.ExecutorService>(
+                AutomaticDiagnostics, "startFailureExecutor").submit {}.get(5, TimeUnit.SECONDS)
+        } finally {
+            writer.shutdownNow()
+        }
+        repeat(12) { logcat.append("10-08 12:00:01.000  1234  5678 I Nelomai: later-log-$it") }
+        val report = f.reports().single()
+        assertTrue(report.optString("logcat_log").contains("first-stop"))
+        assertFalse(report.optString("logcat_log").contains("later-log"))
+    }
+
+    @Test fun twoPendingStopsKeepTheirAttachmentsWhenTheRuntimeRetires() = checkPendingStops(true)
+
+    @Test fun pendingStopIsSavedWhileTheNewestMarkerIsMissing() = checkPendingStops(false)
+
+    @Test fun earlierStopIsSavedDuringTheLastPollInterval() = checkPendingStops(false, lastInterval = true)
+
+    private fun checkPendingStops(bothReady: Boolean, lastInterval: Boolean = false) = fixture { f ->
+        val owner = f.owner()
+        assertTrue(owner.start(f.tx, configs())); f.idle()
+        val logcat = ru.nelomai.runtime.v1.LogcatJournal(
+            File(f.context.noBackupFilesDir, "diagnostics/logcat"),
+        )
+        logcat.append("10-08 12:00:00.010  1234  5678 I Nelomai: first-stop")
+        AutomaticDiagnostics.onTunnelStopped(f.context)
+        val first = f.reports().single().getString("report_id")
+        // The collector catches up after the first background attempt.
+        ReflectionHelpers.getField<java.util.concurrent.ExecutorService>(
+            AutomaticDiagnostics, "startFailureExecutor").submit {}.get(5, TimeUnit.SECONDS)
+        assertFalse(f.reports().single().has("logcat_log"))
+        if (bothReady) appendQueuedMarker(f, logcat)
+        AutomaticDiagnostics.onTunnelStarted(f.context, null, "amneziawg_3", "next-session", f.tx.template.deviceId)
+        logcat.append("10-08 12:00:01.010  1234  5678 I Nelomai: second-stop")
+        AutomaticDiagnostics.onTunnelStopped(f.context)
+        val second = f.reports().single { it.getString("report_id") != first }.getString("report_id")
+        if (bothReady) {
+            logcat.append("10-08 12:00:01.020  1234  5678 I NelomaiTunnel: diagnostics.report_queued report_id=$second")
+            awaitRetirement(f.context)
+        } else if (lastInterval) {
+            ReflectionHelpers.getField<java.util.concurrent.ExecutorService>(
+                AutomaticDiagnostics, "startFailureExecutor").submit {}.get(5, TimeUnit.SECONDS)
+            val newest = (f.diagnostics("pendingDirectory", f.context) as File)
+                .listFiles()!!.single { it.name.contains(second) }
+            val writer = ScheduledThreadPoolExecutor(1)
+            try {
+                val written = writer.schedule({
+                    logcat.append("10-08 12:00:00.020  1234  5678 I NelomaiTunnel: diagnostics.report_queued report_id=$first")
+                }, 12, TimeUnit.MILLISECONDS)
+                val until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(48)
+                f.diagnostics("prepareLogcat", f.context, newest, false, until)
+                written.get(5, TimeUnit.SECONDS)
+            } finally {
+                writer.shutdownNow()
+            }
+        } else {
+            val done = java.util.concurrent.CompletableFuture<Boolean>()
+            AutomaticDiagnostics.sealBeforeRetirement(f.context) { done.complete(it) }
+            Thread.sleep(50)
+            logcat.append("10-08 12:00:00.020  1234  5678 I NelomaiTunnel: diagnostics.report_queued report_id=$first")
+            assertFalse(done.get(5, TimeUnit.SECONDS))
+        }
+        val reports = f.reports().associateBy { it.getString("report_id") }
+        assertTrue(reports.getValue(first).optString("logcat_log").contains("first-stop"))
+        assertEquals(bothReady, reports.getValue(second).optString("logcat_log").contains("second-stop"))
+    }
+
+    @Test fun retirementUsesQueuedMarkerOutsideTheShortTail() = fixture { f ->
+        val owner = f.owner()
+        assertTrue(owner.start(f.tx, configs())); f.idle()
+        val root = File(f.context.noBackupFilesDir, "diagnostics/logcat")
+        val logcat = ru.nelomai.runtime.v1.LogcatJournal(root)
+        logcat.append("10-08 12:00:00.010  1234  5678 I Nelomai: stop.completed")
+        AutomaticDiagnostics.onTunnelStopped(f.context)
+        ReflectionHelpers.getField<java.util.concurrent.ExecutorService>(
+            AutomaticDiagnostics, "startFailureExecutor").submit {}.get(5, TimeUnit.SECONDS)
+        appendQueuedMarker(f, logcat)
+        repeat(96) {
+            logcat.append("10-08 12:00:01.000  1234  5678 I Nelomai: " + "event ".repeat(36))
+        }
+        assertFalse(ru.nelomai.runtime.v1.LogcatJournal.snapshot(root, 16 * 1024).contains("report_queued"))
+        assertTrue(ru.nelomai.runtime.v1.LogcatJournal.snapshot(root).contains("report_queued"))
+        val done = java.util.concurrent.CompletableFuture<Boolean>()
+        AutomaticDiagnostics.sealBeforeRetirement(f.context) { done.complete(it) }
+        assertTrue(done.get(STOP_SEAL_WAIT_MS, TimeUnit.MILLISECONDS))
+        assertTrue(f.reports().single().getString("logcat_log").contains("stop.completed"))
+    }
+
+    @Test fun firstUploadReadsTheCompleteJournalAfterItsLastTailPoll() = fixture { f ->
+        val owner = f.owner()
+        assertTrue(owner.start(f.tx, configs())); f.idle()
+        val logcat = ru.nelomai.runtime.v1.LogcatJournal(File(f.context.noBackupFilesDir, "diagnostics/logcat"))
+        logcat.append("10-08 12:00:00.010  1234  5678 I Nelomai: earlier-line")
+        AutomaticDiagnostics.onTunnelStopped(f.context)
+        ReflectionHelpers.getField<java.util.concurrent.ExecutorService>(
+            AutomaticDiagnostics, "startFailureExecutor").submit {}.get(5, TimeUnit.SECONDS)
+        val file = (f.diagnostics("pendingDirectory", f.context) as File).listFiles()!!.single { it.name.endsWith(".json.gz") }
+        val id = f.reports().single().getString("report_id")
+        val writer = ScheduledThreadPoolExecutor(1)
+        try {
+            // Model the last interval between full reads. The collector
+            // delivers the marker plus more than one short tail at once.
+            val marker = "10-08 12:00:01.000  1234  5678 I NelomaiTunnel: diagnostics.report_queued report_id=$id"
+            val line = "10-08 12:00:01.001  1234  5678 I Nelomai: " + "event ".repeat(36)
+            val burst = marker + "\n" + (line + "\n").repeat(96)
+            val written = writer.schedule({ logcat.append(burst) }, 15, TimeUnit.MILLISECONDS)
+            val until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(48)
+            val first = f.diagnostics("prepareLogcat", f.context, file, true, until) as JSONObject
+            written.get(5, TimeUnit.SECONDS)
+            val attachment = first.getString("logcat_log")
+            assertTrue(attachment.contains(marker))
+            logcat.append("10-08 12:01:00.000  1234  5678 I Nelomai: later")
+            val retry = f.diagnostics("prepareLogcat", f.context, file, true, null) as JSONObject
+            assertEquals(attachment, retry.getString("logcat_log"))
+        } finally {
+            writer.shutdownNow()
+        }
+    }
+
+    @Test fun retirementFindsADelayedMarkerFollowedByABurst() = fixture { f ->
+        val owner = f.owner()
+        assertTrue(owner.start(f.tx, configs())); f.idle()
+        val root = File(f.context.noBackupFilesDir, "diagnostics/logcat")
+        val logcat = ru.nelomai.runtime.v1.LogcatJournal(root)
+        logcat.append("10-08 12:00:00.010  1234  5678 I Nelomai: stop.completed")
+        AutomaticDiagnostics.onTunnelStopped(f.context)
+        ReflectionHelpers.getField<java.util.concurrent.ExecutorService>(
+            AutomaticDiagnostics, "startFailureExecutor").submit {}.get(5, TimeUnit.SECONDS)
+        val id = f.reports().single().getString("report_id")
+        val writer = ScheduledThreadPoolExecutor(1)
+        try {
+            val written = writer.schedule({
+                // Make a buffered burst visible atomically to the reader.
+                val marker = "10-08 12:00:01.000  1234  5678 I NelomaiTunnel: diagnostics.report_queued report_id=$id"
+                val line = "10-08 12:00:01.001  1234  5678 I Nelomai: " + "event ".repeat(36)
+                logcat.append(marker + "\n" + (line + "\n").repeat(96))
+            }, 75, TimeUnit.MILLISECONDS)
+            val done = java.util.concurrent.CompletableFuture<Boolean>()
+            AutomaticDiagnostics.sealBeforeRetirement(f.context) { done.complete(it) }
+            assertTrue(done.get(STOP_SEAL_WAIT_MS, TimeUnit.MILLISECONDS))
+            written.get(5, TimeUnit.SECONDS)
+        } finally {
+            writer.shutdownNow()
+        }
+        assertTrue(f.reports().single().getString("logcat_log").contains("stop.completed"))
+    }
+
     @Test fun alreadySealedStopKeepsItsOwnLogcatThroughDelayedUpload() = fixture { f ->
         val owner = f.owner()
         assertTrue(owner.start(f.tx, configs())); f.idle()
@@ -474,7 +656,7 @@ class RedundantAutomaticDiagnosticsTest {
             val written = writer.schedule({
                 logcat.append("10-08 12:00:00.010  1234  5678 I Nelomai: stop.completed")
                 appendQueuedMarker(f, logcat)
-            }, 125, TimeUnit.MILLISECONDS)
+            }, 230, TimeUnit.MILLISECONDS)
             // Common asks once. A successful reply must cover the delayed marker.
             awaitRetirement(f.context)
             written.get(5, TimeUnit.SECONDS)

@@ -862,15 +862,16 @@ internal object AutomaticDiagnostics {
     fun sealBeforeRetirement(context: Context, complete: (Boolean) -> Unit) {
         // Keep disk access and the diagnostics lock off the service looper.
         // On failure the original marker is retried by scheduled recovery.
+        val until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(STOP_SEAL_WAIT_MS)
         runCatching {
             startFailureExecutor.execute {
                 val saved = runCatching {
                     val report = synchronized(gate) {
                         if (!sealPendingStop(context)) return@runCatching false
                         lastStoppedReport
-                    }
-                    report == null || !report.isFile ||
-                        !prepareLogcat(context, report, uploading = false).isNull("logcat_log")
+                    } ?: return@runCatching true
+                    val savedReport = prepareLogcat(context, report, uploading = false, until = until)
+                    !report.isFile || !savedReport.isNull("logcat_log")
                 }.getOrDefault(false)
                 runCatching { complete(saved) }
             }
@@ -1511,6 +1512,16 @@ internal object AutomaticDiagnostics {
             }
             if (seal.trigger == "tunnel_stopped" && !seal.tunnelRunning) {
                 lastStoppedReport = finalFile
+                // A later Stop may replace lastStoppedReport while uploads
+                // are in backoff. Preserve this exact report off the Stop path.
+                val until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(STOP_SEAL_WAIT_MS)
+                runCatching {
+                    startFailureExecutor.execute {
+                        runCatching {
+                            if (finalFile.isFile) prepareLogcat(context, finalFile, uploading = false, until = until)
+                        }
+                    }
+                }
             }
             val editor = preferences.edit()
                 .putInt(KEY_SESSION_SEQUENCE, seal.sequence)
@@ -2201,38 +2212,79 @@ internal object AutomaticDiagnostics {
     // Serialize the two workers only while freezing the first attachment.
     // No HTTP or service lifecycle lock is held here.
     @Synchronized
-    private fun prepareLogcat(context: Context, report: File, uploading: Boolean): JSONObject {
-        val payload = readPendingReport(report)
-        if (payload.has("logcat_log")) return payload
+    private fun prepareLogcat(
+        context: Context,
+        report: File,
+        uploading: Boolean,
+        until: Long? = null,
+    ): JSONObject {
+        // Retirement shares one deadline with its executor queue. An upload
+        // starts its own read only after acquiring this monitor.
+        val deadline = until ?: (System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(STOP_SEAL_WAIT_MS))
+        if (!uploading && System.nanoTime() >= deadline) return JSONObject()
+        val payload = if (uploading || report.isFile) readPendingReport(report) else JSONObject()
+        if (uploading && payload.has("logcat_log")) return payload
         val root = context.noBackupFilesDir
         val marker = if (payload.optString("trigger") == "tunnel_stopped") {
             "diagnostics.report_queued report_id=" + payload.getString("report_id")
         } else null
-        if (marker != null) {
-            // The common logcat reader can be behind logd. Wait briefly for
-            // this report's existing marker, reading only the journal tail.
-            val logs = File(root, "diagnostics/logcat")
-            val until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(STOP_SEAL_WAIT_MS)
-            while (System.nanoTime() < until) {
-                val tail = runCatching {
-                    ru.nelomai.runtime.v1.LogcatJournal.snapshot(logs, 16 * 1024)
-                }.getOrNull() ?: break
-                if (marker in tail) break
-                val left = until - System.nanoTime()
+        // Check all pending Stops for this device against the same snapshot.
+        // Waiting for the newest marker must not starve an earlier report.
+        val scope = automaticDiagnosticsPendingReportScope(report.name)
+        val pending = if ((uploading && marker == null) || System.nanoTime() >= deadline) {
+            mutableListOf()
+        } else pendingReports(context).filterTo(mutableListOf()) {
+            it != report && automaticDiagnosticsPendingReportScope(it.name) == scope
+        }
+        val logs = File(root, "diagnostics/logcat")
+        fun tail() = runCatching {
+            ru.nelomai.runtime.v1.LogcatJournal.snapshot(logs, 16 * 1024)
+        }.getOrNull()
+        while ((marker != null || pending.isNotEmpty()) && System.nanoTime() < deadline) {
+            // Observe the tail before reading the complete snapshot so a
+            // marker arriving between the two cannot be missed.
+            val before = tail()
+            if (System.nanoTime() >= deadline) break
+            val snapshot = ru.nelomai.runtime.v1.PersistentLogcat.snapshot(root.absolutePath)
+            if (marker != null && marker in snapshot && !payload.has("logcat_log") &&
+                System.nanoTime() < deadline && automaticDiagnosticsAttachLogcatOnce(payload) { snapshot }
+            ) {
+                if (uploading || (!payload.isNull("logcat_log") && System.nanoTime() < deadline)) {
+                    writePendingReport(report, payload)
+                } else payload.remove("logcat_log")
+            }
+            val files = pending.iterator()
+            while (files.hasNext() && System.nanoTime() < deadline) {
+                val file = files.next()
+                val id = file.name.removeSuffix(REPORT_SUFFIX).substringAfterLast('_')
+                if ("diagnostics.report_queued report_id=$id" !in snapshot) continue
+                files.remove()
+                runCatching {
+                    val older = readPendingReport(file)
+                    if (older.optString("trigger") == "tunnel_stopped" && older.optString("report_id") == id &&
+                        automaticDiagnosticsAttachLogcatOnce(older) { snapshot } && !older.isNull("logcat_log") &&
+                        System.nanoTime() < deadline
+                    ) writePendingReport(file, older)
+                }
+            }
+            if (marker == null || payload.has("logcat_log")) break
+            // Any change may belong to a different pending Stop. Periodic
+            // complete reads also cover a burst ending in an identical tail.
+            val nextScan = minOf(deadline, System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(50))
+            while (System.nanoTime() < nextScan) {
+                val left = nextScan - System.nanoTime()
                 if (left > 0) TimeUnit.NANOSECONDS.sleep(minOf(left, TimeUnit.MILLISECONDS.toNanos(10)))
+                if (System.nanoTime() >= nextScan || tail() != before) break
             }
         }
-        if (automaticDiagnosticsAttachLogcatOnce(payload) {
+        // Only the first upload can commit a missing attachment. A timeout
+        // during optional Stop capture leaves the report eligible for retry.
+        if (uploading && automaticDiagnosticsAttachLogcatOnce(payload) {
+                // The collector may have advanced during the last tail poll.
                 ru.nelomai.runtime.v1.PersistentLogcat.snapshot(root.absolutePath)
             }
         ) {
-            // A stale retirement snapshot gets another chance at first
-            // upload. Once attempted, even null must stay immutable.
-            if (uploading || (marker != null && marker in payload.optString("logcat_log"))) {
-                writePendingReport(report, payload)
-            } else {
-                payload.remove("logcat_log")
-            }
+            writePendingReport(report, payload)
         }
         return payload
     }
