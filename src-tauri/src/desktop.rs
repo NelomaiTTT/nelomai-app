@@ -23,6 +23,7 @@ use tauri::{
 
 const SHOW_ID: &str = "tray-show";
 const TOGGLE_ID: &str = "tray-toggle";
+const STOP_ID: &str = "tray-stop";
 const DISCONNECT_TEXT: &str = "Отключить VPN";
 const CHECKING_TEXT: &str = "Уточняем состояние VPN";
 const DIAGNOSTICS_ID: &str = "tray-diagnostics";
@@ -39,16 +40,12 @@ static EXIT_RUNNING: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 static DOCK_VISIBILITY_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TrayPresentation {
-    toggle_text: &'static str,
-    traffic_text: String,
-}
-
 struct TrayMenuState {
     toggle: MenuItem<tauri::Wry>,
+    stop: MenuItem<tauri::Wry>,
+    menu: Menu<tauri::Wry>,
     traffic: MenuItem<tauri::Wry>,
-    last_presentation: Mutex<Option<TrayPresentation>>,
+    last_presentation: Mutex<Option<crate::runtime::TraySnapshot>>,
     last_icon: Mutex<Option<crate::tray_update::IconState>>,
     #[cfg(windows)]
     theme: Mutex<crate::tray_update::ThemeWatcher>,
@@ -100,6 +97,8 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &[&show, &toggle, &traffic, &diagnostics, &quit])?;
     let menu_state = Arc::new(TrayMenuState {
         toggle: toggle.clone(),
+        stop: MenuItem::with_id(app, STOP_ID, DISCONNECT_TEXT, true, None::<&str>)?,
+        menu: menu.clone(),
         traffic: traffic.clone(),
         last_presentation: Mutex::new(None),
         last_icon: Mutex::new(None),
@@ -118,15 +117,14 @@ pub fn setup_tray(app: &mut App) -> tauri::Result<()> {
         .tooltip("Nelomai")
         .on_menu_event(|app, event| match event.id().as_ref() {
             SHOW_ID => show_window(app),
-            TOGGLE_ID => {
-                let tray = app.state::<Arc<TrayMenuState>>();
-                let action = tray_connection_action(tray.toggle.text().ok().as_deref());
+            TOGGLE_ID | STOP_ID => {
+                let action = tray_connection_action(event.id().as_ref());
                 if matches!(action, crate::runtime::RuntimeAction::Stop) {
                     if !crate::container::queue_tray_stop(app) {
                         stop_connection(app.clone());
                     }
                 } else {
-                    toggle_connection(app.clone());
+                    toggle_connection(app.clone(), false);
                 }
             }
             DIAGNOSTICS_ID => crate::container::show_support_diagnostics(app.clone()),
@@ -337,16 +335,7 @@ pub(crate) fn notify_update(app: &AppHandle, version: String) {
 }
 
 async fn refresh_tray(app: &AppHandle) {
-    let snapshot = crate::container::tray_snapshot(app).unwrap_or_default();
-    let presentation = TrayPresentation {
-        toggle_text: if snapshot.disconnect {
-            DISCONNECT_TEXT
-        } else {
-            "Включить VPN"
-        },
-        traffic_text: snapshot.traffic,
-    };
-
+    let presentation = crate::container::tray_snapshot(app).unwrap_or_default();
     let tray = app.state::<Arc<TrayMenuState>>().inner().clone();
     let update = crate::container::update_presentation(app);
     #[cfg(windows)]
@@ -371,22 +360,47 @@ async fn refresh_tray(app: &AppHandle) {
         }
     }
 
-    let changed = tray
-        .last_presentation
-        .lock()
-        .map(|mut current| {
-            if current.as_ref() == Some(&presentation) {
-                false
-            } else {
-                *current = Some(presentation.clone());
-                true
+    let refresh_labels = move || {
+        #[cfg(target_os = "macos")]
+        {
+            // Changing a title can resize the open NSMenu under a pressed
+            // pointer. Leave the cache untouched so the next tick retries.
+            let mode = objc2_foundation::NSRunLoop::currentRunLoop().currentMode();
+            // SAFETY: AppKit exports this immutable run-loop mode constant.
+            if mode.as_deref() == Some(unsafe { objc2_app_kit::NSEventTrackingRunLoopMode }) {
+                return;
             }
-        })
-        .unwrap_or(true);
-    if changed {
-        let _ = tray.toggle.set_text(presentation.toggle_text);
-        let _ = tray.traffic.set_text(presentation.traffic_text);
-    }
+        }
+        let mut last = tray
+            .last_presentation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if last
+            .as_ref()
+            .is_none_or(|old| old.traffic != presentation.traffic)
+            && tray.traffic.set_text(&presentation.traffic).is_err()
+        {
+            return;
+        }
+        if last.as_ref().is_some_and(|old| old.disconnect) != presentation.disconnect {
+            // A native menu event carries only an ID. A queued refresh can
+            // run before its handler, so keep each ID's meaning immutable.
+            let (next, previous) = if presentation.disconnect {
+                (&tray.stop, &tray.toggle)
+            } else {
+                (&tray.toggle, &tray.stop)
+            };
+            if tray.menu.insert(next, 1).is_err() {
+                return;
+            }
+            if tray.menu.remove(previous).is_err() {
+                let _ = tray.menu.remove(next);
+                return;
+            }
+        }
+        *last = Some(presentation);
+    };
+    let _ = app.run_on_main_thread(refresh_labels);
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -608,8 +622,8 @@ pub fn set_tray_visible<R: Runtime>(app: &AppHandle<R>, visible: bool) {
     }
 }
 
-fn tray_connection_action(label: Option<&str>) -> crate::runtime::RuntimeAction {
-    if label == Some(DISCONNECT_TEXT) {
+fn tray_connection_action(id: &str) -> crate::runtime::RuntimeAction {
+    if id == STOP_ID {
         crate::runtime::RuntimeAction::Stop
     } else {
         crate::runtime::RuntimeAction::Toggle
@@ -643,7 +657,7 @@ fn report_connection_change(
     );
 }
 
-pub(crate) fn toggle_connection(app: AppHandle) {
+pub(crate) fn toggle_connection(app: AppHandle, disconnect: bool) {
     if crate::container::queue_action(&app, crate::runtime::RuntimeAction::Toggle) {
         return;
     }
@@ -652,20 +666,8 @@ pub(crate) fn toggle_connection(app: AppHandle) {
     }
     tauri::async_runtime::spawn(async move {
         let application = app.state::<Arc<NativeApplication>>().inner().clone();
-        let intent = app
-            .state::<Arc<crate::connection_intent::DesktopConnectionIntent>>()
-            .snapshot()
-            .await;
-        let action = if matches!(
-            application.state().await.phase,
-            Phase::Connected | Phase::Stopping
-        ) || intent.status != nelomai_client_core::ConnectionIntentStatus::None
-        {
-            "stop"
-        } else {
-            "start"
-        };
-        let result = commands::quick_toggle(&app, application.as_ref(), false).await;
+        let action = if disconnect { "stop" } else { "start" };
+        let result = commands::quick_toggle(&app, application.as_ref(), false, disconnect).await;
         TOGGLE_RUNNING.store(false, Ordering::Release);
         report_connection_change(&app, action, result.err());
     });
@@ -932,7 +934,7 @@ mod tests {
     fn tray_disconnect_preserves_explicit_stop_for_latest_and_legacy_toggle_for_stable() {
         use crate::runtime::NativeReply;
         use nelomai_contracts::RuntimeSlot;
-        let action = super::tray_connection_action(Some(super::DISCONNECT_TEXT));
+        let action = super::tray_connection_action(super::STOP_ID);
         for (slot, expected) in [
             (RuntimeSlot::Latest, "stop"),
             (RuntimeSlot::Stable, "toggle"),
@@ -944,7 +946,7 @@ mod tests {
             assert_eq!(reply["actions"], serde_json::json!([expected]));
         }
         assert!(matches!(
-            super::tray_connection_action(Some("Включить VPN")),
+            super::tray_connection_action(super::TOGGLE_ID),
             crate::runtime::RuntimeAction::Toggle
         ));
     }

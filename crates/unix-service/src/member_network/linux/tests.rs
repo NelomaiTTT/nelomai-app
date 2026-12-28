@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 
 #[derive(Default)]
 struct Commands {
+    deadline: Option<std::time::Instant>,
     replies: VecDeque<String>,
     calls: Vec<Vec<String>>,
     missing_b: bool,
@@ -10,6 +11,9 @@ struct Commands {
     reused_b_index: bool,
 }
 impl LinuxNetworkCommands for Commands {
+    fn set_route_io_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.deadline = deadline;
+    }
     fn busctl(&mut self, args: &[String]) -> io::Result<String> {
         self.ip(args)
     }
@@ -1811,4 +1815,62 @@ fn grouped_route_snapshot_is_discarded_before_cas_and_the_next_group() {
     assert!(!network.commands.calls[0].iter().any(|a| a == "exact"));
     assert!(network.commands.calls[1].iter().any(|a| a == "exact"));
     assert!(!network.commands.calls[2].iter().any(|a| a == "exact"));
+}
+
+#[test]
+fn physical_ipv6_ra_accepts_only_the_hoplimit_metric() {
+    let v6 = r#"[
+        {"dst":"2001:db8:10::/64","dev":"eth0","protocol":"9","metric":100,"metrics":[{"hoplimit":64}],"expires":60,"flags":[],"pref":"medium"},
+        {"dst":"default","dev":"eth0","gateway":"fe80::1","protocol":"9","metric":100,"metrics":[{"hoplimit":64}],"expires":60,"flags":[],"pref":"medium"}
+    ]"#;
+    let resolve = |text: &str| {
+        let exact = format!(
+            "[{}]",
+            serde_json::from_str::<Vec<serde_json::Value>>(text).unwrap()[1]
+        );
+        let mut network = adapter(&[PHYSICAL_LINKS, MAIN_RULES, text, &exact]);
+        let routes = network.resolve_physical_routes(
+            &Default::default(),
+            &["2001:db8:20::1".parse().unwrap()],
+            &[],
+        )?;
+        assert!(network.verify_retained_route(&routes.retained_routes[0])?);
+        Ok::<_, std::io::Error>(routes)
+    };
+    let routes = resolve(v6).unwrap();
+    assert_eq!(routes.retained_routes.len(), 1);
+    assert_eq!(
+        routes.retained_routes[0].gateway,
+        Some("fe80::1".parse().unwrap())
+    );
+    for metrics in [
+        "null",
+        "[]",
+        "{}",
+        r#"[{"hoplimit":0}]"#,
+        r#"[{"hoplimit":256}]"#,
+        r#"[{"hoplimit":"64"}]"#,
+        r#"[{"hoplimit":64,"mtu":1280}]"#,
+        r#"[{"hoplimit":64},{"hoplimit":64}]"#,
+    ] {
+        assert!(
+            resolve(&v6.replace(r#"[{"hoplimit":64}]"#, metrics)).is_err(),
+            "{metrics}"
+        );
+    }
+    assert!(resolve(&v6.replace(r#""protocol":"9""#, r#""protocol":"4""#)).is_err());
+    let v4 = r#"[{"dst":"default","dev":"eth0","gateway":"192.0.2.1","protocol":9,"metrics":[{"hoplimit":64}]}]"#;
+    assert!(adapter(&[PHYSICAL_LINKS, MAIN_RULES, v4])
+        .resolve_physical_routes(&Default::default(), &["198.51.100.1".parse().unwrap()], &[])
+        .is_err());
+}
+
+#[test]
+fn diagnostic_network_forwards_and_clears_the_linux_command_deadline() {
+    let mut network = crate::member_network::diagnostic::DiagnosticNetwork(adapter(&[]));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    network.set_route_io_deadline(Some(end));
+    assert_eq!(network.0.commands.deadline, Some(end));
+    network.set_route_io_deadline(None);
+    assert_eq!(network.0.commands.deadline, None);
 }

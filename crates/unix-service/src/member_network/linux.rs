@@ -18,6 +18,7 @@ pub(crate) use physical::{optional_ipv6_lan, retain_current_ipv6_lan, SplitBypas
 mod allocator_tests;
 
 pub trait LinuxNetworkCommands {
+    fn set_route_io_deadline(&mut self, _deadline: Option<std::time::Instant>) {}
     fn ip(&mut self, args: &[String]) -> io::Result<String>;
     fn busctl(&mut self, _args: &[String]) -> io::Result<String> {
         Err(io::ErrorKind::Unsupported.into())
@@ -247,7 +248,7 @@ impl<C: LinuxNetworkCommands> LinuxNetwork<C> {
                 "pref",
             ];
             if retained {
-                accepted.extend(["prefsrc", "expires"]);
+                accepted.extend(["prefsrc", "expires", "metrics"]);
                 physical::validate_metadata(row, destination)?;
             }
             only_keys(row, &accepted)?;
@@ -439,6 +440,10 @@ impl<C: LinuxNetworkCommands> LinuxNetwork<C> {
 }
 
 impl<C: LinuxNetworkCommands> NetworkSystem for LinuxNetwork<C> {
+    fn set_route_io_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.commands.set_route_io_deadline(deadline);
+    }
+
     fn check_main_routes(
         &mut self,
         present: &[&RouteValue],
@@ -962,6 +967,19 @@ impl NativeLinuxCommands {
         })
     }
 
+    fn command_timeout(&self) -> io::Result<std::time::Duration> {
+        let timeout = self
+            .ip_deadline
+            .map_or(crate::process::COMMAND_TIMEOUT, |end| {
+                end.saturating_duration_since(std::time::Instant::now())
+                    .min(crate::process::COMMAND_TIMEOUT)
+            });
+        if timeout.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(timeout)
+    }
+
     fn with_ip_budget(mut self, budget: std::time::Duration) -> Self {
         self.ip_deadline = Some(std::time::Instant::now() + budget);
         self
@@ -969,6 +987,10 @@ impl NativeLinuxCommands {
 }
 #[cfg(target_os = "linux")]
 impl LinuxNetworkCommands for NativeLinuxCommands {
+    fn set_route_io_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.ip_deadline = deadline;
+    }
+
     fn busctl(&mut self, args: &[String]) -> io::Result<String> {
         use std::os::unix::fs::MetadataExt;
         let program = ["/usr/bin/busctl", "/bin/busctl"]
@@ -991,7 +1013,7 @@ impl LinuxNetworkCommands for NativeLinuxCommands {
                 .args(args)
                 .env("LANG", "C")
                 .env("LC_ALL", "C"),
-            crate::process::COMMAND_TIMEOUT,
+            self.command_timeout()?,
         )?;
         if !output.status.success() {
             return Err(io::Error::other("linux_pair_resolver_command_failed"));
@@ -999,14 +1021,7 @@ impl LinuxNetworkCommands for NativeLinuxCommands {
         String::from_utf8(output.stdout).map_err(|_| invalid())
     }
     fn ip(&mut self, args: &[String]) -> io::Result<String> {
-        let timeout = self
-            .ip_deadline
-            .map_or(crate::process::COMMAND_TIMEOUT, |deadline| {
-                deadline.saturating_duration_since(std::time::Instant::now())
-            });
-        if timeout.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
+        let timeout = self.command_timeout()?;
         let output = crate::process::output_with_timeout(
             std::process::Command::new(&self.ip)
                 .args(args)

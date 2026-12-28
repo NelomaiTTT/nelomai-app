@@ -537,7 +537,7 @@ mod tauri_plugin_dialog {
     }
 }
 mod nelomai_contracts {
-    #[derive(Clone, Copy)] pub enum RuntimeSlot { Latest, Stable }
+    #[derive(Clone, Copy, PartialEq)] pub enum RuntimeSlot { Latest, Stable }
 }
 use nelomai_contracts::RuntimeSlot;
 #[derive(Debug, PartialEq, Eq)]
@@ -564,7 +564,7 @@ impl Stop {
     }
 }
 #[derive(Default)]
-struct Presentation { traffic: String }
+struct Presentation { traffic: String, disconnect: bool }
 struct CommonState {
     stop: Stop, host: Host, finished: Cell<Option<CommonFinish>>,
     presentation: Mutex<(Presentation, Option<Instant>)>, actions: Mutex<VecDeque<RuntimeAction>>,
@@ -613,7 +613,7 @@ fn main() {
         let app = App::default();
         if had_legacy_poll {
             state.actions.lock().unwrap().push_back(RuntimeAction::Show);
-            let reply = poll(&app, &state, Presentation { traffic: "old child".into() }).unwrap();
+            let reply = poll(&app, &state, Presentation { traffic: "old child".into(), disconnect: false }).unwrap();
             assert_eq!(actions(reply), [RuntimeAction::Show]);
             let presentation = state.presentation.lock().unwrap();
             assert_eq!(presentation.0.traffic, "old child");
@@ -625,11 +625,33 @@ fn main() {
         native_eof(app, &state, explicit);
         assert_eq!(state.finished.get(), expected, "unsolicited={unsolicited}, legacy poll={had_legacy_poll}");
     }
+    // A tray menu opened before a connection state change can still
+    // display the old command when the user makes the selection.
+    for slot in [RuntimeSlot::Latest, RuntimeSlot::Stable] {
+        let state = state(false, slot);
+        let app = App::default();
+        state.actions.lock().unwrap().push_back(RuntimeAction::Toggle);
+        let connected = Presentation { disconnect: true, ..Default::default() };
+        assert!(actions(poll(&app, &state, connected).unwrap()).is_empty());
+        state.actions.lock().unwrap().push_back(RuntimeAction::Toggle);
+        assert_eq!(actions(poll(&app, &state, Presentation::default()).unwrap()), [RuntimeAction::Toggle]);
+        // A second Stop can still be queued when the first one completes.
+        state.actions.lock().unwrap().push_back(RuntimeAction::Stop);
+        assert!(actions(poll(&app, &state, Presentation::default()).unwrap()).is_empty());
+        state.actions.lock().unwrap().push_back(RuntimeAction::Stop);
+        let connected = Presentation { disconnect: true, ..Default::default() };
+        let expected = RuntimeAction::Stop.for_runtime_slot(slot);
+        assert_eq!(actions(poll(&app, &state, connected).unwrap()), [expected]);
+    }
+
     let state = state(false, RuntimeSlot::Stable);
     let app = App::default();
     state.host.awaiting_consent.set(true);
+    state.actions.lock().unwrap().push_back(RuntimeAction::Stop);
+    assert!(actions(poll(&app, &state, Presentation::default()).unwrap()).is_empty());
     state.actions.lock().unwrap().extend([RuntimeAction::Quit, RuntimeAction::Stop]);
-    assert_eq!(actions(poll(&app, &state, Presentation::default()).unwrap()), [RuntimeAction::Toggle]);
+    let connected = Presentation { disconnect: true, ..Default::default() };
+    assert_eq!(actions(poll(&app, &state, connected).unwrap()), [RuntimeAction::Toggle]);
     assert_eq!(state.finished.get(), None);
     state.host.awaiting_consent.set(false);
     assert_eq!(actions(poll(&app, &state, Presentation::default()).unwrap()), [RuntimeAction::Quit]);

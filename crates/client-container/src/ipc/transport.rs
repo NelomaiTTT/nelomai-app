@@ -57,7 +57,12 @@ fn local_deadline(end: u64) -> Option<Instant> {
     }
 }
 
-type Queued = (FrameV1, Instant);
+struct Queued {
+    frame: FrameV1,
+    deadline: Instant,
+    drain_until: Instant,
+    pending_check: Option<Arc<Pending<(ControlAckV1, Instant)>>>,
+}
 pub(super) struct Outbox {
     sender: mpsc::Sender<Queued>,
     closed: watch::Sender<Option<&'static str>>,
@@ -92,19 +97,35 @@ impl Outbox {
             })
     }
     pub fn enqueue(&self, frame: FrameV1, deadline: Instant) -> Result<(), PrivateError> {
+        self.enqueue_until(frame, deadline, deadline, None)
+    }
+    pub fn enqueue_until(
+        &self,
+        frame: FrameV1,
+        deadline: Instant,
+        drain_until: Instant,
+        pending_check: Option<Arc<Pending<(ControlAckV1, Instant)>>>,
+    ) -> Result<(), PrivateError> {
         validate_frame_size(&frame)
             .inspect_err(|_| self.close_with_reason("outgoing_frame_invalid"))?;
         if self.is_closed() {
             return Err(PrivateError::Closed);
         }
-        if Instant::now() >= deadline {
+        if Instant::now() >= drain_until {
             self.close_with_reason("enqueue_timeout");
             return Err(PrivateError::Timeout);
         }
-        self.sender.try_send((frame, deadline)).map_err(|_| {
-            self.close_with_reason("outbox_full_or_closed");
-            PrivateError::Closed
-        })
+        self.sender
+            .try_send(Queued {
+                frame,
+                deadline,
+                drain_until,
+                pending_check,
+            })
+            .map_err(|_| {
+                self.close_with_reason("outbox_full_or_closed");
+                PrivateError::Closed
+            })
     }
 }
 pub(super) async fn closed(receiver: &mut watch::Receiver<Option<&'static str>>) {
@@ -180,6 +201,10 @@ where
                 },
             };
             let deadline = started + Duration::from_millis(frame.remaining_ms);
+            // On Android the dispatcher already checks the original deadline
+            // and the correlated reply window. Let it refuse a complete frame
+            // decoded after a pause. A partial read still times out above.
+            #[cfg(not(any(target_os = "android", test)))]
             if Instant::now() >= deadline {
                 reader_box.close_with_reason("incoming_expired_or_full");
                 break;
@@ -212,10 +237,49 @@ where
                 _ = closed(&mut writer_cancel) => break,
                 item = receiver.recv() => match item { Some(item) => item, None => break },
             };
-            let result = tokio::select! { biased;
+            let Queued {
+                mut frame,
+                deadline,
+                drain_until,
+                pending_check,
+            } = item;
+            let mut started = false;
+            let mut result = tokio::select! { biased;
                 _ = closed(&mut writer_cancel) => break,
-                result = write_frame(&mut write, item.0, item.1) => result,
+                result = write_frame_inner(&mut write, &mut frame, deadline, &mut started) => result,
             };
+            // Only an untouched frame may be replaced by a refusal.
+            if result == Err(PrivateError::Timeout)
+                && !started
+                && deadline < drain_until
+                && Instant::now() < drain_until
+            {
+                frame.message = match frame.message {
+                    MessageV1::Response(_) => MessageV1::Response(AuthResponseV1::Error {
+                        error: PrivateError::Timeout,
+                    }),
+                    MessageV1::Ack(_) => MessageV1::Ack(ControlAckV1::Error {
+                        error: PrivateError::Timeout,
+                    }),
+                    MessageV1::Control(ControlV1::CheckScope { .. }) => {
+                        // No byte was sent. Refuse this check locally, without
+                        // treating a missing peer ACK as a successful reply.
+                        let Some(checks) = pending_check else { break };
+                        let refusal = ControlAckV1::Error {
+                            error: PrivateError::Timeout,
+                        };
+                        if checks.finish(frame.id, (refusal, deadline)).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => break,
+                };
+                result = tokio::select! { biased;
+                    _ = closed(&mut writer_cancel) => break,
+                    result = write_frame(&mut write, frame, drain_until) => result,
+                };
+            }
             if let Err(error) = result {
                 writer_box.close_with_reason(if error == PrivateError::Closed {
                     "peer_write_closed"

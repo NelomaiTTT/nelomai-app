@@ -484,6 +484,23 @@ pub(super) fn validate_metadata(row: &Map<String, Value>, destination: IpNet) ->
     if row.contains_key("protocol") && !matches!(number(row, "protocol")?, 2 | 3 | 4 | 9 | 16) {
         return Err(invalid());
     }
+    if let Some(metrics) = row.get("metrics") {
+        // iproute2 reports an RA hop limit on both the on-link prefix and
+        // the default route. It does not participate in route selection.
+        let Some([Value::Object(metric)]) = metrics.as_array().map(Vec::as_slice) else {
+            return Err(invalid());
+        };
+        if !destination.addr().is_ipv6()
+            || number(row, "protocol")? != 9
+            || metric.len() != 1
+            || !matches!(
+                metric.get("hoplimit").and_then(Value::as_u64),
+                Some(1..=255)
+            )
+        {
+            return Err(invalid());
+        }
+    }
     if let Some(value) = row.get("prefsrc") {
         let ip = value
             .as_str()
@@ -519,7 +536,7 @@ fn parse_route(row: &Map<String, Value>, ipv6: bool, interface: u32) -> io::Resu
         row,
         &[
             "dst", "dev", "gateway", "protocol", "scope", "metric", "flags", "type", "table",
-            "pref", "prefsrc", "expires",
+            "pref", "prefsrc", "expires", "metrics",
         ],
     )?;
     let destination = destination(row, ipv6)?;

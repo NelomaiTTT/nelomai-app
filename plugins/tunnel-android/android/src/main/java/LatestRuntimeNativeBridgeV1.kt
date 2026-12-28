@@ -9,10 +9,15 @@ import ru.nelomai.runtime.v1.RuntimeNativeBridgeV1
 import ru.nelomai.runtime.v1.RuntimeNativeResultV1
 import java.time.Instant
 
+internal const val STOP_SEAL_WAIT_MS = 300L
+
 // The common process receives the native Stop receipt independently of
 // diagnostic I/O in :vpn. A lost or late seal can never synthesize Stop.
 internal class StopSealReply(private val main: Handler) : android.os.ResultReceiver(main) {
     private val ready = java.util.concurrent.CompletableFuture<Unit>()
+    // Common bounds the bridge at ten seconds. Leave a callback margin
+    // there while retaining the seal window after a normal Stop receipt.
+    private val sealDeadline = SystemClock.uptimeMillis() + 10_000L - STOP_SEAL_WAIT_MS
 
     override fun onReceiveResult(resultCode: Int, resultData: android.os.Bundle?) {
         ready.complete(Unit)
@@ -20,7 +25,10 @@ internal class StopSealReply(private val main: Handler) : android.os.ResultRecei
 
     fun afterStopped(done: () -> Unit) {
         val timeout = Runnable { ready.complete(Unit) }
-        if (!main.postDelayed(timeout, 300L)) ready.complete(Unit)
+        val now = SystemClock.uptimeMillis()
+        if (now >= sealDeadline || !main.postAtTime(timeout, minOf(now + STOP_SEAL_WAIT_MS, sealDeadline))) {
+            ready.complete(Unit)
+        }
         ready.thenRun {
             main.removeCallbacks(timeout)
             done()

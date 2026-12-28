@@ -22,6 +22,7 @@ struct System {
     unreadable: Option<ResourceKey>,
     mark_read: Option<(ResourceKey, Rc<Cell<bool>>)>,
     missing_in_snapshot: Option<(NetworkValue, Rc<Cell<bool>>)>,
+    first_add_delay: Option<std::time::Duration>,
     first_delete_finishes_at: Option<std::time::Instant>,
     first_snapshot_finishes_at: Option<std::time::Instant>,
 }
@@ -117,6 +118,9 @@ impl NetworkSystem for System {
         }
         if let Some(value) = after {
             self.values.insert(key, value.clone());
+            if let Some(delay) = self.first_add_delay.take() {
+                std::thread::sleep(delay);
+            }
         } else {
             self.values.remove(&key);
             if let Some(deadline) = self.first_delete_finishes_at.take() {
@@ -629,6 +633,40 @@ fn staged_coverage_survives_unconfirmed_retirement_or_failed_restore() {
         assert!(!recovered.cleanup_pending());
         assert_eq!(recovered.system_mut().read(&child.key()).unwrap(), None);
     }
+}
+
+#[test]
+fn slow_initial_linux_route_install_rolls_back_before_the_next_batch_and_can_retry() {
+    let routes: Vec<_> = (0..96)
+        .map(|i| {
+            let NetworkValue::Route(mut value) = route(&format!("203.0.113.{i}/32"), 10) else {
+                unreachable!()
+            };
+            value.metric = 52;
+            value.scope = RouteScope::LinuxMainPriority(52);
+            NetworkValue::Route(value)
+        })
+        .collect();
+    let mut owner = NetworkOwner::fresh(
+        System {
+            first_add_delay: Some(std::time::Duration::from_secs(10)),
+            ..Default::default()
+        },
+        Journal::default(),
+    );
+    let error = owner
+        .select_guarded(Slot::A, routes.clone(), false, &|| Ok(()))
+        .unwrap_err();
+    assert_eq!(io::Error::from(error).kind(), io::ErrorKind::TimedOut);
+    assert_eq!(owner.system_mut().writes, 2);
+    assert!(owner.system_mut().values.is_empty());
+    assert!(!owner.cleanup_pending());
+    owner
+        .select_guarded(Slot::A, routes.clone(), false, &|| Ok(()))
+        .unwrap();
+    assert_eq!(owner.system_mut().values.len(), routes.len());
+    owner.cleanup().unwrap();
+    assert!(owner.system_mut().values.is_empty());
 }
 
 #[test]

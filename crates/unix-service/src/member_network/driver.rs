@@ -229,7 +229,12 @@ impl<B: ServiceTunnelBackend, N: super::policy::PhysicalPolicyProvider, S: Netwo
     }
     fn complete_start(&mut self, scope: &SessionScope) -> io::Result<()> {
         self.check_scope(scope)?;
-        self.check_integrity()
+        self.check_integrity()?;
+        // Until the session journal and backend checks have both succeeded,
+        // failure still leads to a synchronous Stop in this Start request.
+        #[cfg(any(target_os = "linux", test))]
+        self.network.clear_activation_deadline();
+        Ok(())
     }
     fn rebind_pair(&mut self, scope: &SessionScope) -> io::Result<bool> {
         self.check_scope(scope)?;
@@ -443,6 +448,7 @@ mod tests {
     const NOW: u64 = 1_000_000;
     #[derive(Default)]
     struct State {
+        route_deadline: Option<std::time::Instant>,
         failure: Option<&'static str>,
         #[cfg(target_os = "macos")]
         before_close: Option<Box<dyn FnOnce()>>,
@@ -609,6 +615,9 @@ mod tests {
     }
     struct Network(Rc<RefCell<State>>);
     impl NetworkSystem for Network {
+        fn set_route_io_deadline(&mut self, deadline: Option<std::time::Instant>) {
+            self.0.borrow_mut().route_deadline = deadline;
+        }
         fn member_stopped(&mut self, slot: Slot, interface: u32) -> io::Result<()> {
             assert_eq!((slot, interface), (Slot::B, 20));
             let mut state = self.0.borrow_mut();
@@ -704,6 +713,12 @@ mod tests {
             _: &[nelomai_client_tunnel::redundancy::network::RouteValue],
         ) -> io::Result<NetworkPolicy> {
             self.0.borrow_mut().calls.push("resolve");
+            if self.0.borrow().failure == Some("route") {
+                assert!(
+                    self.0.borrow().route_deadline.is_some(),
+                    "unbounded primary discovery"
+                );
+            }
             if self.0.borrow().failure == Some("policy") {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
@@ -1049,6 +1064,31 @@ mod tests {
             SessionNetwork::new(scope(), backends, Network(state.clone()), Store).unwrap();
         (Pair::new(scope(), network).unwrap(), state)
     }
+    #[test]
+    fn failed_activation_keeps_the_command_deadline_through_its_immediate_stop() {
+        for (failure, saved) in [(Some("route"), false), (None, false), (None, true)] {
+            let (mut pair, state) = unstarted();
+            state.borrow_mut().failure = failure;
+            let options = DesktopTunnelOptions {
+                policy_hash: Some("policy".into()),
+                ..Default::default()
+            };
+            let result =
+                PairControl::start_primary(&mut pair, &scope(), &command_member(Slot::A), &options);
+            assert_eq!(result.is_err(), failure.is_some());
+            // The session journal is saved after route selection, before
+            // complete_start. A failed save goes directly to scoped Stop.
+            assert!(state.borrow().route_deadline.is_some());
+            if saved {
+                PairControl::complete_start(&mut pair, &scope()).unwrap();
+                assert!(state.borrow().route_deadline.is_none());
+            }
+            state.borrow_mut().failure = None;
+            NativePair::close(&mut pair, &scope()).unwrap();
+            assert!(state.borrow().route_deadline.is_none());
+        }
+    }
+
     #[test]
     fn control_bridge_starts_primary_attaches_reserve_and_removes_only_reserve() {
         let (mut pair, state) = unstarted();

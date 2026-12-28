@@ -1623,6 +1623,7 @@ fn serve_native(app: tauri::AppHandle, state: Arc<CommonState>, mut stream: Nati
                             if presentation.traffic.len() > 1024 {
                                 return Err(io::Error::other("tray presentation too large"));
                             }
+                            let disconnect = presentation.disconnect;
                             *state
                                 .presentation
                                 .lock()
@@ -1675,6 +1676,13 @@ fn serve_native(app: tauri::AppHandle, state: Arc<CommonState>, mut stream: Nati
                                 });
                             }
                             let slot = state.host.native_target().runtime_slot;
+                            // An open tray menu can still show the previous action.
+                            // Discard stale clicks before adapting Stop for Stable.
+                            actions.retain(|action| match action {
+                                RuntimeAction::Toggle => !disconnect,
+                                RuntimeAction::Stop => disconnect,
+                                _ => true,
+                            });
                             NativeReply::Actions {
                                 actions: actions
                                     .into_iter()

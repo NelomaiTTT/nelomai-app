@@ -1263,6 +1263,9 @@ fn setup_desktop(
     tauri::async_runtime::spawn(async move {
         loop {
             let presentation = desktop::runtime_presentation(&handle).await;
+            // A legacy Toggle means the action offered by this Poll, even
+            // if another operation finishes before its task is scheduled.
+            let disconnect = presentation.disconnect;
             let Ok(owner) = native() else {
                 break;
             };
@@ -1272,7 +1275,9 @@ fn setup_desktop(
                     for action in actions {
                         match action {
                             RuntimeAction::Show => desktop::show_window(&handle),
-                            RuntimeAction::Toggle => desktop::toggle_connection(handle.clone()),
+                            RuntimeAction::Toggle => {
+                                desktop::toggle_connection(handle.clone(), disconnect)
+                            }
                             RuntimeAction::Stop => desktop::stop_connection(handle.clone()),
                             RuntimeAction::Quit => desktop::quit_application(handle.clone()),
                         }

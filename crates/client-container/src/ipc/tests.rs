@@ -10,6 +10,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
+use tokio::io::AsyncWriteExt;
 
 // Poll exactly to the next real async boundary; no task abort or scheduler
 // timing may stand in for the broker's own post-wait validation.
@@ -1949,7 +1950,7 @@ async fn android_tile_timeout_drains_parallel_reads_without_accepting_late_resul
     assert!(!client.is_channel_closed());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn android_tile_timeout_before_first_byte_preserves_provision_budget() {
     let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), false);
     let (mut wire, socket) = tokio::io::duplex(8192);
@@ -1969,6 +1970,8 @@ async fn android_tile_timeout_before_first_byte_preserves_provision_budget() {
     let len = wire.read_u32().await.unwrap();
     let mut bytes = vec![0; len as usize];
     wire.read_exact(&mut bytes).await.unwrap();
+    // Initialize the shared test clock on a live runtime before freezing it.
+    tokio::time::pause();
     tokio::time::advance(Duration::from_secs(12)).await;
     let (mut relay, socket) = tokio::io::duplex(8192);
     relay.write_u32(len).await.unwrap();
@@ -1984,6 +1987,88 @@ async fn android_tile_timeout_before_first_byte_preserves_provision_budget() {
     ));
     assert!(received_deadline <= deadline);
     assert!(received_deadline + AUTH_REPLY_MARGIN * 2 > Instant::now());
+}
+
+#[tokio::test]
+async fn android_tile_timeout_after_the_first_byte_retires_only_the_expired_request() {
+    use std::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::ReadBuf;
+    struct Pause<R>(R, usize);
+    impl<R: AsyncRead + Unpin> AsyncRead for Pause<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.1 += 1;
+            if self.1 == 2 {
+                let mut pause = std::pin::pin!(tokio::time::advance(Duration::from_secs(12)));
+                let _ = pause.as_mut().poll(cx);
+            }
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+    let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), false);
+    let (mut peer, stream) = tokio::io::duplex(8192);
+    let (read, write) = tokio::io::split(stream);
+    // Buffer the whole frame. Common is paused while decoding, not while
+    // waiting for an incomplete frame to arrive.
+    let deadline = Instant::now() + REQUEST_BUDGET;
+    let mut frame = FrameV1::new(1, MessageV1::Request(AuthRequestV1::State));
+    frame.deadline_ns = Some(transport::wire_deadline(deadline).unwrap());
+    write_frame(&mut peer, frame, deadline).await.unwrap();
+    tokio::time::pause();
+    let owner = RemoteOwner::new(
+        tokio::io::join(Pause(read, 0), write),
+        LaunchBinding::fixture(
+            RuntimeTarget {
+                container_version: "0.5.3".into(),
+                runtime_version: "0.5.3".into(),
+                runtime_contract_version: 1,
+                runtime_slot: RuntimeSlot::Latest,
+            },
+            "mid-read",
+        ),
+        RuntimeClientProfile {
+            platform: Platform::Android,
+            platform_version: None,
+            architecture: "aarch64".into(),
+        },
+    )
+    .unwrap();
+    let _service = owner.serve(fixture.broker.clone()).unwrap();
+    let reply = read_frame(&mut peer, deadline + REQUEST_BUDGET)
+        .await
+        .unwrap();
+    assert_eq!(reply.id, 1);
+    assert!(matches!(
+        reply.message,
+        MessageV1::Response(AuthResponseV1::Error {
+            error: PrivateError::Timeout
+        })
+    ));
+    let next = Instant::now() + REQUEST_BUDGET;
+    write_frame(
+        &mut peer,
+        FrameV1::new(2, MessageV1::Request(AuthRequestV1::State)),
+        next,
+    )
+    .await
+    .unwrap();
+    let reply = read_frame(&mut peer, next).await.unwrap();
+    assert_eq!(reply.id, 2);
+    assert!(matches!(
+        reply.message,
+        MessageV1::Response(AuthResponseV1::State {
+            state: RuntimeAuthState::LoggedOut,
+            ..
+        })
+    ));
+    assert!(owner.is_connected());
 }
 
 #[tokio::test]
@@ -2113,6 +2198,428 @@ async fn android_tile_timeout_queued_state_and_late_scope_ack_preserve_channel()
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn android_tile_timeout_during_scope_check_returns_only_a_bounded_refusal() {
+    use nelomai_client_core::RuntimeWriterQuiescence;
+    use std::{
+        future::Future,
+        sync::atomic::AtomicU64,
+        task::{Context, Waker},
+    };
+
+    struct SlowRecord(AtomicU64);
+    impl ScopeAdmission for SlowRecord {
+        fn bind_empty_scope(
+            &self,
+            _: &RuntimeAuthScope,
+            _: &RuntimeWriterQuiescence,
+        ) -> Result<(), PrivateError> {
+            Ok(())
+        }
+
+        fn check_scope(&self, _: &RuntimeAuthScope) -> Result<(), PrivateError> {
+            // The synchronous Android read can be in Binder when the owner
+            // is suspended. Move only the test clock while the check is active.
+            let delay = Duration::from_secs(self.0.swap(0, Ordering::SeqCst));
+            if !delay.is_zero() {
+                let started = Instant::now();
+                let mut advance = std::pin::pin!(tokio::time::advance(delay));
+                let _ = advance
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()));
+                assert_eq!(started.elapsed(), delay);
+            }
+            Ok(())
+        }
+    }
+
+    let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), true);
+    let access = fixture.broker.access_token(None).await.unwrap();
+    let scope = transport::scope(&access);
+    let record = Arc::new(SlowRecord(AtomicU64::new(0)));
+    let child = Arc::new(ChildAdmission::new(
+        "tile".into(),
+        fixture.local.runtime_writer_gates(),
+        record.clone(),
+    ));
+    let lease = child
+        .prepare(1, "tile", Instant::now() + REQUEST_BUDGET)
+        .await
+        .unwrap();
+    child.commit(&lease, &scope).unwrap();
+    child.grant(&lease, &scope).unwrap();
+    let (mut owner, socket) = tokio::io::duplex(8192);
+    let client = PrivateRuntimeAuthClient::new(socket, child, fixture.local.clone());
+    for (id, delay) in [(1, 12), (3, 0), (4, 14)] {
+        record.0.store(delay, Ordering::SeqCst);
+        // A second CheckScope can be decoded behind the blocked read.
+        for request_id in id..=if delay == 12 { id + 1 } else { id } {
+            write_frame(
+                &mut owner,
+                FrameV1::new(
+                    request_id,
+                    MessageV1::Control(ControlV1::CheckScope {
+                        scope: scope.clone(),
+                    }),
+                ),
+                Instant::now() + REQUEST_BUDGET,
+            )
+            .await
+            .unwrap();
+        }
+        if delay == 14 {
+            assert_eq!(client.wait_for_channel_close().await, "enqueue_timeout");
+            break;
+        }
+        for request_id in id..=if delay == 12 { id + 1 } else { id } {
+            let reply = read_frame(&mut owner, Instant::now() + Duration::from_secs(15))
+                .await
+                .unwrap();
+            assert_eq!(reply.id, request_id);
+            if delay == 12 {
+                assert!(matches!(
+                    reply.message,
+                    MessageV1::Ack(ControlAckV1::Error {
+                        error: PrivateError::Timeout
+                    })
+                ));
+                assert!(reply.remaining_ms <= 2_000);
+            } else {
+                assert!(matches!(reply.message, MessageV1::Ack(ControlAckV1::Done)));
+            }
+        }
+        assert!(!client.is_channel_closed());
+    }
+}
+
+fn android_latest_read_fixture() -> Fixture {
+    let api = ClientApi::new("http://127.0.0.1:9").unwrap();
+    let initial = Fixture::new(api.clone(), true);
+    Fixture::from_records_with_commands(
+        tempfile::tempdir().unwrap(),
+        api,
+        initial.auth_backend.clone(),
+        initial.runtime_backend.clone(),
+        None,
+        None,
+        Some(Arc::new(LogoutReady::default())),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn android_tile_timeout_refuses_unsent_reads_and_keeps_the_next_state_live() {
+    let fixture = android_latest_read_fixture();
+    let access = fixture.broker.access_token(None).await.unwrap();
+    let stamp = ScopeStamp::from_access(&access);
+    let (stream, mut peer) = tokio::io::duplex(8192);
+    let owner = RemoteOwner::new(
+        stream,
+        LaunchBinding::fixture(
+            RuntimeTarget::from_identity(&stamp.runtime_scope().unwrap().identity),
+            "queued-read",
+        ),
+        RuntimeClientProfile {
+            platform: Platform::Android,
+            platform_version: None,
+            architecture: "aarch64".into(),
+        },
+    )
+    .unwrap();
+    // Suspend Common after the scope checks, before the writer's first poll.
+    for (id, request) in [
+        (1, AuthRequestV1::State),
+        (
+            2,
+            AuthRequestV1::BackgroundCredential {
+                stamp: Some(stamp.clone()),
+                action: BackgroundAction::Status,
+            },
+        ),
+        (
+            3,
+            AuthRequestV1::AccessToken {
+                stamp: Some(stamp),
+                stale: None,
+            },
+        ),
+        (4, AuthRequestV1::State),
+        (5, AuthRequestV1::State),
+    ] {
+        let until = Instant::now() + REQUEST_BUDGET;
+        let reply = owner.request(&fixture.broker, id, request, until);
+        tokio::pin!(reply);
+        for _ in 0..if id == 3 { 2 } else { 1 } {
+            poll_pending(reply.as_mut()).await;
+            let check = read_frame(&mut peer, until).await.unwrap();
+            assert!(matches!(
+                check.message,
+                MessageV1::Control(ControlV1::CheckScope { .. })
+            ));
+            remote::acknowledge_test_control(&owner, check.id, ControlAckV1::Done);
+        }
+        reply.await.unwrap();
+        tokio::time::advance(Duration::from_secs(match id {
+            4 => 0,
+            5 => 14,
+            _ => 12,
+        }))
+        .await;
+        let result = read_frame(&mut peer, Instant::now() + REQUEST_BUDGET).await;
+        if id == 5 {
+            assert!(result.is_err());
+            assert!(!owner.is_connected());
+            break;
+        }
+        let frame = result.unwrap_or_else(|_| panic!("missing reply {id}"));
+        assert_eq!(frame.id, id);
+        if id == 4 {
+            assert!(matches!(
+                frame.message,
+                MessageV1::Response(AuthResponseV1::State {
+                    state: RuntimeAuthState::Active,
+                    ..
+                })
+            ));
+        } else {
+            assert!(matches!(
+                frame.message,
+                MessageV1::Response(AuthResponseV1::Error {
+                    error: PrivateError::Timeout
+                })
+            ));
+        }
+        assert!(owner.is_connected());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn android_tile_timeout_does_not_issue_an_expired_queued_scope_check() {
+    let fixture = android_latest_read_fixture();
+    let scope = transport::scope(&fixture.broker.access_token(None).await.unwrap());
+    let (stream, mut peer) = tokio::io::duplex(8192);
+    let owner = RemoteOwner::new(
+        stream,
+        LaunchBinding::fixture(
+            RuntimeTarget::from_identity(&scope.identity),
+            "queued-check",
+        ),
+        RuntimeClientProfile {
+            platform: Platform::Android,
+            platform_version: None,
+            architecture: "aarch64".into(),
+        },
+    )
+    .unwrap();
+    // The wire budget has whole milliseconds. Less than one cannot
+    // authorize a write, even if the local clock is just short of expiry.
+    for delay_us in [9_999_500, 12_000_000, 0, 14_000_000] {
+        let until = Instant::now() + REQUEST_BUDGET;
+        let check = owner.control(
+            ControlV1::CheckScope {
+                scope: scope.clone(),
+            },
+            until,
+        );
+        tokio::pin!(check);
+        poll_pending(check.as_mut()).await;
+        tokio::time::advance(Duration::from_micros(delay_us)).await;
+        if delay_us == 0 {
+            let frame = read_frame(&mut peer, until).await.unwrap();
+            assert_eq!(frame.id, 3);
+            remote::acknowledge_test_control(&owner, frame.id, ControlAckV1::Done);
+            assert!(matches!(check.await, Ok(ControlAckV1::Done)));
+        } else {
+            let failure = check.await;
+            if delay_us < 14_000_000 {
+                assert!(matches!(failure, Err(PrivateError::Timeout)));
+            } else {
+                assert!(failure.is_err());
+            }
+        }
+        assert_eq!(owner.is_connected(), delay_us < 14_000_000);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn suspension_after_the_complete_frame_does_not_turn_it_into_a_failed_write() {
+    use std::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    #[derive(Default)]
+    struct PauseAfterBody(Vec<u8>);
+    impl AsyncWrite for PauseAfterBody {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.0.extend_from_slice(buf);
+            if self.0.len() > 4 {
+                // Both header and body are already accepted by the socket.
+                let mut pause = std::pin::pin!(tokio::time::advance(Duration::from_secs(12)));
+                let _ = pause.as_mut().poll(cx);
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    let mut socket = PauseAfterBody::default();
+    let deadline = Instant::now() + REQUEST_BUDGET;
+    let sent = write_frame(
+        &mut socket,
+        FrameV1::new(1, MessageV1::Response(AuthResponseV1::Done)),
+        deadline,
+    )
+    .await;
+    assert!(Instant::now() > deadline);
+    let frame = read_frame(&mut socket.0.as_slice(), Instant::now() + REQUEST_BUDGET)
+        .await
+        .unwrap();
+    assert_eq!(frame.id, 1);
+    assert_eq!(sent, Ok(()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_partial_frame_cannot_finish_on_a_ready_socket() {
+    // Leave space for the header only. Poll the writer manually so that
+    // it first sees the newly available space after the deadline.
+    let (mut stream, mut peer) = tokio::io::duplex(1024);
+    stream.write_all(&[0; 1020]).await.unwrap();
+    let write = write_frame(
+        &mut stream,
+        FrameV1::new(1, MessageV1::Response(AuthResponseV1::Done)),
+        Instant::now() + REQUEST_BUDGET,
+    );
+    tokio::pin!(write);
+    poll_pending(write.as_mut()).await;
+    peer.read_exact(&mut [0; 1020]).await.unwrap();
+    assert!(peer.read_u32().await.unwrap() > 0);
+    tokio::time::advance(Duration::from_secs(12)).await;
+    assert_eq!(write.await, Err(PrivateError::Timeout));
+}
+
+#[tokio::test(start_paused = true)]
+async fn android_tile_timeout_only_replaces_a_frame_before_any_header_byte_is_written() {
+    for sent in [0, 1] {
+        let (mut stream, mut peer) = tokio::io::duplex(16);
+        let filler = vec![0x55; 16 - sent];
+        stream.write_all(&filler).await.unwrap();
+        let (outbox, _incoming) = transport::connect(stream);
+        let deadline = Instant::now() + REQUEST_BUDGET;
+        outbox
+            .enqueue_until(
+                FrameV1::new(1, MessageV1::Response(AuthResponseV1::Done)),
+                deadline,
+                deadline + AUTH_REPLY_MARGIN * 2,
+                None,
+            )
+            .unwrap();
+        // Let the writer block in the header, then resume after expiry.
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(12)).await;
+        let mut prefix = vec![0; filler.len()];
+        peer.read_exact(&mut prefix).await.unwrap();
+        assert_eq!(prefix, filler);
+        let frame = read_frame(&mut peer, Instant::now() + REQUEST_BUDGET).await;
+        if sent == 0 {
+            let frame = frame.unwrap();
+            assert_eq!(frame.id, 1);
+            assert!(matches!(
+                frame.message,
+                MessageV1::Response(AuthResponseV1::Error {
+                    error: PrivateError::Timeout
+                })
+            ));
+            assert!(!outbox.is_closed());
+        } else {
+            assert!(frame.is_err());
+            assert!(outbox.is_closed());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn android_tile_timeout_preserves_a_queued_push_reply_before_the_first_write() {
+    use crate::host::{HostRequestV1, HostResponseV1};
+    struct CompletedCleanup;
+    #[async_trait::async_trait]
+    impl crate::host::PrivateOwnerCommands for CompletedCleanup {
+        async fn dispatch(
+            &self,
+            _: &RuntimeTarget,
+            request: HostRequestV1,
+            _: Instant,
+        ) -> Result<HostResponseV1, PrivateError> {
+            assert!(matches!(request, HostRequestV1::PushCleanup));
+            Ok(HostResponseV1::Done)
+        }
+    }
+
+    let fixture = Fixture::new(ClientApi::new("http://127.0.0.1:9").unwrap(), true);
+    let (stream, mut peer) = tokio::io::duplex(8192);
+    let owner = RemoteOwner::new_with_owner(
+        stream,
+        LaunchBinding::fixture(
+            RuntimeTarget {
+                container_version: "0.5.3".into(),
+                runtime_version: "0.5.3".into(),
+                runtime_contract_version: 1,
+                runtime_slot: RuntimeSlot::Latest,
+            },
+            "queued-push",
+        ),
+        RuntimeClientProfile {
+            platform: Platform::Android,
+            platform_version: None,
+            architecture: "aarch64".into(),
+        },
+        None,
+        Some(Arc::new(CompletedCleanup)),
+    )
+    .unwrap();
+    // Synchronous dispatch queues the response before the writer gets a poll.
+    for (id, pause) in [(1, 12), (2, 0), (3, 14)] {
+        owner
+            .request(
+                &fixture.broker,
+                id,
+                AuthRequestV1::Owner {
+                    request: HostRequestV1::PushCleanup,
+                },
+                Instant::now() + REQUEST_BUDGET,
+            )
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(pause)).await;
+        let reply = read_frame(&mut peer, Instant::now() + REQUEST_BUDGET).await;
+        if pause == 14 {
+            assert!(reply.is_err());
+            assert!(!owner.is_connected());
+        } else {
+            let frame = reply.unwrap();
+            assert_eq!(frame.id, id);
+            if pause == 12 {
+                assert!(frame.remaining_ms <= 2_000);
+                assert!(matches!(
+                    frame.message,
+                    MessageV1::Response(AuthResponseV1::Error {
+                        error: PrivateError::Timeout
+                    })
+                ));
+            }
+            assert!(owner.is_connected());
+        }
+    }
+}
+
 #[tokio::test]
 async fn android_tile_timeout_owner_replies_after_suspension_and_next_access_works() {
     use crate::host::{HostRequestV1, HostResponseV1, UpdateRequestV2};
@@ -2130,7 +2637,7 @@ async fn android_tile_timeout_owner_replies_after_suspension_and_next_access_wor
                 request,
                 HostRequestV1::UpdateV2 {
                     request: UpdateRequestV2::Status {}
-                }
+                } | HostRequestV1::PushCleanup
             ));
             self.0.notify_one();
             std::future::pending().await
@@ -2155,20 +2662,25 @@ async fn android_tile_timeout_owner_replies_after_suspension_and_next_access_wor
         .await
         .unwrap();
     let original = fixture.client.access(None).await.unwrap();
-    let read = fixture.client.owner_request(HostRequestV1::UpdateV2 {
-        request: UpdateRequestV2::Status {},
-    });
-    tokio::pin!(read);
-    poll_pending(read.as_mut()).await;
-    status.0.notified().await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(12)).await;
-    tokio::time::resume();
-    assert!(matches!(read.await, Err(PrivateError::Timeout)));
-    assert_eq!(
-        fixture.client.access(None).await.unwrap().access_token(),
-        original.access_token()
-    );
+    for request in [
+        HostRequestV1::UpdateV2 {
+            request: UpdateRequestV2::Status {},
+        },
+        HostRequestV1::PushCleanup,
+    ] {
+        let read = fixture.client.owner_request(request);
+        tokio::pin!(read);
+        poll_pending(read.as_mut()).await;
+        status.0.notified().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(12)).await;
+        tokio::time::resume();
+        assert!(matches!(read.await, Err(PrivateError::Timeout)));
+        assert_eq!(
+            fixture.client.access(None).await.unwrap().access_token(),
+            original.access_token()
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

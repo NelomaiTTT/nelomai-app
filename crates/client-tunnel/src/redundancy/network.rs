@@ -14,6 +14,7 @@ use std::{
 
 const ROUTE_BATCH_SIZE: usize = 32;
 const MIN_ROUTE_BATCH_SIZE: usize = 8;
+const LINUX_ACTIVATION_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum RouteScope {
@@ -146,6 +147,9 @@ impl NetworkValue {
 }
 
 pub trait NetworkSystem {
+    /// Cap native calls across an initial route plan and its compensation.
+    fn set_route_io_deadline(&mut self, _deadline: Option<Instant>) {}
+
     /// Unix journal owners record each route mutation before invoking the kernel.
     fn journal_each_write(&self) -> bool {
         false
@@ -960,11 +964,25 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         if self.journal.stopping || self.cleanup_pending() {
             return Err(io::Error::other("network_cleanup_pending").into());
         }
+        // A slow first Linux activation must leave time for compensation
+        // before the helper watchdog. Check between journaled batches; keep
+        // rollback, live changes and Stop on their own existing budgets.
+        let deadline = (self.journal.active.is_none()
+            && values.iter().any(|value| {
+                matches!(
+                    value,
+                    NetworkValue::Route(RouteValue {
+                        scope: RouteScope::LinuxMainPriority(_),
+                        ..
+                    })
+                )
+            }))
+        .then(|| Instant::now() + LINUX_ACTIVATION_BUDGET);
         self.transition(
             Some(active),
             values,
             journal_each_write,
-            None,
+            deadline,
             verify_rollback,
         )
     }
@@ -1848,6 +1866,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                     self.apply_route_batch(
                         &changes[attempted..attempted + route_count],
                         &mut attempted,
+                        deadline,
                     )?;
                     continue;
                 }
@@ -2000,6 +2019,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         &mut self,
         batch: &[Change],
         attempted: &mut usize,
+        deadline: Option<Instant>,
     ) -> Result<(), RouteRefreshError> {
         let uncertain: HashSet<_> = self
             .journal
@@ -2055,6 +2075,15 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             true
         });
         for (index, change) in batch.iter().enumerate() {
+            if let Err(timeout) = check_deadline(deadline) {
+                // No CAS has run for this suffix. Restore its receipts and
+                // discard only its unissued intents before compensation.
+                for untouched in &batch[index..] {
+                    self.journal.clear_route_intent(&untouched.key);
+                    self.journal.owned.extend(originals.remove(&untouched.key));
+                }
+                return Err(RouteRefreshError::Unchanged(timeout));
+            }
             if let Err(error) = self.apply_route_change(
                 &change.key,
                 change.before.as_ref(),
@@ -2411,7 +2440,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             return;
         }
         let mut applied = 0;
-        if let Err(err) = self.apply_route_batch(&reverse, &mut applied) {
+        if let Err(err) = self.apply_route_batch(&reverse, &mut applied, None) {
             error.get_or_insert_with(|| err.into());
             // Continue compensating independent rows after a failed native CAS.
             // The failing key may be uncertain and must never be retried here.
@@ -2631,7 +2660,7 @@ fn check_deadline(deadline: Option<Instant>) -> io::Result<()> {
     if deadline.is_some_and(|limit| Instant::now() >= limit) {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "network_cleanup_deadline",
+            "network_operation_deadline",
         ));
     }
     Ok(())

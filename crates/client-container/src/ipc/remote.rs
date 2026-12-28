@@ -208,7 +208,7 @@ impl Drop for RemoteOwner {
 // Android can suspend the owner while a tile session is being adopted.
 // Drain only correlated background replies. Never extend the deadline for
 // work, use late access, retry a refresh, or accept an unanswered request.
-fn tile_read(request: &AuthRequestV1) -> bool {
+fn tile_reply_can_drain(request: &AuthRequestV1) -> bool {
     use crate::host::{HostRequestV1, UpdateCheckReason, UpdateRequestV2};
     matches!(
         request,
@@ -219,7 +219,9 @@ fn tile_read(request: &AuthRequestV1) -> bool {
                 ..
             }
             | AuthRequestV1::Owner {
-                request: HostRequestV1::RuntimeStatus
+                // Startup also replays durable push cleanup. Let the caller
+                // retire its reply, never dispatch or confirm expired work.
+                request: HostRequestV1::RuntimeStatus | HostRequestV1::PushCleanup
             }
             | AuthRequestV1::Owner {
                 request: HostRequestV1::UpdateV2 {
@@ -363,8 +365,12 @@ impl RemoteOwner {
         } else {
             deadline
         };
-        self.outbox
-            .enqueue(FrameV1::new(id, MessageV1::Control(control)), deadline)?;
+        self.outbox.enqueue_until(
+            FrameV1::new(id, MessageV1::Control(control)),
+            deadline,
+            ack_deadline,
+            check_scope.then(|| self.acks.clone()),
+        )?;
         let mut cancel = self.outbox.cancellation();
         let ((result, frame_deadline), delivered) = tokio::select! { biased;
             _ = closed(&mut cancel) => Err(PrivateError::Closed),
@@ -446,7 +452,7 @@ impl RemoteOwner {
                 let can_drain = latest
                     && match &frame.message {
                         MessageV1::Request(request) => {
-                            tile_read(request) || provision_request(request)
+                            tile_reply_can_drain(request) || provision_request(request)
                         }
                         // control() checks the original deadline and rejects late ACKs.
                         MessageV1::Ack(_) => true,
@@ -1028,12 +1034,13 @@ impl RemoteOwner {
         access: &AccessSnapshot,
         frame: FrameV1,
         deadline: Instant,
+        reply_deadline: Instant,
     ) -> Result<(), PrivateError> {
         broker
             .with_current_access_scope(access, || {
                 self.live(deadline).map_err(|_| BrokerError::Cancelled)?;
                 self.outbox
-                    .enqueue(frame, deadline)
+                    .enqueue_until(frame, deadline, reply_deadline, None)
                     .map_err(|_| BrokerError::Cancelled)
             })
             .await
@@ -1052,6 +1059,15 @@ impl RemoteOwner {
         if !can_start_after_eof(&request) {
             self.live(deadline)?;
         }
+        // The writer may retire a queued read with a refusal. Dispatch and
+        // acceptance still use the original deadline.
+        let reply_deadline = if self.android_auth_io_deadline(deadline).is_some()
+            && tile_reply_can_drain(&request)
+        {
+            drain_deadline(deadline)
+        } else {
+            deadline
+        };
         let response = match request {
             AuthRequestV1::Owner { request } => {
                 let commands = self
@@ -1095,6 +1111,7 @@ impl RemoteOwner {
                                         }),
                                     ),
                                     deadline,
+                                    reply_deadline,
                                 )
                                 .await;
                         } else {
@@ -1232,7 +1249,7 @@ impl RemoteOwner {
                     // A completed logout has no token by design, not because
                     // protected storage needs recovery. Preserve that state so
                     // bootstrap can show sign-in without granting any access.
-                    return self.outbox.enqueue(
+                    return self.outbox.enqueue_until(
                         FrameV1::new(
                             id,
                             MessageV1::Response(AuthResponseV1::State {
@@ -1241,6 +1258,8 @@ impl RemoteOwner {
                             }),
                         ),
                         deadline,
+                        reply_deadline,
+                        None,
                     );
                 }
                 let current = match observation.access {
@@ -1331,7 +1350,7 @@ impl RemoteOwner {
                     .with_current_access(&access, || {
                         self.live(deadline).map_err(|_| BrokerError::Cancelled)?;
                         self.outbox
-                            .enqueue(
+                            .enqueue_until(
                                 FrameV1::new(
                                     id,
                                     MessageV1::Response(AuthResponseV1::Access {
@@ -1340,6 +1359,8 @@ impl RemoteOwner {
                                     }),
                                 ),
                                 deadline,
+                                reply_deadline,
+                                None,
                             )
                             .map_err(|_| BrokerError::Cancelled)
                     })
@@ -1474,11 +1495,13 @@ impl RemoteOwner {
                     );
                     if let Some(access) = observation.access.as_ref() {
                         return self
-                            .enqueue_current_state(broker, access, frame, deadline)
+                            .enqueue_current_state(broker, access, frame, deadline, reply_deadline)
                             .await;
                     }
                     self.live(deadline)?;
-                    return self.outbox.enqueue(frame, deadline);
+                    return self
+                        .outbox
+                        .enqueue_until(frame, deadline, reply_deadline, None);
                 }
                 let native = self
                     .background
@@ -1698,8 +1721,12 @@ impl RemoteOwner {
             }
         };
         self.live(deadline)?;
-        self.outbox
-            .enqueue(FrameV1::new(id, MessageV1::Response(response)), deadline)
+        self.outbox.enqueue_until(
+            FrameV1::new(id, MessageV1::Response(response)),
+            deadline,
+            reply_deadline,
+            None,
+        )
     }
 }
 #[async_trait]
@@ -1876,10 +1903,16 @@ impl PrivateRuntimeAuthClient {
                         }
                     },
                 };
-                // A decoded reply can expire in the queue behind CheckScope.
-                // Only a pending request with an existing drain window may retire.
+                // A decoded frame can expire behind a synchronous CheckScope.
+                // A second scope check can only be refused, never performed.
                 let expired = Instant::now() >= deadline;
+                let scope_check = cfg!(any(target_os = "android", test))
+                    && matches!(
+                        &frame.message,
+                        MessageV1::Control(ControlV1::CheckScope { .. })
+                    );
                 if expired
+                    && !scope_check
                     && !(matches!(&frame.message, MessageV1::Response(_))
                         && client_pending.can_drain_reply(frame.id))
                 {
@@ -1952,6 +1985,11 @@ impl PrivateRuntimeAuthClient {
                         // still closes the transport through RequestLifetime.
                         let reply_deadline = if cfg!(any(target_os = "android", test)) {
                             deadline - AUTH_REPLY_MARGIN / 2
+                        } else {
+                            deadline
+                        };
+                        let ack_deadline = if scope_check {
+                            drain_deadline(deadline)
                         } else {
                             deadline
                         };
@@ -2030,7 +2068,19 @@ impl PrivateRuntimeAuthClient {
                                 continue;
                             }
                             ControlV1::CheckScope { scope } => {
-                                client_child.check(&scope).map(|()| ControlAckV1::Done)
+                                let checked = if expired {
+                                    Err(PrivateError::Timeout)
+                                } else {
+                                    client_child.check(&scope)
+                                };
+                                if scope_check && Instant::now() >= deadline {
+                                    // The synchronous record read can outlive its budget
+                                    // in Binder. Only a refusal may use the owner's
+                                    // existing CheckScope reply window.
+                                    Err(PrivateError::Timeout)
+                                } else {
+                                    checked.map(|()| ControlAckV1::Done)
+                                }
                             }
                             ControlV1::CleanupSourceSnapshot { lease, scope } => client_child
                                 .cleanup_snapshot_for(&lease, scope.as_ref())
@@ -2101,7 +2151,12 @@ impl PrivateRuntimeAuthClient {
                         }
                         .unwrap_or_else(|error| ControlAckV1::Error { error });
                         if client_box
-                            .enqueue(FrameV1::new(frame.id, MessageV1::Ack(ack)), deadline)
+                            .enqueue_until(
+                                FrameV1::new(frame.id, MessageV1::Ack(ack)),
+                                deadline,
+                                ack_deadline,
+                                None,
+                            )
                             .is_err()
                         {
                             break;
@@ -2186,7 +2241,7 @@ impl PrivateRuntimeAuthClient {
             }
             _ => None,
         };
-        let drain_read = cfg!(any(target_os = "android", test)) && tile_read(&request);
+        let drain_read = cfg!(any(target_os = "android", test)) && tile_reply_can_drain(&request);
         let reply_deadline = if provision_request(&request) || drain_read {
             drain_deadline(deadline)
         } else {

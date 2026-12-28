@@ -513,6 +513,11 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
         self.select_active_with_guard(scope, slot, true)
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn clear_activation_deadline(&mut self) {
+        self.network.system_mut().set_route_io_deadline(None);
+    }
+
     pub fn add_standby(
         &mut self,
         scope: &SessionScope,
@@ -783,13 +788,19 @@ impl<B: ServiceTunnelBackend, N: NetworkSystem, S: NetworkJournalStore> SessionN
     }
 
     pub fn close(&mut self, scope: &SessionScope) -> Result<(), ServiceError> {
-        self.close_inner(
+        let result = self.close_inner(
             scope,
             #[cfg(target_os = "macos")]
             None,
             #[cfg(target_os = "macos")]
             Self::retire_pf,
-        )
+        );
+        #[cfg(any(target_os = "linux", test))]
+        if &self.scope == scope {
+            // Even a failed cleanup must let the next scoped Stop retry.
+            self.clear_activation_deadline();
+        }
+        result
     }
 
     #[cfg(target_os = "macos")]
@@ -986,6 +997,12 @@ impl<B: ServiceTunnelBackend, N: super::policy::PhysicalPolicyProvider, S: Netwo
         if self.policy.is_some() || self.network.has_resources() {
             return Err(fenced());
         }
+        // A failed activation synchronously enters close() in SessionDriver.
+        // Keep the same native I/O limit through rollback and that first Stop.
+        #[cfg(any(target_os = "linux", test))]
+        self.network.system_mut().set_route_io_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_secs(20),
+        ));
         self.resolve_policy(options, &[endpoint])
     }
 

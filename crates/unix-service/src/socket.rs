@@ -17,8 +17,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
-// macOS may still be installing routes after the regular socket timeout.
-// Bound the entire private Start response below the 40s service watchdog.
+// A macOS Start or a Linux pair can still be installing routes after the
+// regular socket timeout. Keep a single reply budget below the watchdog.
 const START_REPLY_TIMEOUT: Duration = Duration::from_secs(15);
 const DISPATCHER_BUSY: &str = "dispatcher_busy";
 const REQUEST_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(40);
@@ -286,8 +286,10 @@ impl UnixSocketTransport {
         // engine. A request that has already started writing can finish.
         check_dispatch()?;
         stream.write_all(&frame).map_err(transport_error)?;
-        let deadline = (cfg!(target_os = "macos") && is_tunnel_start(&request))
-            .then(|| Instant::now() + START_REPLY_TIMEOUT);
+        let deadline = (is_tunnel_start(&request)
+            && (cfg!(target_os = "macos")
+                || (cfg!(target_os = "linux") && matches!(request, Request::Redundant { .. }))))
+        .then(|| Instant::now() + START_REPLY_TIMEOUT);
         match read_frame(&mut stream, deadline) {
             Ok(response) => decode_response(&response),
             // Common propagates product codes, but collapses transport errors

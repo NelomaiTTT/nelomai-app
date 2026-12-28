@@ -531,6 +531,10 @@ fn resource_stage(key: &ResourceKey, write: bool) -> Stage {
     }
 }
 impl<N: NetworkSystem> NetworkSystem for DiagnosticNetwork<N> {
+    fn set_route_io_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.0.set_route_io_deadline(deadline);
+    }
+
     fn journal_each_write(&self) -> bool {
         true
     }

@@ -4,7 +4,7 @@ use crate::ScopeStamp;
 use nelomai_client_api::{AccessSnapshot, RuntimeAuthState, RuntimeLogin};
 use nelomai_client_storage::RuntimeAuthScope;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::time::{timeout_at, Duration, Instant};
 #[cfg(any(target_os = "android", test))]
 mod android_logout;
@@ -267,7 +267,16 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     mut frame: FrameV1,
     deadline: Instant,
 ) -> Result<(), PrivateError> {
-    validate_frame_size(&frame)?;
+    write_frame_inner(writer, &mut frame, deadline, &mut false).await
+}
+
+async fn write_frame_inner<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    frame: &mut FrameV1,
+    deadline: Instant,
+    started: &mut bool,
+) -> Result<(), PrivateError> {
+    validate_frame_size(frame)?;
     frame.remaining_ms = deadline
         .saturating_duration_since(Instant::now())
         .as_millis()
@@ -279,14 +288,35 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     if bytes.is_empty() || bytes.len() > MAX_FRAME_BYTES {
         return Err(PrivateError::Protocol);
     }
-    timeout_at(deadline, async {
-        writer
-            .write_u32(bytes.len() as u32)
-            .await
-            .map_err(frame_io_error)?;
-        writer.write_all(&bytes).await.map_err(frame_io_error)?;
-        writer.flush().await.map_err(frame_io_error)
-    })
+    let header = (bytes.len() as u32).to_be_bytes();
+    let mut parts = [header.as_slice(), bytes.as_slice()];
+    // A writable socket can win timeout_at after suspension. Check each
+    // write, including the first one after a partial header or body.
+    timeout_at(
+        deadline,
+        std::future::poll_fn(|cx| {
+            use std::{pin::Pin, task::Poll};
+            for part in &mut parts {
+                while !part.is_empty() {
+                    if Instant::now() >= deadline {
+                        return Poll::Ready(Err(PrivateError::Timeout));
+                    }
+                    let n = std::task::ready!(Pin::new(&mut *writer).poll_write(cx, part))
+                        .map_err(frame_io_error)?;
+                    if n == 0 {
+                        return Poll::Ready(Err(PrivateError::Closed));
+                    }
+                    *started = true;
+                    *part = &part[n..];
+                }
+            }
+            // All bytes are accepted. A ready flush must not turn a
+            // complete frame into a failed write if the process was paused.
+            Pin::new(&mut *writer)
+                .poll_flush(cx)
+                .map_err(frame_io_error)
+        }),
+    )
     .await
     .map_err(|_| PrivateError::Timeout)?
 }
