@@ -2719,6 +2719,7 @@ fn stable_route_error_code(code: &str) -> Option<&'static str> {
         "redundancy_unsupported" => "redundancy_unsupported",
         "member_runtime_factory_failed" => "member_runtime_factory_failed",
         "redundant_actor_failed" => "redundant_actor_failed",
+        "tunnel_adapter_lost" => "tunnel_adapter_lost",
         "dispatcher_start_failed" => "dispatcher_start_failed",
         "engine_channel_failed" => "engine_channel_failed",
         _ => return None,
@@ -3986,6 +3987,7 @@ mod service_error_tests {
     #[test]
     fn startup_stage_codes_are_visible_without_exposing_backend_details() {
         for code in [
+            "tunnel_adapter_lost",
             "member_runtime_factory_failed",
             "redundant_actor_failed",
             "dispatcher_start_failed",

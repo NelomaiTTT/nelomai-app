@@ -156,7 +156,7 @@ pub fn classify_recovery(code: &str, context: RecoveryPolicyContext) -> Recovery
         | "device_operation_busy" => {
             RecoveryDecision::RetryAfter(context.retry_after_seconds.unwrap_or(300).clamp(1, 900))
         }
-        "service_unavailable" => {
+        "service_unavailable" | "tunnel_adapter_lost" => {
             if context.service_recovery_attempted {
                 RecoveryDecision::Terminal
             } else {

@@ -876,7 +876,8 @@ pub(super) fn safe_event(value: Value) -> Option<Map<String, Value>> {
                 )
                 && matches!(
                     kill_switch_code,
-                    "service_start_reply_timeout"
+                    "tunnel_adapter_lost"
+                        | "service_start_reply_timeout"
                         | "service_start_reply_eof"
                         | "service_start_reply_io"
                 )
@@ -1173,6 +1174,7 @@ mod tests {
             assert_eq!(event["code"], code);
         }
         for code in [
+            "tunnel_adapter_lost",
             "service_start_reply_timeout",
             "service_start_reply_eof",
             "service_start_reply_io",

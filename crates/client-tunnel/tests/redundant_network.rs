@@ -2177,6 +2177,48 @@ fn assert_reinserted_windows_route_survives_stop(retire_standby: bool) {
 }
 
 #[test]
+fn cancelled_windows_start_restores_only_acknowledged_routes() {
+    for (count, stop_after) in [(1, 0), (12, 0), (12, 1), (12, 6), (12, 11)] {
+        let routes: Vec<_> = (1..=count)
+            .map(|i| NetworkValue::Route(windows_route(&format!("192.0.2.{i}/32"))))
+            .collect();
+        for restart in [false, true] {
+            let mut active = NetworkOwner::fresh(System::default(), Journal::default());
+            let checks = Cell::new(0);
+            let error = active
+                .select_start(Slot::A, routes.clone(), &|| {
+                    let index = checks.get();
+                    checks.set(index + 1);
+                    if index == stop_after {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert_eq!(checks.get(), stop_after + 1);
+            let mut owner = if restart {
+                let (system, disk) = active.into_parts();
+                let saved = disk.saved.clone().unwrap();
+                NetworkOwner::recover(system, disk, saved).unwrap()
+            } else {
+                active
+            };
+            owner.cleanup().unwrap();
+            owner.cleanup().unwrap();
+            assert_eq!(owner.system_mut().writes, stop_after * 2);
+            assert!(owner.system_mut().values.is_empty());
+            let (system, disk) = owner.into_parts();
+            let mut next = NetworkOwner::fresh(system, disk);
+            next.select_start(Slot::A, routes.clone(), &|| Ok(()))
+                .unwrap();
+            next.cleanup().unwrap();
+            assert!(next.system_mut().values.is_empty());
+        }
+    }
+}
+
+#[test]
 fn oversized_initial_windows_plan_is_rejected_before_route_mutation() {
     // Six routes fit the forward checkpoints but leave no room for a delete intent.
     for (count, fits) in [(3, true), (6, false), (12, false)] {

@@ -26,6 +26,7 @@ use nelomai_client_tunnel::{
         },
         protocol::Member,
         session::{SessionPhase, SessionSnapshot},
+        windows_start::StartCancellation,
         ProbeDatagram, SessionScope, Slot,
     },
     DesktopTunnelOptions, TunnelMetrics,
@@ -2369,7 +2370,12 @@ impl Control {
         self.bindings[slot_index(member.slot)] = Some(path.clone());
         Ok(())
     }
-    fn create_address(&mut self, source: [u8; 4], mtu: u32) -> io::Result<()> {
+    fn create_address(
+        &mut self,
+        source: [u8; 4],
+        mtu: u32,
+        cancel: &StartCancellation,
+    ) -> io::Result<()> {
         self.authorize()?;
         let p = self.original.interface.get().ok_or_else(failed)?;
         let mut interface = MIB_IPINTERFACE_ROW::default();
@@ -2405,6 +2411,7 @@ impl Control {
         if before != windows_sys::Win32::Foundation::ERROR_NOT_FOUND {
             return Err(failed());
         }
+        cancel.check()?;
         self.journal.borrow_mut().save(|r| {
             r.address = Some(AddressIntent {
                 source,
@@ -2422,6 +2429,7 @@ impl Control {
             .save(|r| r.address.as_mut().expect("retained address").acknowledged = true)?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
+            cancel.check()?;
             self.authorize()?;
             let mut actual = address_row(p, source);
             if unsafe { GetUnicastIpAddressEntry(&mut actual) } != 0
@@ -2434,6 +2442,11 @@ impl Control {
             }
             if actual.DadState == IpDadStateDuplicate || Instant::now() >= deadline {
                 return Err(failed());
+            }
+            // PnP can restart Wintun between opening its session and assigning
+            // IPv4. A deprecated address alone does not prove a lost link.
+            if actual.DadState == IpDadStateDeprecated {
+                self.original.verify_worker(true)?;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -3161,6 +3174,8 @@ impl PairControl for Control {
             return Err(failed());
         }
         options.validate().map_err(|_| failed())?;
+        let cancel = StartCancellation::open(scope);
+        cancel.check()?;
         let params = MemberParameters::parse(member.configuration.expose())?;
         let _validated = uapi(member.configuration.expose(), params.mtu)?;
         // An existing policy remains installed across recovery. Keep its split
@@ -3182,10 +3197,14 @@ impl PairControl for Control {
         )
         .max(1);
         let prepared = Instant::now();
+        cancel.check()?;
         *self.rpc.borrow_mut() = Some(self.original.spawn(session)?);
         self.journal
             .borrow_mut()
             .save(|r| r.process = self.original.process.get())?;
+        // Stop may arrive while spawning or checkpointing the child. Keep
+        // its receipt for shutdown, but do not ask it to open Wintun.
+        cancel.check()?;
         self.original.start_attempted.set(true);
         let request = json!({"op":"start","name":worker_interface_name(scope)?,"guid":guid_text(self.original.requested),"dll_sha256":self.original.source.dll_sha256(),"mtu":params.mtu});
         let reply = match self.call(request, Duration::from_secs(30)) {
@@ -3245,6 +3264,7 @@ impl PairControl for Control {
             .borrow_mut()
             .save_with_receipt(true, |r| r.interface = Some(p))?;
         let adapter_ready = Instant::now();
+        cancel.check()?;
         self.guard = Some(Rc::new(RefCell::new(checked(Guard::open(Model::empty(
             self.scope.clone(),
         )))?)));
@@ -3257,10 +3277,13 @@ impl PairControl for Control {
             weight: None,
         };
         self.guard_transition(deny.clone(), false)?;
-        self.create_address(params.source.octets(), params.mtu)?;
+        cancel.check()?;
+        self.create_address(params.source.octets(), params.mtu, &cancel)?;
         if !params.dns.is_empty() {
+            cancel.check()?;
             self.set_dns(&params.dns)?;
         }
+        cancel.check()?;
         let address_ready = Instant::now();
         let WorkerRoutePlan {
             values,
@@ -3299,19 +3322,24 @@ impl PairControl for Control {
         // Its first handshake can overlap the durable FIB updates. Neither
         // payload admission nor Switch can happen until the path is rechecked.
         let attach_started = Instant::now();
+        cancel.check()?;
         self.attach_device(member, params, &binding, || {})?;
         let attach_duration = attach_started.elapsed();
+        cancel.check()?;
         self.routes
             .as_mut()
             .ok_or_else(failed)?
-            .select(member.slot, values)?;
+            .select_start(member.slot, values, &|| cancel.check())?;
         let routes_ready = Instant::now();
         // attach_device already recorded the primary binding. This verifies
         // it against the published routes and installs the DNS policy.
+        cancel.check()?;
         self.replace_dns_policy(options, None)?;
+        cancel.check()?;
         let mut admitted = deny;
         admitted.admitted = true;
         self.guard_transition(admitted, false)?;
+        cancel.check()?;
         let reply = self.call(
             json!({"op":"switch","slot":slot_index(member.slot)}),
             Duration::from_secs(1),

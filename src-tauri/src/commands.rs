@@ -1362,6 +1362,9 @@ impl CommandError {
                 "service_start_reply_timeout" | "service_start_reply_eof" | "service_start_reply_io" => Self::new(
                     code, "Служба VPN не подтвердила запуск. Проверьте состояние подключения перед повторной попыткой.",
                 ),
+                "tunnel_adapter_lost" => Self::new(
+                    code, "Сетевой адаптер VPN стал недоступен при запуске. Нажмите «Старт» ещё раз.",
+                ),
                 "tunnel_start_timeout" => Self::new(
                     "tunnel_start_timeout",
                     "Подключение не успело запуститься. Проверьте сеть и повторите запуск",
@@ -1437,7 +1440,8 @@ impl CommandError {
             nelomai_client_tunnel::TunnelError::InvalidOptions { code } => code.to_string(),
         };
         match code.as_str() {
-            "service_start_reply_timeout"
+            "tunnel_adapter_lost"
+            | "service_start_reply_timeout"
             | "service_start_reply_eof"
             | "service_start_reply_io" => Self::from_core(CoreError::Tunnel(code)),
             "tunnel_start_timeout" => Self::new(
@@ -8601,6 +8605,20 @@ mod tests {
             CommandError::from_core(CoreError::Tunnel("tunnel_handshake_timeout".to_string()));
         assert_eq!(handshake.code, "tunnel_handshake_timeout");
         assert!(handshake.message.contains("Stray-сервер"));
+    }
+
+    #[test]
+    fn adapter_loss_is_not_an_installer_failure() {
+        let code = "tunnel_adapter_lost";
+        assert_eq!(
+            CommandError::from_core(CoreError::Tunnel(code.into())).code,
+            code
+        );
+        assert_eq!(
+            CommandError::from_tunnel(nelomai_client_tunnel::TunnelError::Backend(code.into()))
+                .code,
+            code
+        );
     }
 
     #[test]

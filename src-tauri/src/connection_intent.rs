@@ -1659,10 +1659,13 @@ impl DesktopConnectionIntent {
                 update_policy_context(&mut state.policy, &code, decision);
                 state.reconcile_before_attempt =
                     next_reconcile_requirement(state.reconcile_before_attempt, decision);
-                state.repair_before_attempt |= matches!(
-                    decision,
-                    RecoveryDecision::RetryOnce | RecoveryDecision::RestartLocalTunnel
-                );
+                // A cleanly retired Wintun adapter needs a fresh Start, not a
+                // repair of the installed service.
+                state.repair_before_attempt |= code != "tunnel_adapter_lost"
+                    && matches!(
+                        decision,
+                        RecoveryDecision::RetryOnce | RecoveryDecision::RestartLocalTunnel
+                    );
                 let now = crate::current_unix_time();
                 let next = match decision {
                     RecoveryDecision::RetryAfter(delay) => {
@@ -2350,7 +2353,7 @@ fn update_policy_context(
         return;
     }
     match code {
-        "service_unavailable" => context.service_recovery_attempted = true,
+        "service_unavailable" | "tunnel_adapter_lost" => context.service_recovery_attempted = true,
         "amneziawg_profile_mismatch"
         | "awg3_profile_apply_failed"
         | "awg3_profile_transform_mismatch" => context.profile_reissue_attempted = true,
@@ -2918,6 +2921,21 @@ mod tests {
                 "service_unavailable".to_string(),
             ))),
             "service_unavailable"
+        );
+    }
+
+    #[test]
+    fn lost_start_adapter_gets_one_retry_per_intent() {
+        let error = ApplicationError::Core(CoreError::Tunnel("tunnel_adapter_lost".into()));
+        let code = stable_error_code(&error);
+        let mut policy = RecoveryPolicyContext::default();
+        let first = classify_recovery(&code, policy);
+        assert_eq!(first, RecoveryDecision::RetryOnce);
+        update_policy_context(&mut policy, &code, first);
+        assert_eq!(classify_recovery(&code, policy), RecoveryDecision::Terminal);
+        assert_eq!(
+            classify_recovery("redundant_actor_failed", RecoveryPolicyContext::default()),
+            RecoveryDecision::Terminal
         );
     }
 

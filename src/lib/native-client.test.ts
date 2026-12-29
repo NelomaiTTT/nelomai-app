@@ -70,6 +70,13 @@ describe("native client", () => {
     expect(message).not.toMatch(/переустанов|восстановление/);
   });
 
+  it("explains repeated adapter loss without suggesting an unrelated repair", () => {
+    const message = commandMessage(commandError("tunnel_adapter_lost"), "start");
+    expect(message).toContain("адаптер");
+    expect(message).toContain("«Старт»");
+    expect(message).not.toMatch(/переустанов|другие VPN/);
+  });
+
   it("uses the actual retry and start button labels", () => {
     expect(
       commandMessage(commandError("connection_stop_failed"), "stop"),

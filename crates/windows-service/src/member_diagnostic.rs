@@ -16,6 +16,10 @@ pub struct PairFailure {
 }
 
 impl PairFailure {
+    pub(crate) fn start_link_lost(&self) -> bool {
+        self.stage == "start" && self.origin == "worker_link_down"
+    }
+
     // Match only the ready worker's integrity sample. In particular a failed
     // role switch or an unverified journal must still fail the engine tick.
     pub(crate) fn worker_link_lost(&self) -> bool {

@@ -963,6 +963,7 @@ struct MockApi {
     warm_start: AtomicBool,
     redundant_start: AtomicBool,
     async_stop_start: AtomicBool,
+    pair_session_id: Mutex<Option<String>>,
     invalidated_start_lease_ids: Mutex<Option<Vec<String>>>,
     desktop_endpoint_override: Mutex<Option<String>>,
     mismatched_egress: AtomicBool,
@@ -1055,6 +1056,7 @@ impl MockApi {
             warm_start: AtomicBool::new(false),
             redundant_start: AtomicBool::new(false),
             async_stop_start: AtomicBool::new(false),
+            pair_session_id: Mutex::new(None),
             invalidated_start_lease_ids: Mutex::new(Some(Vec::new())),
             desktop_endpoint_override: Mutex::new(None),
             mismatched_egress: AtomicBool::new(false),
@@ -1293,6 +1295,9 @@ impl CoreApi for MockApi {
                 return Ok(response);
             }
             response = pair;
+            if let Some(id) = self.pair_session_id.lock().unwrap().as_ref() {
+                response.redundancy.as_mut().unwrap().session_id = id.clone();
+            }
             response.redundancy.as_mut().unwrap().async_stop_v1 =
                 self.async_stop_start.load(Ordering::SeqCst);
             response.redundancy.as_mut().unwrap().invalidated_lease_ids =
@@ -21768,6 +21773,9 @@ async fn pair_stop_at_readiness_deadline_does_not_dispatch_another_status() {
 async fn foreground_stop_hands_cancelled_pair_to_worker_after_native_close_only() {
     for (waiting, interrupted) in [(false, false), (true, false), (true, true)] {
         let (core, api, store, tunnel) = desktop_pair_fixture();
+        // Other concurrent tests use the shared fixture's session. A real
+        // Windows cancellation event must belong to this Start alone.
+        *api.pair_session_id.lock().unwrap() = Some(uuid::Uuid::new_v4().to_string());
         api.async_stop_start.store(true, Ordering::SeqCst);
         api.accept_async_stop.store(true, Ordering::SeqCst);
         tunnel.hold_primary_start.store(true, Ordering::SeqCst);
@@ -21781,6 +21789,15 @@ async fn foreground_stop_hands_cancelled_pair_to_worker_after_native_close_only(
             ),
             async {
                 tunnel.primary_start_entered.notified().await;
+                #[cfg(windows)]
+                let native = {
+                    use nelomai_client_tunnel::redundancy::windows_start::StartCancellation;
+                    let pair = tunnel.pair.lock().unwrap();
+                    let scope = &pair.as_ref().unwrap().session.scope;
+                    let listener = StartCancellation::open(scope);
+                    listener.check().unwrap();
+                    listener
+                };
                 let waiter = if waiting {
                     let (cancelled, guard) = core.begin_foreground_stop();
                     assert!(cancelled);
@@ -21789,6 +21806,24 @@ async fn foreground_stop_hands_cancelled_pair_to_worker_after_native_close_only(
                     assert!(core.signal_start_cancellation());
                     None
                 };
+                #[cfg(windows)]
+                {
+                    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                        while native.check().is_ok() {
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        }
+                    })
+                    .await
+                    .expect("Stop must reach the outstanding native command");
+                    assert_eq!(
+                        native.check().unwrap_err().kind(),
+                        std::io::ErrorKind::Interrupted
+                    );
+                    assert_eq!(tunnel.commands.lock().unwrap().last().unwrap(), "primary");
+                    tunnel
+                        .fail_primary_after_install
+                        .store(true, Ordering::SeqCst);
+                }
                 // Complete native Start while the UI still waits on the
                 // desktop intent. The lifecycle Stop has not yet been polled.
                 tunnel.release_primary_start.notify_one();

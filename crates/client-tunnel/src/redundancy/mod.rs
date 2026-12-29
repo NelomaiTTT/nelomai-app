@@ -13,6 +13,8 @@ pub mod protocol;
 pub mod route_plan;
 mod scope;
 pub mod session;
+#[cfg(windows)]
+pub mod windows_start;
 pub use scope::SessionScope;
 
 pub use dns_probe::{DnsProbe, ProbeDatagram, ProbePoll};

@@ -1651,7 +1651,25 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
                 },
                 None => Some(self.tunnel.desktop_redundancy_command(pinned?).await?),
             };
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            let result = {
+                use nelomai_client_tunnel::redundancy::windows_start::StartCancellation;
+                let cancel = StartCancellation::create(&scope);
+                let exchange = self.tunnel.desktop_redundancy_command(pinned?);
+                tokio::pin!(exchange);
+                self.ensure_start_not_cancelled(epoch)?;
+                let reply = tokio::select! {
+                    reply = &mut exchange => reply,
+                    _ = self.desktop_epoch_cancelled(epoch) => {
+                        // Keep the original reply and its scoped compensation.
+                        // A second IPC would queue behind the running Start.
+                        cancel.signal();
+                        exchange.await
+                    }
+                };
+                Some(reply?)
+            };
+            #[cfg(not(any(windows, target_os = "macos")))]
             let result = Some(self.tunnel.desktop_redundancy_command(pinned?).await?);
             result
         } else {
@@ -1743,7 +1761,7 @@ impl<A: CoreApi, S: RuntimeStateStore, T: TunnelController, L: CoreLogger> Clien
         move || recovery_allowed() && start_is_current(&stop_gate, &current_epoch, epoch)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(super) fn desktop_epoch_cancelled(
         &self,
         epoch: StartCancellationEpoch,

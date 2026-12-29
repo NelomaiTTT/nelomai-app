@@ -900,8 +900,26 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
     }
 
     pub fn select(&mut self, active: Slot, values: Vec<NetworkValue>) -> io::Result<()> {
-        self.select_plan(active, values, self.system.journal_each_write(), None)
+        self.select_plan(active, values, self.system.journal_each_write(), None, None)
             .map_err(Into::into)
+    }
+
+    /// Only initial Windows writes are interruptible. Never carry the Start
+    /// check into rollback, cleanup, or a later route refresh.
+    pub fn select_start(
+        &mut self,
+        active: Slot,
+        values: Vec<NetworkValue>,
+        check_start: &dyn Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.select_plan(
+            active,
+            values,
+            self.system.journal_each_write(),
+            None,
+            Some(check_start),
+        )
+        .map_err(Into::into)
     }
 
     /// Fence native writes with durable intents during a live refresh.
@@ -910,7 +928,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         active: Slot,
         values: Vec<NetworkValue>,
     ) -> Result<(), RouteRefreshError> {
-        self.select_plan(active, values, true, None)
+        self.select_plan(active, values, true, None, None)
     }
 
     /// Require current tunnel proof before compensating a partial live route
@@ -927,6 +945,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             values,
             journal_each_write || self.system.journal_each_write(),
             Some(verify_rollback),
+            None,
         )
     }
 
@@ -960,6 +979,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         values: Vec<NetworkValue>,
         journal_each_write: bool,
         verify_rollback: Option<&dyn Fn() -> io::Result<()>>,
+        check_start: Option<&dyn Fn() -> io::Result<()>>,
     ) -> Result<(), RouteRefreshError> {
         if self.journal.stopping || self.cleanup_pending() {
             return Err(io::Error::other("network_cleanup_pending").into());
@@ -984,6 +1004,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             journal_each_write,
             deadline,
             verify_rollback,
+            check_start,
         )
     }
 
@@ -1419,8 +1440,15 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         if self.journal.active.is_some() || self.journal.stopping || self.cleanup_pending() {
             return Err(io::Error::other("network_prepare_fenced"));
         }
-        self.transition(None, values, self.system.journal_each_write(), None, None)
-            .map_err(Into::into)
+        self.transition(
+            None,
+            values,
+            self.system.journal_each_write(),
+            None,
+            None,
+            None,
+        )
+        .map_err(Into::into)
     }
 
     pub fn cleanup(&mut self) -> io::Result<()> {
@@ -1453,6 +1481,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             Vec::new(),
             self.system.journal_each_write(),
             deadline,
+            None,
             None,
         )?;
         self.settle_route_intents(deadline)
@@ -1670,6 +1699,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         journal_each_write: bool,
         deadline: Option<Instant>,
         verify_rollback: Option<&dyn Fn() -> io::Result<()>>,
+        check_start: Option<&dyn Fn() -> io::Result<()>>,
     ) -> Result<(), RouteRefreshError> {
         check_deadline(deadline)?;
         if values.len() > 32768 {
@@ -1834,7 +1864,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                         && change.after.is_some()
                 })
             {
-                self.create_windows_routes(&changes, &mut attempted, deadline)?;
+                self.create_windows_routes(&changes, &mut attempted, deadline, check_start)?;
             }
             loop {
                 check_deadline(deadline)?;
@@ -1844,6 +1874,11 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                 let Some(change) = changes.get(attempted) else {
                     break;
                 };
+                if starting_windows_routes {
+                    if let Some(check) = check_start {
+                        check()?;
+                    }
+                }
                 let route_count = if journal_each_write {
                     let end = if attempted < staged {
                         staged
@@ -1997,8 +2032,14 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         changes: &[Change],
         attempted: &mut usize,
         deadline: Option<Instant>,
+        check_start: Option<&dyn Fn() -> io::Result<()>>,
     ) -> Result<(), RouteRefreshError> {
         for change in changes {
+            // Until the next intent is saved, rollback knows exactly which
+            // earlier writes were acknowledged. Never split intent and write.
+            if let Some(check) = check_start {
+                check()?;
+            }
             let after = change.after.as_ref();
             self.journal
                 .route_intents

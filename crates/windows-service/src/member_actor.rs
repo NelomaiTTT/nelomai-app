@@ -345,7 +345,17 @@ impl<B: ServiceTunnelBackend, F: PairFactory> ServiceTunnelBackend for Composite
                 return Ok(pending);
             }
         }
-        result.map_err(|e| operation_failed(stage, e))
+        result.map_err(|e| {
+            let failure = operation_failed(stage, e);
+            // A failed Start can leave its original owner in Stopping. Only a
+            // confirmed close permits a fresh attempt with a different scope.
+            if matches!(&failure, ServiceError::PairOperation(cause) if cause.start_link_lost())
+                && self.snapshot.as_ref().is_some_and(terminal)
+            {
+                return ServiceError::Backend("tunnel_adapter_lost".into());
+            }
+            failure
+        })
     }
     fn tick(&mut self, now: u64) -> Result<(), ServiceError> {
         let backwards = now < self.now;
@@ -560,6 +570,7 @@ mod tests {
         fail_prepare: bool,
         fail_status: bool,
         fail_start: bool,
+        start_link_down: bool,
         fail_close: bool,
         deferred_closes: usize,
         residual: bool,
@@ -787,6 +798,12 @@ mod tests {
             assert_eq!(&saved.scope, scope);
             w.events.push("primary".into());
             w.native[index(member.slot)] = true;
+            if w.start_link_down {
+                return Err(crate::member_diagnostic::context(
+                    "worker_link_down",
+                    io::ErrorKind::NotConnected.into(),
+                ));
+            }
             if w.fail_start {
                 Err(io::Error::other("private start"))
             } else {
@@ -1094,6 +1111,38 @@ mod tests {
         assert_eq!(stopped.session.phase, SessionPhase::Stopped);
         assert!(!stopped.cleanup_pending);
         assert_eq!(world.borrow().closed, [scope(), scope()]);
+    }
+
+    #[test]
+    fn primary_link_loss_is_retryable_only_after_confirmed_close() {
+        for (down, failed_close) in [(true, false), (true, true), (false, false)] {
+            let (mut actor, world) = setup();
+            world.borrow_mut().start_link_down = down;
+            world.borrow_mut().fail_start = !down;
+            world.borrow_mut().fail_close = failed_close;
+            let error = actor.redundant(start(scope())).unwrap_err();
+            assert_eq!(world.borrow().closed, [scope()]);
+            assert_eq!(
+                error.code(),
+                if down && !failed_close {
+                    "tunnel_adapter_lost"
+                } else {
+                    "redundant_actor_failed"
+                }
+            );
+            assert!(actor.redundant(start(scope())).is_err());
+            world.borrow_mut().start_link_down = false;
+            world.borrow_mut().fail_start = false;
+            let mut next = scope();
+            next.connection_generation += 1;
+            if failed_close {
+                assert!(actor.redundant(start(next.clone())).is_err());
+                world.borrow_mut().fail_close = false;
+                actor.shutdown().unwrap();
+            }
+            actor.redundant(start(next)).unwrap();
+            actor.shutdown().unwrap();
+        }
     }
 
     #[test]
