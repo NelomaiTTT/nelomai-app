@@ -55,6 +55,11 @@ pub(crate) enum Presence {
 }
 
 pub(crate) trait System {
+    // PF keeps empty anchor names. Only that namespace is reusable;
+    // a table and its rule tags still belong to a single installation.
+    fn bind_pf_anchor(&mut self, _root: &Path, _boot: &str) -> Option<String> {
+        None
+    }
     fn begin_operation(&mut self) {}
     fn discover(&mut self, name: &str, index: u32) -> io::Result<Option<Plan>>;
     fn inspect(&mut self, token: &str, expected: &Plan) -> io::Result<Presence>;
@@ -182,6 +187,8 @@ struct Pending {
 struct Record {
     boot: String,
     token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pf_anchor: Option<String>,
     committed: Option<Plan>,
     pending: Option<Pending>,
 }
@@ -190,6 +197,9 @@ impl Record {
         let valid = |plan: &Plan| normalized(plan.clone()).is_ok_and(|p| &p == plan);
         valid_boot(&self.boot)
             && valid_token(&self.token)
+            && self.pf_anchor.as_ref().is_none_or(|anchor| {
+                self.has_resources() && valid_token(anchor) && anchor != &self.token
+            })
             && self.committed.as_ref().is_none_or(valid)
             && self.pending.as_ref().is_none_or(|pending| {
                 pending.before == self.committed
@@ -290,7 +300,7 @@ pub(crate) struct Owner<S: System> {
     recovering: bool,
 }
 impl<S: System> Owner<S> {
-    pub(crate) fn open(root: &Path, boot: &str, uid: u32, system: S) -> io::Result<Self> {
+    pub(crate) fn open(root: &Path, boot: &str, uid: u32, mut system: S) -> io::Result<Self> {
         if !valid_boot(boot) {
             return Err(invalid());
         }
@@ -321,6 +331,7 @@ impl<S: System> Owner<S> {
                 let fresh = Record {
                     boot: boot.into(),
                     token: random_token()?,
+                    pf_anchor: None,
                     committed: None,
                     pending: None,
                 };
@@ -332,6 +343,12 @@ impl<S: System> Owner<S> {
                 fresh
             }
         };
+        // Old active journals use the original token for both identities.
+        if let Some(anchor) = &record.pf_anchor {
+            if system.bind_pf_anchor(root, boot).as_ref() != Some(anchor) {
+                return Err(invalid());
+            }
+        }
         let recovering = record.has_resources();
         Ok(Self {
             system,
@@ -377,6 +394,18 @@ impl<S: System> Owner<S> {
         let mut intent = self.record.clone();
         if before.is_none() {
             intent.token = random_token()?;
+            intent.pf_anchor = self.system.bind_pf_anchor(&self.root, &self.record.boot);
+            if intent.pf_anchor.is_some() {
+                // Refuse an occupied anchor before publishing a cleanup intent.
+                // replace() repeats the comparison immediately before loading.
+                if self
+                    .system
+                    .inspect(&intent.token, after.as_ref().expect("new plan"))?
+                    != Presence::Absent
+                {
+                    return Err(io::Error::other("forward_nat_changed"));
+                }
+            }
         }
         intent.pending = Some(Pending {
             before: before.clone(),
@@ -450,6 +479,7 @@ impl<S: System> Owner<S> {
         let mut clean = self.record.clone();
         clean.committed = None;
         clean.pending = None;
+        clean.pf_anchor = None;
         self.persist(clean)?;
         self.recovering = false;
         Ok(())

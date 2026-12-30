@@ -11,10 +11,14 @@ const MAX_OUTPUT: usize = 65536;
 
 pub(crate) struct Adapter<C: Commands> {
     commands: C,
+    anchor_token: Option<String>,
 }
 impl<C: Commands> Adapter<C> {
     pub(crate) fn new(commands: C) -> Self {
-        Self { commands }
+        Self {
+            commands,
+            anchor_token: None,
+        }
     }
     fn run(&mut self, program: &str, args: &[&str], input: Option<&str>) -> io::Result<String> {
         if input.is_some_and(|s| s.len() > 4096) {
@@ -34,13 +38,18 @@ impl<C: Commands> Adapter<C> {
         if !valid_token(token) || !validate_plan(plan) {
             return Err(invalid());
         }
-        let anchor = anchor(token);
+        let anchor = anchor(self.anchor_token.as_deref().unwrap_or(token));
         let nat = self.run(PF, &["-a", &anchor, "-sn"], None)?;
         let tables = self.run(PF, &["-a", &anchor, "-s", "Tables"], None)?;
         let filters = self.run(PF, &["-a", &anchor, "-sr"], None)?;
         let children = self.run(PF, &["-a", &anchor, "-s", "Anchors"], None)?;
         let names = words(&tables);
-        if !children.trim().is_empty() {
+        if !children.trim().is_empty()
+            || !self
+                .run(PF, &["-a", &anchor, "-s", "dummynet"], None)?
+                .trim()
+                .is_empty()
+        {
             return Ok(Layout::Conflict);
         }
         let expected_scrub = normalization_rules(token, plan)
@@ -121,6 +130,19 @@ enum Layout {
     Conflict,
 }
 impl<C: Commands> System for Adapter<C> {
+    fn bind_pf_anchor(&mut self, root: &std::path::Path, boot: &str) -> Option<String> {
+        // A pair's active directory is archived between sessions. The path
+        // (including the slot) is stable, the inode and journal are not.
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::new()
+            .chain_update(b"nelomai-pf-vm-anchor-v1\0")
+            .chain_update(boot.as_bytes())
+            .chain_update(root.as_os_str().as_encoded_bytes())
+            .finalize();
+        let name = format!("{digest:x}")[..32].to_owned();
+        self.anchor_token = Some(name.clone());
+        Some(name)
+    }
     fn begin_operation(&mut self) {
         self.commands.begin_operation();
     }
@@ -272,7 +294,7 @@ impl<C: Commands> System for Adapter<C> {
             (Some(_), None, Layout::Absent) => return Ok(()),
             _ => return Err(io::Error::other("forward_nat_changed")),
         }
-        let own_anchor = anchor(token);
+        let own_anchor = anchor(self.anchor_token.as_deref().unwrap_or(token));
         if let Some(next) = after {
             if !validate_plan(next) {
                 return Err(invalid());
@@ -515,10 +537,160 @@ mod tests {
         fn run(&mut self, p: &str, a: &[String], input: Option<&str>) -> io::Result<String> {
             self.calls
                 .push((p.into(), a.to_vec(), input.map(str::to_owned)));
+            if a.last().is_some_and(|v| v == "dummynet") {
+                return Ok(String::new());
+            }
             self.output
                 .pop_front()
                 .ok_or_else(|| io::Error::other("unexpected command"))
         }
+    }
+
+    #[test]
+    fn macos_pf_names_are_scoped_to_the_boot_and_slot() {
+        let name = |root: &str, boot: &str| {
+            let mut adapter = Adapter::new(Fake::new(&[]));
+            let token = adapter
+                .bind_pf_anchor(std::path::Path::new(root), boot)
+                .unwrap();
+            assert!(valid_token(&token));
+            token
+        };
+        let boot = "11111111-2222-4333-8444-555555555555";
+        let a = name("active/slot-a", boot);
+        assert_ne!(a, name("active/slot-b", boot));
+        assert_ne!(
+            a,
+            name("active/slot-a", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+        );
+    }
+
+    #[test]
+    fn macos_reuses_empty_anchor_but_rotates_rule_ownership_across_restarts() {
+        use crate::forward_nat::Owner;
+        use std::{cell::RefCell, rc::Rc};
+        #[derive(Default)]
+        struct Pf {
+            live: Option<(String, String)>,
+            installed: Vec<(String, String)>,
+            lose_ack: bool,
+        }
+        #[derive(Clone, Default)]
+        struct Shell(Rc<RefCell<Pf>>);
+        impl Commands for Shell {
+            fn run(&mut self, _: &str, a: &[String], input: Option<&str>) -> io::Result<String> {
+                if a.first().is_some_and(|x| x == "-v") {
+                    return Ok(INTERFACES.into());
+                }
+                if a == ["-si"] {
+                    return Ok("Status: Enabled\n".into());
+                }
+                if a == ["-sn"] {
+                    return Ok("nat-anchor \"com.apple/*\" all\n".into());
+                }
+                if a == ["-sr"] {
+                    return Ok("scrub-anchor \"com.apple/*\" all fragment reassemble\n".into());
+                }
+                if a.iter().any(|v| v == "-n") {
+                    return Ok(String::new());
+                }
+                assert_eq!(a[0], "-a");
+                let path = &a[1];
+                let mut pf = self.0.borrow_mut();
+                if let Some(body) = input {
+                    if body.is_empty() {
+                        pf.live = None;
+                    } else {
+                        let token = body
+                            .split("tag NLM_")
+                            .nth(1)
+                            .unwrap()
+                            .split('_')
+                            .next()
+                            .unwrap();
+                        let new = (path.clone(), token.to_string());
+                        pf.installed.push(new.clone());
+                        pf.live = Some(new);
+                        if std::mem::take(&mut pf.lose_ack) {
+                            return Err(io::Error::other("lost ACK"));
+                        }
+                    }
+                    return Ok(String::new());
+                }
+                let Some((_, token)) = pf.live.as_ref().filter(|(p, _)| p == path) else {
+                    return Ok(String::new());
+                };
+                Ok(match a[2].as_str() {
+                    "-sn" => rule(token, &mss_plan()),
+                    "-sr" => normalization_rules(token, &mss_plan()).join("\n"),
+                    "-s" if a[3] == "Tables" => table(token),
+                    "-s" => String::new(),
+                    "-t" => "172.29.73.0/24\n!172.29.73.1\n".into(),
+                    _ => panic!("unexpected command"),
+                })
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let shell = Shell::default();
+        let open = || {
+            Owner::open(
+                root.path(),
+                "11111111-2222-4333-8444-555555555555",
+                unsafe { libc::geteuid() },
+                Adapter::new(shell.clone()),
+            )
+            .unwrap()
+        };
+        // An older installation used the rule token itself as the anchor.
+        let mut legacy = open();
+        let mut old_record = legacy.record.clone();
+        let old_token = old_record.token.clone();
+        old_record.committed = Some(mss_plan());
+        legacy.persist(old_record).unwrap();
+        drop(legacy);
+        shell.0.borrow_mut().live = Some((anchor(&old_token), old_token));
+        let mut first = open();
+        assert!(first.is_recovering());
+        first.cleanup().unwrap();
+        assert!(shell.0.borrow().live.is_none());
+        first.refresh("utun4", 19).unwrap();
+        first.cleanup().unwrap();
+        drop(first);
+        let old = shell.0.borrow().installed[0].clone();
+        let mut second = open();
+        shell.0.borrow_mut().lose_ack = true;
+        assert!(second.refresh("utun4", 19).is_err());
+        drop(second);
+        let mut recovered = open();
+        assert!(recovered.is_recovering());
+        recovered.cleanup().unwrap();
+        recovered.refresh("utun4", 19).unwrap();
+        recovered.cleanup().unwrap();
+        let history = shell.0.borrow().installed.clone();
+        assert_eq!(history.len(), 3);
+        assert!(history.iter().all(|(path, _)| *path == old.0));
+        assert_eq!(
+            history
+                .iter()
+                .map(|(_, t)| table(t))
+                .collect::<BTreeSet<_>>()
+                .len(),
+            3
+        );
+        // The pair runtime archives the active directory after cleanup.
+        drop(recovered);
+        let journal = root.path().join("forward-nat");
+        std::fs::rename(&journal, root.path().join("archived")).unwrap();
+        let mut recovered = open();
+        recovered.refresh("utun4", 19).unwrap();
+        recovered.cleanup().unwrap();
+        assert_eq!(shell.0.borrow().installed[3].0, old.0);
+        // An old generation reappearing in the empty anchor is foreign.
+        shell.0.borrow_mut().live = Some(old.clone());
+        assert!(recovered.refresh("utun4", 19).is_err());
+        assert!(!recovered.has_resources());
+        recovered.cleanup().unwrap();
+        assert_eq!(shell.0.borrow().live, Some(old));
     }
     #[test]
     fn discovery_derives_changed_subnet_and_fences_reused_egress_index() {
@@ -697,7 +869,8 @@ mod tests {
                             "nlm_0123456789abcdef01234567\n"
                         }
                         Some("Anchors") if changed("anchor") => "foreign_child\n",
-                        Some("Tables" | "Anchors") => "",
+                        Some("dummynet") if changed("dummynet") => "foreign_queue",
+                        Some("Tables" | "Anchors" | "dummynet") => "",
                         _ => return Err(invalid()),
                     },
                     Some("-t") if changed("contents") => "172.29.74.0/24\n!172.29.74.1\n",
@@ -708,7 +881,7 @@ mod tests {
             }
         }
         for owned in [false, true] {
-            for changed in ["nat", "table", "filter", "anchor", "contents"] {
+            for changed in ["nat", "table", "filter", "anchor", "contents", "dummynet"] {
                 let mut adapter = Adapter::new(Race {
                     owned,
                     foreign: false,
@@ -770,7 +943,7 @@ mod tests {
         assert_eq!(a.inspect(TOKEN, &plan()).unwrap(), Presence::OwnedPartial);
         let mut a = Adapter::new(Fake::new(&output));
         assert!(a.replace(TOKEN, None, Some(&plan())).is_err());
-        assert_eq!(a.commands.calls.len(), 5);
+        assert_eq!(a.commands.calls.len(), 6);
     }
     #[test]
     fn changing_egress_and_public_or_malformed_bridge_never_authorizes_install() {

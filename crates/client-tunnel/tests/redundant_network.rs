@@ -151,6 +151,7 @@ struct Journal {
     max_bytes: Option<usize>,
     fail: bool,
     saves: usize,
+    delay_save: Option<(usize, std::time::Instant)>,
     lose_ack_at: Option<usize>,
     lose_ack_when: Option<Rc<Cell<bool>>>,
     reject_at: Option<usize>,
@@ -188,6 +189,11 @@ impl NetworkJournalStore for Journal {
             return Err(io::Error::other("disk"));
         }
         self.saved = Some(value.clone());
+        if let Some((at, deadline)) = self.delay_save {
+            if at == self.saves {
+                std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+            }
+        }
         if self.lose_ack_at == Some(self.saves)
             || self
                 .lose_ack_when
@@ -2613,6 +2619,103 @@ fn interrupted_initial_windows_rollback_keeps_unattempted_deletes_owned() {
 }
 
 #[test]
+fn windows_stop_checkpoints_each_delete_with_the_next_intent() {
+    for count in [1, 2, 78] {
+        let routes: Vec<_> = (1..=count)
+            .map(|n| NetworkValue::Route(windows_route(&format!("192.0.2.{n}/32"))))
+            .collect();
+        let mut owner = NetworkOwner::fresh(System::default(), Journal::default());
+        owner.select(Slot::A, routes.clone()).unwrap();
+        let (system, store) = owner.into_parts();
+        let start = store.saves;
+        let saved = store.saved.clone().unwrap();
+        let mut owner = NetworkOwner::recover(system, store, saved).unwrap();
+        owner.cleanup().unwrap();
+        let (system, store) = owner.into_parts();
+        assert_eq!(system.writes, count * 2);
+        // Stop, pending plan, one intent per row, last receipt and commit.
+        assert_eq!(store.saves - start, count + 4);
+        let saved = store.saved.clone().unwrap();
+        let mut recovered = NetworkOwner::recover(system, store, saved).unwrap();
+        recovered.cleanup().unwrap();
+        assert_eq!(recovered.system_mut().writes, count * 2);
+        assert!(!recovered.has_resources());
+    }
+}
+
+#[test]
+fn windows_stop_requires_a_checkpoint_before_every_next_delete() {
+    let routes: Vec<_> = (1..=5)
+        .map(|n| NetworkValue::Route(windows_route(&format!("192.0.2.{n}/32"))))
+        .collect();
+    for issued in 0..=routes.len() {
+        for lost_ack in [false, true] {
+            let mut owner = NetworkOwner::fresh(System::default(), Journal::default());
+            owner.select(Slot::A, routes.clone()).unwrap();
+            let (system, mut store) = owner.into_parts();
+            let at = store.saves + 3 + issued;
+            store.reject_at = (!lost_ack).then_some(at);
+            store.lose_ack_at = lost_ack.then_some(at);
+            let saved = store.saved.clone().unwrap();
+            let mut owner = NetworkOwner::recover(system, store, saved).unwrap();
+            assert!(owner.cleanup().is_err());
+            let (mut system, store) = owner.into_parts();
+            assert_eq!(system.writes, routes.len() + issued);
+            // Equal rows reinserted after an ACK are no longer ours.
+            let foreign: Vec<_> = routes
+                .iter()
+                .filter(|value| !system.values.contains_key(&format!("{:?}", value.key())))
+                .cloned()
+                .collect();
+            for value in &foreign {
+                system
+                    .values
+                    .insert(format!("{:?}", value.key()), value.clone());
+            }
+            let saved = store.saved.clone().unwrap();
+            let mut recovered = NetworkOwner::recover(system, store, saved).unwrap();
+            recovered.cleanup().unwrap();
+            assert_eq!(recovered.system_mut().writes, routes.len() * 2);
+            assert_eq!(recovered.system_mut().values.len(), issued);
+            for route in foreign {
+                assert_eq!(
+                    recovered.system_mut().read(&route.key()).unwrap(),
+                    Some(route)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn windows_stop_restart_preserves_both_prior_ack_and_interrupted_delete() {
+    let routes: Vec<_> = (1..=4)
+        .map(|n| NetworkValue::Route(windows_route(&format!("192.0.2.{n}/32"))))
+        .collect();
+    let mut owner = NetworkOwner::fresh(System::default(), Journal::default());
+    owner.select(Slot::A, routes.clone()).unwrap();
+    owner.system_mut().halt_after_write = Some((routes.len() + 2, routes[1].clone()));
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| owner.cleanup())).is_err());
+    let (mut system, store) = owner.into_parts();
+    // Another writer has replaced both rows. Only the second is uncertain.
+    system
+        .values
+        .insert(format!("{:?}", routes[0].key()), routes[0].clone());
+    let saved = store.saved.clone().unwrap();
+    let mut recovered = NetworkOwner::recover(system, store, saved).unwrap();
+    assert_eq!(
+        recovered.cleanup().unwrap_err().to_string(),
+        "network_route_ownership_unconfirmed"
+    );
+    let system = recovered.system_mut();
+    assert_eq!(system.values.len(), 2);
+    assert_eq!(system.writes, routes.len() * 2);
+    for route in &routes[..2] {
+        assert_eq!(system.read(&route.key()).unwrap().as_ref(), Some(route));
+    }
+}
+
+#[test]
 fn interrupted_windows_stop_fences_only_the_dispatched_delete() {
     let routes: Vec<_> = (1..=10)
         .map(|index| NetworkValue::Route(windows_route(&format!("192.0.2.{index}/32"))))
@@ -2997,7 +3100,7 @@ fn windows_stop_observes_shared_deadline_between_rows_and_resumes_after_restart(
     let routes: Vec<_> = (1..=5)
         .map(|n| NetworkValue::Route(windows_route(&format!("192.0.2.{n}/32"))))
         .collect();
-    for expired in [true, false] {
+    for (expired, delayed_save) in [(true, false), (false, false), (false, true)] {
         let mut owner = NetworkOwner::fresh(System::default(), Journal::default());
         owner.select(Slot::A, routes.clone()).unwrap();
         let deadline = if expired {
@@ -3005,7 +3108,16 @@ fn windows_stop_observes_shared_deadline_between_rows_and_resumes_after_restart(
         } else {
             Instant::now() + Duration::from_millis(80)
         };
-        owner.system_mut().first_delete_finishes_at = Some(deadline);
+        if delayed_save {
+            // The combined receipt for row one and intent for row two
+            // consumes the remaining budget before the second native call.
+            let (system, mut store) = owner.into_parts();
+            store.delay_save = Some((store.saves + 4, deadline));
+            let saved = store.saved.clone().unwrap();
+            owner = NetworkOwner::recover(system, store, saved).unwrap();
+        } else {
+            owner.system_mut().first_delete_finishes_at = Some(deadline);
+        }
         assert_eq!(
             owner.cleanup_until(deadline).unwrap_err().kind(),
             io::ErrorKind::TimedOut
@@ -3015,13 +3127,31 @@ fn windows_stop_observes_shared_deadline_between_rows_and_resumes_after_restart(
             owner.system_mut().values.len(),
             routes.len() - usize::from(!expired)
         );
+        if !expired {
+            // The first ACK must still be checkpointed when the delete
+            // or its checkpoint consumes the deadline. Recovery cannot infer it from absence.
+            owner
+                .system_mut()
+                .values
+                .insert(format!("{:?}", routes[0].key()), routes[0].clone());
+        }
         let (system, store) = owner.into_parts();
         let durable = store.saved.clone().unwrap();
         let mut recovered = NetworkOwner::recover(system, store, durable).unwrap();
         recovered
             .cleanup_until(Instant::now() + Duration::from_secs(1))
             .unwrap();
-        assert!(recovered.system_mut().values.is_empty());
+        assert_eq!(recovered.system_mut().values.len(), usize::from(!expired));
+        if !expired {
+            assert_eq!(
+                recovered
+                    .system_mut()
+                    .read(&routes[0].key())
+                    .unwrap()
+                    .as_ref(),
+                Some(&routes[0])
+            );
+        }
         assert!(!recovered.has_resources());
     }
 }

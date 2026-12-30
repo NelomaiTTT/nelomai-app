@@ -21,6 +21,8 @@ const PF: &str = "/sbin/pfctl";
 const APPLE: &str = "com.apple";
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 const MAX_ANCHORS: usize = 64;
+const MAX_VM_LEAVES: usize = 4096;
+const SHARING: &str = "com.apple.internet-sharing";
 pub(super) const MAX_REFERENCES: usize = 128;
 const MAX_LINK_ADDRESSES: usize = 8;
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(3);
@@ -173,52 +175,41 @@ impl Native {
             .map(drop)
     }
 
-    pub(super) fn verify_environment(&self) -> io::Result<()> {
-        self.verify_compatible_environment()?;
-        self.verify_states()
+    pub(super) fn verify_environment(&self) -> io::Result<bool> {
+        let sharing = self.verify_compatible_environment()?;
+        self.verify_states()?;
+        Ok(sharing)
     }
 
-    pub(super) fn verify_compatible_environment(&self) -> io::Result<()> {
-        self.verify_rule_environment()
+    pub(super) fn verify_compatible_environment(&self) -> io::Result<bool> {
+        let sharing = self
+            .verify_rule_environment()
             .map_err(|error| context(Stage::FirewallRules, error))?;
         // Validate that native reference ownership can be observed before any
         // anchor or state mutation. Unknown ABI/kernel readback fails admission.
         self.references()
             .map_err(|error| context(Stage::FirewallOwnership, error))?;
-        Ok(())
+        Ok(sharing)
     }
 
-    fn verify_rule_environment(&self) -> io::Result<()> {
-        let root = self.run(&["-sr"], None)?;
-        let mut hooks = 0;
-        for rule in lines(&root) {
-            match rule {
-                "anchor \"com.apple/*\" all" => hooks += 1,
-                "scrub-anchor \"com.apple/*\" all fragment reassemble"
-                | "dummynet-anchor \"com.apple/*\" all" => (),
-                _ => return Err(unsupported()),
-            }
-        }
-        if hooks != 1
-            || !lines(&self.run(&["-s", "dummynet"], None)?)
-                .all(|rule| rule == "dummynet-anchor \"com.apple/*\" all")
-            || !lines(&self.run(&["-sn"], None)?).all(|rule| {
-                matches!(
-                    rule,
-                    "nat-anchor \"com.apple/*\" all" | "rdr-anchor \"com.apple/*\" all"
-                )
-            })
+    fn verify_rule_environment(&self) -> io::Result<bool> {
+        let sharing = sharing_hooks(&self.run(&["-sr"], None)?, &self.run(&["-sn"], None)?)?;
+        if !lines(&self.run(&["-s", "dummynet"], None)?)
+            .all(|rule| rule == "dummynet-anchor \"com.apple/*\" all")
         {
             return Err(unsupported());
         }
-        // Non-loopback skips precede both state lookup and filter rules.
         let interfaces = self.run(&["-v", "-s", "Interfaces"], None)?;
         if interfaces.trim().is_empty()
             || lines(&interfaces).any(|line| line.contains("skip") && line != "lo0 (skip)")
         {
             return Err(unsupported());
         }
-        self.verify_children()
+        self.verify_children(sharing)?;
+        if sharing {
+            verify_sharing(|path, args| self.show(path, args))?;
+        }
+        Ok(sharing)
     }
 
     fn verify_states(&self) -> io::Result<()> {
@@ -251,10 +242,26 @@ impl Native {
             .map_err(|error| context(Stage::FirewallState, error))
     }
 
-    fn verify_children(&self) -> io::Result<()> {
+    fn verify_children(&self, sharing: bool) -> io::Result<()> {
         let mut paths = vec![APPLE.to_owned()];
         let mut visited = 0;
+        let mut vm_leaves = 0;
+        let mut device = None;
         while let Some(path) = paths.pop() {
+            if path
+                .strip_prefix("com.apple/nlm_vm_")
+                .is_some_and(crate::forward_nat::valid_token)
+            {
+                vm_leaves += 1;
+                if vm_leaves > MAX_VM_LEAVES || Instant::now() >= self.deadline {
+                    return Err(unsupported());
+                }
+                if device.is_none() {
+                    device = Some(pf_device(false)?);
+                }
+                verify_empty_vm(device.as_ref().ok_or_else(unsupported)?, &path)?;
+                continue;
+            }
             visited += 1;
             if visited > MAX_ANCHORS {
                 return Err(unsupported());
@@ -272,7 +279,8 @@ impl Native {
             let filter = self.show(&path, &["-sr"])?;
             let nat = self.show(&path, &["-sn"])?;
             if !lines(&filter).all(|rule| {
-                safe_anchor_call(&path, rule) || safe_foreign_filter(rule, before_guard)
+                safe_anchor_call(&path, rule)
+                    || (!sharing && safe_foreign_filter(rule, before_guard))
             }) || !nat.trim().is_empty()
             {
                 return Err(unsupported());
@@ -596,17 +604,164 @@ impl Native {
 
 pub(super) fn verify_enforcement_with(
     rules: &[String],
-    verify_environment: impl FnOnce() -> io::Result<()>,
+    verify_environment: impl FnOnce() -> io::Result<bool>,
     inspect_anchor: impl FnOnce() -> io::Result<Vec<String>>,
     verify_enabled_reference: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    verify_environment()?;
+    if verify_environment()? && !super::covers_sharing(rules) {
+        return Err(unsupported());
+    }
     if inspect_anchor()? != rules {
         return Err(conflict());
     }
     // Reconcile the exact owned reference after the multi-command readback.
     // Releasing it can disable PF while leaving the anchor rules installed.
     verify_enabled_reference()
+}
+
+// Only Apple's additional hooks after the normal wildcard are supported.
+fn sharing_hooks(root: &str, nat: &str) -> io::Result<bool> {
+    let baseline = [
+        "scrub-anchor \"com.apple/*\" all fragment reassemble",
+        "anchor \"com.apple/*\" all",
+    ];
+    let shared = [
+        baseline[0],
+        "scrub-anchor \"com.apple.internet-sharing\" all fragment reassemble",
+        baseline[1],
+        "anchor \"com.apple.internet-sharing\" all",
+    ];
+    let nat_hooks = [
+        "nat-anchor \"com.apple/*\" all",
+        "rdr-anchor \"com.apple/*\" all",
+    ];
+    if lines(root).eq(shared) {
+        if lines(nat).eq([
+            nat_hooks[0],
+            "nat-anchor \"com.apple.internet-sharing\" all",
+            nat_hooks[1],
+            "rdr-anchor \"com.apple.internet-sharing\" all",
+        ]) {
+            return Ok(true);
+        }
+        return Err(unsupported());
+    }
+    let mut hooks = 0;
+    for rule in lines(root) {
+        if rule == baseline[1] {
+            hooks += 1;
+        } else if rule != baseline[0] && rule != "dummynet-anchor \"com.apple/*\" all" {
+            return Err(unsupported());
+        }
+    }
+    if hooks != 1 || !lines(nat).all(|rule| nat_hooks.contains(&rule)) {
+        return Err(unsupported());
+    }
+    Ok(false)
+}
+
+fn verify_sharing(mut show: impl FnMut(&str, &[&str]) -> io::Result<String>) -> io::Result<()> {
+    let filter = show(SHARING, &["-sr"])?;
+    let nat = show(SHARING, &["-sn"])?;
+    if !lines(&filter).eq([
+        "scrub-anchor \"shared_v4\" all fragment reassemble",
+        "anchor \"shared_v4\" all",
+    ]) || !lines(&nat).eq([
+        "nat-anchor \"shared_v4\" all",
+        "rdr-anchor \"shared_v4\" all",
+    ]) || !show(SHARING, &["-s", "dummynet"])?.trim().is_empty()
+    {
+        return Err(unsupported());
+    }
+    let path = "com.apple.internet-sharing/shared_v4";
+    let rules = show(path, &["-sr"])?;
+    if !lines(&rules).eq([
+        "scrub on en0 all no-df fragment reassemble",
+        "pass on en0 inet all flags any keep state",
+        "pass on en0 inet proto esp all no state",
+        "pass inet proto igmp all keep state allow-opts",
+    ]) || !show(path, &["-sn"])?.trim().is_empty()
+        || !show(path, &["-s", "dummynet"])?.trim().is_empty()
+        || !show(path, &["-s", "Anchors"])?.trim().is_empty()
+    {
+        return Err(unsupported());
+    }
+    Ok(())
+}
+
+// Darwin pfvar.h, LP64. Read counters only. A matching name alone
+// never grants a VM anchor an exemption from inspection.
+fn verify_empty_vm(device: &File, path: &str) -> io::Result<()> {
+    #[repr(C, align(8))]
+    struct RuleQuery {
+        header: [u32; 3],
+        count: u32,
+        anchor: [u8; 1024],
+        call: [u8; 1024],
+        rule_prefix: [u8; 1004],
+        action: u8,
+        tail: [u8; 35],
+    }
+    #[repr(C)]
+    struct Children {
+        count: u32,
+        path: [u8; 1024],
+        name: [u8; 64],
+    }
+    #[repr(C, align(8))]
+    struct Tables {
+        anchor: [u8; 1024],
+        rest: [u8; 40],
+        buffer: u64,
+        element_size: u32,
+        count: u32,
+        tail: [u32; 6],
+    }
+    const _: () = {
+        assert!(size_of::<RuleQuery>() == 3104);
+        assert!(size_of::<Children>() == 1092);
+        assert!(size_of::<Tables>() == 1104);
+    };
+    let mut anchor = [0; 1024];
+    anchor
+        .get_mut(..path.len())
+        .ok_or_else(unsupported)?
+        .copy_from_slice(path.as_bytes());
+    // DIOCGETRULES for filter, scrub, NAT, BINAT, RDR and dummynet.
+    for action in [0, 2, 4, 6, 8, 11] {
+        let mut query = RuleQuery {
+            header: [0; 3],
+            count: u32::MAX,
+            anchor,
+            call: [0; 1024],
+            rule_prefix: [0; 1004],
+            action,
+            tail: [0; 35],
+        };
+        ioctl(device, 0xcc204406, &mut query)?;
+        if query.count != 0 {
+            return Err(unsupported());
+        }
+    }
+    let mut children = Children {
+        count: u32::MAX,
+        path: anchor,
+        name: [0; 64],
+    };
+    ioctl(device, 0xc444443a, &mut children)?; // DIOCGETRULESETS
+    let mut tables = Tables {
+        anchor,
+        rest: [0; 40],
+        buffer: 0,
+        element_size: 1064,
+        count: 0,
+        tail: [0; 6],
+    };
+    ioctl(device, 0xc450443f, &mut tables)?; // DIOCRGETTABLES
+    if children.count != 0 || tables.count != 0 {
+        return Err(unsupported());
+    }
+    Ok(())
 }
 
 fn lines(text: &str) -> impl Iterator<Item = &str> {
@@ -826,5 +981,45 @@ mod command_diagnostics_tests {
             PairFailure::from_io(Stage::FirewallRules, &error).to_string(),
             "stage=firewall_rules; origin=firewall_rules; cause=macos_pf_command_failed; native_status=Some(23)"
         );
+    }
+}
+
+#[cfg(test)]
+mod sharing_tests {
+    use super::*;
+    const ROOT:&str="scrub-anchor \"com.apple/*\" all fragment reassemble\nscrub-anchor \"com.apple.internet-sharing\" all fragment reassemble\nanchor \"com.apple/*\" all\nanchor \"com.apple.internet-sharing\" all";
+    const NAT:&str="nat-anchor \"com.apple/*\" all\nnat-anchor \"com.apple.internet-sharing\" all\nrdr-anchor \"com.apple/*\" all\nrdr-anchor \"com.apple.internet-sharing\" all";
+    const V4:&str="scrub on en0 all no-df fragment reassemble\npass on en0 inet all flags any keep state\npass on en0 inet proto esp all no state\npass inet proto igmp all keep state allow-opts";
+    #[test]
+    fn sharing_requires_ordered_system_hooks() {
+        assert!(sharing_hooks(ROOT, NAT).unwrap());
+        assert!(!sharing_hooks("anchor \"com.apple/*\" all", "").unwrap());
+        assert!(sharing_hooks(ROOT, "").is_err());
+        assert!(sharing_hooks(&format!("{ROOT}\npass all"), NAT).is_err());
+        assert!(sharing_hooks(&ROOT.replace("internet-sharing", "foreign"), NAT).is_err());
+        assert!(sharing_hooks(&ROOT.lines().rev().collect::<Vec<_>>().join("\n"), NAT).is_err());
+    }
+    #[test]
+    fn sharing_validates_effective_rules_even_for_known_names() {
+        let read = |path: &str, args: &[&str]| match (path, args) {
+            (SHARING, ["-sr"]) => {
+                "scrub-anchor \"shared_v4\" all fragment reassemble\nanchor \"shared_v4\" all"
+            }
+            (SHARING, ["-sn"]) => "nat-anchor \"shared_v4\" all\nrdr-anchor \"shared_v4\" all",
+            (_, ["-sr"]) => V4,
+            _ => "",
+        };
+        verify_sharing(|p, a| Ok(read(p, a).into())).unwrap();
+        for bad in ["-sn", "-sr", "Anchors", "dummynet"] {
+            assert!(verify_sharing(|p, a| {
+                let mut body = read(p, a).to_owned();
+                if p != SHARING && a.contains(&bad) {
+                    body.push_str("\nforeign");
+                }
+                Ok(body)
+            })
+            .is_err());
+        }
+        assert!(verify_sharing(|_, _| Err(unsupported())).is_err());
     }
 }

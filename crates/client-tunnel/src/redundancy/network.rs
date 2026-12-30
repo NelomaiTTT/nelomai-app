@@ -1345,7 +1345,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         before: Option<&NetworkValue>,
         after: Option<&NetworkValue>,
     ) -> io::Result<()> {
-        let outcome = match self.apply_route_change(key, before, after, false) {
+        let outcome = match self.apply_route_change(key, before, after, false, None) {
             Err(RouteRefreshError::Unchanged(error))
                 if before.is_some()
                     && after.is_none()
@@ -1866,8 +1866,22 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             {
                 self.create_windows_routes(&changes, &mut attempted, deadline, check_start)?;
             }
+            let mut pending_delete_ack = false;
             loop {
-                check_deadline(deadline)?;
+                // A delete receipt can share the next intent only when this
+                // same deadline check admits the next Windows delete.
+                let budget = check_deadline(deadline);
+                if pending_delete_ack
+                    && (budget.is_err()
+                        || !changes
+                            .get(attempted)
+                            .is_some_and(Change::is_windows_delete))
+                {
+                    self.store.save(&self.journal)?;
+                    check_deadline(deadline)?;
+                }
+                budget?;
+                pending_delete_ack = false;
                 if linux_routes && staged != 0 && attempted == staged {
                     self.check_linux_main_routes(&linux_target)?;
                 }
@@ -1911,8 +1925,10 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                         change.before.as_ref(),
                         change.after.as_ref(),
                         false,
+                        deadline,
                     )?;
                     attempted += 1;
+                    pending_delete_ack = self.journal.stopping && change.is_windows_delete();
                 } else if journal_each_write {
                     self.apply_journaled_resource(
                         change,
@@ -1943,8 +1959,8 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             {
                 // Stop is one-way. A failed initial activation on a platform
                 // with link-owned routes also ends by closing that link.
-                // Completed Windows rows already have durable checkpoints.
-                // A timed out Stop can resume at the first untouched key.
+                // The durable intent fences the last dispatched delete until
+                // its receipt is saved. The untouched suffix remains owned.
                 check_deadline(deadline)?;
                 self.store.save(&self.journal)?;
             } else if self
@@ -2049,7 +2065,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                 return Err(error.into());
             }
             check_deadline(deadline)?;
-            self.apply_route_change(&change.key, None, after, true)?;
+            self.apply_route_change(&change.key, None, after, true, None)?;
             *attempted += 1;
         }
         self.store.save(&self.journal)?;
@@ -2094,6 +2110,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                         change.before.as_ref(),
                         change.after.as_ref(),
                         false,
+                        None,
                     )?;
                     *attempted += 1;
                 }
@@ -2130,6 +2147,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                 change.before.as_ref(),
                 change.after.as_ref(),
                 true,
+                None,
             ) {
                 // Only the still-running owner knows which later CAS calls were
                 // never dispatched. Persist this knowledge before compensation.
@@ -2154,6 +2172,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
         before: Option<&NetworkValue>,
         after: Option<&NetworkValue>,
         prejournaled: bool,
+        deadline: Option<Instant>,
     ) -> Result<(), RouteRefreshError> {
         let intent = RouteIntent::new(before, after);
         debug_assert_eq!(&intent.key(), key);
@@ -2177,6 +2196,15 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
             if let Err(error) = store.save(journal) {
                 journal.clear_route_intent(key);
                 return Err(RouteRefreshError::Unchanged(error));
+            }
+            if journal.stopping && windows_delete {
+                if let Err(timeout) = check_deadline(deadline) {
+                    // This intent was never dispatched. Retire it durably so
+                    // recovery can still delete the untouched owned row.
+                    journal.clear_route_intent(key);
+                    store.save(journal)?;
+                    return Err(timeout.into());
+                }
             }
         }
         let mut prepare = || {
@@ -2213,7 +2241,9 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                 journal.forget_route(key);
             }
             journal.clear_route_intent(key);
-            if !prejournaled {
+            // Stop checkpoints this receipt in transition. Other paths,
+            // including rollback and standby retirement, save it here.
+            if !(prejournaled || journal.stopping && windows_delete) {
                 store.save(journal)?;
             }
             return if windows_delete {
@@ -2491,6 +2521,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                     change.before.as_ref(),
                     change.after.as_ref(),
                     false,
+                    None,
                 ) {
                     error.get_or_insert_with(|| err.into());
                 }
@@ -2505,6 +2536,7 @@ impl<B: NetworkSystem, S: NetworkJournalStore> NetworkOwner<B, S> {
                 reverse.before.as_ref(),
                 reverse.after.as_ref(),
                 false,
+                None,
             );
             if result.is_err()
                 && self.journal.active.is_none()
@@ -2725,6 +2757,12 @@ struct Change {
     key: ResourceKey,
     before: Option<NetworkValue>,
     after: Option<NetworkValue>,
+}
+
+impl Change {
+    fn is_windows_delete(&self) -> bool {
+        self.key.is_windows_route() && self.before.is_some() && self.after.is_none()
+    }
 }
 
 fn find<'a>(entries: &'a [Entry], key: &ResourceKey) -> Option<&'a Entry> {

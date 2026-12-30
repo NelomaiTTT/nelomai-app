@@ -117,7 +117,7 @@ fn pf_status_requires_retired_rules_and_the_owned_reference() {
                 Ok(actual.borrow().clone())
             },
             |_| Ok(false),
-            || Ok(()),
+            || Ok(false),
             |ownership| {
                 if reference_present.get()
                     && matches!(ownership, RefOwnership::Owned(owned) if owned == &reference)
@@ -190,7 +190,7 @@ fn pf_enforcement_rejects_an_anchor_removed_during_environment_readback() {
         &rules,
         || {
             actual.set(&[]);
-            Ok(())
+            Ok(false)
         },
         || Ok(actual.get().to_vec()),
         || Ok(()),
@@ -840,4 +840,27 @@ fn native_guard_arm_retires_non_loopback_states_only() {
         .test_state_visible("lo0", local_endpoint)
         .unwrap());
     drop(loopback);
+}
+
+#[test]
+fn sharing_requires_a_stateless_return_path_and_both_inbound_blocks() {
+    let policy = PeerPolicy::from_endpoints(vec!["192.0.2.1:51820".parse().unwrap()], Vec::new());
+    let body = sharing_guard(&policy);
+    assert!(!body.contains("keep state"));
+    assert!(body.contains("from 192.0.2.1 port 51820"));
+    assert!(body
+        .lines()
+        .filter(|r| r.starts_with("pass"))
+        .all(|r| r.starts_with("pass in quick on en0 inet ") && r.ends_with("no state")));
+    let rules = body.lines().map(str::to_owned).collect::<Vec<_>>();
+    for omitted in [None, Some(IGMP_BLOCK), Some(SHARING_BLOCK)] {
+        let actual = rules
+            .iter()
+            .filter(|r| Some(r.as_str()) != omitted)
+            .cloned()
+            .collect::<Vec<_>>();
+        let result =
+            native::verify_enforcement_with(&actual, || Ok(true), || Ok(actual.clone()), || Ok(()));
+        assert_eq!(result.is_ok(), omitted.is_none());
+    }
 }

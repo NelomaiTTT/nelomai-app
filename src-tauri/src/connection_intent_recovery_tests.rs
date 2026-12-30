@@ -352,7 +352,7 @@ impl TunnelController for Helper {
         assert_eq!(command.scope(), &snapshot.session.scope);
         match command {
             Command::Status { .. } => (),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             Command::PrepareStop { .. } if !snapshot.stalled && snapshot.standby_ready => {
                 assert_eq!(snapshot.session.phase, SessionPhase::Running);
                 snapshot.session.phase = SessionPhase::Stopping;
@@ -927,7 +927,7 @@ async fn manual_stop_cleanup_does_not_arm_engine_recovery() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[tokio::test]
 async fn manual_stop_cleanup_refreshes_only_the_completed_generation() {
     for reserve in [false, true] {
@@ -1334,7 +1334,7 @@ async fn base_stop_restarts_only_the_original_session_after_confirmed_cleanup() 
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 #[tokio::test]
 async fn base_stop_manual_refresh_does_not_rearm_the_owned_intent() {
     let f = session_fixture(false, false, false, true);

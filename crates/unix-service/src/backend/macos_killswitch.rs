@@ -121,7 +121,7 @@ impl Guard {
         &mut self,
         inspect_anchor: impl Fn() -> io::Result<Vec<String>>,
         check_link_incarnations: impl FnOnce(&[Link]) -> io::Result<bool>,
-        verify_environment: impl FnOnce() -> io::Result<()>,
+        verify_environment: impl FnOnce() -> io::Result<bool>,
         verify_enabled_reference: impl FnOnce(&RefOwnership) -> io::Result<()>,
         retire_blocked: impl FnOnce(&mut Self) -> io::Result<()>,
     ) -> io::Result<KillSwitchState> {
@@ -358,14 +358,15 @@ impl Guard {
                 return Err(conflict());
             }
         }
-        match change {
+        let sharing = match change {
             ProjectionChange::Arm => native.verify_compatible_environment()?,
             ProjectionChange::Apply => native.verify_environment()?,
             ProjectionChange::Replace(_) => {
                 native.verify_enforcement(&record.reference, &previous.rules)?;
+                covers_sharing(&previous.rules)
             }
-            ProjectionChange::RetireLinks { .. } => (),
-        }
+            ProjectionChange::RetireLinks { .. } => covers_sharing(&previous.rules),
+        };
         let retiring_links = matches!(change, ProjectionChange::RetireLinks { .. });
         if !retiring_links {
             let (verified, conflicts) = crate::member_network::macos::check_assigned_lan_routes(
@@ -381,7 +382,10 @@ impl Guard {
                 return Err(conflict());
             }
         }
-        let body = render(&policy, &links, self.broker_uid, &record.label);
+        let mut body = render(&policy, &links, self.broker_uid, &record.label);
+        if sharing {
+            body.insert_str(0, &sharing_guard(&policy));
+        }
         let expected = native.dry_run(&body)?;
         if expected.is_empty() || !owned_rules(&expected, &record.label) {
             return Err(invalid());
@@ -405,7 +409,9 @@ impl Guard {
                 return Err(conflict());
             }
             native.check_links(&next.links)?;
-            native.retire_non_loopback_states()?;
+            if !sharing {
+                native.retire_non_loopback_states()?;
+            }
         }
         if actual != next.rules {
             record.current = previous.clone();
@@ -419,6 +425,11 @@ impl Guard {
             if native.inspect_anchor()? != next.rules {
                 return Err(conflict());
             }
+        }
+        // The system can recreate floating states until our inbound rules
+        // are live. Only an explicit Arm may retire existing states.
+        if sharing && matches!(change, ProjectionChange::Arm) {
+            native.retire_non_loopback_states()?;
         }
         if record.current != next || record.pending.is_some() {
             record.current = next;
@@ -676,11 +687,15 @@ impl Projection {
 
 fn owned_rules(rules: &[String], label: &str) -> bool {
     rules.is_empty()
-        || (rules.len() <= MAX_BYPASSES + MAX_LAN_BYPASSES * 3 + MAX_PEERS + 32
+        || (rules.len() <= MAX_BYPASSES * 2 + MAX_LAN_BYPASSES * 4 + MAX_PEERS * 2 + 32
             && rules[..rules.len() - 1].iter().all(|rule| {
                 rule.len() <= 512
                     && rule.is_ascii()
                     && (rule.starts_with("pass out quick ")
+                        || rule == SHARING_BLOCK
+                        || rule == IGMP_BLOCK
+                        || (rule.starts_with("pass in quick on en0 inet ")
+                            && rule.ends_with(" no state"))
                         || lan_classifier(rule, label)
                         || lan_conflict_rule(rule, label))
                     && !rule.contains(char::is_control)
@@ -904,6 +919,57 @@ impl Link {
                 .iter()
                 .any(|ip| ip.is_unspecified() || ip.is_loopback() || ip.is_multicast())
     }
+}
+
+const SHARING_BLOCK: &str = "block drop in quick on en0 inet all";
+const IGMP_BLOCK: &str = "block drop in quick inet proto igmp all";
+
+fn covers_sharing(rules: &[String]) -> bool {
+    rules
+        .windows(2)
+        .any(|pair| pair[0] == IGMP_BLOCK && pair[1] == SHARING_BLOCK)
+}
+
+// Apple's inbound keep-state rule would create floating return paths.
+// Admit replies only for the existing policy, then fence its two stateful rules.
+fn sharing_guard(policy: &PeerPolicy) -> String {
+    let mut body = String::new();
+    for peer in policy.peers.iter().filter(|peer| peer.is_ipv4()) {
+        writeln!(
+            body,
+            "pass in quick on en0 inet proto udp from {} port {} to any no state",
+            peer.ip(),
+            peer.port()
+        )
+        .expect("write string");
+    }
+    writeln!(
+        body,
+        "pass in quick on en0 inet proto udp from any port 67 to any port 68 no state"
+    )
+    .expect("write string");
+    writeln!(body,"pass in quick on en0 inet proto tcp from {PANEL_BACKUP_ADDRESS} port 443 to any flags any no state").expect("write string");
+    for network in policy.bypass.iter().filter(|net| net.addr().is_ipv4()) {
+        writeln!(
+            body,
+            "pass in quick on en0 inet from {network} to any no state"
+        )
+        .expect("write string");
+    }
+    for lan in policy
+        .lan_bypasses
+        .iter()
+        .filter(|lan| lan.interface == "en0" && lan.network.addr().is_ipv4())
+    {
+        writeln!(
+            body,
+            "pass in quick on en0 inet from {} to any no state",
+            lan.network
+        )
+        .expect("write string");
+    }
+    writeln!(body, "{IGMP_BLOCK}\n{SHARING_BLOCK}").expect("write string");
+    body
 }
 
 fn render(policy: &PeerPolicy, links: &[Link], uid: u32, label: &str) -> String {

@@ -473,7 +473,7 @@ impl DesktopConnectionIntent {
                 self.emit_change(None);
                 self.wake.notify_one();
             }
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             Some(StopCompletionAction::Refresh) => {
                 let _ = self.app.emit(
                     "native-connection-changed",
@@ -1954,7 +1954,7 @@ async fn pending_stop_generation(state: &Mutex<RuntimeState>) -> Option<IntentGe
 #[derive(Debug, PartialEq, Eq)]
 enum StopCompletionAction {
     Recover,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     Refresh,
 }
 
@@ -1971,7 +1971,7 @@ fn pending_stop_action(
     // The worker sets these receipts only after retiring the exact journal
     // entry. A cancelled intent may invalidate the UI's last observation,
     // but must never wake recovery or declare that a new Start is allowed.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     if !state.armed
         && state.cancel_epoch.is_none()
         && state.coordinator.status() == ConnectionIntentStatus::None
